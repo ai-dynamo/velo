@@ -20,7 +20,9 @@ use crate::Messenger;
 use crate::messenger::common::events::{EventType, Outcome, encode_event_header};
 use crate::messenger::common::messages::ResponseType;
 use crate::messenger::common::responses::ResponseId;
-use crate::messenger::handlers::{OrderedConfig, OrderingKey, OverflowPolicy};
+use crate::messenger::handlers::{
+    DeferSetting, DeferredPayload, OrderedConfig, OrderingKey, OverflowPolicy,
+};
 use crate::messenger::large_payload::{RefusalHook, RefusedPayload};
 use crate::messenger::server::lanes::{LaneObserver, LaneRouter, LaneRouterConfig};
 
@@ -52,6 +54,8 @@ pub(crate) struct HandlerContext {
 
     /// The transport the request came in on. The reply goes back over it.
     pub origin: Option<velo_ext::TransportOrigin>,
+    /// The staged payload of a deferring handler, not yet fetched.
+    pub deferred: Option<Arc<DeferredPayload>>,
 }
 
 /// A decoded inbound message, before it is bound to the Messenger.
@@ -74,6 +78,8 @@ pub(crate) struct InboundCall {
     pub in_flight: Option<Arc<velo_ext::InFlightGuard>>,
     /// The transport the request came in on. The reply goes back over it.
     pub origin: Option<velo_ext::TransportOrigin>,
+    /// See [`HandlerContext::deferred`].
+    pub deferred: Option<Arc<DeferredPayload>>,
 }
 
 impl InboundCall {
@@ -87,6 +93,7 @@ impl InboundCall {
             system,
             in_flight: self.in_flight,
             origin: self.origin,
+            deferred: self.deferred,
         }
     }
 }
@@ -101,12 +108,22 @@ pub(crate) trait ActiveMessageHandler: Send + Sync {
 
     /// Get the handler name
     fn name(&self) -> &str;
+
+    /// How this handler takes a staged payload, if it defers it.
+    fn deferred(&self) -> Option<DeferSetting> {
+        None
+    }
 }
 
 /// Trait for dispatching messages to handlers.
 pub(crate) trait ActiveMessageDispatcher: Send + Sync {
     /// Get the handler name
     fn name(&self) -> &str;
+
+    /// See [`ActiveMessageHandler::deferred`].
+    fn deferred(&self) -> Option<DeferSetting> {
+        None
+    }
 
     /// Dispatch a message to the handler (non-async, kicks off handler execution)
     fn dispatch(&self, call: InboundCall, system: &Arc<Messenger>);
@@ -232,6 +249,10 @@ impl<H: ActiveMessageHandler> SpawnedDispatcher<H> {
 impl<H: ActiveMessageHandler + 'static> ActiveMessageDispatcher for SpawnedDispatcher<H> {
     fn name(&self) -> &str {
         self.handler.name()
+    }
+
+    fn deferred(&self) -> Option<DeferSetting> {
+        self.handler.deferred()
     }
 
     fn dispatch(&self, call: InboundCall, system: &Arc<Messenger>) {
@@ -410,6 +431,10 @@ impl<H: ActiveMessageHandler + 'static> OrderedDispatcher<H> {
 impl<H: ActiveMessageHandler + 'static> ActiveMessageDispatcher for OrderedDispatcher<H> {
     fn name(&self) -> &str {
         self.handler.name()
+    }
+
+    fn deferred(&self) -> Option<DeferSetting> {
+        self.handler.deferred()
     }
 
     fn dispatch(&self, call: InboundCall, system: &Arc<Messenger>) {
@@ -613,6 +638,12 @@ impl DispatcherHub {
         if let Some(hook) = hook {
             hook(refused);
         }
+    }
+
+    /// How `handler_name` takes a staged payload, if it defers it. Read only
+    /// for a staged message.
+    pub(crate) fn deferred(&self, handler_name: &str) -> Option<DeferSetting> {
+        self.handlers.get(handler_name)?.deferred()
     }
 
     /// Dispatch a message to the appropriate handler
@@ -835,6 +866,7 @@ mod tests {
             system: Arc::clone(&messenger),
             in_flight: None,
             origin: None,
+            deferred: None,
         };
         let task = tokio::spawn(async move {
             run_handler(&PendingHandler, ctx, DispatchFailure::HandlerPanic).await;
@@ -883,6 +915,7 @@ mod tests {
             staged: false,
             in_flight: None,
             origin: None,
+            deferred: None,
         };
 
         dispatcher.dispatch(call(1), &messenger);

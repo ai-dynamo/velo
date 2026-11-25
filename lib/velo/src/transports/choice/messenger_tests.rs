@@ -1300,6 +1300,8 @@ async fn a_peer_forgotten_during_the_hello_preflight_is_reported_as_unregistered
         fn stage(&self, _: Bytes, _: Option<Duration>) -> String {
             panic!("the request payload is empty");
         }
+
+        fn free(&self, _: &str) {}
     }
 
     let node = node(&["wide", "narrow"]).await;
