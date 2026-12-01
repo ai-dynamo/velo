@@ -1458,6 +1458,53 @@ async fn a_registration_that_ends_late_starts_no_send() {
     close(&[&node_a, &peer]).await;
 }
 
+/// A registration that every transport refuses after the deadline is a
+/// timeout, and one refused in time keeps its error. Discovery answered in
+/// time; the only transport then took longer than the deadline to refuse the
+/// peer. A unary caller that read `admitted()` first must still get
+/// `RequestTimeout` from its result, so the refusal cannot be a plain error.
+#[tokio::test]
+async fn a_registration_refused_late_is_a_timeout() {
+    use crate::messenger::client::LookupTimedOut;
+
+    let discovery = SharedDiscovery::new();
+    let (slow, _release) = SlowTransport::new();
+    let node_a = Velo::builder()
+        .add_transport(slow.clone())
+        .discovery(discovery.clone())
+        .build()
+        .await
+        .unwrap();
+    let peer = node(None).await;
+    discovery.learn(peer.peer_info());
+    let backend = backend(&node_a);
+    let resolve = |within: Duration| {
+        backend.resolve_peer(
+            PeerKey::Instance(peer.instance_id()),
+            Some(tokio::time::Instant::now() + within),
+        )
+    };
+
+    slow.register_ms.store(120, Ordering::SeqCst);
+    let error = resolve(Duration::from_millis(20))
+        .await
+        .expect_err("no transport takes the peer");
+    assert!(error.is::<LookupTimedOut>(), "{error:#}");
+
+    slow.register_ms.store(0, Ordering::SeqCst);
+    let error = resolve(Duration::from_secs(5))
+        .await
+        .expect_err("no transport takes the peer");
+    assert!(!error.is::<LookupTimedOut>(), "{error:#}");
+    assert!(
+        error.to_string().contains("Could not register"),
+        "{error:#}"
+    );
+    assert_eq!(discovery.lookups(), 2);
+
+    close(&[&node_a, &peer]).await;
+}
+
 /// Lookups end when teardown is asked for, not when the teardown worker gets
 /// to it. The worker runs the transports' `begin_drain` hooks first, and a
 /// hook can take its time; here one is held open. A lookup that waited for

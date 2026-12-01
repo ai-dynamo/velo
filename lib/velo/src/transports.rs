@@ -993,9 +993,14 @@ impl VeloBackend {
             !teardown.is_cancelled(),
             "the node is shutting down; not registering {instance}"
         );
-        self.register_peer(peer).map_err(|error| {
-            anyhow::anyhow!("Could not register discovered {instance}: {error}")
-        })?;
+        if let Err(error) = self.register_peer(peer) {
+            // A refusal that comes late is a timeout too: the caller has
+            // read its own timeout by then.
+            if timed_out() {
+                return Err(LookupTimedOut(key).into());
+            }
+            anyhow::bail!("Could not register discovered {instance}: {error}");
+        }
         registry.register_peer(instance);
         if teardown.is_cancelled() {
             self.unregister_peer(instance);
