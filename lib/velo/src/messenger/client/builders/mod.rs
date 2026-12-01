@@ -329,11 +329,11 @@ impl UnaryBuilder {
     /// `admitted()` is not. If the time runs out while the call still waits
     /// for a free response slot, or for discovery, the send is never issued:
     /// the result resolves to `RequestTimeout`, and `admitted()` returns an
-    /// error that is not a `RequestTimeout`. After a slot wait,
-    /// `admission_state()` reads `Failed` at once. After a discovery wait it
-    /// reads `Pending` until `admitted()` is polled: the lookup runs on its
-    /// own task, which ends at the same deadline and reports `Failed` on a
-    /// channel that only polling reads.
+    /// error that is not a `RequestTimeout`. `admission_state()` does not
+    /// drive the send, so after a discovery wait it can still read `Pending`:
+    /// a send that a task finishes reports `Failed` on a channel that only
+    /// polling `admitted()` or the result reads. A send still waiting for a
+    /// slot, or for discovery before it takes one, reads `Failed` at once.
     ///
     /// Costs nothing when not set: no timer and no allocation.
     pub fn timeout(mut self, timeout: Duration) -> Self {
