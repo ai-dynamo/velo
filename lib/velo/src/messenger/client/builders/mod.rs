@@ -331,8 +331,9 @@ impl UnaryBuilder {
     /// the result resolves to `RequestTimeout`, and `admitted()` returns an
     /// error that is not a `RequestTimeout`. After a slot wait,
     /// `admission_state()` reads `Failed` at once. After a discovery wait it
-    /// can read `Pending` for a moment: the lookup runs on its own task, which
-    /// ends at the same deadline and only then reports `Failed`.
+    /// reads `Pending` until `admitted()` is polled: the lookup runs on its
+    /// own task, which ends at the same deadline and reports `Failed` on a
+    /// channel that only polling reads.
     ///
     /// Costs nothing when not set: no timer and no allocation.
     pub fn timeout(mut self, timeout: Duration) -> Self {

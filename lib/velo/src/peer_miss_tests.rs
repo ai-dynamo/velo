@@ -387,6 +387,8 @@ async fn a_timed_out_instance_send_never_sends() {
         error.downcast_ref::<RequestTimeout>().is_some(),
         "{error:#}"
     );
+    // The call reached discovery: the lookup its timeout ended was running.
+    assert_eq!(discovery.lookups(), 1);
 
     let caller_backend = backend(&caller);
     eventually("the lookup outlived its call", || discovery.live() == 0).await;
@@ -1271,11 +1273,13 @@ async fn teardown_ends_a_lookup_and_frees_its_permit() {
 /// tears the node down; cancelling it cannot stop that poll. When it comes
 /// back, it must not put a route into a node that is gone. Discovery answers
 /// only once teardown has begun: a timed block could end first on a loaded
-/// machine and register the peer before teardown, which is correct.
+/// machine and register the peer before teardown, which is correct. No
+/// transport is asked to register the peer either; taking the route out
+/// again afterwards would leave the final check passing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_discovery_answer_after_teardown_registers_nothing() {
     let (discovery, release) = SharedDiscovery::held();
-    let node_a = node(Some(discovery.clone())).await;
+    let (node_a, slow, _release_drain) = slow_node(discovery.clone()).await;
     let peer = node(None).await;
     discovery.learn(peer.peer_info());
     let backend = backend(&node_a);
@@ -1292,6 +1296,11 @@ async fn a_discovery_answer_after_teardown_registers_nothing() {
     release.send(()).unwrap();
     miss.await.unwrap().expect_err("the node is shutting down");
     assert_eq!(discovery.lookups(), 1);
+    assert_eq!(
+        slow.registers.load(Ordering::SeqCst),
+        0,
+        "an answer after teardown reached a transport"
+    );
     assert!(
         !backend.is_registered(peer.instance_id()),
         "an answer after teardown registered its peer"
@@ -1377,6 +1386,10 @@ struct SlowTransport {
     address: WorkerAddress,
     /// How long `register` blocks, in milliseconds.
     register_ms: std::sync::atomic::AtomicU64,
+    /// Calls to `register`, counted as each one starts.
+    registers: AtomicUsize,
+    /// While armed, `register` waits for `release`.
+    hold_register: std::sync::atomic::AtomicBool,
     /// While armed, `begin_drain` waits for `release`.
     hold_drain: std::sync::atomic::AtomicBool,
     release: flume::Receiver<()>,
@@ -1391,6 +1404,8 @@ impl SlowTransport {
         let transport = Arc::new(Self {
             address: address.build().unwrap(),
             register_ms: Default::default(),
+            registers: Default::default(),
+            hold_register: Default::default(),
             hold_drain: Default::default(),
             release,
         });
@@ -1408,6 +1423,10 @@ impl crate::transports::Transport for SlowTransport {
     }
 
     fn register(&self, _peer: PeerInfo) -> Result<(), crate::transports::TransportError> {
+        self.registers.fetch_add(1, Ordering::SeqCst);
+        if self.hold_register.load(Ordering::SeqCst) {
+            let _ = self.release.recv();
+        }
         std::thread::sleep(Duration::from_millis(
             self.register_ms.load(Ordering::SeqCst),
         ));
@@ -1488,6 +1507,10 @@ async fn a_registration_that_ends_late_starts_no_send() {
         .expect_err("the registration ended after the deadline");
     assert!(error.is::<LookupTimedOut>(), "{error:#}");
     assert_eq!(discovery.lookups(), 1);
+    // The registration ran, and the peer it made stays for later sends: the
+    // lookup timed out after it, not before it.
+    assert_eq!(slow.registers.load(Ordering::SeqCst), 1);
+    assert!(backend(&node_a).is_registered(peer.instance_id()));
 
     slow.register_ms.store(0, Ordering::SeqCst);
     close(&[&node_a, &peer]).await;
@@ -1525,6 +1548,11 @@ async fn a_registration_refused_late_is_a_timeout() {
         .await
         .expect_err("no transport takes the peer");
     assert!(error.is::<LookupTimedOut>(), "{error:#}");
+    assert_eq!(
+        slow.registers.load(Ordering::SeqCst),
+        1,
+        "the first attempt timed out before the transport refused it"
+    );
 
     slow.register_ms.store(0, Ordering::SeqCst);
     let error = resolve(Duration::from_secs(5))
@@ -1536,7 +1564,42 @@ async fn a_registration_refused_late_is_a_timeout() {
         "{error:#}"
     );
     assert_eq!(discovery.lookups(), 2);
+    assert_eq!(slow.registers.load(Ordering::SeqCst), 2);
 
+    close(&[&node_a, &peer]).await;
+}
+
+/// A registration that teardown overtakes is taken out again. The lookup
+/// passed its teardown check and is inside a transport's `register` when the
+/// node tears down; nothing can stop that call. When it returns, the lookup
+/// must remove the peer it registered and fail, so no send starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_that_teardown_overtakes_is_taken_out() {
+    let discovery = SharedDiscovery::new();
+    let (node_a, slow, release) = slow_node(discovery.clone()).await;
+    let peer = node(None).await;
+    discovery.learn(peer.peer_info());
+    let backend = backend(&node_a);
+    slow.hold_register.store(true, Ordering::SeqCst);
+
+    let waiting = backend.clone();
+    let key = PeerKey::Instance(peer.instance_id());
+    let miss = tokio::spawn(async move { waiting.resolve_peer(key, None).await });
+    eventually("the lookup never reached the transport", || {
+        slow.registers.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    backend.shutdown_now();
+    release.send(()).unwrap();
+    let error = miss.await.unwrap().expect_err("the node is shutting down");
+    assert!(error.to_string().contains("shutting down"), "{error:#}");
+    assert!(
+        !backend.is_registered(peer.instance_id()),
+        "a registration that teardown overtook kept its route"
+    );
+
+    slow.hold_register.store(false, Ordering::SeqCst);
     close(&[&node_a, &peer]).await;
 }
 

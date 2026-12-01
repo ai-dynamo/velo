@@ -1393,8 +1393,11 @@ impl VeloBackend {
 
     pub(crate) fn request_teardown(&self) -> teardown::Completion {
         self.shutdown_state.begin_drain();
-        // Here, not on the teardown worker: no lookup registers a peer once
-        // this has returned, whatever the transports' hooks then do.
+        // Here, not on the teardown worker: no lookup starts to register a
+        // peer once this has returned, whatever the transports' hooks then
+        // do. One already inside `register_peer` finishes it, then takes the
+        // peer out again and fails: the route and the observer's
+        // `registered` can be seen until then.
         self.lookup_cancel.cancel();
         self.teardown
             .get_or_init(|| {
