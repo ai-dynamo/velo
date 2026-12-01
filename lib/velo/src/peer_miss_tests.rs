@@ -41,6 +41,9 @@ struct SharedDiscovery {
     /// A lookup blocks its thread this long, then answers. On a one-thread
     /// runtime every timer that came due meanwhile fires only afterwards.
     block: Option<Duration>,
+    /// When set, a lookup blocks its thread until the test sends on, or
+    /// drops, the other end; then it answers.
+    hold: Option<flume::Receiver<()>>,
 }
 
 /// Counts a live lookup future down when it is dropped, however it ends.
@@ -78,6 +81,17 @@ impl SharedDiscovery {
         })
     }
 
+    /// A discovery whose lookups block their thread until the returned
+    /// sender lets them go.
+    fn held() -> (Arc<Self>, flume::Sender<()>) {
+        let (release, hold) = flume::unbounded();
+        let discovery = Arc::new(Self {
+            hold: Some(hold),
+            ..Self::default()
+        });
+        (discovery, release)
+    }
+
     fn learn(&self, peer: PeerInfo) {
         *self.peer.lock() = Some(peer);
     }
@@ -109,6 +123,9 @@ impl SharedDiscovery {
         }
         if let Some(block) = self.block {
             std::thread::sleep(block);
+        }
+        if let Some(hold) = &self.hold {
+            let _ = hold.recv();
         }
         self.peer
             .lock()
@@ -939,6 +956,9 @@ async fn a_reply_miss_trusts_discovery_for_its_worker_id() {
 /// reply bound. The handler of a trigger request for an event that is already
 /// complete awaits that send. With no bound, a discovery that never answers
 /// holds the handler, and a shutdown that waits for handlers never ends.
+///
+/// The bound here is 200 ms, so a completion that fails at once (before it
+/// asks discovery) and one that waits out the 5 s default both fail the test.
 #[cfg(feature = "services")]
 #[tokio::test]
 async fn an_event_completion_to_a_forgotten_requester_is_bounded() {
@@ -961,13 +981,24 @@ async fn an_event_completion_to_a_forgotten_requester_is_bounded() {
     };
     let payload = Bytes::from(serde_json::to_vec(&message).unwrap());
 
+    let started = std::time::Instant::now();
     let handled = tokio::time::timeout(
         Duration::from_secs(5),
         node_a.events().handle_trigger_request(payload, None),
     )
     .await
     .expect("the completion waited on discovery past the reply bound");
-    handled.expect_err("discovery never finds the requester");
+    let waited = started.elapsed();
+    let error = handled.expect_err("discovery never finds the requester");
+    assert_eq!(discovery.lookups(), 1, "the completion asked discovery");
+    assert!(
+        error.to_string().contains("ran out of time"),
+        "the lookup did not end at its bound: {error:#}"
+    );
+    assert!(
+        waited >= Duration::from_millis(200) && waited < Duration::from_secs(2),
+        "the completion ended after {waited:?}, not at the 200 ms bound"
+    );
     eventually("the lookup outlived the completion", || {
         discovery.live() == 0
     })
@@ -1238,10 +1269,12 @@ async fn teardown_ends_a_lookup_and_frees_its_permit() {
 /// A discovery answer that comes after teardown began registers no peer. The
 /// lookup here is inside a poll, blocked in discovery, while another thread
 /// tears the node down; cancelling it cannot stop that poll. When it comes
-/// back, it must not put a route into a node that is gone.
+/// back, it must not put a route into a node that is gone. Discovery answers
+/// only once teardown has begun: a timed block could end first on a loaded
+/// machine and register the peer before teardown, which is correct.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_discovery_answer_after_teardown_registers_nothing() {
-    let discovery = SharedDiscovery::blocking(Duration::from_millis(200));
+    let (discovery, release) = SharedDiscovery::held();
     let node_a = node(Some(discovery.clone())).await;
     let peer = node(None).await;
     discovery.learn(peer.peer_info());
@@ -1256,7 +1289,9 @@ async fn a_discovery_answer_after_teardown_registers_nothing() {
     .await;
 
     backend.shutdown_now();
+    release.send(()).unwrap();
     miss.await.unwrap().expect_err("the node is shutting down");
+    assert_eq!(discovery.lookups(), 1);
     assert!(
         !backend.is_registered(peer.instance_id()),
         "an answer after teardown registered its peer"
