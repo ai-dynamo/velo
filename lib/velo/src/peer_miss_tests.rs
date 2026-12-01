@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::messenger::client::PeerKey;
-use crate::transports::{MessageType, TransportErrorHandler, VeloBackend};
+use crate::transports::{MessageType, OutboundFrame, TransportErrorHandler, VeloBackend};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -405,11 +405,14 @@ async fn a_reply_whose_route_went_after_its_worker_hit_resolves_again() {
     let backend = backend(&node_a);
     backend.drop_route(peer.instance_id());
     backend
-        .send_reply(
+        .send_reply_to_worker(
             peer.instance_id().worker_id(),
-            Bytes::new(),
-            Bytes::new(),
-            MessageType::Response,
+            None,
+            OutboundFrame {
+                header: Bytes::new(),
+                payload: Bytes::new(),
+                message_type: MessageType::Response,
+            },
             Arc::new(NoopErrorHandler),
         )
         .await
@@ -484,11 +487,14 @@ async fn a_reply_hit_costs_what_its_send_costs() {
     let (_, plain) = crate::test_alloc::allocations_in(send);
     let (reply, cost) = crate::test_alloc::allocations_in(|| {
         backend
-            .send_reply(
+            .send_reply_to_worker(
                 peer.instance_id().worker_id(),
-                Bytes::new(),
-                Bytes::new(),
-                MessageType::Response,
+                None,
+                OutboundFrame {
+                    header: Bytes::new(),
+                    payload: Bytes::new(),
+                    message_type: MessageType::Response,
+                },
                 handler.clone(),
             )
             .now_or_never()
@@ -516,11 +522,14 @@ async fn a_reply_lookup_gives_up_at_the_builder_bound() {
     tokio::time::pause();
     let started = tokio::time::Instant::now();
     let result = backend
-        .send_reply(
+        .send_reply_to_worker(
             WorkerId::from_u64(7),
-            Bytes::new(),
-            Bytes::new(),
-            MessageType::Response,
+            None,
+            OutboundFrame {
+                header: Bytes::new(),
+                payload: Bytes::new(),
+                message_type: MessageType::Response,
+            },
             Arc::new(NoopErrorHandler),
         )
         .await;
@@ -736,11 +745,14 @@ async fn a_reply_bound_too_large_to_add_falls_back() {
     discovery.learn(peer.peer_info());
 
     backend(&node_a)
-        .send_reply(
+        .send_reply_to_worker(
             peer.instance_id().worker_id(),
-            Bytes::new(),
-            Bytes::new(),
-            MessageType::Response,
+            None,
+            OutboundFrame {
+                header: Bytes::new(),
+                payload: Bytes::new(),
+                message_type: MessageType::Response,
+            },
             Arc::new(NoopErrorHandler),
         )
         .await
@@ -761,11 +773,14 @@ async fn a_reply_lookup_answer_after_the_bound_sends_nothing() {
     discovery.learn(peer.peer_info());
 
     let error = backend(&node_a)
-        .send_reply(
+        .send_reply_to_worker(
             peer.instance_id().worker_id(),
-            Bytes::new(),
-            Bytes::new(),
-            MessageType::Response,
+            None,
+            OutboundFrame {
+                header: Bytes::new(),
+                payload: Bytes::new(),
+                message_type: MessageType::Response,
+            },
             Arc::new(NoopErrorHandler),
         )
         .await
@@ -790,11 +805,14 @@ async fn a_reply_lookup_answer_for_another_worker_is_refused() {
     discovery.learn(peer.peer_info());
 
     let error = backend(&node_a)
-        .send_reply(
+        .send_reply_to_worker(
             InstanceId::new_v4().worker_id(),
-            Bytes::new(),
-            Bytes::new(),
-            MessageType::Response,
+            None,
+            OutboundFrame {
+                header: Bytes::new(),
+                payload: Bytes::new(),
+                message_type: MessageType::Response,
+            },
             Arc::new(NoopErrorHandler),
         )
         .await
@@ -856,11 +874,14 @@ async fn a_reply_miss_trusts_discovery_for_its_worker_id() {
     discovery.learn(peer.peer_info());
 
     backend(&node_a)
-        .send_reply(
+        .send_reply_to_worker(
             peer.instance_id().worker_id(),
-            Bytes::new(),
-            Bytes::new(),
-            MessageType::Response,
+            None,
+            OutboundFrame {
+                header: Bytes::new(),
+                payload: Bytes::new(),
+                message_type: MessageType::Response,
+            },
             Arc::new(NoopErrorHandler),
         )
         .await
@@ -904,7 +925,7 @@ async fn an_event_completion_to_a_forgotten_requester_is_bounded() {
 
     let handled = tokio::time::timeout(
         Duration::from_secs(5),
-        node_a.events().handle_trigger_request(payload),
+        node_a.events().handle_trigger_request(payload, None),
     )
     .await
     .expect("the completion waited on discovery past the reply bound");

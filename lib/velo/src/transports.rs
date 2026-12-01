@@ -69,6 +69,8 @@ pub mod zmq;
 #[cfg(feature = "quic")]
 pub mod quic;
 
+/// Choosing the transport for one send.
+pub(crate) mod choice;
 pub(crate) mod teardown;
 mod transport;
 
@@ -85,7 +87,11 @@ use parking_lot::Mutex;
 // Identity / address types from velo-ext are reachable as `velo::InstanceId`,
 // `velo::PeerInfo`, etc. and via the `velo_ext` crate root. Pulling them in
 // here too is just noise.
-use velo_ext::{InstanceId, PeerInfo, TransportKey, WorkerAddress, WorkerId};
+use velo_ext::{InstanceId, PeerInfo, TransportKey, TransportOrigin, WorkerAddress, WorkerId};
+
+use choice::{
+    MAX_TRANSPORTS, PeerRoute, ReplyTooLarge, Route, TransportChoiceError, TransportRoute,
+};
 
 // Internal builder for address construction
 use address::WorkerAddressBuilder;
@@ -160,8 +166,15 @@ pub(crate) struct VeloBackend {
     address: WorkerAddress,
     priorities: Mutex<Vec<TransportKey>>,
     transports: HashMap<TransportKey, Arc<dyn Transport>>,
+    /// The transports in the order they were added. A transport's index here
+    /// is its [`TransportOrigin`]: the number on the frames it admits, and
+    /// its bit in a [`PeerRoute`]. Never changes after `new`, so a send reads
+    /// it with no lock.
+    by_index: Box<[Arc<dyn Transport>]>,
+    /// Each transport's index in `by_index`, for a send that names a key.
+    index_of: HashMap<TransportKey, TransportOrigin>,
     transport_metrics: HashMap<TransportKey, Arc<crate::observability::TransportMetricsHandle>>,
-    primary_transport: DashMap<InstanceId, Arc<dyn Transport>>,
+    primary_transport: DashMap<InstanceId, PeerRoute>,
     alternative_transports: DashMap<InstanceId, Vec<TransportKey>>,
     workers: DashMap<WorkerId, InstanceId>,
     shutdown_state: ShutdownState,
@@ -169,6 +182,10 @@ pub(crate) struct VeloBackend {
     teardown_outcome: teardown::Outcome,
     runtime: tokio::runtime::Handle,
     observability: Option<Arc<VeloMetrics>>,
+    /// `velo_transport_reply_reroutes_total`, one child per (wanted, used)
+    /// pair of transport indices, bound on its first reroute. Empty without
+    /// metrics.
+    reroutes: Box<[OnceLock<prometheus::Counter>]>,
     /// Each registered peer's `PeerInfo`, so that an observer installed
     /// late hears of it. Written under the peer's `primary_transport` entry.
     peers: DashMap<InstanceId, PeerInfo>,
@@ -193,11 +210,10 @@ pub(crate) struct VeloBackend {
     reply_lookup_timeout: OnceLock<std::time::Duration>,
 }
 
-/// A frame [`VeloBackend::send_routed`] found no route for, handed back
+/// A frame [`VeloBackend::try_send_routed`] found no route for, handed back
 /// unsent.
 struct Unsent {
-    header: Bytes,
-    payload: Bytes,
+    frame: OutboundFrame,
     on_error: Arc<dyn TransportErrorHandler>,
 }
 
@@ -320,8 +336,13 @@ impl VeloBackend {
 
         let runtime = tokio::runtime::Handle::current();
 
+        anyhow::ensure!(
+            backend_transports.len() <= MAX_TRANSPORTS,
+            "A node can have at most {MAX_TRANSPORTS} transports, not {}",
+            backend_transports.len()
+        );
         let startup = async {
-            for transport in backend_transports {
+            for (index, transport) in backend_transports.into_iter().enumerate() {
                 let key = transport.key();
                 anyhow::ensure!(
                     !started.transports.contains_key(&key),
@@ -334,8 +355,15 @@ impl VeloBackend {
                     );
                     transport_metrics.insert(key.clone(), handle);
                 }
+                // Numbered, so a reply can go back over the transport its
+                // request came in on. The bound above keeps the cast exact.
+                let origin = TransportOrigin::new(index as u16);
                 transport
-                    .start(instance_id, adapter.clone(), runtime.clone())
+                    .start(
+                        instance_id,
+                        adapter.clone().with_origin(origin),
+                        runtime.clone(),
+                    )
                     .await?;
                 started
                     .transports
@@ -360,11 +388,30 @@ impl VeloBackend {
             }
         };
 
+        let transports = started.finish();
+        // `priorities` still holds the add order here.
+        let by_index: Box<[Arc<dyn Transport>]> = priorities
+            .iter()
+            .map(|key| Arc::clone(&transports[key]))
+            .collect();
+        let index_of = priorities
+            .iter()
+            .enumerate()
+            .map(|(index, key)| (key.clone(), TransportOrigin::new(index as u16)))
+            .collect();
+        let reroutes = match observability {
+            Some(_) => (0..by_index.len() * by_index.len())
+                .map(|_| OnceLock::new())
+                .collect(),
+            None => Box::default(),
+        };
         Ok((
             Self {
                 instance_id,
                 address,
-                transports: started.finish(),
+                transports,
+                by_index,
+                index_of,
                 transport_metrics,
                 priorities: Mutex::new(priorities),
                 primary_transport: DashMap::new(),
@@ -376,6 +423,7 @@ impl VeloBackend {
                 teardown_outcome: Default::default(),
                 runtime,
                 observability,
+                reroutes,
                 peers: DashMap::new(),
                 peer_observer: OnceLock::new(),
                 advertised: OnceLock::new(),
@@ -496,7 +544,7 @@ impl VeloBackend {
     pub fn primary_transport_key(&self, target: InstanceId) -> Option<TransportKey> {
         self.primary_transport
             .get(&target)
-            .map(|entry| entry.value().key())
+            .map(|entry| entry.value().primary.key())
     }
 
     /// Probe the selected transport without changing its priority or fallback.
@@ -508,13 +556,43 @@ impl VeloBackend {
         let transport = self
             .primary_transport
             .get(&target)
-            .map(|entry| entry.value().clone())
+            .map(|entry| entry.value().primary.clone())
             .ok_or(transport::HealthCheckError::PeerNotRegistered)?;
         transport.check_health(target, timeout).await
     }
 
-    /// Largest `header + payload` the peer's primary transport will carry to
-    /// `target` in one send, or `None` when that cannot be established.
+    /// Probe `target` over `route`'s transport, with no fallback to another.
+    pub(crate) async fn probe_peer(
+        &self,
+        target: InstanceId,
+        route: TransportRoute,
+        timeout: std::time::Duration,
+    ) -> Result<(), choice::PeerProbeError> {
+        let Route::Named(origin) = self.named_route(route)? else {
+            unreachable!("named_route returns a named route");
+        };
+        // The guard drops here: the probe can wait for `timeout`.
+        let transport = {
+            // No probe runs for a peer that is not registered, so this is a
+            // route that cannot be used, as `route_capacity` reports it.
+            let peer = self
+                .primary_transport
+                .get(&target)
+                .ok_or(TransportChoiceError::PeerNotRegistered { peer: target })?;
+            if !peer.serves(origin) {
+                return Err(TransportChoiceError::NotServedByPeer {
+                    peer: target,
+                    transport: self.key_of(origin),
+                }
+                .into());
+            }
+            Arc::clone(&self.by_index[origin_slot(origin)])
+        };
+        Ok(transport.check_health(target, timeout).await?)
+    }
+
+    /// Largest `header + payload` the transport `route` sends on will carry
+    /// to `target` in one send, or `None` when that cannot be established.
     ///
     /// `None` covers two cases that are the same answer to a caller: the
     /// transport does not know its own limit, and `target` was never
@@ -522,13 +600,22 @@ impl VeloBackend {
     /// capacity to plan against and the caller falls back to its own
     /// conservative budget.
     ///
-    /// Reported for the *primary* transport only, the one every send in the
-    /// library goes through. An alternative transport can have a different
-    /// limit.
-    pub(crate) fn max_message_size(&self, target: InstanceId) -> Option<usize> {
-        self.primary_transport
-            .get(&target)
-            .and_then(|transport| transport.value().max_message_size(target))
+    /// [`Route::Primary`] reads the peer's primary transport, and a named or
+    /// reply route the transport it names.
+    pub(crate) fn max_message_size(&self, target: InstanceId, route: Route) -> Option<usize> {
+        match route {
+            Route::Primary | Route::Reply(None) => self
+                .primary_transport
+                .get(&target)
+                .and_then(|peer| peer.value().primary.max_message_size(target)),
+            // The transport the send will use: no peer lookup, so the named
+            // path reads an index. A send to a peer not registered on it
+            // fails at the send, not here.
+            Route::Named(origin) | Route::Reply(Some(origin)) => self
+                .by_index
+                .get(origin_slot(origin))
+                .and_then(|transport| transport.max_message_size(target)),
+        }
     }
 
     /// Returns the ordered list of alternative [`TransportKey`]s for `target`,
@@ -540,10 +627,18 @@ impl VeloBackend {
             .map(|entry| entry.value().clone())
     }
 
-    /// [`send_message_on_lane`](Self::send_message_on_lane) on lane 0, for
-    /// the backend's tests.
+    /// Send a message to a registered peer via its primary transport.
+    ///
+    /// Returns [`VeloBackendError::InstanceNotRegistered`] if the peer has not
+    /// been registered with [`register_peer`](Self::register_peer).
+    ///
+    /// The [`SendOutcome`] distinguishes synchronous admission
+    /// ([`SendOutcome::Admitted`]) from a saturated channel for the target's
+    /// lane 0
+    /// ([`SendOutcome::Pending`]), where the frame is queued behind its
+    /// predecessors and the contained [`SendAdmission`] reports when it lands.
     #[cfg(test)]
-    pub fn send_message(
+    fn send_message(
         &self,
         target: InstanceId,
         header: Bytes,
@@ -564,7 +659,7 @@ impl VeloBackend {
             .primary_transport
             .get(&target)
             .ok_or(VeloBackendError::InstanceNotRegistered(target))?;
-        Ok(transport.value().lanes(target))
+        Ok(transport.value().primary.lanes(target))
     }
 
     /// The most lanes any installed transport keeps, for a choice made before
@@ -588,16 +683,11 @@ impl VeloBackend {
     /// Frames sent on one `(target, lane)` arrive in order, and nothing is
     /// ordered across lanes. So `Message` frames for an ordered handler must
     /// stay on one lane: the messenger's own traffic uses lane 0. See
-    /// [`Transport::send_message_on_lane`] for the contract.
-    ///
-    /// Returns [`VeloBackendError::InstanceNotRegistered`] if the peer has not
-    /// been registered with [`register_peer`](Self::register_peer).
-    ///
-    /// The [`SendOutcome`] distinguishes synchronous admission
-    /// ([`SendOutcome::Admitted`]) from a saturated channel for the lane
-    /// ([`SendOutcome::Pending`]), where the frame is queued behind its
-    /// predecessors and the contained [`SendAdmission`] reports when it lands.
-    pub fn send_message_on_lane(
+    /// [`Transport::send_message_on_lane`] for the contract, and
+    /// [`send_message`](Self::send_message) for everything else, which is the
+    /// same.
+    #[cfg(test)]
+    pub(crate) fn send_message_on_lane(
         &self,
         target: InstanceId,
         lane: u16,
@@ -606,30 +696,116 @@ impl VeloBackend {
         message_type: MessageType,
         on_error: Arc<dyn TransportErrorHandler>,
     ) -> anyhow::Result<SendOutcome> {
-        self.send_routed(target, lane, header, payload, message_type, on_error)
-            .map_err(|_| VeloBackendError::InstanceNotRegistered(target).into())
-    }
-
-    /// [`send_message_on_lane`](Self::send_message_on_lane), handing the frame
-    /// back when `target` has no route. Nothing was sent then, so a caller
-    /// that can find the peer again may send it once more.
-    fn send_routed(
-        &self,
-        target: InstanceId,
-        lane: u16,
-        header: Bytes,
-        payload: Bytes,
-        message_type: MessageType,
-        on_error: Arc<dyn TransportErrorHandler>,
-    ) -> Result<SendOutcome, Unsent> {
-        let Some(transport) = self.primary_transport.get(&target) else {
-            return Err(Unsent {
+        self.send_routed(
+            target,
+            Route::Primary,
+            lane,
+            OutboundFrame {
                 header,
                 payload,
-                on_error,
-            });
+                message_type,
+            },
+            on_error,
+        )
+    }
+
+    /// Send on the transport `route` picks. Frames on the same lane stay in order.
+    /// See [`Transport::send_message_on_lane`] for the admission contract.
+    ///
+    /// A [`Route::Named`] transport the peer is not registered on fails with
+    /// [`TransportChoiceError::NotServedByPeer`]. A [`Route::Reply`]
+    /// transport the peer is not registered on falls back to the primary and
+    /// is counted, because a reply that could not be sent would leave its
+    /// caller waiting with no word of why.
+    ///
+    /// For the same reason a [`Route::Reply`] frame over its transport's
+    /// [`Transport::max_message_size`] fails here with [`ReplyTooLarge`], and
+    /// is not offered to the transport. The transport would refuse it through
+    /// `on_error`, which cannot tell the caller. The error lets the reply's
+    /// sender put a short error reply in its place. A transport that reports
+    /// no limit gets every frame, as before.
+    pub(crate) fn send_routed(
+        &self,
+        target: InstanceId,
+        route: Route,
+        lane: u16,
+        frame: OutboundFrame,
+        on_error: Arc<dyn TransportErrorHandler>,
+    ) -> anyhow::Result<SendOutcome> {
+        self.try_send_routed(target, route, lane, frame, on_error)
+            .unwrap_or_else(|_unsent| {
+                // A named send whose peer was forgotten after `check_served`
+                // passed, for example during its `_hello`, still gets the
+                // typed error.
+                Err(match route {
+                    Route::Named(_) => {
+                        anyhow::Error::new(TransportChoiceError::PeerNotRegistered { peer: target })
+                    }
+                    _ => VeloBackendError::InstanceNotRegistered(target).into(),
+                })
+            })
+    }
+
+    /// [`send_routed`](Self::send_routed), handing the frame back when
+    /// `target` has no route. Nothing was sent then, so a caller that can
+    /// find the peer again may send it once more. Every other failure is the
+    /// inner error.
+    fn try_send_routed(
+        &self,
+        target: InstanceId,
+        route: Route,
+        lane: u16,
+        frame: OutboundFrame,
+        on_error: Arc<dyn TransportErrorHandler>,
+    ) -> Result<anyhow::Result<SendOutcome>, Unsent> {
+        let Some(entry) = self.primary_transport.get(&target) else {
+            return Err(Unsent { frame, on_error });
         };
-        let transport_key = transport.value().key();
+        let OutboundFrame {
+            header,
+            payload,
+            message_type,
+        } = frame;
+        let peer = entry.value();
+        let mut rerouted = None;
+        let transport: &Arc<dyn Transport> = match route {
+            Route::Primary => &peer.primary,
+            Route::Named(origin) if peer.serves(origin) => &self.by_index[origin_slot(origin)],
+            Route::Named(origin) => {
+                return Ok(Err(TransportChoiceError::NotServedByPeer {
+                    peer: target,
+                    transport: self.key_of(origin),
+                }
+                .into()));
+            }
+            Route::Reply(Some(origin)) if peer.serves(origin) => {
+                &self.by_index[origin_slot(origin)]
+            }
+            Route::Reply(Some(origin)) => {
+                rerouted = Some(origin);
+                &peer.primary
+            }
+            Route::Reply(None) => &peer.primary,
+        };
+        if let Route::Reply(_) = route {
+            let len = header.len() + payload.len();
+            if let Some(capacity) = transport.max_message_size(target)
+                && len > capacity
+            {
+                return Ok(Err(ReplyTooLarge {
+                    transport: transport.key(),
+                    len,
+                    capacity,
+                }
+                .into()));
+            }
+            // Counted once the reply will be sent, so that a reply refused
+            // above counts only its error reply.
+            if let Some(wanted) = rerouted {
+                self.note_reply_reroute(target, wanted, peer.primary_origin);
+            }
+        }
+        let transport_key = transport.key();
         // Only the span below needs this; `finalize_send_outcome` recomputes it
         // from the report's own frame handles.
         #[cfg(feature = "distributed-tracing")]
@@ -674,10 +850,18 @@ impl VeloBackend {
             error_handler,
         );
 
-        Ok(finalize_send_outcome(outcome, report))
+        Ok(Ok(finalize_send_outcome(outcome, report)))
     }
 
-    /// Send a reply to the worker it answers, and wait for its admission.
+    /// Send a reply to a worker, over the transport its request came in on,
+    /// and wait for its admission.
+    ///
+    ///
+    /// `origin` is the request's [`InboundMessage::origin`]. When the worker
+    /// is not registered on that transport, the reply goes over this node's
+    /// primary for the worker and `velo_transport_reply_reroutes_total`
+    /// counts it. `None` (a request
+    /// from an adapter nobody numbered) uses the primary.
     ///
     /// A table hit sends at once, as a send to a known instance does: no
     /// timer, no task. On a miss the worker is resolved through discovery,
@@ -685,29 +869,20 @@ impl VeloBackend {
     /// then the reply is sent. A route that `unregister_peer` removed after
     /// the worker lookup is a miss too: nothing was sent, so the reply is sent
     /// at most once. Without discovery a miss returns the table's error.
-    pub(crate) async fn send_reply(
+    pub(crate) async fn send_reply_to_worker(
         &self,
-        worker: WorkerId,
-        header: Bytes,
-        payload: Bytes,
-        message_type: MessageType,
+        worker_id: WorkerId,
+        origin: Option<TransportOrigin>,
+        frame: OutboundFrame,
         on_error: Arc<dyn TransportErrorHandler>,
     ) -> anyhow::Result<()> {
-        let (unsent, miss) = match self.try_translate_worker_id(worker) {
-            Ok(target) => {
-                match self.send_routed(target, 0, header, payload, message_type, on_error) {
-                    Ok(outcome) => return admitted(outcome).await,
-                    Err(unsent) => (unsent, VeloBackendError::InstanceNotRegistered(target)),
-                }
-            }
-            Err(miss) => (
-                Unsent {
-                    header,
-                    payload,
-                    on_error,
-                },
-                miss,
-            ),
+        let route = Route::Reply(origin);
+        let (unsent, miss) = match self.try_translate_worker_id(worker_id) {
+            Ok(target) => match self.try_send_routed(target, route, 0, frame, on_error) {
+                Ok(sent) => return admitted(sent?).await,
+                Err(unsent) => (unsent, VeloBackendError::InstanceNotRegistered(target)),
+            },
+            Err(miss) => (Unsent { frame, on_error }, miss),
         };
         // Without discovery a miss fails as it always has: the caller that
         // owes the reply counts and logs it, and nothing else does.
@@ -719,17 +894,8 @@ impl VeloBackend {
         // fallback bound.
         let deadline = tokio::time::Instant::now().checked_add(bound);
         // Boxed, so a hit's future does not carry the lookup's state.
-        let target = Box::pin(self.resolve_peer(PeerKey::Worker(worker), deadline)).await?;
-        let outcome = self
-            .send_routed(
-                target,
-                0,
-                unsent.header,
-                unsent.payload,
-                message_type,
-                unsent.on_error,
-            )
-            .map_err(|_| VeloBackendError::InstanceNotRegistered(target))?;
+        let target = Box::pin(self.resolve_peer(PeerKey::Worker(worker_id), deadline)).await?;
+        let outcome = self.send_routed(target, route, 0, unsent.frame, unsent.on_error)?;
         admitted(outcome).await
     }
 
@@ -878,6 +1044,178 @@ impl VeloBackend {
         let _ = self.reply_lookup_timeout.set(timeout);
     }
 
+    /// The route for this node's transport `key`, to name on sends.
+    pub(crate) fn transport_route(
+        &self,
+        key: &TransportKey,
+    ) -> Result<TransportRoute, TransportChoiceError> {
+        self.index_of
+            .get(key)
+            .map(|origin| TransportRoute {
+                owner: self.instance_id,
+                origin: *origin,
+            })
+            .ok_or_else(|| TransportChoiceError::NotInstalled {
+                transport: key.clone(),
+            })
+    }
+
+    /// The send route for `route`, if this node made it.
+    pub(crate) fn named_route(&self, route: TransportRoute) -> Result<Route, TransportChoiceError> {
+        if route.owner != self.instance_id {
+            return Err(TransportChoiceError::ForeignRoute { owner: route.owner });
+        }
+        Ok(Route::Named(route.origin))
+    }
+
+    /// Fail now if a named `route` cannot reach `target`: it is not
+    /// registered, or not on the route's transport. The caller then learns
+    /// it before it takes a response slot. A send that names no transport
+    /// passes, and reports a peer that is not registered at the send.
+    pub(crate) fn check_served(
+        &self,
+        target: InstanceId,
+        route: Route,
+    ) -> Result<(), TransportChoiceError> {
+        let Route::Named(origin) = route else {
+            return Ok(());
+        };
+        match self.primary_transport.get(&target) {
+            Some(peer) if peer.serves(origin) => Ok(()),
+            Some(_) => Err(TransportChoiceError::NotServedByPeer {
+                peer: target,
+                transport: self.key_of(origin),
+            }),
+            None => Err(TransportChoiceError::PeerNotRegistered { peer: target }),
+        }
+    }
+
+    /// The largest frame `route`'s transport reports it carries to `target`:
+    /// [`Transport::max_message_size`]. `Ok(None)` when the transport cannot
+    /// say.
+    pub(crate) fn route_capacity(
+        &self,
+        target: InstanceId,
+        route: TransportRoute,
+    ) -> Result<Option<usize>, TransportChoiceError> {
+        let Route::Named(origin) = self.named_route(route)? else {
+            unreachable!("named_route returns a named route");
+        };
+        let transport = {
+            let peer = self
+                .primary_transport
+                .get(&target)
+                .ok_or(TransportChoiceError::PeerNotRegistered { peer: target })?;
+            if !peer.serves(origin) {
+                return Err(TransportChoiceError::NotServedByPeer {
+                    peer: target,
+                    transport: self.key_of(origin),
+                });
+            }
+            Arc::clone(&self.by_index[origin_slot(origin)])
+        };
+        Ok(transport.max_message_size(target))
+    }
+
+    /// The transport a reply to `worker` takes, given the transport its
+    /// request came in on, and that transport's capacity to the worker. The
+    /// choice [`Route::Reply`] makes: the request's transport when the worker
+    /// is registered on it, the primary otherwise.
+    pub(crate) fn reply_capacity(
+        &self,
+        worker: WorkerId,
+        origin: Option<TransportOrigin>,
+    ) -> anyhow::Result<(TransportKey, Option<usize>)> {
+        let target = self.try_translate_worker_id(worker)?;
+        let transport = {
+            let peer = self
+                .primary_transport
+                .get(&target)
+                .ok_or(VeloBackendError::InstanceNotRegistered(target))?;
+            match origin {
+                Some(origin) if peer.serves(origin) => {
+                    Arc::clone(&self.by_index[origin_slot(origin)])
+                }
+                _ => Arc::clone(&peer.primary),
+            }
+        };
+        Ok((transport.key(), transport.max_message_size(target)))
+    }
+
+    /// The transports `target` is registered on, primary first and then in
+    /// this node's priority order, or `None` when it is not registered.
+    pub(crate) fn peer_transports(&self, target: InstanceId) -> Option<Vec<TransportKey>> {
+        let served = self.primary_transport.get(&target)?.served;
+        Some(
+            self.priorities
+                .lock()
+                .iter()
+                .filter(|key| {
+                    self.index_of
+                        .get(*key)
+                        .is_some_and(|origin| choice::serves(served, *origin))
+                })
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// This node's transports, in its priority order.
+    pub(crate) fn transport_keys(&self) -> Vec<TransportKey> {
+        self.priorities.lock().clone()
+    }
+
+    /// The key of the transport with this origin.
+    pub(crate) fn transport_key(&self, origin: TransportOrigin) -> TransportKey {
+        self.key_of(origin)
+    }
+
+    fn key_of(&self, origin: TransportOrigin) -> TransportKey {
+        self.by_index[origin_slot(origin)].key()
+    }
+
+    /// Count and log a reply that could not go back over its request's
+    /// transport.
+    #[cold]
+    fn note_reply_reroute(
+        &self,
+        target: InstanceId,
+        wanted: TransportOrigin,
+        used: TransportOrigin,
+    ) {
+        // A number that is no transport of this node has no key to report:
+        // a transport numbered its own adapter. Not counted, for the same
+        // reason.
+        if origin_slot(wanted) >= self.by_index.len() {
+            tracing::debug!(
+                peer = %target,
+                origin = wanted.index(),
+                used = %self.key_of(used),
+                "Reply sent over the primary: the request's origin is no transport of this node"
+            );
+            return;
+        }
+        tracing::debug!(
+            peer = %target,
+            wanted = %self.key_of(wanted),
+            used = %self.key_of(used),
+            "Reply sent over the primary: the peer is not registered on the request's transport"
+        );
+        let cell = origin_slot(wanted) * self.by_index.len() + origin_slot(used);
+        if let (Some(metrics), Some(counter)) =
+            (self.observability.as_ref(), self.reroutes.get(cell))
+        {
+            counter
+                .get_or_init(|| {
+                    metrics.reply_reroute_counter(
+                        self.key_of(wanted).as_str(),
+                        self.key_of(used).as_str(),
+                    )
+                })
+                .inc();
+        }
+    }
+
     /// Register a remote peer with all compatible transports.
     ///
     /// The highest-priority compatible transport becomes the peer's *primary*.
@@ -917,14 +1255,19 @@ impl VeloBackend {
         tracing::debug!(peer = %instance_id, transport = %primary_transport_key, "Registered peer");
 
         let primary_transport = self.transports.get(&primary_transport_key).unwrap();
+        let served = compatible_transports
+            .iter()
+            .filter_map(|key| self.index_of.get(key))
+            .fold(0u32, |bits, origin| bits | (1 << origin.index()));
 
         // The route's entry orders this against an unregister of the same
         // peer, so the observer's table ends as the route does. No lock of
         // the backend's own: a send's error handler can register a peer.
-        let route = self
-            .primary_transport
-            .entry(instance_id)
-            .insert(primary_transport.clone());
+        let route = self.primary_transport.entry(instance_id).insert(PeerRoute {
+            primary: primary_transport.clone(),
+            primary_origin: self.index_of[&primary_transport_key],
+            served,
+        });
         self.peers.insert(instance_id, peer.clone());
         if let Some(observer) = self.peer_observer.get() {
             observer.registered(&peer);
@@ -1149,6 +1492,19 @@ fn instrument_transport_error_handler(
         Some(metrics) => Arc::new(InstrumentedTransportErrorHandler { metrics, inner }),
         None => inner,
     }
+}
+
+/// One frame to send: what [`VeloBackend::send_routed`] hands the transport.
+pub(crate) struct OutboundFrame {
+    pub(crate) header: Bytes,
+    pub(crate) payload: Bytes,
+    pub(crate) message_type: MessageType,
+}
+
+/// `origin`'s slot in `VeloBackend::by_index`.
+#[inline]
+fn origin_slot(origin: TransportOrigin) -> usize {
+    usize::from(origin.index())
 }
 
 /// What [`finalize_send_outcome`] needs to close the loop on one send.

@@ -29,6 +29,8 @@ let reply: Bytes = node_a.unary("ping")?.raw_payload(Bytes::new()).instance(b).s
 let reply: MyResponse = node_a.typed_unary::<MyResponse>("rpc")?.payload(&req)?.instance(b).send().await?;
 ```
 
+To send over one transport and no other, name it with `.transport(key)`, or with `.route(route)` from `Velo::transport_route`. See [Choose the transport for a send](transports.md#choose-the-transport-for-a-send).
+
 A payload that is larger than the large-payload threshold does not travel in the message. The messenger stages it with [rendezvous](rendezvous.md) and sends a handle. The receiver pulls the bytes before the handler runs.
 
 ## Timeouts
@@ -52,7 +54,7 @@ At expiry, the call gives back its response slot, also when the caller keeps the
 
 When the request's payload is staged, the timeout also bounds the receiver's fetch of it. At expiry the receiver gives up the fetch and its response slot, the handler does not run, and the sender frees the payload. See [Transparent staging](rendezvous.md#the-fetch-has-a-deadline).
 
-A remote that forgot the caller still answers when it has a discovery backend. Replies go through the remote's own peer table, not back over the connection of the request. When the reply's peer is not in that table, the remote resolves it with `PeerDiscovery::discover_by_worker_id`, registers it, and sends. Each miss runs its own lookup. A send that names an instance the table does not hold resolves the same way, through `discover_by_instance_id`.
+A remote that forgot the caller still answers when it has a discovery backend. Replies go through the remote's own peer table, over the transport the request came in on but not over the connection of the request. When the reply's peer is not in that table, the remote resolves it with `PeerDiscovery::discover_by_worker_id`, registers it, and sends. Each miss runs its own lookup. A send that names an instance the table does not hold resolves the same way, through `discover_by_instance_id`, unless it also names a transport: such a send fails at once with `PeerNotRegistered`. A send that names a transport and a worker the table does not hold resolves the worker first, then checks the transport.
 
 The lookup is bounded by `VeloBuilder::reply_lookup_timeout`, 5 seconds by default. A bound too large to add to the clock, such as `Duration::MAX`, leaves the lookup the 30 second limit that every lookup has. It applies only on a miss: a reply whose peer is still in the table is a table lookup with no timer. When the bound runs out, or discovery cannot find the peer, the remote logs and counts the miss and sends nothing. It cannot reach the caller, so the caller waits for its own `.timeout`. A lookup lives in the future of the reply or send that needs it, so it ends when that future ends, and it leaves nothing behind.
 
@@ -67,6 +69,8 @@ An event completion sent to a requester the table forgot is looked up within the
 A send with no timeout still has a bound on its lookup: 30 seconds, the same as its handshake. And every lookup ends when its node tears down: the send fails then, its place comes free, and a discovery answer that comes afterwards registers no peer.
 
 Without a discovery backend nothing changes: the miss is logged and counted, no reply is sent, and the caller waits until its own timeout. So a call to a remote that called `unregister_peer` on the caller and publishes no discovery record waits until its timeout, and without a timeout it waits for ever.
+
+A reply over the frame limit of the transport it takes fails the call with an error. See [Replies follow the request](transports.md#replies-follow-the-request).
 
 ## Handlers
 
