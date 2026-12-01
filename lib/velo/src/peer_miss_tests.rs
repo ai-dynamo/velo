@@ -583,11 +583,11 @@ fn counting_ping(callee: &Velo) -> Arc<AtomicUsize> {
     calls
 }
 
-/// Discovery that answers with a peer the miss did not ask for must not
-/// deliver the call to that peer. A worker id is a hash of an instance id, so
-/// two instances can share one; lookups are shared by the id the miss named,
-/// and an answer is checked against it, so neither a hash collision nor a
-/// wrong discovery record sends one peer's frame to another.
+/// Discovery that answers an instance lookup with another instance must not
+/// get the call. The answer is checked against the instance the send named,
+/// so a wrong discovery record cannot send one peer's frame to another. A
+/// worker lookup checks only the worker id; see
+/// `a_reply_miss_trusts_discovery_for_its_worker_id`.
 #[tokio::test]
 async fn a_lookup_answer_for_another_peer_is_refused() {
     // This discovery answers every id with the one peer it knows.

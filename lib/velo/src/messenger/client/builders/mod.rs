@@ -316,8 +316,9 @@ impl UnaryBuilder {
     ///
     /// Without this, the call waits until the remote answers or the send
     /// fails; velo sets no deadline of its own. That wait has no end when the
-    /// remote never replies, and a remote that has forgotten this instance
-    /// never does, because a reply goes through the remote's peer table.
+    /// remote never replies. A remote that has forgotten this instance and
+    /// cannot find it through discovery never does, because a reply goes
+    /// through the remote's peer table.
     ///
     /// The clock starts at `send()` and covers everything after it: the wait
     /// for a response slot under [`await_capacity`](Self::await_capacity),
@@ -327,9 +328,11 @@ impl UnaryBuilder {
     /// have run the handler. Only awaiting the result is bounded;
     /// `admitted()` is not. If the time runs out while the call still waits
     /// for a free response slot, or for discovery, the send is never issued:
-    /// `admission_state()` then reads `Failed` and `admitted()` returns an
-    /// error that is not a `RequestTimeout`. The result itself still resolves
-    /// to `RequestTimeout`.
+    /// the result resolves to `RequestTimeout`, and `admitted()` returns an
+    /// error that is not a `RequestTimeout`. After a slot wait,
+    /// `admission_state()` reads `Failed` at once. After a discovery wait it
+    /// can read `Pending` for a moment: the lookup runs on its own task, which
+    /// ends at the same deadline and only then reports `Failed`.
     ///
     /// Costs nothing when not set: no timer and no allocation.
     pub fn timeout(mut self, timeout: Duration) -> Self {

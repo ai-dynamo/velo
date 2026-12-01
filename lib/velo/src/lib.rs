@@ -561,8 +561,14 @@ impl VeloBuilder {
     /// the reply is dropped and the caller waits for its own timeout.
     ///
     /// Default 5 s. A bound too large to add to the clock, such as
-    /// `Duration::MAX`, leaves the lookup the 30 s limit every lookup has. It applies only on a miss: a reply to a peer still in the
-    /// table sets no timer. Without discovery a miss fails at once.
+    /// `Duration::MAX`, leaves the lookup the 30 s limit every lookup has. It
+    /// applies only on a miss: a reply to a peer still in the table sets no
+    /// timer. Without discovery a miss fails at once.
+    ///
+    /// This bounds the lookup, not the handler that sends the reply. Each
+    /// transport registers the found peer synchronously, and the bound does
+    /// not interrupt that. A registration that runs past the bound ends
+    /// first; then the reply is dropped, and the peer stays registered.
     pub fn reply_lookup_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.inner = self.inner.reply_lookup_timeout(timeout);
         self
