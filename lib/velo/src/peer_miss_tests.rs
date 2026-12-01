@@ -734,6 +734,44 @@ async fn a_lookup_that_runs_out_reads_as_a_timeout_after_admitted() {
     close(&[&caller]).await;
 }
 
+/// A send that names a transport and a worker the table misses finds the
+/// worker before it takes a response slot, on a path of its own. Its lookup
+/// ends at the call's deadline too, and the call then resolves to
+/// `RequestTimeout`. Without that, the lookup's failure reaches the result
+/// before the call's timer does, and a caller that waited in `admitted()`
+/// gets "Discovery failed" text instead of the typed timeout.
+#[tokio::test]
+async fn a_named_send_whose_lookup_runs_out_reads_as_a_timeout() {
+    let discovery = SharedDiscovery::hung();
+    let caller = node(Some(discovery.clone())).await;
+    let tcp = backend(&caller).transport_keys()[0].clone();
+
+    let mut call = caller
+        .unary("ping")
+        .unwrap()
+        .transport(tcp)
+        .worker(InstanceId::new_v4().worker_id())
+        .timeout(Duration::from_millis(100))
+        .send();
+    let refused = call
+        .admitted()
+        .await
+        .expect_err("the lookup ran out of time");
+    assert!(
+        refused.downcast_ref::<RequestTimeout>().is_none(),
+        "{refused:#}"
+    );
+    let error = call.await.expect_err("the call timed out");
+    assert!(
+        error.downcast_ref::<RequestTimeout>().is_some(),
+        "expected the typed timeout, got {error:#}"
+    );
+    assert_eq!(discovery.lookups(), 1);
+    eventually("the lookup outlived its call", || discovery.live() == 0).await;
+
+    close(&[&caller]).await;
+}
+
 /// A reply bound too large to add to the clock does not panic; the lookup
 /// keeps its fallback bound. Adding it used to panic in the reply's task,
 /// which lost the reply.
