@@ -124,6 +124,11 @@ impl Messenger {
         if let Some(timeout) = reply_lookup_timeout {
             backend.set_reply_lookup_timeout(timeout);
         }
+        // The backend resolves a miss through discovery, as replies are sent
+        // there.
+        if let Some(discovery) = &discovery {
+            backend.set_peer_discovery(Arc::clone(discovery));
+        }
         // Work accepted before a drain keeps flowing through it. See
         // `register_drain_exempt_handler`. Installed before this messenger
         // exists, so before anything can begin a drain.
@@ -219,7 +224,6 @@ impl Messenger {
             Arc::new(DefaultErrorHandler {
                 response_manager: response_manager.clone(),
             }),
-            discovery.clone(),
             metrics.clone(),
         ));
 

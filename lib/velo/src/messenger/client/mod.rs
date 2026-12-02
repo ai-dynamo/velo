@@ -15,7 +15,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::messenger::PeerDiscovery;
 use crate::messenger::common::messages::{EncodeError, envelope_overhead};
 use crate::messenger::common::{ActiveMessage, responses::ResponseManager};
 
@@ -23,7 +22,7 @@ use crate::observability::{ClientResolution, VeloMetrics};
 use crate::transports::choice::{Route, TransportChoiceError};
 use crate::transports::{OutboundFrame, SendOutcome, TransportErrorHandler, VeloBackend};
 pub(crate) use peer_lookup::{LookupTimedOut, PeerKey};
-pub(crate) use peer_registry::PeerRegistry;
+use peer_registry::PeerRegistry;
 use velo_ext::InstanceId;
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -141,20 +140,13 @@ impl ActiveMessageClient {
         response_manager: ResponseManager,
         backend: Arc<VeloBackend>,
         error_handler: Arc<dyn TransportErrorHandler>,
-        discovery: Option<Arc<dyn PeerDiscovery>>,
         observability: Option<Arc<VeloMetrics>>,
     ) -> Self {
-        let peer_registry = Arc::new(PeerRegistry::new());
-        // The client owns the handler registry a discovered peer joins; the
-        // backend resolves a miss, as replies are sent there.
-        if let Some(discovery) = discovery {
-            backend.set_peer_discovery(discovery, peer_registry.clone());
-        }
         Self {
             response_manager,
             backend,
             error_handler,
-            peer_registry,
+            peer_registry: Arc::new(PeerRegistry::new()),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             observability,
             large_payload_stager: Arc::new(std::sync::OnceLock::new()),

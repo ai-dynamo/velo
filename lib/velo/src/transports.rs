@@ -78,7 +78,7 @@ use std::sync::OnceLock;
 use std::{collections::HashMap, sync::Arc};
 
 use crate::messenger::PeerDiscovery;
-use crate::messenger::client::{LookupTimedOut, PeerKey, PeerRegistry};
+use crate::messenger::client::{LookupTimedOut, PeerKey};
 use crate::observability::{ClientResolution, Direction, TransportRejection, VeloMetrics};
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -191,10 +191,9 @@ pub(crate) struct VeloBackend {
     peers: DashMap<InstanceId, PeerInfo>,
     peer_observer: OnceLock<Arc<dyn PeerTableObserver>>,
     advertised: OnceLock<PeerInfo>,
-    /// Discovery for a peer the table missed, and the client's handler
-    /// registry that a discovered peer joins. Unset without a discovery
+    /// Discovery for a peer the table missed. Unset without a discovery
     /// backend, and then a miss fails as it always has.
-    peer_discovery: OnceLock<(Arc<dyn PeerDiscovery>, Arc<PeerRegistry>)>,
+    peer_discovery: OnceLock<Arc<dyn PeerDiscovery>>,
     /// One permit per discovery lookup in flight. See
     /// [`MAX_CONCURRENT_LOOKUPS`].
     lookup_permits: tokio::sync::Semaphore,
@@ -937,7 +936,9 @@ impl VeloBackend {
     }
 
     /// One lookup: wait for a permit, ask discovery, check the answer, and
-    /// register the peer in both tables `Messenger::register_peer` fills.
+    /// register the peer with the transports. The client's handler registry
+    /// needs no entry: a peer it does not hold handshakes, as one with an
+    /// empty entry does.
     ///
     /// `timeout_at` polls this future before its timer, so a step that ends
     /// at a late poll would pass as in time. The caller has given up by then.
@@ -948,7 +949,7 @@ impl VeloBackend {
         key: PeerKey,
         deadline: tokio::time::Instant,
     ) -> anyhow::Result<InstanceId> {
-        let Some((discovery, registry)) = self.peer_discovery.get() else {
+        let Some(discovery) = self.peer_discovery.get() else {
             anyhow::bail!("No discovery backend configured. Cannot resolve {key}");
         };
         let timed_out = || tokio::time::Instant::now() >= deadline;
@@ -1001,10 +1002,8 @@ impl VeloBackend {
             }
             anyhow::bail!("Could not register discovered {instance}: {error}");
         }
-        registry.register_peer(instance);
         if teardown.is_cancelled() {
             self.unregister_peer(instance);
-            registry.unregister_peer(instance);
             anyhow::bail!("the node is shutting down; not registering {instance}");
         }
         // A transport can take its time to register. The peer stays, but the
@@ -1026,14 +1025,9 @@ impl VeloBackend {
         self.peer_discovery.get().is_some()
     }
 
-    /// Install discovery and the client's handler registry. Once, by the
-    /// messenger's client.
-    pub(crate) fn set_peer_discovery(
-        &self,
-        discovery: Arc<dyn PeerDiscovery>,
-        registry: Arc<PeerRegistry>,
-    ) {
-        let _ = self.peer_discovery.set((discovery, registry));
+    /// Install discovery, once, when the messenger is built.
+    pub(crate) fn set_peer_discovery(&self, discovery: Arc<dyn PeerDiscovery>) {
+        let _ = self.peer_discovery.set(discovery);
     }
 
     /// The bound on a reply's discovery lookup.
