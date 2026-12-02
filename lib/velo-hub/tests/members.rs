@@ -61,6 +61,9 @@ struct Config {
     panic_after_next_left: Mutex<bool>,
     panic_before_start_future: bool,
     stall_next_shutdown: Mutex<bool>,
+    /// The next `shutdown` of the extension waits here, after the blanket
+    /// impl retired the members and before it runs their `left`.
+    pause_next_shutdown: Mutex<Option<Arc<Gate>>>,
     /// The next `joined` waits here, inside the critical section that
     /// adds the member, so a test can start an update while it is held.
     pause_next_join: Mutex<Option<Arc<std::sync::Barrier>>>,
@@ -111,6 +114,10 @@ impl MemberExtension for Config {
     }
 
     async fn shutdown(&self) {
+        let gate = self.pause_next_shutdown.lock().take();
+        if let Some(gate) = gate {
+            gate.pass().await;
+        }
         if std::mem::take(&mut *self.stall_next_shutdown.lock()) {
             std::future::pending::<()>().await;
         }
@@ -901,4 +908,71 @@ async fn a_saved_lease_cannot_overwrite_a_global_change() {
     let first_reply = reply(&join(&second, &make_peer(), None).await);
     second.shutdown().await.unwrap();
     assert_eq!((accepted, first_reply), (0, Some(1)));
+}
+
+// ---- T4 review findings ---------------------------------------------------
+
+/// T4-F1. `Members` does not know which hub a member belongs to, so the
+/// `shutdown` of a first hub retires the members of a second hub that the
+/// same extension instance already runs in.
+///
+/// A hub stops in a task of its own: a dropped `Hub` stops in the
+/// background, and a caller can stop waiting for `Hub::shutdown`. So a
+/// program that replaces its hub in one process can start the second hub
+/// while the first one still stops. The first hub's blanket `shutdown`
+/// then runs its last `clear` after the second hub's `attach` and after a
+/// registration there. `clear` retires every member, whichever hub it
+/// joined: the second hub's member gets `left`, drops out of every push
+/// set, and its lease answers 409, although the second hub still holds its
+/// registration. Nothing tells the member, so it misses every later
+/// update. The pending `left` of the first hub is thus delivered after a
+/// `joined` of the second.
+///
+/// The test holds the first hub's `shutdown` in the extension's own
+/// `shutdown`, between `retire` and `clear`, with a gate. It starts the
+/// second hub, registers one member there, and releases the gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "T4-F1: a first hub's late shutdown retires the second hub's member; \
+            push set is [] and the lease answers 409"]
+async fn a_first_hubs_late_shutdown_keeps_the_second_hubs_members() {
+    let ext = Arc::new(Config::default());
+    let (first, _) = two_member_hub(&ext, DEFAULT_SHUTDOWN_TIMEOUT).await;
+    let gate = Arc::new(Gate::default());
+    *ext.pause_next_shutdown.lock() = Some(gate.clone());
+    let stop = tokio::spawn({
+        let first = first.clone();
+        async move { first.shutdown().await }
+    });
+    // The first hub's members are retired; its `shutdown` has not finished.
+    gate.entered().await;
+
+    let (_, second) = config_hub(ext.clone()).await;
+    let owner = make_peer();
+    let registered = join(&second, &owner, None).await;
+    let lease = authorized(&second, owner.instance_id(), &registered);
+    assert_eq!(ext.members.members().len(), 1, "the second hub's member");
+
+    gate.release();
+    stop.await.unwrap().unwrap();
+
+    let still_registered = second
+        .authority()
+        .authorize(owner.instance_id(), Some(&registered.credential))
+        .is_ok();
+    let pushed: Vec<InstanceId> = ext
+        .members
+        .update_global(|state| state.value = 1)
+        .push_to
+        .iter()
+        .map(|member| member.id)
+        .collect();
+    let write = ext.set(&lease, 2).map(|_| ()).map_err(|error| error.code());
+    second.shutdown().await.unwrap();
+
+    assert!(still_registered, "the second hub holds the registration");
+    assert_eq!(
+        (pushed, write),
+        (vec![owner.instance_id()], Ok(())),
+        "the first hub's shutdown retired the second hub's member"
+    );
 }
