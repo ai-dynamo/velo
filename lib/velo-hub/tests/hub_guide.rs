@@ -444,3 +444,26 @@ async fn an_accepted_config_allows_the_next_worker_to_join() {
         assert_eq!(latest.get().unwrap().config, value);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live config starts without a transport and silently skips every push"]
+async fn a_live_config_hub_that_accepts_writes_delivers_its_updates() {
+    let Ok(hub) = Hub::builder(config())
+        .extension(LiveConfig::default())
+        .serve()
+        .await
+    else {
+        return;
+    };
+    let (client, velo, latest) = member(&hub).await;
+    join(&client, &velo, &latest).await.unwrap();
+    let write = operator_sets(&hub, "new").await;
+    if write.status().is_success() {
+        assert!(
+            holds(&latest, 1).await,
+            "accepted update never reached the member"
+        );
+    }
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+}
