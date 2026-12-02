@@ -1944,3 +1944,82 @@ async fn a_recovery_observer_can_open_a_typed_client_while_registration_finishes
         "b"
     );
 }
+
+/// Raw JSON that a `serde_json::Value` would rewrite: unsorted keys,
+/// `2.50`, and `1e+13`.
+const EXACT_RAW: &str = r#"{"b":1e+13,"a":[1,2.50]}"#;
+
+/// A reply whose text a `serde_json::Value` would change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ExactReply {
+    wide: u128,
+    raw: Box<serde_json::value::RawValue>,
+}
+
+struct ExactProtocol;
+
+impl ExtensionProtocol for ExactProtocol {
+    const NAME: &'static str = "exact";
+    type Registration = ();
+    type Reply = ExactReply;
+}
+
+/// Replies [`ExactReply`] with a `u128` above `u64::MAX` and [`EXACT_RAW`].
+struct Exact;
+
+impl velo_hub::Extension for Exact {
+    type Protocol = ExactProtocol;
+    type Staged = ();
+
+    async fn prepare(
+        &self,
+        _: &velo_hub::Txn<'_>,
+        _: Option<()>,
+    ) -> Result<(), velo_hub::Rejection> {
+        Ok(())
+    }
+
+    fn commit(&self, (): (), _: &velo_hub::Committed<'_>) -> Option<ExactReply> {
+        Some(ExactReply {
+            wide: u128::from(u64::MAX) + 2,
+            raw: serde_json::value::RawValue::from_string(EXACT_RAW.to_string()).unwrap(),
+        })
+    }
+
+    fn on_removed(&self, _: velo_hub::store::Removal) {}
+}
+
+/// The typed client reads a reply from the hub's text exactly, in all
+/// three places a caller reads it: the register answer, `reply()`, and
+/// the watch. A trip through `serde_json::Value` would turn the wide
+/// integer into a float that does not decode as `u128`, and rewrite the
+/// raw field.
+#[tokio::test]
+async fn a_typed_reply_reaches_the_caller_exactly() {
+    let hub = builder().extension(Exact).serve().await.unwrap();
+    let client = client_for(&hub);
+    let exact = client.ext_typed::<ExactProtocol>();
+    let mut watch = exact.watch_reply();
+    let response = client
+        .register_peer(
+            make_peer(),
+            Extensions::new().with::<ExactProtocol>(()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let check = |reply: ExactReply| {
+        assert_eq!(reply.wide, u128::from(u64::MAX) + 2);
+        assert_eq!(reply.raw.get(), EXACT_RAW);
+    };
+    check(response.reply::<ExactProtocol>().unwrap());
+    check(exact.reply().unwrap());
+    check(
+        tokio::time::timeout(Duration::from_secs(1), watch.changed())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    );
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+}

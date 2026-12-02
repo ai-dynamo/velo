@@ -379,13 +379,14 @@ pub struct RegisterResponse {
 }
 
 impl RegisterResponse {
-    /// The reply of extension `P`, decoded as [`ExtensionProtocol::Reply`].
+    /// The reply of extension `P`, decoded as [`ExtensionProtocol::Reply`]
+    /// from the JSON text the hub sent.
     pub fn reply<P: ExtensionProtocol>(&self) -> Result<P::Reply, ReplyError> {
-        let value = self
+        let text = self
             .extensions
             .get(P::NAME)
             .ok_or(ReplyError::Missing { extension: P::NAME })?;
-        P::Reply::deserialize(value).map_err(|source| ReplyError::Decode {
+        serde_json::from_str(text.get()).map_err(|source| ReplyError::Decode {
             extension: P::NAME,
             source,
         })
@@ -910,6 +911,36 @@ mod tests {
         );
         assert!(std::error::Error::source(&error).is_some());
         assert!(error.to_string().contains("\"tally\""), "{error}");
+    }
+
+    /// What a hub answers with text that a `serde_json::Value` would change:
+    /// an integer above `u64::MAX`, and raw JSON kept as written.
+    #[derive(Debug, Serialize, Deserialize)]
+    struct Exact {
+        wide: u128,
+        raw: Box<serde_json::value::RawValue>,
+    }
+
+    struct ExactReplies;
+
+    impl ExtensionProtocol for ExactReplies {
+        const NAME: &'static str = "exact";
+        type Registration = ();
+        type Reply = Exact;
+    }
+
+    /// `reply::<P>()` decodes the reply's own text. A trip through
+    /// `serde_json::Value` would turn the `u128` into a float that does not
+    /// decode, sort the raw object's keys, and rewrite `2.50` and `1e+13`.
+    #[test]
+    fn a_reply_decodes_from_its_exact_text() {
+        let raw = r#"{"b":1e+13,"a":[1,2.50]}"#;
+        let response = response_with(&format!(
+            r#","extensions":{{"exact":{{"wide":18446744073709551617,"raw":{raw}}}}}"#
+        ));
+        let reply = response.reply::<ExactReplies>().unwrap();
+        assert_eq!(reply.wide, u128::from(u64::MAX) + 2);
+        assert_eq!(reply.raw.get(), raw);
     }
 
     /// The service directory's client and the hub both name
