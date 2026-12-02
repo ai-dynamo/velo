@@ -17,7 +17,8 @@ use crate::observability::ClientResolution;
 
 /// How long a reply waits for discovery to find the peer it answers, unless
 /// the builder sets another bound. Enough for a healthy discovery backend and
-/// short enough that a lost reply does not hold the handler that owes it.
+/// short enough that a reply that cannot be sent does not hold its task, and
+/// a graceful shutdown's drain, for long.
 pub(crate) const DEFAULT_REPLY_LOOKUP_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(5);
 
@@ -236,6 +237,18 @@ impl VeloBackend {
             .get()
             .copied()
             .unwrap_or(DEFAULT_REPLY_LOOKUP_TIMEOUT)
+    }
+
+    /// Where a handler's reply that misses the table finishes. Unset when
+    /// the backend was built without a messenger; then the miss finishes in
+    /// the handler.
+    pub(crate) fn reply_tasks(&self) -> Option<&tokio_util::task::TaskTracker> {
+        self.reply_tasks.get()
+    }
+
+    /// Set the tracker a handler's reply miss finishes on, once.
+    pub(crate) fn set_reply_tasks(&self, tracker: tokio_util::task::TaskTracker) {
+        let _ = self.reply_tasks.set(tracker);
     }
 
     /// Set the bound on a reply's discovery lookup, once.

@@ -241,6 +241,151 @@ async fn reply_reaches_a_caller_the_callee_unregistered() {
     close(&[&callee, &caller]).await;
 }
 
+/// Register a `Global` ordered `ordered` handler on `callee` that forgets
+/// `forgotten` on its first call, then answers every call.
+fn forget_once_then_answer_in_order(callee: &Velo, forgotten: InstanceId) {
+    let weak_callee = callee.downgrade();
+    let forget = parking_lot::Mutex::new(Some(forgotten));
+    callee
+        .register_handler(
+            Handler::unary_handler("ordered", move |_| {
+                if let Some(gone) = forget.lock().take()
+                    && let Some(callee) = weak_callee.upgrade()
+                {
+                    callee.unregister_peer(gone);
+                }
+                Ok(Some(Bytes::from_static(b"answer")))
+            })
+            .ordered_global()
+            .build(),
+        )
+        .unwrap();
+}
+
+/// A reply that misses does not hold an ordered handler's lane. The handler
+/// sends its reply in its own future, and a `Global` lane runs one future at
+/// a time; a reply that waited there for discovery would hold every later
+/// message on the handler for up to the reply bound. Here discovery holds the
+/// first reply's lookup, and a second caller's message on the same lane must
+/// still be answered at once. The first reply arrives once discovery answers.
+#[tokio::test]
+async fn a_reply_lookup_does_not_hold_an_ordered_lane() {
+    let discovery = SharedDiscovery::gated();
+    let callee = node(Some(discovery.clone())).await;
+    let forgotten = node(None).await;
+    let other = node(None).await;
+    discovery.learn(forgotten.peer_info());
+    forget_once_then_answer_in_order(&callee, forgotten.instance_id());
+    forgotten.register_peer(callee.peer_info()).unwrap();
+    other.register_peer(callee.peer_info()).unwrap();
+
+    let first = tokio::spawn({
+        let forgotten = forgotten.clone();
+        let callee = callee.instance_id();
+        async move {
+            forgotten
+                .unary("ordered")
+                .unwrap()
+                .instance(callee)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+        }
+    });
+    eventually("the first reply never asked discovery", || {
+        discovery.live() == 1
+    })
+    .await;
+
+    let second = other
+        .unary("ordered")
+        .unwrap()
+        .instance(callee.instance_id())
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await;
+    // Its 2 s timeout is under the 5 s reply bound, so a lane that waited
+    // for the first reply's lookup fails it.
+    assert_eq!(
+        second.expect("the lane waited for another reply's lookup"),
+        Bytes::from_static(b"answer")
+    );
+
+    discovery.release();
+    assert_eq!(
+        first.await.unwrap().expect("the forgotten caller's reply"),
+        Bytes::from_static(b"answer")
+    );
+    assert_eq!(discovery.lookups(), 1);
+
+    close(&[&callee, &forgotten, &other]).await;
+}
+
+/// A graceful shutdown waits for a reply that finishes on its own task. The
+/// handler has returned, so its in-flight guard is gone; the task holds its
+/// own. Without it the drain would end at once, and teardown would cancel the
+/// lookup before discovery answered, so the caller would never get its reply.
+#[tokio::test]
+async fn a_drain_waits_for_a_reply_lookup() {
+    let discovery = SharedDiscovery::gated();
+    let callee = node(Some(discovery.clone())).await;
+    let caller = node(None).await;
+    discovery.learn(caller.peer_info());
+    forget_then_answer(&callee, &caller);
+    caller.register_peer(callee.peer_info()).unwrap();
+
+    let reply = tokio::spawn({
+        let caller = caller.clone();
+        let callee = callee.instance_id();
+        async move {
+            caller
+                .unary("forget_and_answer")
+                .unwrap()
+                .instance(callee)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+        }
+    });
+    eventually("the reply never asked discovery", || discovery.live() == 1).await;
+
+    let shutdown = tokio::spawn({
+        let callee = callee.clone();
+        async move {
+            callee
+                .shutdown(ShutdownPolicy::Timeout(Duration::from_secs(10)))
+                .await
+        }
+    });
+    // The handler returned before the task reached discovery, so only the
+    // task's own guard can hold the drain open.
+    let state = backend(&callee);
+    eventually("the drain never began", || {
+        state.shutdown_state().is_draining()
+    })
+    .await;
+    assert_eq!(
+        state.shutdown_state().in_flight_count(),
+        1,
+        "the drain did not wait for the reply's lookup"
+    );
+
+    discovery.release();
+    assert_eq!(
+        reply
+            .await
+            .unwrap()
+            .expect("teardown cancelled the reply's lookup"),
+        Bytes::from_static(b"answer")
+    );
+    tokio::time::timeout(Duration::from_secs(10), shutdown)
+        .await
+        .expect("the drain never ended")
+        .unwrap();
+
+    close(&[&caller]).await;
+}
+
 /// Without discovery a reply miss is what it always was: the handler counts
 /// one failed reply, and discovery counts nothing.
 #[tokio::test]
@@ -474,7 +619,8 @@ async fn a_table_hit_makes_no_discovery_call() {
 
 /// A reply whose peer is in the table costs what its send costs: it finishes
 /// in its first poll, and it makes the same allocations as a plain send of
-/// the same frame.
+/// the same frame. That holds for the backend's reply and for the handler's,
+/// which spawns a task only on a miss.
 #[tokio::test]
 async fn a_reply_hit_costs_what_its_send_costs() {
     use futures::FutureExt;
@@ -524,6 +670,31 @@ async fn a_reply_hit_costs_what_its_send_costs() {
         "a hit must finish in its first poll"
     );
     assert_eq!(cost, plain, "a hit allocated more than its send");
+
+    // The path a handler's reply takes, which finishes a miss on a task.
+    let response_id = crate::messenger::common::responses::ResponseId::from_u128(u128::from(
+        peer.instance_id().worker_id().as_u64(),
+    ));
+    let (reply, cost) = crate::test_alloc::allocations_in(|| {
+        crate::messenger::handlers::send_reply(
+            &backend,
+            None,
+            response_id,
+            OutboundFrame {
+                header: Bytes::new(),
+                payload: Bytes::new(),
+                message_type: MessageType::Response,
+            },
+            || handler.clone(),
+            None,
+        )
+        .now_or_never()
+    });
+    assert!(
+        matches!(reply, Some(Ok(()))),
+        "a handler's hit must finish in its first poll"
+    );
+    assert_eq!(cost, plain, "a handler's hit allocated more than its send");
     assert_eq!(discovery.lookups(), 0);
 
     close(&[&node_a, &peer]).await;

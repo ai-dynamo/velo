@@ -566,9 +566,11 @@ impl VeloBuilder {
     /// applies only on a miss: a reply to a peer still in the table sets no
     /// timer. Without discovery a miss fails at once.
     ///
-    /// This bounds the lookup, not the handler that sends the reply. Each
-    /// transport registers the found peer synchronously, and the bound does
-    /// not interrupt that. The bound is this node's own, not the caller's,
+    /// The handler that sends the reply does not wait for the lookup. The
+    /// reply finishes on a task of [`Velo::tracker`], so an ordered handler's
+    /// lane goes on to its next message, and a graceful shutdown waits for
+    /// the task. Each transport registers the found peer synchronously, and
+    /// the bound does not interrupt that. The bound is this node's own, not the caller's,
     /// so a reply whose peer is registered is sent, also when the answer is
     /// read or the registration ends after the bound.
     pub fn reply_lookup_timeout(mut self, timeout: std::time::Duration) -> Self {

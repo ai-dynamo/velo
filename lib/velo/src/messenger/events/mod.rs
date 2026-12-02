@@ -917,6 +917,7 @@ impl VeloEvents {
             response_id,
             frame,
             get_event_ack_error_handler,
+            None,
         )
         .await
     }
@@ -938,6 +939,7 @@ impl VeloEvents {
             response_id,
             frame,
             get_event_nack_error_handler,
+            None,
         )
         .await
     }

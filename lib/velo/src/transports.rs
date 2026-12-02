@@ -185,6 +185,9 @@ pub(crate) struct VeloBackend {
     lookup_cancel: tokio_util::sync::CancellationToken,
     /// See [`VeloBuilder::reply_lookup_timeout`](crate::VeloBuilder::reply_lookup_timeout).
     reply_lookup_timeout: OnceLock<std::time::Duration>,
+    /// The messenger's task tracker. A handler's reply that misses the table
+    /// finishes on a task here, so the handler returns at once.
+    reply_tasks: OnceLock<tokio_util::task::TaskTracker>,
 }
 
 /// A frame [`VeloBackend::try_send_routed`] found no route for, handed back
@@ -194,8 +197,16 @@ struct Unsent {
     on_error: Arc<dyn TransportErrorHandler>,
 }
 
+/// A reply that [`VeloBackend::try_send_reply_to_worker`] found no route for,
+/// while discovery may find its worker. Nothing was sent.
+pub(crate) struct ReplyMiss {
+    worker_id: WorkerId,
+    route: Route,
+    unsent: Unsent,
+}
+
 /// Wait until the frame is on its send channel.
-async fn admitted(outcome: SendOutcome) -> anyhow::Result<()> {
+pub(crate) async fn admitted(outcome: SendOutcome) -> anyhow::Result<()> {
     if let SendOutcome::Pending(admission) = outcome {
         admission.await?;
     }
@@ -410,6 +421,7 @@ impl VeloBackend {
                     MAX_CONCURRENT_LOOKUPS + MAX_PENDING_LOOKUPS,
                 ),
                 reply_lookup_timeout: OnceLock::new(),
+                reply_tasks: OnceLock::new(),
             },
             data_streams,
         ))
@@ -833,19 +845,16 @@ impl VeloBackend {
     /// Send a reply to a worker, over the transport its request came in on,
     /// and wait for its admission.
     ///
-    ///
     /// `origin` is the request's [`InboundMessage::origin`]. When the worker
     /// is not registered on that transport, the reply goes over this node's
     /// primary for the worker and `velo_transport_reply_reroutes_total`
     /// counts it. `None` (a request
     /// from an adapter nobody numbered) uses the primary.
     ///
-    /// A table hit sends at once, as a send to a known instance does: no
-    /// timer, no task. On a miss the worker is resolved through discovery,
-    /// bounded by [`reply_lookup_timeout`](crate::VeloBuilder::reply_lookup_timeout),
-    /// then the reply is sent. A route that `unregister_peer` removed after
-    /// the worker lookup is a miss too: nothing was sent, so the reply is sent
-    /// at most once. Without discovery a miss returns the table's error.
+    /// [`try_send_reply_to_worker`](Self::try_send_reply_to_worker), then
+    /// [`send_reply_miss`](Self::send_reply_miss) on a miss, in this future.
+    /// A handler's reply finishes a miss on a task instead; see
+    /// `messenger::handlers::send_reply`.
     pub(crate) async fn send_reply_to_worker(
         &self,
         worker_id: WorkerId,
@@ -853,10 +862,32 @@ impl VeloBackend {
         frame: OutboundFrame,
         on_error: Arc<dyn TransportErrorHandler>,
     ) -> anyhow::Result<()> {
+        match self.try_send_reply_to_worker(worker_id, origin, frame, on_error) {
+            Ok(sent) => admitted(sent?).await,
+            // Boxed, so a hit's future does not carry the lookup's state.
+            Err(miss) => Box::pin(self.send_reply_miss(miss)).await,
+        }
+    }
+
+    /// Send a reply to a worker the table holds a route for.
+    ///
+    /// A table hit sends at once, as a send to a known instance does: no
+    /// timer, no task. On a miss, with discovery, the reply comes back unsent
+    /// as a [`ReplyMiss`] for [`send_reply_miss`](Self::send_reply_miss). A
+    /// route that `unregister_peer` removed after the worker lookup is a miss
+    /// too: nothing was sent, so the reply is sent at most once. Without
+    /// discovery a miss is the table's error, as it always was.
+    pub(crate) fn try_send_reply_to_worker(
+        &self,
+        worker_id: WorkerId,
+        origin: Option<TransportOrigin>,
+        frame: OutboundFrame,
+        on_error: Arc<dyn TransportErrorHandler>,
+    ) -> Result<anyhow::Result<SendOutcome>, ReplyMiss> {
         let route = Route::Reply(origin);
         let (unsent, miss) = match self.try_translate_worker_id(worker_id) {
             Ok(target) => match self.try_send_routed(target, route, 0, frame, on_error) {
-                Ok(sent) => return admitted(sent?).await,
+                Ok(sent) => return Ok(sent),
                 Err(unsent) => (unsent, VeloBackendError::InstanceNotRegistered(target)),
             },
             Err(miss) => (Unsent { frame, on_error }, miss),
@@ -864,17 +895,27 @@ impl VeloBackend {
         // Without discovery a miss fails as it always has: the caller that
         // owes the reply counts and logs it, and nothing else does.
         if !self.has_peer_discovery() {
-            return Err(miss.into());
+            return Ok(Err(miss.into()));
         }
+        Err(ReplyMiss {
+            worker_id,
+            route,
+            unsent,
+        })
+    }
+
+    /// Resolve a reply's worker through discovery, bounded by
+    /// [`reply_lookup_timeout`](crate::VeloBuilder::reply_lookup_timeout),
+    /// then send the reply and wait for its admission.
+    pub(crate) async fn send_reply_miss(&self, miss: ReplyMiss) -> anyhow::Result<()> {
         let bound = self.reply_lookup_timeout();
         // A bound too large to add to the clock leaves the lookup its
         // fallback bound.
         let deadline = tokio::time::Instant::now().checked_add(bound);
-        // Boxed, so a hit's future does not carry the lookup's state.
-        let target =
-            Box::pin(self.resolve_peer(PeerKey::Worker(worker_id), deadline, LookupFor::Reply))
-                .await?;
-        let outcome = self.send_routed(target, route, 0, unsent.frame, unsent.on_error)?;
+        let key = PeerKey::Worker(miss.worker_id);
+        let target = self.resolve_peer(key, deadline, LookupFor::Reply).await?;
+        let Unsent { frame, on_error } = miss.unsent;
+        let outcome = self.send_routed(target, miss.route, 0, frame, on_error)?;
         admitted(outcome).await
     }
 

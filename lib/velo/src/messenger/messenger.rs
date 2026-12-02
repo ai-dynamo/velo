@@ -159,6 +159,8 @@ impl Messenger {
             );
         let runtime = tokio::runtime::Handle::current();
         let tracker = tokio_util::task::TaskTracker::new();
+        // Before the dispatcher exists, as the reply bound is.
+        backend.set_reply_tasks(tracker.clone());
 
         #[cfg(feature = "services")]
         let events = {

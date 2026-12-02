@@ -166,9 +166,10 @@ async fn run_handler<H: ActiveMessageHandler + 'static>(
 /// Send an error response so a waiting caller fails immediately instead of
 /// hanging until its own timeout. No-op for fire-and-forget. Awaited inline,
 /// so the caller's task tracking covers the reply; `in_flight` is held until
-/// the reply is sent.
+/// the reply is sent. A reply to a caller the peer table forgot finishes on
+/// the messenger's tracker under its own guard; see `handlers::send_reply`.
 async fn fail_fast(
-    backend: &VeloBackend,
+    backend: &Arc<VeloBackend>,
     handler: &str,
     message_id: ResponseId,
     origin: Option<velo_ext::TransportOrigin>,
@@ -193,7 +194,7 @@ async fn fail_fast(
 /// Send an error response to the caller and log a failure to do so. Admission
 /// refusals are expected during shutdown, so they are not logged.
 pub(crate) async fn send_error_reply(
-    backend: &VeloBackend,
+    backend: &Arc<VeloBackend>,
     handler: &str,
     message_id: ResponseId,
     origin: Option<velo_ext::TransportOrigin>,
@@ -667,7 +668,7 @@ impl DispatcherHub {
 
     /// Send an error response back to the sender (static method)
     async fn send_error_response_static(
-        backend: &VeloBackend,
+        backend: &Arc<VeloBackend>,
         response_id: ResponseId,
         origin: Option<velo_ext::TransportOrigin>,
         error_message: String,
@@ -703,6 +704,9 @@ impl DispatcherHub {
                     .get_or_init(|| Arc::new(DispatcherErrorHandler))
                     .clone()
             },
+            // Not a handler's reply: the caller logs a failure, and no
+            // counter takes it.
+            None,
         )
         .await
     }
