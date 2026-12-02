@@ -513,3 +513,35 @@ async fn a_downstream_member_extension_is_added_by_value_or_in_an_arc() {
     assert_eq!(config.members.read(|state, _| state.value), 5);
     hub.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "F1: a reused extension keeps the previous hub's members and leases"]
+async fn a_new_hub_starts_without_the_previous_hubs_members() {
+    let config = Arc::new(Config::default());
+    let (_, first) = config_hub(config.clone()).await;
+    let owner = make_peer();
+    let joined = join(&first, &owner, None).await;
+    let old_auth = authorized(&first, owner.instance_id(), &joined);
+    first.shutdown().await.unwrap();
+    drop(first);
+
+    let (_, second) = config_hub(config.clone()).await;
+    assert!(
+        second
+            .authority()
+            .authorize(owner.instance_id(), Some(&joined.credential))
+            .is_err()
+    );
+    let pushed = config
+        .members
+        .update_global(|state| state.value = 1)
+        .push_to;
+    let old_write = config.set(&old_auth, 2);
+    let value = config.members.read(|state, _| state.value);
+    second.shutdown().await.unwrap();
+
+    assert_eq!(
+        (pushed.len(), old_write.err().map(|e| e.code()), value),
+        (0, Some(ErrorCode::Conflict), 1)
+    );
+}
