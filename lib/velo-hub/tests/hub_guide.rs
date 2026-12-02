@@ -402,3 +402,22 @@ async fn overlapping_joins_keep_the_current_registrations_config() {
     server.abort();
     assert_eq!(latest.get(), Some(current));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "reading the same registration reply again can undo a newer push"]
+async fn reading_the_current_reply_twice_keeps_the_latest_push() {
+    let (hub, _) = live_config_hub().await;
+    assert_eq!(operator_sets(&hub, "old").await.status(), 200);
+    let (client, velo, latest) = member(&hub).await;
+    join(&client, &velo, &latest).await.unwrap();
+    assert_eq!(operator_sets(&hub, "current").await.status(), 200);
+    assert!(holds(&latest, 2).await);
+
+    let response = client.registration().unwrap();
+    let reply = response.reply::<LiveConfigProtocol>().unwrap();
+    assert_eq!(reply.version, 1);
+    latest.apply_reply(response.epoch, reply);
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    assert_eq!(latest.get().unwrap().config, "current");
+}
