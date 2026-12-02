@@ -2,7 +2,7 @@
 
 This chapter builds a small hub extension and its client, step by step. The extension holds one config string. An operator sets the config. Each worker that opts in gets the config when it registers, and each later change as a push. Read [The hub](hub.md) first for registration, credentials, and the hook order.
 
-The code below comes from `lib/velo-hub/tests/hub_guide.rs`, and its tests run it:
+The extension and its client are in `lib/velo-hub/tests/hub_guide/live_config.rs`. That file imports everything it uses, so the four excerpts from it below compile together as printed. The tests in `lib/velo-hub/tests/hub_guide.rs` run it:
 
 ```bash
 cargo test -p velo-hub --all-features --test hub_guide
@@ -13,19 +13,19 @@ cargo test -p velo-hub --all-features --test hub_guide
 The protocol type is the wire contract. The hub-side extension and every client name the same type, so they cannot disagree on the name, the payload, or the reply. It lives in `velo-hub-ext` (`velo_hub::protocol`), so a client does not need the velo runtime.
 
 ```rust,ignore
-{{#include ../../../lib/velo-hub/tests/hub_guide.rs:protocol}}
+{{#include ../../../lib/velo-hub/tests/hub_guide/live_config.rs:protocol}}
 ```
 
 `NAME` is the extension's URL segment and the key of its payload and reply. It must be `[a-z0-9_-]{1,64}`. `Registration` is what a registrant sends when it opts in. `Reply` is what the hub sends back in the register answer.
 
-The reply and each push carry a version. Step 5 shows why.
+The reply and each push carry a version, and each push carries the epoch of the registration it goes to. Step 5 shows why.
 
 ## 2. Write a `MemberExtension`
 
 Most extensions keep a set of members and push state to them. `MemberExtension` is the short form of `Extension` for them. You give it a `Members<T>`, which holds the members and the state `T` under one lock, and write the hooks you need:
 
 ```rust,ignore
-{{#include ../../../lib/velo-hub/tests/hub_guide.rs:extension}}
+{{#include ../../../lib/velo-hub/tests/hub_guide/live_config.rs:extension}}
 ```
 
 A blanket impl makes each `MemberExtension` an `Extension`, so `HubBuilder::extension` takes it, by value or in an `Arc`. The blanket impl does the work that each extension must otherwise get right by hand:
@@ -37,7 +37,7 @@ A blanket impl makes each `MemberExtension` an `Extension`, so `HubBuilder::exte
 
 `joined` and `left` run under the `Members` lock. They must not block or call back into the same `Members`, or they deadlock. `check` and `admit` can refuse a registrant. `joined` cannot: the registrant is a member whatever `joined` returns.
 
-The extension holds the hub's velo as a `WeakVelo` and upgrades it for each push. A strong `Velo` held by the hub's own extension keeps that velo alive forever.
+The extension pushes over the hub's velo. `attach` fails on a hub built without `.velo(...)`, so the hub does not start. Without velo, an operator's write would succeed and reach no member. The test `a_hub_without_velo_does_not_start_the_live_config` checks this. The extension holds the hub's velo as a `WeakVelo` and upgrades it for each push. A strong `Velo` held by the hub's own extension keeps that velo alive forever.
 
 ## 3. Change the state and push
 
@@ -49,14 +49,16 @@ There are two ways to change the state. Each one changes it and returns the memb
 The live config has one writer, the operator, so it uses `update_global`:
 
 ```rust,ignore
-{{#include ../../../lib/velo-hub/tests/hub_guide.rs:update}}
+{{#include ../../../lib/velo-hub/tests/hub_guide/live_config.rs:update}}
 ```
 
-Push after the update returns, not inside its closure. The closure runs under the `Members` lock, so it must not block or wait for a send. Bump the version inside the closure, so the versions follow the order of the changes.
+Push after the update returns, not inside its closure. The closure runs under the `Members` lock, so it must not block or wait for a send. Bump the version inside the closure, so the versions follow the order of the changes. Each push carries the epoch from the `Member` that `update_global` returned.
+
+The hub fails a registration whose reply is over 64 KiB, serialized. The config is every later member's reply, so the extension must enforce that limit at the write. Otherwise one large config makes every later registration fail with 409 `register_again`, while the write that set it succeeded. `set_config` measures the reply with the largest version and refuses one over the limit with `Refusal`. The test `a_config_too_large_for_the_reply_is_refused_and_members_still_join` checks both sides of the limit.
 
 ## 4. Make the reply at commit
 
-`joined` runs in `commit`, under the `Members` lock, in the critical section that adds the member. `update` and `update_global` take the push set under the same lock. So an update that runs before the commit is in the reply, and an update that runs after it pushes to the new member. A member cannot miss an update. The hub's registration lock does not give this, because an update route does not take it.
+`joined` runs in `commit`, under the `Members` lock, in the critical section that adds the member. `update` and `update_global` take the push set under the same lock. So an update that runs before the commit is in the reply, and an update that runs after it pushes to the new member. While the hub has its velo transport and each push arrives, a member cannot miss an update. A push that velo fails to deliver is lost, and the member keeps the old config until the next push. The hub's registration lock does not give this guarantee, because an update route does not take it.
 
 Each other place for the reply fails:
 
@@ -67,32 +69,37 @@ Each other place for the reply fails:
 
 [Replies](hub.md#replies) has the full rules, including the size limit.
 
-## 5. Keep the highest version
+## 5. Keep the highest version within a registration
 
 An update after the commit pushes to the new member at once. That push can reach the worker before the worker reads its register answer. If the worker then applies the reply, it goes back to the older config, and nothing tells it so until the next update.
 
-So the reply and every push for the same state carry a version, and the client keeps the highest it has seen:
+So the reply and every push carry a version, and the rule has two parts:
+
+- Within one registration, the client keeps the highest version it has seen, from the reply or from a push.
+- A new registration's reply replaces what the client held. A restarted hub starts with its own state and its own versions, so its config must win even when its version is equal or lower.
+
+Each push carries the epoch of the registration it goes to, and the register answer carries the same epoch. A push for a registration whose answer has not arrived waits until the reply for that epoch is applied. The higher of the two then wins.
 
 ```rust,ignore
-{{#include ../../../lib/velo-hub/tests/hub_guide.rs:client}}
+{{#include ../../../lib/velo-hub/tests/hub_guide/live_config.rs:client}}
 ```
 
 Install the push handler before `register`. The hub can push as soon as it commits, before its answer arrives.
 
-The test `a_late_reply_does_not_undo_a_newer_push` forces that order. It holds the register answer (version 1), lets an update push version 2, and then applies the late reply. `operator_sets` posts a config to the operator route, and `holds` waits until the copy holds at least the given version:
+The test `a_late_reply_does_not_undo_a_newer_push` forces that order. It holds the register answer (version 1), lets an update push version 2, and then applies the late reply. `operator_sets` posts a config to the operator route, and `pushed` waits until the copy has taken the given number of pushes:
 
 ```rust,ignore
 {{#include ../../../lib/velo-hub/tests/hub_guide.rs:version_rule}}
 ```
 
-With a copy that takes the last value it gets, this test fails.
+With a copy that takes the last value it gets, this test fails. The test `a_restarted_hubs_resynced_config_wins_at_an_equal_version` checks the registration boundary: after a restart, the operator resyncs the new hub to version 1, and the worker takes the new config although it already held version 1. With a copy that keeps the highest version across registrations, that test fails.
 
 The reply does not close these cases:
 
 - **A push before the answer is read.** The version rule closes it.
 - **A lost answer.** The client has no reply and no credential. The hub removes the entry after `heartbeat_max_failures` failed probes, or at the store's TTL when the hub runs no velo, and the next registration gets a new reply.
-- **A hub restart.** The client registers again, and its reply is the new hub's state. That state can be the default until the operator sets the config again. In gdl, the instance ends instead. A client that keeps the highest version also keeps the old hub's config while the new hub's versions are lower.
-- **A value too large for the reply.** A reply over 64 KiB fails the registration with 409 `register_again`, or `recovered` when the hub could not remove the entry of a re-registration. Reply with a version and a key, and serve the value from a route.
+- **A hub restart.** The client registers again, and its reply is the new hub's state. That state can be the default until the operator sets the config again. In gdl, the instance ends instead. The new reply replaces what the client held, so the client follows the new hub.
+- **A value too large for the reply.** A reply over 64 KiB fails the registration with 409 `register_again`, or `recovered` when the hub could not remove the entry of a re-registration. The extension refuses such a value at the write. For a larger value, reply with a version and a key, and serve the value from a route.
 
 ## 6. Refuse with `Refusal`
 
@@ -102,7 +109,7 @@ Do not refuse with 401 or 404. A client that gets 401 on a call with its credent
 
 ## 7. Use the typed client
 
-A client uses the protocol type to opt in, to read the reply, and to call the routes. It does not write the extension's name or a `serde_json::Value`. `join` in step 5 opts in with `Extensions::new().with::<LiveConfigProtocol>(())` and reads the reply with `response.reply::<LiveConfigProtocol>()`. Later calls go through `ext_typed`:
+A client uses the protocol type to opt in, to read the reply, and to call the routes. The protocol gives the extension's name, the payload type, and the reply type. It does not give a route's response type: the caller names that type, as `now: Versioned` does below. `join` in step 5 opts in with `Extensions::new().with::<LiveConfigProtocol>(())` and reads the reply with `response.reply::<LiveConfigProtocol>()`. Later calls go through `ext_typed`:
 
 ```rust,ignore
 {{#include ../../../lib/velo-hub/tests/hub_guide.rs:typed_client}}

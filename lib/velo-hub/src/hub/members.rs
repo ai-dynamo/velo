@@ -350,7 +350,8 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 /// either runs before the commit, and the reply carries the new state, or
 /// includes the new member in its push set. The member cannot miss it.
 /// A push can still reach the member before its register answer does, so
-/// give the reply and each push a version, and keep the highest.
+/// give the reply and each push a version. Within one registration keep
+/// the highest; a new registration's reply replaces what the member held.
 ///
 /// # Fencing
 ///
