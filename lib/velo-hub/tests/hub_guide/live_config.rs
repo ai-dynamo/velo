@@ -388,3 +388,65 @@ fn pushes_for_registrations_that_are_gone_are_not_kept() {
     assert_eq!(latest.get(), None);
     assert_eq!(latest.pushes(), 5);
 }
+
+/// T4-F4. An update whose request is dropped after the state changed must
+/// still push to every member.
+///
+/// `set_config` awaits its pushes in the handler, one member at a time.
+/// hyper drops a handler's future when the caller closes its socket: an
+/// operator's client that times out, or a Ctrl-C. The state has changed by
+/// then, so every later registrant gets the new config in its reply, and
+/// the answer the operator never read was a success. But the members after
+/// the one whose send was in flight get no push, and nothing sends it
+/// again. They keep the old config until the next write. A member whose
+/// send waits long (one that died and is not evicted yet) holds back every
+/// member after it for as long, which makes the window seconds wide.
+///
+/// The hub's own registration runs as a task for this reason
+/// (`hub_task` in `registration.rs`). The pushes need the same: send them
+/// from a task that outlives the request.
+///
+/// The test drives the handler as hyper does: it polls the future once,
+/// which changes the state and starts the first send, and then drops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "T4-F4: a dropped operator request changes the config and pushes to one \
+            member of three; the other two keep version 0"]
+async fn a_write_whose_request_is_dropped_still_pushes_to_every_member() {
+    use futures::FutureExt;
+
+    let (hub, ext) = super::live_config_hub().await;
+    let mut members = Vec::new();
+    for _ in 0..3 {
+        let (client, velo, latest) = super::member(&hub).await;
+        join(&client, &velo, &latest).await.unwrap();
+        members.push((client, velo, latest));
+    }
+
+    let mut write = Box::pin(set_config(
+        State(ext.clone()),
+        HubJson("current".to_string()),
+    ));
+    let finished = (&mut write).now_or_never().is_some();
+    drop(write);
+    assert!(
+        !finished,
+        "the write finished in one poll, so the test dropped nothing"
+    );
+    assert_eq!(
+        ext.members.read(|state, _| state.version),
+        1,
+        "the dropped write changed the config"
+    );
+
+    let mut held = Vec::new();
+    for (_, _, latest) in &members {
+        super::holds(latest, 1).await;
+        held.push(latest.get().map(|config| config.version));
+    }
+    hub.shutdown().await.unwrap();
+    assert_eq!(
+        held,
+        [Some(1); 3],
+        "a member missed the push of a write that changed the config"
+    );
+}
