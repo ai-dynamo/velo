@@ -506,3 +506,39 @@ async fn reading_a_held_reply_after_join_cancellation_keeps_an_earlier_push() {
     hub.shutdown().await.unwrap();
     assert_eq!(latest.get().unwrap().config, "current");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "an old hub client can replace the new hub's applied reply"]
+async fn a_join_finishing_after_hub_replacement_keeps_the_new_config() {
+    let (old_hub, _) = live_config_hub().await;
+    assert_eq!(operator_sets(&old_hub, "old").await.status(), 200);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old_client = HubClient::builder()
+        .host("127.0.0.1")
+        .public_port(listener.local_addr().unwrap().port())
+        .control_port(old_hub.control_addr().port())
+        .build()
+        .unwrap();
+    let velo = common::new_velo().await;
+    let latest = Arc::new(LatestConfig::default());
+    take_pushes(&velo, latest.clone()).unwrap();
+    let mut old_join = Box::pin(join(&old_client, &velo, &latest));
+    let lookup = tokio::select! {
+        result = &mut old_join => panic!("old lookup finished early: {result:?}"),
+        connection = listener.accept() => connection.unwrap(),
+    };
+    old_hub.shutdown().await.unwrap();
+
+    let (new_hub, _) = live_config_hub().await;
+    assert_eq!(operator_sets(&new_hub, "resynced").await.status(), 200);
+    let new_client = client_for(&new_hub);
+    join(&new_client, &velo, &latest).await.unwrap();
+    let new_reply = new_client.ext_typed::<LiveConfigProtocol>().reply().unwrap();
+    assert_eq!(latest.get(), Some(new_reply.clone()));
+
+    drop((listener, lookup));
+    old_join.await.unwrap();
+    new_client.unregister().await.unwrap();
+    new_hub.shutdown().await.unwrap();
+    assert_eq!(latest.get(), Some(new_reply));
+}
