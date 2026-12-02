@@ -609,3 +609,56 @@ async fn rereading_an_unchanged_reply_reports_that_the_copy_holds_it() {
     hub.shutdown().await.unwrap();
     drop(velo);
 }
+
+/// T4-F2 (c). A push applies for the registration the client holds, also
+/// when no join runs and that registration's reply is not applied yet. A
+/// join cancelled after the hub answered leaves the client in that state.
+/// The push here comes after the cancel, so only the `held` half of
+/// `apply_push`'s second arm keeps it.
+///
+/// `reading_a_held_reply_after_join_cancellation_keeps_an_earlier_push`
+/// sends its push while the join still runs, so it passes when that arm
+/// reads `copy.joins > 0` alone. This test fails then: the push (version
+/// 1) is dropped, and the held reply (version 0) becomes the copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "T4-F2: passes at 2f4e4194; pins `held ||` in LatestConfig::apply_push, \
+            which no other test does"]
+async fn a_push_after_join_cancellation_is_kept_for_the_held_registration() {
+    let (hub, _) = live_config_hub().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = HubClient::builder()
+        .host("127.0.0.1")
+        .public_port(listener.local_addr().unwrap().port())
+        .control_port(hub.control_addr().port())
+        .build()
+        .unwrap();
+    let velo = common::new_velo().await;
+    let latest = Arc::new(LatestConfig::default());
+    take_pushes(&velo, latest.clone()).unwrap();
+    let mut joining = Box::pin(join(&client, &velo, &latest));
+    let (_lookup, _) = tokio::select! {
+        result = &mut joining => panic!("lookup finished early: {result:?}"),
+        connection = listener.accept() => connection.unwrap(),
+    };
+    let epoch = client.registration().unwrap().epoch;
+    // Cancelled after the answer: no join runs, and no reply is applied.
+    drop(joining);
+
+    assert_eq!(operator_sets(&hub, "current").await.status(), 200);
+    assert!(
+        pushed(&latest, 1).await,
+        "the push for version 1 never came"
+    );
+
+    let held = client
+        .registration()
+        .expect("the client still holds its answer");
+    assert_eq!(held.epoch, epoch);
+    let reply = held.reply::<LiveConfigProtocol>().unwrap();
+    assert_eq!(reply.version, 0);
+    let took_reply = latest.begin_join(&client).apply_reply(epoch, reply);
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    assert!(!took_reply, "the held reply replaced a newer push");
+    assert_eq!(latest.get().unwrap().config, "current");
+}

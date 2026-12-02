@@ -976,3 +976,68 @@ async fn a_first_hubs_late_shutdown_keeps_the_second_hubs_members() {
         "the first hub's shutdown retired the second hub's member"
     );
 }
+
+/// T4-F2 (a). A removal can name a newer incarnation than the one the
+/// member joined with. The hub delivers one when a re-registration fails
+/// after its store write and before this extension commits it: velo cannot
+/// reach the peer, `record_write` fails, or an earlier extension's `commit`
+/// panics. The new entry replaced the old one in the store, so that removal
+/// covers both, and the member must leave. `Members::remove` compares with
+/// `<=` for this case.
+///
+/// No other test delivers such a removal. With `==` in `Members::remove`
+/// every test of velo-hub passes, and this one fails: the owner stays a
+/// member for ever, with no registration, and every update pushes to it.
+#[test]
+#[ignore = "T4-F2: passes at 2f4e4194; pins the `<=` in Members::remove, \
+            which no other test does"]
+fn a_removal_of_a_newer_incarnation_removes_the_member() {
+    let config = Config::default();
+    let owner = InstanceId::new_v4();
+    commit(&config, owner, 1, true);
+
+    Extension::on_removed(
+        &config,
+        Removal {
+            id: owner,
+            incarnation: Incarnation::from_u64(2),
+        },
+    );
+    assert_eq!(
+        config.members.member(owner),
+        None,
+        "a failed re-registration left the owner a member"
+    );
+    assert_eq!(config.counts(), (1, 1));
+}
+
+/// T4-F2 (b). `attach` must retire the members that no `shutdown` retired.
+/// A hub can end without the blanket `shutdown`: its runtime stops first,
+/// or the process keeps the extension after a hub that was only dropped.
+/// `Members::clear` retires before it delivers, and `attach` relies on it.
+///
+/// Every other test stops the first hub with `shutdown`, which retires
+/// first, so each passes when `clear` no longer retires. This one fails
+/// then: the old member is in the new hub's push sets, and its lease
+/// writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "T4-F2: passes at 2f4e4194; pins the retire inside Members::clear, \
+            which no other test does"]
+async fn attach_retires_members_that_no_shutdown_retired() {
+    let ext = Arc::new(Config::default());
+    let owner = InstanceId::new_v4();
+    // A member of a hub that ended without `shutdown`.
+    let (lease, _) = commit(&ext, owner, 1, true);
+
+    let (_, hub) = config_hub(ext.clone()).await;
+    let members = ext.members.members();
+    let write = ext
+        .set(&Authorized { owner, lease }, 7)
+        .map(|_| ())
+        .map_err(|error| error.code());
+    hub.shutdown().await.unwrap();
+
+    assert!(members.is_empty(), "attach kept {members:?}");
+    assert_eq!(write, Err(ErrorCode::Conflict));
+    assert_eq!(ext.counts(), (1, 1), "attach delivers the member's left");
+}
