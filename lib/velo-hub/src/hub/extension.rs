@@ -79,12 +79,15 @@ use crate::store::{Incarnation, Removal};
 ///   be dropped at its deadline.
 /// - The hub sends the reply as the JSON text it serializes to. A reply
 ///   that fails to serialize, that is over 64 KiB serialized, or whose
-///   text does not decode back into the `Reply` type (127 levels of
-///   nesting is the most `serde_json` decodes) fails the registration
+///   text does not decode back into the `Reply` type fails the
+///   registration. The nesting limit is that of the `Reply`'s
+///   `Deserialize`: 127 levels through `serde_json::Value` or a struct,
+///   and none for `Box<RawValue>`, which does not walk the text. It fails
 ///   after the write, by the same path as any failure there: the hub
-///   removes the entry, delivers `on_removed`, and answers 409
-///   `register_again` (or `recovered`, when it could not remove the entry
-///   of a re-registration). A lost reply would lose the state it carries,
+///   removes the entry (or keeps it reserved when the remove fails),
+///   delivers `on_removed`, and answers 409 `register_again`, or
+///   `recovered` when the reserved entry belongs to the credential that a
+///   re-registration presented. A lost reply would lose the state it carries,
 ///   so the hub never drops one quietly.
 /// - `on_removed` may be delivered twice for one removal, and may name an
 ///   incarnation older than the one committed; ignore those.

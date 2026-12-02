@@ -688,6 +688,39 @@ async fn a_reply_over_64_kib_fails_the_registration_closed() {
     assert_eq!(response.extensions["roster"].get().len(), LIMIT);
 }
 
+/// The same failure on a first registration, with no credential, answers
+/// `register_again`, but the entry the hub could not remove stays
+/// reserved: a register without a credential gets 401 until the entry
+/// leaves the store, and then succeeds. So `register_again` does not mean
+/// the entry is gone; a client retries until its register succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_first_reply_whose_entry_cannot_be_removed_holds_out_a_bare_retry() {
+    let (store, hub, roster, _) = roster_hub().await;
+    let peer = make_peer();
+    let body = request_with(&peer, &[roster_opt_in()]);
+
+    roster.next_reply(NextReply::Unserializable);
+    store.fail_next_remove();
+    let refused = post_register(&hub, &body, None).await;
+    assert_eq!(refused.status(), 409);
+    assert_eq!(error_code(refused).await, ErrorCode::RegisterAgain);
+    assert!(
+        store.contains(peer.instance_id()),
+        "the entry stays reserved"
+    );
+    assert_eq!(post_register(&hub, &body, None).await.status(), 401);
+    store.expire(peer.instance_id());
+    let mut retry = post_register(&hub, &body, None).await;
+    for _ in 0..50 {
+        if retry.status() == 200 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        retry = post_register(&hub, &body, None).await;
+    }
+    assert_eq!(retry.status(), 200, "the entry left the store");
+}
+
 /// A reply that cannot be sent on a re-registration with a credential,
 /// when the hub also cannot remove the new entry, answers `recovered`, not
 /// `register_again`. The entry stays reserved for the credential the

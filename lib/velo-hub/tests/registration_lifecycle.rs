@@ -202,6 +202,18 @@ async fn a_reply_the_client_cannot_decode_fails_the_registration() {
     assert_refused(register_fixed(nested(128)).await, "does not decode").await;
 }
 
+/// The nesting limit is the protocol decoder's, not the hub's. A `Reply`
+/// of `Box<RawValue>` does not walk the text, so 128 levels, one more than
+/// a `Value` decodes, still reach the client.
+#[tokio::test]
+async fn a_raw_reply_type_takes_deeper_nesting_than_a_value() {
+    let text = format!("{}null{}", "[".repeat(128), "]".repeat(128));
+    let raw = RawValue::from_string(text.clone()).unwrap();
+    let received = fixed_reply(register_fixed(raw).await).await;
+    let decoded: Box<RawValue> = serde_json::from_str(received.get()).unwrap();
+    assert_eq!(decoded.get(), text);
+}
+
 #[tokio::test]
 async fn registry_write_failure_restores_prior_registration_credential() {
     let store = Arc::new(FaultStore::default());
