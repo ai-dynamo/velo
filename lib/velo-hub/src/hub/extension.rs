@@ -38,6 +38,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use futures::future::BoxFuture;
+use serde_json::value::RawValue;
 use velo::{InstanceId, PeerInfo};
 
 use super::authority::Lease;
@@ -76,11 +77,19 @@ use crate::store::{Incarnation, Removal};
 ///   reply or reaches the new member as a push; neither can miss it. A
 ///   reply made in `prepare` is stale, and one made in `on_registered` can
 ///   be dropped at its deadline.
-/// - A reply that fails to serialize, or that is over 64 KiB serialized,
-///   fails the registration after the write, by the same path as any
-///   failure there: the hub removes the entry, delivers `on_removed`, and
-///   answers 409 `register_again`. A lost reply would lose the state it
-///   carries, so the hub never drops one quietly.
+/// - The hub sends the reply as the JSON text it serializes to. A reply
+///   that fails to serialize, that is over 64 KiB serialized, or whose
+///   text does not decode back into the `Reply` type fails the
+///   registration. The nesting limit is the depth that the `Reply`'s
+///   `Deserialize` walks: `serde_json` refuses a walk past its limit, and
+///   a `Box<RawValue>` field is not walked. The hub checks the concrete
+///   `Reply`, so a reply that is sent decodes. It fails
+///   after the write, by the same path as any failure there: the hub
+///   removes the entry (or keeps it reserved when the remove fails),
+///   delivers `on_removed`, and answers 409 `register_again`, or
+///   `recovered` when the reserved entry belongs to the credential that a
+///   re-registration presented. A lost reply would lose the state it carries,
+///   so the hub never drops one quietly.
 /// - `on_removed` may be delivered twice for one removal, and may name an
 ///   incarnation older than the one committed; ignore those.
 /// - An owner-scoped mutation outside the hooks (a route, a velo handler)
@@ -354,25 +363,37 @@ type Registration<E> = <<E as Extension>::Protocol as ExtensionProtocol>::Regist
 /// serialized.
 pub(crate) const MAX_REPLY_BYTES: usize = 64 * 1024;
 
-/// Encode extension `name`'s reply for the register answer. The error
-/// names the extension, and the size when it is over the limit.
-fn encode_reply(name: &str, reply: &impl serde::Serialize) -> Result<serde_json::Value, HubError> {
-    let bytes = serde_json::to_vec(reply).map_err(|error| {
+/// Encode extension `name`'s reply for the register answer, as the exact
+/// JSON text that the client reads. A `serde_json::Value` in between would
+/// change it: a `u128` above `u64::MAX` becomes a float, and a float can
+/// grow past the size that was checked. The error names the extension, and
+/// the size when it is over the limit.
+fn encode_reply<R: serde::Serialize + serde::de::DeserializeOwned>(
+    name: &str,
+    reply: &R,
+) -> Result<Box<RawValue>, HubError> {
+    let json = serde_json::to_string(reply).map_err(|error| {
         HubError::internal(format!(
             "extension {name:?}: its reply does not serialize: {error}"
         ))
     })?;
-    if bytes.len() > MAX_REPLY_BYTES {
+    if json.len() > MAX_REPLY_BYTES {
         return Err(HubError::internal(format!(
             "extension {name:?}: its reply is {} bytes, over the limit of {MAX_REPLY_BYTES}",
-            bytes.len()
+            json.len()
         )));
     }
-    // Parse what a client parses, so a reply the client could not read
-    // (nested too deep) fails here and not there.
-    serde_json::from_slice(&bytes).map_err(|error| {
+    // The client decodes these exact bytes into the protocol's `Reply`.
+    // Prove that it can: a reply nested too deep, or one whose `Serialize`
+    // and `Deserialize` disagree, fails here and not in the client.
+    serde_json::from_str::<R>(&json).map_err(|error| {
         HubError::internal(format!(
-            "extension {name:?}: its reply does not serialize as readable JSON: {error}"
+            "extension {name:?}: its reply does not decode as its Reply type: {error}"
+        ))
+    })?;
+    RawValue::from_string(json).map_err(|error| {
+        HubError::internal(format!(
+            "extension {name:?}: its reply is not one JSON value: {error}"
         ))
     })
 }
@@ -407,7 +428,7 @@ pub(crate) trait DynExtension: Send + Sync {
         &self,
         staged: AnyStaged,
         registration: &Committed<'_>,
-    ) -> Result<Option<serde_json::Value>, HubError>;
+    ) -> Result<Option<Box<RawValue>>, HubError>;
     fn on_registered<'a>(&'a self, registration: &'a Committed<'a>) -> BoxFuture<'a, ()>;
     fn on_removed(&self, removal: Removal);
 }
@@ -497,7 +518,7 @@ impl<E: Extension> DynExtension for Erased<E> {
         &self,
         staged: AnyStaged,
         registration: &Committed<'_>,
-    ) -> Result<Option<serde_json::Value>, HubError> {
+    ) -> Result<Option<Box<RawValue>>, HubError> {
         let staged = *staged
             .downcast::<E::Staged>()
             .expect("the hub commits each staged value with its own extension");
