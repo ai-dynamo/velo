@@ -56,6 +56,7 @@ struct ConfigState {
 struct Config {
     members: Members<ConfigState>,
     pause_next_attach: Mutex<Option<Arc<Gate>>>,
+    panic_after_next_left: Mutex<bool>,
     /// The next `joined` waits here, inside the critical section that
     /// adds the member, so a test can start an update while it is held.
     pause_next_join: Mutex<Option<Arc<std::sync::Barrier>>>,
@@ -108,6 +109,9 @@ impl MemberExtension for Config {
     fn left(&self, state: &mut ConfigState, owner: InstanceId) {
         state.lefts += 1;
         state.log.push(format!("leave {owner}"));
+        if std::mem::take(&mut *self.panic_after_next_left.lock()) {
+            panic!("injected failure after cleaning up one member");
+        }
     }
 
     fn control_routes(self: Arc<Self>) -> Router {
@@ -670,4 +674,23 @@ async fn an_old_lease_cannot_change_the_new_hubs_first_reply_during_attach() {
         (recipients, error, first_reply),
         (0, Some(ErrorCode::Conflict), Some(1))
     );
+}
+
+#[tokio::test]
+#[ignore = "F4: a panic in left discards pending callbacks before the next start"]
+async fn retrying_start_delivers_left_to_the_remaining_member() {
+    let ext = Arc::new(Config::default());
+    let (_, first) = config_hub(ext.clone()).await;
+    join(&first, &make_peer(), None).await;
+    join(&first, &make_peer(), None).await;
+    first.shutdown().await.unwrap();
+    drop(first);
+
+    *ext.panic_after_next_left.lock() = true;
+    let error = builder().extension(ext.clone()).serve().await.unwrap_err();
+    assert!(format!("{error:#}").contains("injected failure after cleaning up one member"));
+
+    let (_, next) = config_hub(ext.clone()).await;
+    next.shutdown().await.unwrap();
+    assert_eq!(ext.counts(), (2, 2), "each old member must receive left");
 }
