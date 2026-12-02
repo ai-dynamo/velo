@@ -344,3 +344,61 @@ async fn a_stopped_hub_pushes_to_no_one() {
     next.shutdown().await.unwrap();
     drop(velo);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "an older join can finish after the newer registration"]
+async fn overlapping_joins_keep_the_current_registrations_config() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+    use velo_hub::axum::{Router, http::Uri, response::Redirect};
+
+    let (hub, _) = live_config_hub().await;
+    let public_addr = hub.public_addr();
+    let lookup_started = Arc::new(Notify::new());
+    let resume_lookup = Arc::new(Notify::new());
+    let first = Arc::new(AtomicBool::new(true));
+    let proxy = Router::new().fallback({
+        let started = lookup_started.clone();
+        let resume = resume_lookup.clone();
+        move |uri: Uri| {
+            let delay = first.swap(false, Ordering::SeqCst);
+            let started = started.clone();
+            let resume = resume.clone();
+            async move {
+                if delay {
+                    started.notify_one();
+                    // A client that serializes joins can finish the first lookup.
+                    let _ = tokio::time::timeout(Duration::from_secs(3), resume.notified()).await;
+                }
+                Redirect::temporary(&format!("http://{public_addr}{uri}"))
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = HubClient::builder()
+        .host("127.0.0.1")
+        .public_port(listener.local_addr().unwrap().port())
+        .control_port(hub.control_addr().port())
+        .build()
+        .unwrap();
+    let server = tokio::spawn(async move { velo_hub::axum::serve(listener, proxy).await });
+    let velo = common::new_velo().await;
+    let latest = Arc::new(LatestConfig::default());
+    take_pushes(&velo, latest.clone()).unwrap();
+
+    let first_join = join(&client, &velo, &latest);
+    let second_join = async {
+        lookup_started.notified().await;
+        assert_eq!(operator_sets(&hub, "current").await.status(), 200);
+        join(&client, &velo, &latest).await.unwrap();
+        resume_lookup.notify_one();
+    };
+    let (first_result, ()) = tokio::join!(first_join, second_join);
+    first_result.unwrap();
+    let current = client.ext_typed::<LiveConfigProtocol>().reply().unwrap();
+    assert_eq!(current.config, "current");
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    server.abort();
+    assert_eq!(latest.get(), Some(current));
+}
