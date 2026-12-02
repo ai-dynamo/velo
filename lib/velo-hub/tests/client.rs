@@ -2193,3 +2193,20 @@ async fn a_registration_between_reply_and_watch_reply_reaches_the_watch() {
         .unwrap();
     assert_eq!(next.epoch, second.epoch);
 }
+
+#[test]
+#[ignore = "F4: typed opt-in rejects a u128 that serializes to JSON"]
+fn typed_opt_in_accepts_a_json_serializable_wide_integer() {
+    struct Wide;
+    impl ExtensionProtocol for Wide {
+        const NAME: &'static str = "wide";
+        type Registration = u128;
+        type Reply = ();
+    }
+
+    let value = u128::MAX;
+    let json = serde_json::to_string(&value).unwrap();
+    assert_eq!(serde_json::from_str::<u128>(&json).unwrap(), value);
+    let extensions = Extensions::new().with::<Wide>(value).unwrap();
+    assert_eq!(extensions.get(Wide::NAME).unwrap().to_string(), json);
+}
