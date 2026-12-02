@@ -80,9 +80,10 @@ use crate::store::{Incarnation, Removal};
 /// - The hub sends the reply as the JSON text it serializes to. A reply
 ///   that fails to serialize, that is over 64 KiB serialized, or whose
 ///   text does not decode back into the `Reply` type fails the
-///   registration. The nesting limit is that of the `Reply`'s
-///   `Deserialize`: 127 levels through `serde_json::Value` or a struct,
-///   and none for `Box<RawValue>`, which does not walk the text. It fails
+///   registration. The nesting limit is the depth that the `Reply`'s
+///   `Deserialize` walks: `serde_json` refuses a walk past its limit, and
+///   a `Box<RawValue>` field is not walked. The hub checks the concrete
+///   `Reply`, so a reply that is sent decodes. It fails
 ///   after the write, by the same path as any failure there: the hub
 ///   removes the entry (or keeps it reserved when the remove fails),
 ///   delivers `on_removed`, and answers 409 `register_again`, or

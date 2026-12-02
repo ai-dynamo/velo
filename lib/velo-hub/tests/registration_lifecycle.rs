@@ -178,7 +178,7 @@ async fn the_size_limit_reads_the_bytes_on_the_wire() {
     assert_refused(register_fixed(over).await, "over the limit").await;
 }
 
-/// `serde_json` decodes at most 127 nested arrays or objects. The client
+/// `serde_json` decodes at most 127 nested arrays into a `Value`. The client
 /// reads the answer's replies as raw JSON text, which has no depth limit,
 /// and then decodes each reply from its own root. So a reply that
 /// decodes by itself also decodes from the answer, and one that does not
@@ -202,16 +202,32 @@ async fn a_reply_the_client_cannot_decode_fails_the_registration() {
     assert_refused(register_fixed(nested(128)).await, "does not decode").await;
 }
 
-/// The nesting limit is the protocol decoder's, not the hub's. A `Reply`
-/// of `Box<RawValue>` does not walk the text, so 128 levels, one more than
-/// a `Value` decodes, still reach the client.
+/// The nesting limit is the depth that the protocol's decoder walks, not
+/// a fixed number. A `Reply` of `Box<RawValue>`, or a struct with a
+/// `Box<RawValue>` field, does not walk that text, so 128 levels, one more
+/// than a `Value` decodes, still reach the client.
 #[tokio::test]
-async fn a_raw_reply_type_takes_deeper_nesting_than_a_value() {
+async fn a_reply_with_raw_text_takes_deeper_nesting_than_a_value() {
+    #[derive(Clone, Serialize, serde::Deserialize)]
+    struct ConfigReply {
+        revision: u64,
+        config: Box<RawValue>,
+    }
+
     let text = format!("{}null{}", "[".repeat(128), "]".repeat(128));
     let raw = RawValue::from_string(text.clone()).unwrap();
-    let received = fixed_reply(register_fixed(raw).await).await;
+    let received = fixed_reply(register_fixed(raw.clone()).await).await;
     let decoded: Box<RawValue> = serde_json::from_str(received.get()).unwrap();
     assert_eq!(decoded.get(), text);
+
+    let reply = ConfigReply {
+        revision: 7,
+        config: raw,
+    };
+    let received = fixed_reply(register_fixed(reply).await).await;
+    let decoded: ConfigReply = serde_json::from_str(received.get()).unwrap();
+    assert_eq!(decoded.revision, 7);
+    assert_eq!(decoded.config.get(), text);
 }
 
 #[tokio::test]
