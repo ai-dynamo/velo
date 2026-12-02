@@ -345,6 +345,17 @@ struct State {
     /// register succeeds, the handler answers not ok even while a call is
     /// in flight, so retries cannot keep that registration alive.
     orphaned: bool,
+    /// Counts the decisions on [`Shared::recovered`]; see
+    /// [`decide_recovered`](Self::decide_recovered).
+    recovered_seq: u64,
+}
+
+/// A value for [`Shared::recovered`], decided under the state lock and
+/// published by [`Shared::publish_recovered`] after it is released.
+#[must_use]
+struct RecoveredUpdate {
+    seq: u64,
+    value: bool,
 }
 
 impl State {
@@ -359,6 +370,20 @@ impl State {
             watch.send_replace(response.clone());
         }
         std::mem::replace(&mut self.response, response)
+    }
+
+    /// Decide the `recovered` flag. The state lock orders the decisions,
+    /// so a probe that saw the old hub cannot set the flag on a
+    /// registration that cleared it after. Publish the result once the
+    /// lock is released: an observer may hold a borrow of `recovered`
+    /// while it waits for the state lock, and `send_replace` waits for
+    /// that borrow.
+    fn decide_recovered(&mut self, value: bool) -> RecoveredUpdate {
+        self.recovered_seq += 1;
+        RecoveredUpdate {
+            seq: self.recovered_seq,
+            value,
+        }
     }
 
     /// The heartbeat handler's answer.
@@ -377,6 +402,10 @@ struct Shared {
     /// answered the registration: the hub restarted. Cleared by the next
     /// successful registration.
     recovered: tokio::sync::watch::Sender<bool>,
+    /// The sequence number of the last value sent on `recovered`. Only
+    /// [`publish_recovered`](Self::publish_recovered) takes it, never under
+    /// the state lock.
+    recovered_sent: parking_lot::Mutex<u64>,
     /// The services this client serves, one guard each.
     serving: parking_lot::Mutex<BTreeSet<String>>,
     /// The services the hub holds for the registration, as far as the
@@ -400,6 +429,7 @@ impl Default for Shared {
                 ..State::default()
             }),
             recovered: tokio::sync::watch::Sender::new(false),
+            recovered_sent: parking_lot::Mutex::new(0),
             serving: parking_lot::Mutex::default(),
             confirmed: parking_lot::Mutex::default(),
             unsettled: parking_lot::Mutex::default(),
@@ -410,6 +440,22 @@ impl Default for Shared {
 }
 
 impl Shared {
+    /// Send `update` on `recovered`, unless a later decision went out
+    /// first. Call it without the state lock.
+    fn publish_recovered(&self, update: RecoveredUpdate) {
+        let mut sent = self.recovered_sent.lock();
+        if update.seq > *sent {
+            *sent = update.seq;
+            self.recovered.send_replace(update.value);
+        }
+    }
+
+    /// Decide and publish `recovered`.
+    fn set_recovered(&self, value: bool) {
+        let update = self.state.lock().decide_recovered(value);
+        self.publish_recovered(update);
+    }
+
     /// A watch of [`State::response`]. Once the client is dropped, it is
     /// closed and reads `None`.
     fn watch_registration(&self) -> tokio::sync::watch::Receiver<Option<RegisterResponse>> {
@@ -466,7 +512,7 @@ impl Shared {
             // The hub restarted and holds this registration from before:
             // not a rejection; the app registers again with the credential.
             if error.code() == Some(ErrorCode::Recovered) {
-                self.recovered.send_replace(true);
+                self.set_recovered(true);
             }
             let dead = match route {
                 Route::Core => owns_nothing(error),
@@ -779,17 +825,20 @@ impl HubClient {
                 Ok(response) => {
                     // Set before `call` clears `acquiring`, so a probe never
                     // finds neither.
-                    let mut state = shared.state.lock();
-                    state.set_response(Some(response.clone()));
-                    state.orphaned = false;
-                    *shared.confirmed.lock() = serving;
-                    shared.unsettled.lock().clear();
-                    shared.recovered.send_replace(false);
+                    let cleared = {
+                        let mut state = shared.state.lock();
+                        state.set_response(Some(response.clone()));
+                        state.orphaned = false;
+                        *shared.confirmed.lock() = serving;
+                        shared.unsettled.lock().clear();
+                        state.decide_recovered(false)
+                    };
+                    shared.publish_recovered(cleared);
                     response
                 }
                 Err(error) => {
                     if error.code() == Some(ErrorCode::Recovered) {
-                        shared.recovered.send_replace(true);
+                        shared.set_recovered(true);
                     }
                     if credential_rejected(&error) {
                         match &presented {
@@ -875,7 +924,9 @@ impl HubClient {
     /// starts a new epoch on the new hub and puts the services back. The
     /// flag clears when a registration succeeds. Wait for it with the
     /// receiver's `wait_for(|restarted| *restarted)` (`changed` would miss a
-    /// flag set before the subscription).
+    /// flag set before the subscription). Copy the value out of a borrow
+    /// before you call the client: a client call that changes the flag
+    /// waits for every borrow to end.
     pub fn recovered(&self) -> tokio::sync::watch::Receiver<bool> {
         self.inner.shared.recovered.subscribe()
     }
@@ -939,22 +990,23 @@ fn heartbeat_handler(shared: Weak<Shared>) -> Handler {
                     .map_or(1, |since| since.as_millis().max(1) as u64);
                 shared.seq.store(seq, Ordering::Release);
                 shared.at_unix_ms.store(now, Ordering::Release);
-                let ok = {
-                    let state = shared.state.lock();
+                let (ok, restarted) = {
+                    let mut state = shared.state.lock();
                     let restarted = matches!(
                         (&state.response, ctx.input.hub_id),
                         (Some(response), Some(hub)) if response.hub_id != hub
                     );
-                    // Under the state lock, as a registration clears it, so
-                    // a late probe cannot set it on a fresh registration.
-                    // Still ok: the hub holds the registration from before
-                    // the restart, and the app re-registers with its
-                    // credential.
-                    if restarted {
-                        shared.recovered.send_replace(true);
-                    }
-                    state.answer_ok()
+                    // Decided under the state lock, as a registration clears
+                    // it, so a late probe cannot set it on a fresh
+                    // registration. Still ok: the hub holds the registration
+                    // from before the restart, and the app re-registers with
+                    // its credential.
+                    let restarted = restarted.then(|| state.decide_recovered(true));
+                    (state.answer_ok(), restarted)
                 };
+                if let Some(restarted) = restarted {
+                    shared.publish_recovered(restarted);
+                }
                 Ok(HeartbeatAck { seq, ok })
             }
         },

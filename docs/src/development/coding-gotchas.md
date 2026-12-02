@@ -856,3 +856,14 @@ Test: `streaming::grpc_transport::tests::a_call_the_server_ended_first_still_rea
 
 Test: `a_reply_decoder_can_wait_for_the_last_client_to_drop`
 (`lib/velo-hub/tests/client.rs`).
+
+## Send on a public watch only after you release your own locks
+
+**Rule.** Do not call `send_replace` on a watch that callers can borrow while you hold a lock that a public method takes. `send_replace` waits for every borrow to end. Decide the value under the lock, release the lock, then send. If the order of the values matters, number each decision under the lock and skip a send that is older than the last one sent.
+
+**Failure.** A successful registration cleared `HubClient::recovered()` while it held the client's state lock. An observer held a borrow of `recovered()` and called `ext_typed()`, which takes that lock. The registration waited for the borrow, and the observer waited for the lock. The heartbeat handler set the flag the same way.
+
+**Test.** Hold a borrow of `recovered()` on a blocking thread, finish a registration, then open a typed client from that thread with a 2 s limit. With the send under the lock, the limit expires every time.
+
+Test: `a_recovery_observer_can_open_a_typed_client_while_registration_finishes`
+(`lib/velo-hub/tests/client.rs`).
