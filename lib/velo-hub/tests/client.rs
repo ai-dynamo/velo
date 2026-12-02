@@ -1731,3 +1731,30 @@ async fn a_reply_decoder_can_wait_for_the_last_client_to_drop() {
     hub.shutdown().await.unwrap();
     assert!(results.iter().all(Result::is_ok), "{results:?}");
 }
+
+#[tokio::test]
+#[ignore = "F2: an in-flight control request holds the reply watch open"]
+async fn dropping_the_client_ends_the_watch_with_a_control_call_in_flight() {
+    use futures::FutureExt;
+
+    let hub = badge_hub().await;
+    let client = client_for(&hub);
+    let peer = make_peer();
+    let path = format!("/instances/{}", peer.instance_id());
+    client.register_peer(peer, badge("a")).await.unwrap();
+
+    let badges = client.ext_typed::<BadgeProtocol>();
+    let mut watch = badges.watch_reply();
+    let mut request = Box::pin(badges.control_get::<Badge>(&path));
+    assert!(futures::poll!(&mut request).is_pending());
+    drop(client);
+    assert!(matches!(
+        watch.changed().await,
+        Some(Err(ClientError::NotRegistered))
+    ));
+
+    let end = watch.changed().now_or_never();
+    drop(request);
+    hub.shutdown().await.unwrap();
+    assert!(matches!(end, Some(None)), "watch still pending: {end:?}");
+}
