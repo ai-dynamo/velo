@@ -73,19 +73,19 @@ Each other place for the reply fails:
 
 An update after the commit pushes to the new member at once. That push can reach the worker before the worker reads its register answer. If the worker then applies the reply, it goes back to the older config, and nothing tells it so until the next update.
 
-So the reply and every push carry a version, and the client tracks the registration it holds, by its epoch. Each push carries the epoch of the registration it goes to, and the register answer carries the same epoch. The rule has three parts:
+So the reply and every push carry a version, and the copy tracks the registration its client holds, by its epoch. Each push carries the epoch of the registration it goes to, and the register answer carries the same epoch.
 
-- Within one registration, the client keeps the highest version it has seen, from the reply or from a push. Reading the same registration's reply again does not lower it.
-- A new registration's reply replaces what the client held. A restarted hub starts with its own state and its own versions, so its config must win even when its version is equal or lower.
-- A reply or a push for any other registration changes nothing. Two joins can finish in the reverse order of their registrations, on one client or on an old and a new client after a hub restart, and the older answer must not replace the newer one. A push that arrives after the client unregistered must not change the copy either.
+The copy belongs to one `HubClient`, and a client holds one registration at a time. The client registers again when the hub restarts, and then it holds a new registration with a new epoch and a new reply. On that one client the rule has three parts:
 
-A client holds one registration at a time. So on one client, the registration it holds is the check: `apply_reply` applies a reply only while the join's client holds the reply's registration. The order in which joins started does not matter there. The join that started first can be the one that registered last.
+- A new registration's reply replaces what the copy held, even at an equal or lower version. A restarted hub starts with its own state and its own versions.
+- Within one registration, the copy keeps the highest version it has seen, from the reply or from a push. Reading the same registration's reply again does not lower it.
+- A reply or a push for any other registration changes nothing. Two joins on the client can finish in the reverse order of their registrations, and the older answer is for a registration the client no longer holds. A push that arrives after the client unregistered changes nothing either.
 
-A worker that replaces its `HubClient` after a hub restart can have two clients, and both can hold a registration for a while. `begin_join` records the client of the newest join. A reply from another client applies only when no registration whose reply applied is still held, so the old client's join, finishing late, cannot replace the new hub's config. A join that fails leaves its client holding nothing. It blocks no reply, and it does not take the copy off the registration it follows.
+So the check is the registration the client holds now: `apply_reply` applies a reply only while the client holds the reply's registration, and checks it under the copy's lock. The order in which joins started does not matter. The copy reads the registration with `TypedExtClient::epoch`, which does not hold the registration. A copy that held a `HubClient` would sit in the push handler, and velo would then keep the registration alive for as long as it lives.
 
-The copy reads a client's registration with `TypedExtClient::epoch`, which does not hold the registration. A copy that held a `HubClient` would sit in the push handler, and velo would then keep the registration alive for as long as it lives.
+A push applies to the copy for the registration whose reply was applied, while the client holds it. A push that comes before its reply waits in `early`, and the higher of the two wins when the reply is applied. `early` keeps a push for a registration the client does not hold only while a join runs, because the client stores a new registration only when its answer arrives. When the last join ends, `early` keeps only the push for the registration the client holds. So a join cancelled after the answer does not lose its push, and pushes for registrations that are gone do not pile up.
 
-A push applies to the copy only for the registration whose reply applied, while its client holds it. A push that comes before its reply waits in `early`, and the higher of the two wins when the reply is applied. Applying one reply leaves the pushes for other registrations in `early`, because another join can still apply one of them. `early` keeps a push for a registration that no client the copy follows holds only while a join runs. When the last join ends, the rest go, so a join cancelled after the answer does not lose its push, and pushes for registrations that are gone do not pile up.
+This example keeps one copy per `HubClient`. A worker that replaces its client makes a new copy with it, and a late reply on the old client changes only the old copy. That is the example's choice, not a velo rule.
 
 ```rust,ignore
 {{#include ../../../lib/velo-hub/tests/hub_guide/live_config.rs:client}}
@@ -93,31 +93,31 @@ A push applies to the copy only for the registration whose reply applied, while 
 
 Install the push handler before `register`. The hub can push as soon as it commits, before its answer arrives.
 
-The test `a_late_reply_does_not_undo_a_newer_push` forces that order. It starts a join, holds the register answer (version 1), lets an update push version 2, and then applies the late reply. `joining` is the guard from `begin_join(&client)`, taken before `register`. `operator_sets` posts a config to the operator route, and `pushed` waits until the copy has taken the given number of pushes:
+The test `a_late_reply_does_not_undo_a_newer_push` forces that order. It starts a join, holds the register answer (version 1), lets an update push version 2, and then applies the late reply. `joining` is the guard from `latest.begin_join()`, taken before `register`. `operator_sets` posts a config to the operator route, and `pushed` waits until the copy has taken the given number of pushes:
 
 ```rust,ignore
 {{#include ../../../lib/velo-hub/tests/hub_guide.rs:version_rule}}
 ```
 
-With a copy that takes the last value it gets, this test fails. The test `a_restarted_hubs_resynced_config_wins_at_an_equal_version` checks the registration boundary: after a restart, the operator resyncs the new hub to version 1, and the worker takes the new config although it already held version 1. With a copy that keeps the highest version across registrations, that test fails. These tests check the other parts, and each fails when its part of the rule is removed:
+With a copy that takes the last value it gets, this test fails. The test `a_restarted_hubs_resynced_config_wins_at_an_equal_version` checks the registration boundary on one client: the hub restarts, the client registers again, the operator resyncs the new hub to version 1, and the copy takes the new config although it already held version 1. With a copy that keeps the highest version across registrations, that test fails. These tests check the other parts, and each fails when its part of the rule is removed:
 
 - `the_same_registrations_reply_again_keeps_the_newer_push`: a reply read again after a newer push for the same registration.
 - `rereading_an_unchanged_reply_reports_that_the_copy_holds_it`: the same reply read again, with no newer push, reports that the copy holds it.
 - `overlapping_joins_keep_the_current_registrations_config`: two joins on one client that finish in the reverse order.
-- `a_join_finishing_after_hub_replacement_keeps_the_new_config`: the old client's join finishes after the new client's join.
-- `applying_an_old_hubs_reply_keeps_a_push_for_the_replacement`: the old client's reply applies first, and a push for the new client's registration is already waiting.
-- `a_failed_replacement_client_keeps_the_held_clients_pushes`: a join on a new client fails, and the held registration still takes its pushes.
 - `the_last_registration_can_apply_when_its_join_started_first`: on one client, the join that started first registers last.
 - `a_failed_second_join_preserves_the_first_joins_reply`: a second join on the client fails with `AlreadyRegistered`, and the first join's reply still applies.
 - `an_unregistered_workers_last_epoch_cannot_apply_a_push`: a push that arrives after the unregister.
 - `reading_a_held_reply_after_join_cancellation_keeps_an_earlier_push`: a join cancelled after the answer, with a push already taken.
+- `a_push_after_join_cancellation_is_kept_for_the_held_registration`: a push that comes after the cancel.
+- `a_failed_join_keeps_a_cancelled_joins_delivered_push`: a failed join after the cancel, before the held reply is read.
+- `a_replaced_clients_late_reply_does_not_touch_the_new_copy`: a worker that replaces its client; the old client's late reply changes only the old copy.
 - `pushes_for_registrations_that_are_gone_are_not_kept`: late pushes with no join running.
 
 The reply does not close these cases:
 
 - **A push before the answer is read.** The version rule closes it.
 - **A lost answer.** The client has no reply and no credential. The hub removes the entry after `heartbeat_max_failures` failed probes, or at the store's TTL when the hub runs no velo, and the next registration gets a new reply.
-- **A hub restart.** The client registers again, and its reply is the new hub's state. That state can be the default until the operator sets the config again. In gdl, the instance ends instead. The new reply replaces what the client held, so the client follows the new hub.
+- **A hub restart.** The client notices the new hub's id (`HubClient::recovered()`) and registers again with its credential. That is a new registration, with a new epoch and a new reply, and extension state is not replayed, so the reply is the new hub's state. That state can be the default until the operator sets the config again. In gdl, the instance ends instead: it never registers twice. The new reply replaces what the copy held, so the copy follows the new hub, and `watch_reply()` gives the new reply to a caller that follows it.
 - **A value too large for the reply.** A reply over 64 KiB fails the registration with 409 `register_again`, or `recovered` when the hub could not remove the entry of a re-registration. The extension refuses such a value at the write. For a larger value, reply with a version and a key, and serve the value from a route.
 
 ## 6. Refuse with `Refusal`
