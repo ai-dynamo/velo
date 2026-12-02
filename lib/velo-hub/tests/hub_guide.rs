@@ -405,3 +405,26 @@ async fn a_stopped_hub_pushes_to_no_one() {
     next.shutdown().await.unwrap();
     drop(velo);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "the worker rejects an equal revision from the replacement hub"]
+async fn a_surviving_worker_reads_the_resynced_config() {
+    let (old_hub, _) = live_config_hub().await;
+    assert_eq!(operator_sets(&old_hub, "old").await.status(), 200);
+    let (old_client, velo, latest) = member(&old_hub).await;
+    join(&old_client, &velo, &latest).await.unwrap();
+    let old = latest.get().unwrap();
+    old_hub.shutdown().await.unwrap();
+
+    let (new_hub, _) = live_config_hub().await;
+    assert_ne!(old_hub.hub_id(), new_hub.hub_id());
+    assert_eq!(operator_sets(&new_hub, "resynced").await.status(), 200);
+    let client = client_for(&new_hub);
+    join(&client, &velo, &latest).await.unwrap();
+    let reply = client.ext_typed::<LiveConfigProtocol>().reply().unwrap();
+    assert_eq!(reply.version, old.version);
+    assert_eq!(reply.config, "resynced");
+    client.unregister().await.unwrap();
+    new_hub.shutdown().await.unwrap();
+    assert_eq!(latest.get(), Some(reply));
+}
