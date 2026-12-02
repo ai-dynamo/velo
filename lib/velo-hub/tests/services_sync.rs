@@ -62,7 +62,7 @@ impl velo_hub::Extension for Slow {
             tokio::time::sleep(Duration::from_millis(700)).await;
         }
     }
-    fn on_removed(&self, _: velo_hub::store::Removal) {}
+    fn on_removed(&self, _: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 fn slow_opt_in() -> BTreeMap<String, serde_json::Value> {

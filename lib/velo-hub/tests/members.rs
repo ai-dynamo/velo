@@ -367,6 +367,7 @@ fn a_stale_or_repeated_removal_is_ignored() {
             id: owner,
             incarnation: Incarnation::from_u64(1),
         },
+        HubId::new(),
     );
     assert_eq!(
         config.members.member(owner).map(|m| m.incarnation),
@@ -379,10 +380,10 @@ fn a_stale_or_repeated_removal_is_ignored() {
         id: owner,
         incarnation: Incarnation::from_u64(2),
     };
-    Extension::on_removed(&config, removal);
+    Extension::on_removed(&config, removal, HubId::new());
     assert_eq!(config.members.member(owner), None);
     assert_eq!(config.counts(), (2, 2));
-    Extension::on_removed(&config, removal);
+    Extension::on_removed(&config, removal, HubId::new());
     assert_eq!(config.counts(), (2, 2), "a second delivery ran left again");
 }
 
@@ -1001,6 +1002,7 @@ fn a_removal_of_a_newer_incarnation_removes_the_member() {
             id: owner,
             incarnation: Incarnation::from_u64(2),
         },
+        HubId::new(),
     );
     assert_eq!(
         config.members.member(owner),
@@ -1089,11 +1091,8 @@ async fn a_stopping_hubs_last_commit_keeps_the_replacement_member() {
 /// the same incarnation, so the incarnation alone does not tell the two
 /// registrations apart: the old removal erased the new hub's member.
 ///
-/// `Members::remove` now also asks the running hub's store. That store
-/// still holds the member's incarnation, so the removal came from another
-/// store and is ignored. The store contract this needs, that a removal
-/// hook runs only after the store's reads stop showing the entry, is in
-/// `RemovalHook` and the store conformance suite.
+/// `on_removed` now gets the id of the hub that delivers the removal, and
+/// `Members::remove` ignores a removal from any hub but the running one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stopping_hubs_last_removal_keeps_the_replacement_member() {
     use futures::FutureExt;
@@ -1167,5 +1166,101 @@ async fn a_stopping_hubs_last_opt_out_keeps_the_replacement_member() {
         member.map(|m| m.epoch),
         Some(new_registration.epoch),
         "an old hub's registration that did not opt in must keep the new hub's member"
+    );
+}
+
+/// A re-registration whose store write cannot be resolved drops the
+/// registration: the hub delivers the removal of the prior incarnation and
+/// keeps the prior store row reserved until it expires. The member must
+/// leave the push sets although its row is still in the store.
+///
+/// A store's contents do not show which removals are real. A fence that
+/// ignored a removal while the running hub's store still held the
+/// member's incarnation kept this member for ever. The removal comes from
+/// the running hub, so `Members::remove` takes it by the incarnation.
+#[tokio::test]
+async fn a_reserved_record_is_not_a_member_after_an_unresolved_write() {
+    use velo_hub::store::testing::PutFault;
+
+    let ext = Arc::new(Config::default());
+    let (store, hub) = config_hub(ext.clone()).await;
+    let peer = make_peer();
+    let prior = join(&hub, &peer, None).await;
+    store.fault_next_put(PutFault::IndeterminateNotWritten);
+    store.fail_next_resolve();
+    let response = post_register(
+        &hub,
+        &request_with(&peer, &[(ConfigProtocol::NAME, serde_json::Value::Null)]),
+        Some(&prior.credential),
+    )
+    .await;
+    assert_eq!(error_code(response).await, ErrorCode::Recovered);
+    let recipients = ext.members.update_global(|_| ()).push_to;
+    hub.shutdown().await.unwrap();
+    assert!(
+        recipients.is_empty(),
+        "a failed registration remained in the push set"
+    );
+}
+
+/// The replacement hub registers a peer again. Its store already holds
+/// the new row, and the member commit has not run yet. Then a held
+/// removal from the first hub's store arrives, for the same incarnation
+/// as the member. An update in that gap must still see the member: a
+/// re-registration leaves and joins in one critical section, and nothing
+/// else may split it.
+///
+/// A fence that asked the running hub's store removed the member here,
+/// because that store no longer held the member's incarnation. A store's
+/// contents do not show which hub a removal came from. `Members::remove`
+/// now ignores a removal from any hub but the running one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_removal_cannot_split_the_new_hubs_replacement_commit() {
+    use futures::FutureExt;
+
+    let ext = Arc::new(Config::default());
+    let (store, old_hub) = config_hub(ext.clone()).await;
+    let peer = make_peer();
+    let owner = peer.instance_id();
+    let original = join(&old_hub, &peer, None).await;
+    let removing = store.gate_next_remove();
+    let leaving = tokio::spawn({
+        let hub = old_hub.clone();
+        async move { unregister_status(&hub, owner, Some(&original.credential)).await }
+    });
+    removing.entered().await;
+    let mut stop = Box::pin(old_hub.shutdown());
+    assert!(stop.as_mut().now_or_never().is_none());
+
+    let ledger = Arc::new(Ledger::default());
+    let hub = builder()
+        .extension(ledger.clone())
+        .extension(ext.clone())
+        .serve()
+        .await
+        .unwrap();
+    let current = join(&hub, &peer, None).await;
+    // The new store has replaced the row, but Config has not committed yet.
+    let (at_commit, resume) = ledger.block_next_commit();
+    let replacing = tokio::spawn({
+        let hub = hub.clone();
+        async move { join(&hub, &peer, Some(&current.credential)).await }
+    });
+    tokio::task::spawn_blocking(move || at_commit.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .unwrap();
+
+    removing.release();
+    assert_eq!(leaving.await.unwrap(), 204);
+    let between = ext.members.update_global(|_| ()).push_to;
+    drop(resume);
+    replacing.await.unwrap();
+    stop.await.unwrap();
+    hub.shutdown().await.unwrap();
+    assert_eq!(
+        between.len(),
+        1,
+        "foreign removal split a replacement into a leave and a later join"
     );
 }

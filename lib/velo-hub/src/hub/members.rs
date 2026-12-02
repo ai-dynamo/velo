@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use axum::Router;
 use tokio_util::sync::CancellationToken;
@@ -31,7 +31,7 @@ use super::context::{AttachContext, StartContext};
 use super::extension::{Committed, Extension, RegistrationView, Rejection, Txn};
 use super::{Authorized, HubError};
 use crate::protocol::{ErrorCode, ExtensionProtocol, HubId, RegistrationEpoch};
-use crate::store::{HubStore, Incarnation, Removal};
+use crate::store::{Incarnation, Removal};
 
 /// One member: the registration that joined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,11 +80,10 @@ pub struct Update<R> {
 ///   running hub, the one that attached last. `retire` takes them only
 ///   once that hub's cancellation token is cancelled, which the hub does
 ///   before it shuts extensions down, so a late `shutdown` of an earlier
-///   hub cannot retire the members of a newer one. A commit from any other
-///   hub joins nothing (see [`join`](Self::join)), and a removal counts
-///   only if the running hub's store no longer holds the member (see
+///   hub cannot retire the members of a newer one. A commit or a removal
+///   from any other hub changes nothing (see [`join`](Self::join) and
 ///   [`remove`](Self::remove)): an earlier hub's store can issue the same
-///   incarnation.
+///   incarnations.
 /// - Send pushes from a task that outlives the request that made the
 ///   update, such as one from `tokio::spawn`. A route handler that awaits
 ///   its pushes one by one stops at the first await after its client
@@ -116,9 +115,6 @@ struct Running {
     id: HubId,
     /// The token the hub cancels when it stops.
     stopping: CancellationToken,
-    /// The store that issued the members' incarnations. Weak, so an
-    /// extension that outlives its hub does not keep the store running.
-    store: Weak<dyn HubStore>,
 }
 
 impl<T: Default> Default for Members<T> {
@@ -193,43 +189,29 @@ impl<T> Members<T> {
     /// critical section, if the removal is about that member. Returns
     /// whether it removed the member.
     ///
-    /// The removal is about the member if the member joined with
-    /// `removal.incarnation` or an older one, and the running hub's store
-    /// no longer holds the member's incarnation. A removal that names an
-    /// older incarnation than the one that joined, or that comes a second
-    /// time, does nothing. Neither does one from an earlier hub's store,
-    /// which can issue the same incarnation as the running hub's store.
-    /// The store is read outside the lock.
-    pub fn remove(&self, removal: Removal, leave: impl FnOnce(&mut T, Member)) -> bool {
-        let (member, store) = {
-            let table = self.table.lock();
-            // A member that joined with a later incarnation registered
-            // again after this removal's registration: the removal is stale.
-            match table.members.get(&removal.id) {
-                Some(&member) if member.incarnation <= removal.incarnation => (
-                    member,
-                    table.running.as_ref().and_then(|hub| hub.store.upgrade()),
-                ),
-                _ => return false,
-            }
-        };
-        // A store calls the removal hook after its reads stop showing the
-        // entry, so a store that still holds the member's incarnation did
-        // not remove it: the removal came from another store.
-        if let Some(store) = store
-            && store.current_incarnation(removal.id) == Some(member.incarnation)
-        {
-            return false;
-        }
+    /// The removal is about the member if `hub` is the running hub and the
+    /// member joined with `removal.incarnation` or an older one. A removal
+    /// that names an older incarnation than the one that joined, or that
+    /// comes a second time, does nothing. Neither does one from another hub:
+    /// each hub can have its own store, which can issue the same
+    /// incarnation as the running hub's store. Before any hub attached,
+    /// every hub counts.
+    pub fn remove(&self, removal: Removal, hub: HubId, leave: impl FnOnce(&mut T, Member)) -> bool {
         let mut table = self.table.lock();
-        let Table { state, members, .. } = &mut *table;
-        // Unchanged since the read: no registration replaced it.
-        if members.get(&removal.id) != Some(&member) {
+        if !table.runs(hub) {
             return false;
         }
-        members.remove(&removal.id);
-        leave(state, member);
-        true
+        let Table { state, members, .. } = &mut *table;
+        // A member that joined with a later incarnation registered again
+        // after this removal's registration: the removal is stale.
+        match members.get(&removal.id) {
+            Some(&member) if member.incarnation <= removal.incarnation => {
+                members.remove(&removal.id);
+                leave(state, member);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Start the members of the hub that `ctx` attaches. Every member of
@@ -242,7 +224,6 @@ impl<T> Members<T> {
             table.running = Some(Running {
                 id: ctx.hub_id(),
                 stopping: ctx.cancellation().clone(),
-                store: Arc::downgrade(ctx.store()),
             });
             table.attached = true;
             Self::retire_all(&mut table);
@@ -456,7 +437,7 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 ///   section: `left`, then `joined`.
 /// - A removal runs `left` once. A removal that names an older incarnation
 ///   than the one that joined, that comes a second time, or that comes
-///   from an earlier hub's store, is ignored. So is a late commit from a
+///   from an earlier hub, is ignored. So is a late commit from a
 ///   hub that stops: only the running hub adds or removes members.
 /// - A hub starts and ends with no members. Before your
 ///   [`shutdown`](Self::shutdown), the hub's `shutdown` retires every
@@ -769,8 +750,8 @@ impl<E: MemberExtension> Extension for E {
         }
     }
 
-    fn on_removed(&self, removal: Removal) {
+    fn on_removed(&self, removal: Removal, hub_id: HubId) {
         self.members()
-            .remove(removal, |state, _| self.left(state, removal.id));
+            .remove(removal, hub_id, |state, _| self.left(state, removal.id));
     }
 }
