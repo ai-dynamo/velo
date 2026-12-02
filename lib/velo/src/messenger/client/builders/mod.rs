@@ -615,6 +615,12 @@ impl SlowPath {
             .resolve_peer(self.target, self.lookup_by)
             .await
             .map_err(|e| {
+                tracing::error!(
+                    target: "crate::messenger::client",
+                    error = %e,
+                    peer = %self.target,
+                    "Discovery failed"
+                );
                 let reason = self.fail(format!("Discovery failed: {}", e));
                 match e.is::<LookupTimedOut>() {
                     true => ReportError::LookupTimedOut(reason),
@@ -1079,7 +1085,13 @@ impl MessageBuilder {
             let target = match lookup.await {
                 Ok(target) => target,
                 Err(e) => {
-                    // `resolve_peer` counted and logged the miss.
+                    // `resolve_peer` counted the miss.
+                    tracing::error!(
+                        target: "crate::messenger::client",
+                        error = %e,
+                        worker_id = %worker,
+                        "Discovery failed"
+                    );
                     let reason = format!("Discovery failed: {e}");
                     return Discovered::Done(match e.is::<LookupTimedOut>() {
                         true => Dispatched::lookup_timed_out(reason),

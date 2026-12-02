@@ -91,7 +91,9 @@ impl VeloBackend {
     /// future ends the lookup, and nothing is shared or left behind. The
     /// backend's teardown ends it too, so a detached send does not hold a
     /// lookup past its node. Replies and sends both resolve here, so this is
-    /// the one place a miss is counted and logged.
+    /// the one place a miss is counted. The caller logs it: a send at
+    /// `error!`, a reply at `debug!`, as the reply has no caller to tell, and
+    /// a burst of replies to a forgotten peer would log one error each.
     pub(crate) async fn resolve_peer(
         &self,
         key: PeerKey,
@@ -113,9 +115,6 @@ impl VeloBackend {
                 Ok(_) => ClientResolution::DiscoverySuccess,
                 Err(_) => ClientResolution::DiscoveryError,
             });
-        }
-        if let Err(error) = &result {
-            tracing::error!(target: "crate::transports", peer = %key, error = %error, "Discovery failed");
         }
         result
     }
