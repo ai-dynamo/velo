@@ -169,6 +169,7 @@ async fn a_late_reply_does_not_undo_a_newer_push() {
     assert_eq!(operator_sets(&hub, "v1").await.status(), 200);
 
     let (client, velo, latest) = member(&hub).await;
+    let joining = latest.begin_join();
     let extensions = Extensions::new().with::<LiveConfigProtocol>(()).unwrap();
     let response = client.register(&velo, extensions).await.unwrap();
     // Held, not applied: as if the answer were still on the wire.
@@ -185,12 +186,13 @@ async fn a_late_reply_does_not_undo_a_newer_push() {
 
     // The answer, with version 1, arrives after the push.
     assert!(
-        !latest.apply_reply(response.epoch, reply),
+        !joining.apply_reply(&client, response.epoch, reply),
         "a late reply replaced a newer push"
     );
     let held = latest.get().unwrap();
     assert_eq!((held.version, held.config.as_str()), (2, "v2"));
     // ANCHOR_END: version_rule
+    drop(joining);
 
     client.unregister().await.unwrap();
     hub.shutdown().await.unwrap();
@@ -343,4 +345,106 @@ async fn a_stopped_hub_pushes_to_no_one() {
     assert!(ext.members().members().is_empty());
     next.shutdown().await.unwrap();
     drop(velo);
+}
+
+/// Within one registration the copy keeps the highest version, whatever
+/// the order. A caller that reads the registration's reply again, after a
+/// push for that registration, must not take the copy back to the reply's
+/// version: only a new registration's reply replaces what the copy holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_registrations_reply_again_keeps_the_newer_push() {
+    let (hub, _) = live_config_hub().await;
+    assert_eq!(operator_sets(&hub, "old").await.status(), 200);
+    let (client, velo, latest) = member(&hub).await;
+    join(&client, &velo, &latest).await.unwrap();
+    assert_eq!(operator_sets(&hub, "current").await.status(), 200);
+    assert!(holds(&latest, 2).await, "the push for version 2 never came");
+
+    let response = client.registration().unwrap();
+    let reply = response.reply::<LiveConfigProtocol>().unwrap();
+    assert_eq!(reply.version, 1);
+    assert!(
+        !latest
+            .begin_join()
+            .apply_reply(&client, response.epoch, reply),
+        "the same registration's older reply was taken"
+    );
+    assert_eq!(latest.get().unwrap().config, "current");
+
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    drop(velo);
+}
+
+/// Two joins on one client can finish in the reverse order of their
+/// registrations. `register` looks up the hub's velo peer after the hub
+/// answers, so the test delays the first join's lookup behind a proxy.
+/// The second join registers again, gets the newer config, and applies it.
+/// Then the first join applies the reply of a registration that is gone.
+/// It must change nothing: a reply acts only for the registration the
+/// client holds, checked under the copy's lock, and pushes for the current
+/// registration must still apply after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_joins_keep_the_current_registrations_config() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::sync::Notify;
+    use velo_hub::axum::http::Uri;
+    use velo_hub::axum::response::Redirect;
+
+    let (hub, _) = live_config_hub().await;
+    let public_addr = hub.public_addr();
+    let lookup_started = Arc::new(Notify::new());
+    let resume_lookup = Arc::new(Notify::new());
+    let first = Arc::new(AtomicBool::new(true));
+    // The public listener behind a proxy that holds the first request.
+    let proxy = velo_hub::axum::Router::new().fallback({
+        let started = lookup_started.clone();
+        let resume = resume_lookup.clone();
+        move |uri: Uri| {
+            let delay = first.swap(false, Ordering::SeqCst);
+            let started = started.clone();
+            let resume = resume.clone();
+            async move {
+                if delay {
+                    started.notify_one();
+                    let _ = tokio::time::timeout(Duration::from_secs(3), resume.notified()).await;
+                }
+                Redirect::temporary(&format!("http://{public_addr}{uri}"))
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = HubClient::builder()
+        .host("127.0.0.1")
+        .public_port(listener.local_addr().unwrap().port())
+        .control_port(hub.control_addr().port())
+        .build()
+        .unwrap();
+    let server = tokio::spawn(async move { velo_hub::axum::serve(listener, proxy).await });
+    let velo = common::new_velo().await;
+    let latest = Arc::new(LatestConfig::default());
+    take_pushes(&velo, latest.clone()).unwrap();
+
+    let first_join = join(&client, &velo, &latest);
+    let second_join = async {
+        lookup_started.notified().await;
+        assert_eq!(operator_sets(&hub, "current").await.status(), 200);
+        join(&client, &velo, &latest).await.unwrap();
+        resume_lookup.notify_one();
+    };
+    let (first_result, ()) = tokio::join!(first_join, second_join);
+    first_result.unwrap();
+    let current = client.ext_typed::<LiveConfigProtocol>().reply().unwrap();
+    assert_eq!(current.config, "current");
+    assert_eq!(latest.get(), Some(current));
+
+    // A push for the current registration still applies.
+    assert_eq!(operator_sets(&hub, "next").await.status(), 200);
+    assert!(holds(&latest, 2).await, "the push for version 2 never came");
+    assert_eq!(latest.get().unwrap().config, "next");
+
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    server.abort();
 }
