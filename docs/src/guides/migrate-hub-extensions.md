@@ -5,10 +5,11 @@ SPDX-License-Identifier: Apache-2.0
 
 # Move a hub extension to 0.23.0
 
-velo-hub 0.23.0 changes how an extension and its client are written. It makes six breaking changes:
+velo-hub 0.23.0 changes how an extension and its client are written. It makes seven breaking changes:
 
 - `Extension::NAME` and `Extension::Registration` move to a protocol type, `Extension::Protocol`.
 - `Extension::commit` returns the extension's reply.
+- `Extension::on_removed` takes the id of the hub that delivers the removal.
 - `velo_hub::client::Extensions` is a struct, not a `BTreeMap`.
 - `RegisterResponse` has a new public field, `extensions`.
 - `ClientError` has a new variant, `Reply`.
@@ -63,6 +64,24 @@ fn commit(&self, staged: Self::Staged, registration: &Committed<'_>) -> Option<(
 ```
 
 An extension that pushed its state to a worker right after registration can reply with that state instead. A reply that is over 64 KiB serialized, or that does not decode back to `Reply`, fails the registration. See [Replies](../concepts/hub.md#replies) for the rules.
+
+## Take the hub id in `on_removed`
+
+`on_removed` takes a second argument, `hub_id`: the hub whose store removed the entry. Add it to each implementation:
+
+```rust,ignore
+// Before
+fn on_removed(&self, removal: Removal) {
+    self.drop_state(removal.id, removal.incarnation);
+}
+
+// After
+fn on_removed(&self, removal: Removal, hub_id: HubId) {
+    self.drop_state(removal.id, removal.incarnation, hub_id);
+}
+```
+
+An extension instance that serves a new hub can still get a removal from the hub before it. Each hub can have its own store, and two stores can issue the same incarnation. So the incarnation alone does not say whose entry left. An extension that keeps state per hub drops it only when `hub_id` is the hub that owns it. One that runs under a single hub can ignore the argument, as `_hub_id: HubId`. `HubId` is in `velo_hub::protocol`.
 
 ## Build `Extensions` with the protocol type
 
