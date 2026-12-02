@@ -545,3 +545,65 @@ async fn a_new_hub_starts_without_the_previous_hubs_members() {
         (0, Some(ErrorCode::Conflict), 1)
     );
 }
+
+#[tokio::test]
+#[ignore = "F2: a state check can go stale before the commit"]
+async fn a_registration_checked_while_open_cannot_join_while_closed() {
+    #[derive(Default)]
+    struct GatedConfig {
+        members: Members<bool>,
+        joined_while_closed: Mutex<Vec<InstanceId>>,
+    }
+
+    impl MemberExtension for GatedConfig {
+        type Protocol = ConfigProtocol;
+        type State = bool;
+
+        fn members(&self) -> &Members<bool> {
+            &self.members
+        }
+
+        fn check(&self, _: &Txn<'_>, _: &()) -> Result<(), velo_hub::Rejection> {
+            self.members.read(|closed, _| {
+                if *closed {
+                    Err(velo_hub::Rejection::conflict("registration closed"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn joined(&self, closed: &mut bool, owner: InstanceId, _: ()) -> Option<u64> {
+            if *closed {
+                self.joined_while_closed.lock().push(owner);
+            }
+            None
+        }
+    }
+
+    let ext = Arc::new(GatedConfig::default());
+    let store = Arc::new(FaultStore::default());
+    let hub = builder()
+        .store(store.clone())
+        .extension(ext.clone())
+        .serve()
+        .await
+        .unwrap();
+    let gate = store.gate_next_put();
+    let request = request_with(
+        &make_peer(),
+        &[(ConfigProtocol::NAME, serde_json::Value::Null)],
+    );
+    let close_registration = async {
+        gate.entered().await;
+        ext.members.update_global(|closed| *closed = true);
+        gate.release();
+    };
+    let (response, ()) = tokio::join!(post_register(&hub, &request, None), close_registration);
+    hub.shutdown().await.unwrap();
+    assert!(
+        ext.joined_while_closed.lock().is_empty(),
+        "joined ran with registration closed, HTTP {}",
+        response.status()
+    );
+}
