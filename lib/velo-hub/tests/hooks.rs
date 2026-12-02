@@ -1951,3 +1951,38 @@ async fn post_write_failure_with_a_failed_remove_answers_recovered() {
         "the hub told the client to drop the one credential that recovers the entry"
     );
 }
+
+#[tokio::test]
+#[ignore = "F4: the reply docs omit the recovered response when rollback cannot remove the entry"]
+async fn the_reply_docs_cover_a_failed_rollback_remove() {
+    let (store, hub, roster, _) = roster_hub().await;
+    let peer = make_peer();
+    let body = request_with(&peer, &[roster_opt_in()]);
+    let prior = register(&hub, &body, None).await;
+    roster.next_reply(NextReply::Unserializable);
+    store.fail_next_remove();
+
+    let refused = post_register(&hub, &body, Some(&prior.credential)).await;
+    assert_eq!(refused.status(), 409);
+    assert_eq!(error_code(refused).await, ErrorCode::Recovered);
+    assert_eq!(post_register(&hub, &body, None).await.status(), 401);
+    assert_eq!(
+        post_register(&hub, &body, Some(&prior.credential))
+            .await
+            .status(),
+        200
+    );
+
+    let book = include_str!("../../../docs/src/concepts/hub.md");
+    let replies = book
+        .split_once("### Replies")
+        .unwrap()
+        .1
+        .split("\n#")
+        .next()
+        .unwrap();
+    assert!(
+        !replies.contains("register_again") || replies.contains("recovered"),
+        "the reply docs name register_again alone, but only the old credential recovered the entry"
+    );
+}
