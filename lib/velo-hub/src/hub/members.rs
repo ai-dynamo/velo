@@ -67,6 +67,9 @@ pub struct Update<R> {
 /// - Change the state only through [`update`](Self::update) or
 ///   [`update_global`](Self::update_global), and push the new state to the
 ///   members it returns, after it returns.
+/// - Call [`clear`](Self::clear) from `start`. A new hub has no
+///   registrations, so members left from an earlier hub that ran the same
+///   extension must go, or their leases could still write.
 /// - The lock is a plain mutex. A closure passed to any method must not
 ///   call back into the same `Members`, or it deadlocks. It must not block
 ///   either: `commit` calls [`join`](Self::join) under the hub-wide
@@ -153,6 +156,17 @@ impl<T> Members<T> {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Remove every member, and run `leave` for each, in one critical
+    /// section. See the rules above for when to call it.
+    pub fn clear(&self, mut leave: impl FnMut(&mut T, Member)) {
+        let mut table = self.table.lock();
+        let Table { state, members } = &mut *table;
+        let gone: Vec<Member> = members.drain().map(|(_, member)| member).collect();
+        for member in sorted(gone) {
+            leave(state, member);
         }
     }
 
@@ -290,6 +304,9 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 ///   section: `left`, then `joined`.
 /// - A removal runs `left` once. A removal that names an older incarnation
 ///   than the one that joined, or that comes a second time, is ignored.
+/// - A hub starts with no members. If the extension ran in an earlier hub,
+///   `start` removes those members and runs `left` for each, so a lease
+///   from that hub cannot write.
 ///
 /// # Ordering
 ///
@@ -451,8 +468,13 @@ pub trait MemberExtension: Send + Sync + 'static {
     }
 
     /// Check an opted-in payload under the registration lock, before the
-    /// store write. Read the state with [`Members::read`] if the check
-    /// needs it. Runs only for a registrant that opted in.
+    /// store write. Runs only for a registrant that opted in.
+    ///
+    /// A check of the state with [`Members::read`] sees one point in time.
+    /// An update does not take the registration lock, so it can change the
+    /// state before the commit. A rule that must hold when the member joins
+    /// belongs in [`joined`](Self::joined), which runs under the
+    /// [`Members`] lock and sees the state the member joins.
     fn check(&self, _txn: &Txn<'_>, _payload: &Registration<Self>) -> Result<(), Rejection> {
         Ok(())
     }
@@ -492,8 +514,13 @@ impl<E: MemberExtension> Extension for E {
         MemberExtension::attach(self, ctx)
     }
 
-    fn start(&self, ctx: &StartContext<'_>) -> impl Future<Output = anyhow::Result<()>> + Send {
-        MemberExtension::start(self, ctx)
+    async fn start(&self, ctx: &StartContext<'_>) -> anyhow::Result<()> {
+        // A new hub has no registrations. Members left from an earlier hub
+        // that ran this extension would still get pushes, and their leases
+        // would still pass `update`.
+        self.members()
+            .clear(|state, member| self.left(state, member.id));
+        MemberExtension::start(self, ctx).await
     }
 
     fn shutdown(&self) -> impl Future<Output = ()> + Send {

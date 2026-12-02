@@ -98,7 +98,7 @@ An extension also has a staged type, the extensions it requires, and these hooks
 | `on_registered` | after the credential is live | runs under `step_timeout_ms` and is dropped at the deadline; spawn work that awaits |
 | `on_removed` | when an incarnation leaves the store | drop the owner's state if it belongs to that incarnation or an older one |
 
-Each extension sees each registration. The payload is `None` when the registrant did not opt in. Then `commit` drops what the owner had before. `commit`, `on_registered`, and `on_removed` all run under one hub-wide registration lock, so nothing changes extension state between `prepare` and `commit`.
+Each extension sees each registration. The payload is `None` when the registrant did not opt in. Then `commit` drops what the owner had before. `commit`, `on_registered`, and `on_removed` all run under one hub-wide registration lock, so no other registration hook changes extension state between `prepare` and `commit`. A route or a task of the extension can change it, because that lock does not cover them. So a check in `prepare` sees the state at one point in time, unless the staged value holds that state still.
 
 `requires` sets the attach order and the start order. At attach, `AttachContext::extension::<T>()` returns an extension that is already attached. It fails if `T` is not in `requires`, so a missing declaration fails at once.
 
@@ -124,15 +124,18 @@ Most extensions keep a set of members and push state to them. `MemberExtension` 
 
 | Hook | When |
 |---|---|
-| `check` | in `prepare`, for a registrant that opted in; can reject |
+| `check` | in `prepare`, for a registrant that opted in; can reject; sees the state at one point in time |
 | `joined` | in `commit`, for a registrant that opted in; returns the reply |
 | `left` | when a member leaves: a removal, or a registration that does not opt in |
 
 `Members<T>` holds the members and the state `T` under one lock. Each member has the incarnation and the epoch of the registration that joined. `joined` and `left` get `&mut T` and run under that lock. A member that registers again leaves and joins again in one critical section.
 
+An update can run between `check` and the commit, because it does not take the registration lock. So a rule that must hold when the member joins belongs in `joined`, which sees the state the member joins with. `check` suits rules on the payload alone.
+
 The blanket impl does the fencing that each extension must get right:
 
 - A removal that names an older incarnation than the one that joined is ignored. A removal that arrives twice runs `left` once.
+- A hub starts with no members. An extension instance can run in a second hub after the first one stops. Then `start` removes the first hub's members and runs `left` for each, so they get no pushes and their leases cannot write.
 - `Members::update(&auth, |state| ..)` is the owner-scoped write. It applies only if the lease's epoch is the epoch the owner joined with, checked under the lock of the write. Otherwise it answers 409 and changes nothing, so a route that authorized before the owner registered again cannot write with that stale lease.
 - `Members::update_global(|state| ..)` is the write of a writer that is not a member, such as an operator's route or a tier change that the hub makes. No member owns it, so no lease fences it. An owner-scoped write must not use it, because it would let a stale lease through.
 

@@ -513,3 +513,106 @@ async fn a_downstream_member_extension_is_added_by_value_or_in_an_arc() {
     assert_eq!(config.members.read(|state, _| state.value), 5);
     hub.shutdown().await.unwrap();
 }
+
+/// One extension instance can run in a second hub after the first stops.
+/// The second hub holds none of the first hub's registrations, so it must
+/// start with no members: an update before any registration pushes to
+/// nobody, and a lease from the first hub, which the second hub's authority
+/// refuses, must not write through `update` either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_hub_starts_without_the_previous_hubs_members() {
+    let config = Arc::new(Config::default());
+    let (_, first) = config_hub(config.clone()).await;
+    let owner = make_peer();
+    let joined = join(&first, &owner, None).await;
+    let old_auth = authorized(&first, owner.instance_id(), &joined);
+    first.shutdown().await.unwrap();
+    drop(first);
+
+    let (_, second) = config_hub(config.clone()).await;
+    assert!(
+        second
+            .authority()
+            .authorize(owner.instance_id(), Some(&joined.credential))
+            .is_err()
+    );
+    let pushed = config
+        .members
+        .update_global(|state| state.value = 1)
+        .push_to;
+    let old_write = config.set(&old_auth, 2);
+    let value = config.members.read(|state, _| state.value);
+    second.shutdown().await.unwrap();
+
+    assert_eq!(
+        (pushed.len(), old_write.err().map(|e| e.code()), value),
+        (0, Some(ErrorCode::Conflict), 1)
+    );
+}
+
+/// `check` sees the state at one point in time. An update does not take the
+/// registration lock, so it can change the state between `check` and the
+/// commit: here registration closes after `check` let the registrant in.
+/// `joined` runs under the `Members` lock and sees the closed state, so a
+/// rule that must hold when the member joins belongs there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_sees_one_point_in_time_and_joined_sees_the_commit() {
+    #[derive(Default)]
+    struct GatedConfig {
+        members: Members<bool>,
+        joined_while_closed: Mutex<Vec<InstanceId>>,
+    }
+
+    impl MemberExtension for GatedConfig {
+        type Protocol = ConfigProtocol;
+        type State = bool;
+
+        fn members(&self) -> &Members<bool> {
+            &self.members
+        }
+
+        fn check(&self, _: &Txn<'_>, _: &()) -> Result<(), velo_hub::Rejection> {
+            self.members.read(|closed, _| {
+                if *closed {
+                    Err(velo_hub::Rejection::conflict("registration closed"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn joined(&self, closed: &mut bool, owner: InstanceId, _: ()) -> Option<u64> {
+            if *closed {
+                self.joined_while_closed.lock().push(owner);
+            }
+            None
+        }
+    }
+
+    let ext = Arc::new(GatedConfig::default());
+    let store = Arc::new(FaultStore::default());
+    let hub = builder()
+        .store(store.clone())
+        .extension(ext.clone())
+        .serve()
+        .await
+        .unwrap();
+    let gate = store.gate_next_put();
+    let request = request_with(
+        &make_peer(),
+        &[(ConfigProtocol::NAME, serde_json::Value::Null)],
+    );
+    let close_registration = async {
+        gate.entered().await;
+        ext.members.update_global(|closed| *closed = true);
+        gate.release();
+    };
+    let (response, ()) = tokio::join!(post_register(&hub, &request, None), close_registration);
+    hub.shutdown().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        ext.joined_while_closed.lock().len(),
+        1,
+        "joined must see the state that changed after check"
+    );
+}

@@ -60,10 +60,12 @@ use crate::store::{Incarnation, Removal};
 ///   that removed the owner (`on_removed` ran first), it must do nothing.
 ///   It must not panic: the hub can drop `Staged` while it unwinds from
 ///   another hook's panic, and a second panic aborts the process.
-/// - `commit` cannot fail; check everything in `prepare`. Nothing else
-///   changes extension state between them, because `commit`,
-///   `on_registered` and `on_removed` all run under the hub-wide
-///   registration lock. A `commit` that panics anyway drops its own
+/// - `commit` cannot fail; check everything in `prepare`. No other
+///   registration hook changes extension state between them, because
+///   `commit`, `on_registered` and `on_removed` all run under the hub-wide
+///   registration lock. A route or a task of the extension can change it:
+///   that lock does not cover them. A check of such state in `prepare`
+///   sees one point in time, unless `Staged` holds the state still. A `commit` that panics anyway drops its own
 ///   `Staged` during the unwind, before the hub delivers `on_removed`, so
 ///   that one undo can briefly show the state it hid. (The hub delivers the
 ///   removal before it drops every other extension's `Staged`.)

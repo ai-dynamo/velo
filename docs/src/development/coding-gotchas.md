@@ -845,3 +845,14 @@ Test: `a_default_node_learns_peers_without_a_per_stream_transport`
 
 Test: `streaming::grpc_transport::tests::a_call_the_server_ended_first_still_reads_as_an_error`
 (`lib/velo/src/streaming/grpc_transport.rs`).
+
+## Write the reply and the member it describes in one critical section
+
+**Rule.** When a hub extension answers a registration with its state and pushes later changes to its members, add the member and read the reply in one critical section. Change the state and take the members to push to under that same lock. `Members<T>` does both: `join` runs `joined` under the lock that adds the member, and `update` and `update_global` take the push set under the lock that changes the state. An update route does not take the hub's registration lock, so that lock does not order the two.
+
+**Failure.** A worker that reads the state and then registers loses a change made between the two: the change pushes to the members it knows, which do not include the worker yet, and the worker's copy is already old. A `Members` that ran `joined` in one critical section and added the member in a second one has the same gap. An update that took the lock between the two pushed to everyone but the new member, whose reply held the old value. The ordering test failed 11 runs of 50 against that `Members`.
+
+**Test.** Force each order with a barrier. Have `joined` release the update from inside its critical section, so the update runs into the held lock and must push to the new member. Then stop the registration before its store write, and release it from inside the update's critical section, so the commit runs into the held lock and its reply must carry the new value. Record each step under the lock, and check the order, so that neither direction passes because the other order ran. No test can hold a commit between the state change and the push set of one `update`. Only the shape of `update`, with its closure inside the lock, rules out that gap.
+
+Test: `an_update_beside_a_registration_reaches_the_new_member`
+(`lib/velo-hub/tests/members.rs`).
