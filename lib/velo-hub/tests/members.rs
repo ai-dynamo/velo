@@ -1108,3 +1108,16 @@ async fn a_stopping_hubs_last_removal_keeps_the_replacement_member() {
         "finishing an old removal must keep the member on the new hub"
     );
 }
+
+#[test]
+#[ignore = "F6: the rustdoc example drops the member epoch before the push"]
+fn the_member_extension_example_keeps_the_recipient_epoch() {
+    let source = include_str!("../src/hub/members.rs");
+    let (_, example) = source.split_once("/// # Example").unwrap();
+    let (example, _) = example.split_once("pub trait MemberExtension").unwrap();
+    // These arguments are identical for two registrations of the same peer.
+    assert!(
+        !example.contains("push(member.id, &update.value)"),
+        "the example hands the sender an instance id and a config with no registration epoch"
+    );
+}
