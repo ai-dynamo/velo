@@ -141,11 +141,16 @@ impl<P: ExtensionProtocol> TypedExtClient<P> {
 
     /// Follow `P`'s reply as the registration changes: a new registration
     /// (after a hub restart, say) brings a new reply, and a lost one shows
-    /// as [`ClientError::NotRegistered`]. It starts with the current reply
-    /// seen.
+    /// as [`ClientError::NotRegistered`]. Its first
+    /// [`changed`](ReplyWatch::changed) returns at once with the current
+    /// reply, so a caller that read [`reply`](Self::reply) before cannot
+    /// miss a registration made between the two calls.
     pub fn watch_reply(&self) -> ReplyWatch<P> {
+        // Unseen, not "seen as of now": a clone would start from whatever
+        // this client last saw, and "seen now" would hide a registration
+        // that the caller's last `reply()` did not read.
         let mut registration = self.registration.clone();
-        registration.mark_unchanged();
+        registration.mark_changed();
         ReplyWatch {
             registration,
             protocol: PhantomData,

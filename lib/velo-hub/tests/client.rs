@@ -2023,3 +2023,38 @@ async fn a_typed_reply_reaches_the_caller_exactly() {
     client.unregister().await.unwrap();
     hub.shutdown().await.unwrap();
 }
+
+/// A caller reads `reply()`, another task registers again, and then the
+/// caller opens `watch_reply()` to follow the reply. A watch that started
+/// with the current registration marked seen would wait for the one after
+/// it, and the caller would keep the first reply, of a registration the
+/// client no longer holds. The case the watch exists for has this shape:
+/// one task re-registers after `recovered()` while another reads the
+/// reply. So a new watch's first `changed()` returns the current reply at
+/// once.
+#[tokio::test]
+async fn a_registration_between_reply_and_watch_reply_reaches_the_watch() {
+    let hub = badge_hub().await;
+    let client = client_for(&hub);
+    let badges = client.ext_typed::<BadgeProtocol>();
+    let peer = make_peer();
+    client
+        .register_peer(peer.clone(), badge("a"))
+        .await
+        .unwrap();
+
+    let read = badges.reply().unwrap();
+    // Another task registers again here.
+    let second = client.register_peer(peer, badge("b")).await.unwrap();
+    let mut watch = badges.watch_reply();
+
+    let next = tokio::time::timeout(Duration::from_secs(1), watch.changed()).await;
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    assert_ne!(read.epoch, second.epoch);
+    let next = next
+        .expect("the caller holds the first reply, and the watch never reports the second")
+        .expect("the client is alive")
+        .unwrap();
+    assert_eq!(next.epoch, second.epoch);
+}
