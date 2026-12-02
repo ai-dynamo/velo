@@ -1554,6 +1554,10 @@ async fn a_missing_reply_and_an_undecodable_reply_are_distinct_errors() {
 /// it.
 #[tokio::test]
 async fn the_reply_watch_follows_the_registration_across_a_hub_restart() {
+    check_reply_watch_across_restart(|_| ()).await;
+}
+
+async fn check_reply_watch_across_restart<T>(between_hubs: impl FnOnce(std::net::SocketAddr) -> T) {
     let hub_a = badge_hub().await;
     let client = client_for(&hub_a);
     let mut watch = client.ext_typed::<BadgeProtocol>().watch_reply();
@@ -1568,6 +1572,7 @@ async fn the_reply_watch_follows_the_registration_across_a_hub_restart() {
 
     let ports = (hub_a.public_addr().port(), hub_a.control_addr().port());
     hub_a.shutdown().await.unwrap();
+    let _other_listener = between_hubs(hub_a.public_addr());
     let mut config = config();
     config.server.public_port = ports.0;
     config.server.control_port = ports.1;
@@ -1778,4 +1783,10 @@ async fn cancellation_fixture_handles_a_delayed_request() {
     )
     .await
     .expect("cancellation fixture is still waiting for a cancelled request");
+}
+
+#[tokio::test]
+#[ignore = "F4: the restart fixture releases the ports it needs to reuse"]
+async fn the_reply_restart_fixture_survives_a_competing_port_allocation() {
+    check_reply_watch_across_restart(|addr| std::net::TcpListener::bind(addr).ok()).await;
 }
