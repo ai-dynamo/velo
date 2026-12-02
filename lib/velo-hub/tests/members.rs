@@ -25,7 +25,7 @@ use velo_hub::protocol::{
     CREDENTIAL_HEADER, Credential, ErrorCode, ExtensionProtocol, RegisterResponse,
     RegistrationEpoch, extension_root,
 };
-use velo_hub::store::testing::FaultStore;
+use velo_hub::store::testing::{FaultStore, Gate};
 use velo_hub::store::{Incarnation, Removal};
 use velo_hub::velo::{InstanceId, PeerInfo};
 use velo_hub::{
@@ -55,6 +55,7 @@ struct ConfigState {
 #[derive(Default)]
 struct Config {
     members: Members<ConfigState>,
+    pause_next_attach: Mutex<Option<Arc<Gate>>>,
     /// The next `joined` waits here, inside the critical section that
     /// adds the member, so a test can start an update while it is held.
     pause_next_join: Mutex<Option<Arc<std::sync::Barrier>>>,
@@ -83,6 +84,14 @@ impl MemberExtension for Config {
 
     fn members(&self) -> &Members<ConfigState> {
         &self.members
+    }
+
+    async fn attach(&self, _: &velo_hub::AttachContext<'_>) -> anyhow::Result<()> {
+        let gate = self.pause_next_attach.lock().take();
+        if let Some(gate) = gate {
+            gate.pass().await;
+        }
+        Ok(())
     }
 
     fn joined(&self, state: &mut ConfigState, owner: InstanceId, _payload: ()) -> Option<u64> {
@@ -614,5 +623,34 @@ async fn a_check_sees_one_point_in_time_and_joined_sees_the_commit() {
         ext.joined_while_closed.lock().len(),
         1,
         "joined must see the state that changed after check"
+    );
+}
+
+#[tokio::test]
+#[ignore = "F1: the old lease can write during attach before start clears it"]
+async fn an_old_lease_cannot_change_the_new_hubs_first_reply_during_attach() {
+    let ext = Arc::new(Config::default());
+    let (_, first) = config_hub(ext.clone()).await;
+    let owner = make_peer();
+    let registered = join(&first, &owner, None).await;
+    let old_auth = authorized(&first, owner.instance_id(), &registered);
+    first.shutdown().await.unwrap();
+    drop(first);
+
+    let gate = Arc::new(Gate::default());
+    *ext.pause_next_attach.lock() = Some(gate.clone());
+    let delayed_write = async {
+        gate.entered().await;
+        let recipients = ext.members.update_global(|state| state.value = 1).push_to;
+        let old_write = ext.set(&old_auth, 7);
+        gate.release();
+        (recipients.len(), old_write.err().map(|error| error.code()))
+    };
+    let ((_, second), (recipients, error)) = tokio::join!(config_hub(ext.clone()), delayed_write);
+    let first_reply = reply(&join(&second, &make_peer(), None).await);
+    second.shutdown().await.unwrap();
+    assert_eq!(
+        (recipients, error, first_reply),
+        (0, Some(ErrorCode::Conflict), Some(1))
     );
 }
