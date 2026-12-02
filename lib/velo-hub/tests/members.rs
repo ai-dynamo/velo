@@ -559,13 +559,7 @@ async fn a_new_hub_starts_without_the_previous_hubs_members() {
     );
 }
 
-/// `check` sees the state at one point in time. An update does not take the
-/// registration lock, so it can change the state between `check` and the
-/// commit: here registration closes after `check` let the registrant in.
-/// `joined` runs under the `Members` lock and sees the closed state, so a
-/// rule that must hold when the member joins belongs there.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_check_sees_one_point_in_time_and_joined_sees_the_commit() {
+async fn close_registration_after_check() -> (reqwest::StatusCode, usize, usize) {
     #[derive(Default)]
     struct GatedConfig {
         members: Members<bool>,
@@ -593,8 +587,9 @@ async fn a_check_sees_one_point_in_time_and_joined_sees_the_commit() {
         fn joined(&self, closed: &mut bool, owner: InstanceId, _: ()) -> Option<u64> {
             if *closed {
                 self.joined_while_closed.lock().push(owner);
+                return None;
             }
-            None
+            Some(0)
         }
     }
 
@@ -617,12 +612,34 @@ async fn a_check_sees_one_point_in_time_and_joined_sees_the_commit() {
         gate.release();
     };
     let (response, ()) = tokio::join!(post_register(&hub, &request, None), close_registration);
+    let recipients = ext.members.update_global(|_| ()).push_to.len();
+    let joined = ext.joined_while_closed.lock().len();
     hub.shutdown().await.unwrap();
-    assert_eq!(response.status(), 200);
+    (response.status(), joined, recipients)
+}
+
+/// `check` sees the state at one point in time. An update does not take the
+/// registration lock, so it can change the state between `check` and the
+/// commit: here registration closes after `check` let the registrant in.
+/// `joined` runs under the `Members` lock and sees the closed state, so a
+/// rule that must hold when the member joins belongs there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_sees_one_point_in_time_and_joined_sees_the_commit() {
+    let (status, joined_while_closed, _) = close_registration_after_check().await;
+    assert_eq!(status, 200);
     assert_eq!(
-        ext.joined_while_closed.lock().len(),
-        1,
+        joined_while_closed, 1,
         "joined must see the state that changed after check"
+    );
+}
+
+#[tokio::test]
+#[ignore = "F2: joined cannot refuse membership when admission closes after check"]
+async fn a_join_refused_while_closed_leaves_no_push_recipient() {
+    let (_, _, recipients) = close_registration_after_check().await;
+    assert_eq!(
+        recipients, 0,
+        "joined returned None while admission was closed"
     );
 }
 
