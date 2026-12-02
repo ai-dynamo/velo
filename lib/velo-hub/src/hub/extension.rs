@@ -22,7 +22,7 @@
 //!                           may return a reply for the register answer
 //! on_registered(reg)        must not block; spawn long work
 //! -- unlock --
-//! on_removed(removal)       later, under the lock, for each removed incarnation
+//! on_removed(removal, hub)  later, under the lock, for each removed incarnation
 //!                           (can arrive twice; see the trait rules)
 //! ```
 //!
@@ -190,9 +190,14 @@ pub trait Extension: Send + Sync + 'static {
         async {}
     }
 
-    /// The owner's incarnation left the store. Drop the owner's state if it
-    /// belongs to `removal.incarnation` or an older one.
-    fn on_removed(&self, removal: Removal);
+    /// The owner's incarnation left the store of hub `hub_id`. Drop the
+    /// owner's state if it belongs to `removal.incarnation` or an older one.
+    ///
+    /// An extension instance that serves a new hub can still get a removal
+    /// from the hub before it, and each hub can have its own store that
+    /// issues the same incarnations. So state that a later hub owns does not
+    /// belong to the removal, whatever its incarnation.
+    fn on_removed(&self, removal: Removal, hub_id: HubId);
 }
 
 /// An extension, or an `Arc` of one, as [`HubBuilder::extension`](crate::HubBuilder::extension)
@@ -436,7 +441,7 @@ pub(crate) trait DynExtension: Send + Sync {
         registration: &Committed<'_>,
     ) -> Result<Option<Box<RawValue>>, HubError>;
     fn on_registered<'a>(&'a self, registration: &'a Committed<'a>) -> BoxFuture<'a, ()>;
-    fn on_removed(&self, removal: Removal);
+    fn on_removed(&self, removal: Removal, hub_id: HubId);
 }
 
 pub(crate) struct Erased<E>(pub(crate) Arc<E>);
@@ -542,7 +547,7 @@ impl<E: Extension> DynExtension for Erased<E> {
         Box::pin(self.0.on_registered(registration))
     }
 
-    fn on_removed(&self, removal: Removal) {
-        self.0.on_removed(removal);
+    fn on_removed(&self, removal: Removal, hub_id: HubId) {
+        self.0.on_removed(removal, hub_id);
     }
 }

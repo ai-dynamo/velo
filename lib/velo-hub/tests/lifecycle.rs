@@ -89,7 +89,7 @@ macro_rules! recorder {
                 None
             }
 
-            fn on_removed(&self, _removal: Removal) {
+            fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {
                 self.record("removed");
             }
         }
@@ -259,7 +259,7 @@ impl Extension for BadName {
         None
     }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 /// The wire contract of an extension as a client crate writes it: this
@@ -315,7 +315,7 @@ impl Extension for Greeter {
         None
     }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 /// The hub reads an extension's wire name and payload type from its
@@ -396,7 +396,7 @@ impl Extension for Shadow {
         None
     }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 #[tokio::test]
@@ -443,7 +443,7 @@ impl Extension for Base {
         None
     }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 /// Holds what it found when it looked `base` up at attach.
@@ -477,7 +477,7 @@ macro_rules! dependent {
                 None
             }
 
-            fn on_removed(&self, _removal: Removal) {}
+            fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
         }
     };
 }
@@ -644,7 +644,7 @@ impl Extension for Sneaky {
         None
     }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 #[tokio::test]
@@ -1017,7 +1017,7 @@ impl Extension for SlowStart {
         None
     }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 /// Dropping a `serve()` future part-way does not strand what startup did:
@@ -1068,7 +1068,7 @@ impl Extension for NeedsGhost {
         None
     }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 struct CycleA;
@@ -1197,7 +1197,7 @@ impl Extension for Unruly {
         None
     }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 struct Witness {
@@ -1222,7 +1222,7 @@ impl Extension for Witness {
         None
     }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 fn unruly_builder(store: &Arc<FaultStore>, log: &Log, how: Misbehave) -> velo_hub::HubBuilder {
@@ -1502,7 +1502,7 @@ impl Extension for PanicsInDescriptor {
         None
     }
 
-    fn on_removed(&self, _: Removal) {}
+    fn on_removed(&self, _: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 /// `GET /v1/hub` calls each extension's `descriptor`. A panic there must
