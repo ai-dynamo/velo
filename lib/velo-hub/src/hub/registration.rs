@@ -544,6 +544,7 @@ async fn transact(
         credential,
         epoch: lease.epoch,
         hub_id: shared.hub_id,
+        extensions: BTreeMap::new(),
     })
 }
 

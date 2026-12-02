@@ -180,8 +180,10 @@ pub trait ExtensionProtocol {
     /// (sent as `null`).
     type Registration: Serialize + serde::de::DeserializeOwned + Send + 'static;
 
-    /// What the extension answers a registrant that opted in. Use `()` for
-    /// no answer. The hub does not send it.
+    /// What the extension answers a registrant that opted in, in
+    /// [`RegisterResponse::extensions`] under [`NAME`](Self::NAME). It is
+    /// the extension's state at the moment the registrant became a member.
+    /// Use `()` for no answer.
     type Reply: Serialize + serde::de::DeserializeOwned + Send + 'static;
 }
 
@@ -351,6 +353,13 @@ pub struct RegisterResponse {
     pub epoch: RegistrationEpoch,
     /// The hub that answered. Its heartbeat probes carry the same id.
     pub hub_id: HubId,
+    /// One reply per extension the registrant opted into that answered,
+    /// keyed by extension name. Each decodes to that extension's
+    /// [`ExtensionProtocol::Reply`]. The hub leaves the field out when it
+    /// is empty, and an answer without it decodes as empty, so a client
+    /// and a hub from before replies still work with each other.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, serde_json::Value>,
 }
 
 /// Body of a successful peer lookup.
@@ -579,6 +588,60 @@ mod tests {
         let request: RegisterRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(request.peer, peer);
         assert!(request.extensions.is_empty());
+    }
+
+    const RESPONSE_UUID: &str = "67e55044-10b1-426f-9247-bb680e5fe0c8";
+
+    fn response_json(extensions: &str) -> String {
+        let peer = peer();
+        format!(
+            r#"{{"instance_id":"{id}","hub_instance_id":null,"credential":"{RESPONSE_UUID}","epoch":"{RESPONSE_UUID}","hub_id":"{RESPONSE_UUID}"{extensions}}}"#,
+            id = peer.instance_id(),
+        )
+    }
+
+    /// A hub from before extension replies sends no `extensions` field. A
+    /// new client must still read its answer, with no replies in it. And a
+    /// new hub that has no reply to send leaves the field out, so its
+    /// answer is byte for byte what an old hub sent.
+    #[test]
+    fn a_register_response_from_a_hub_without_replies_decodes() {
+        let response: RegisterResponse = serde_json::from_str(&response_json("")).unwrap();
+        assert!(response.extensions.is_empty());
+        let encoded = serde_json::to_string(&response).unwrap();
+        assert!(
+            !encoded.contains("extensions"),
+            "an empty reply map is left out: {encoded}"
+        );
+    }
+
+    /// A client from before extension replies decodes the answer into a
+    /// struct with no `extensions` field. Serde ignores a field it does
+    /// not know unless the struct says `deny_unknown_fields`, so an old
+    /// client still registers with a new hub, and the copy below is the
+    /// old struct, attribute for attribute.
+    #[test]
+    fn a_client_without_replies_decodes_a_response_that_has_them() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldRegisterResponse {
+            instance_id: InstanceId,
+            #[serde(default)]
+            hub_instance_id: Option<InstanceId>,
+            credential: Credential,
+            epoch: RegistrationEpoch,
+            hub_id: HubId,
+        }
+
+        let mut response: RegisterResponse = serde_json::from_str(&response_json("")).unwrap();
+        response
+            .extensions
+            .insert("tally".to_string(), serde_json::json!({"at": 7}));
+        let encoded = serde_json::to_string(&response).unwrap();
+        assert!(encoded.contains(r#""extensions":{"tally":{"at":7}}"#));
+        let old: OldRegisterResponse = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(old.instance_id, response.instance_id);
+        assert_eq!(old.credential, response.credential);
     }
 
     #[test]
