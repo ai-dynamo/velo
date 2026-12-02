@@ -57,6 +57,7 @@ struct Config {
     members: Members<ConfigState>,
     pause_next_attach: Mutex<Option<Arc<Gate>>>,
     panic_after_next_left: Mutex<bool>,
+    panic_before_start_future: bool,
     /// The next `joined` waits here, inside the critical section that
     /// adds the member, so a test can start an update while it is held.
     pause_next_join: Mutex<Option<Arc<std::sync::Barrier>>>,
@@ -93,6 +94,17 @@ impl MemberExtension for Config {
             gate.pass().await;
         }
         Ok(())
+    }
+
+    fn start(
+        &self,
+        _: &velo_hub::StartContext<'_>,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send {
+        assert!(
+            !self.panic_before_start_future,
+            "injected eager start failure"
+        );
+        std::future::ready(Ok(()))
     }
 
     fn joined(&self, state: &mut ConfigState, owner: InstanceId, _payload: ()) -> Option<u64> {
@@ -668,24 +680,139 @@ async fn an_old_lease_cannot_change_the_new_hubs_first_reply_during_attach() {
     );
 }
 
-/// The startup clear removes one member and runs its `left` before the
-/// next. A `left` that panics fails that startup and leaves the members not
-/// yet removed, so the next startup runs `left` for them: two joins, two
-/// leaves. A clear that drained every member first would lose the rest.
+/// A clear removes one member and runs its `left` before the next. Here
+/// the stopping hub's clear panics in the first `left`: the hub catches it,
+/// and the member not yet removed stays. The next hub's `attach` clears it
+/// and runs its `left`: two joins, two leaves. A clear that drained every
+/// member first would lose the second `left`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retrying_start_delivers_left_to_the_remaining_member() {
+async fn a_panic_in_left_leaves_the_rest_for_the_next_clear() {
     let ext = Arc::new(Config::default());
     let (_, first) = config_hub(ext.clone()).await;
     join(&first, &make_peer(), None).await;
     join(&first, &make_peer(), None).await;
+
+    *ext.panic_after_next_left.lock() = true;
+    first.shutdown().await.unwrap();
+    drop(first);
+    assert_eq!(ext.counts(), (2, 1));
+    assert_eq!(ext.members.members().len(), 1, "the panic kept one member");
+
+    let (_, next) = config_hub(ext.clone()).await;
+    assert_eq!(ext.counts(), (2, 2), "each old member must receive left");
+    assert!(ext.members.members().is_empty());
+    next.shutdown().await.unwrap();
+}
+
+/// A stopped hub's members must go at its shutdown, not at the next hub's
+/// attach. The replacement hub writes its pinned store entry before it
+/// attaches extensions; a write held there must push to nobody, a lease
+/// from the stopped hub must be refused, and the first registrant must get
+/// the value the global update set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_hubs_lease_cannot_write_before_replacement_attach() {
+    let ext = Arc::new(Config::default());
+    let (_, first) = config_hub(ext.clone()).await;
+    let owner = make_peer();
+    let registration = join(&first, &owner, None).await;
+    let old_auth = authorized(&first, owner.instance_id(), &registration);
     first.shutdown().await.unwrap();
     drop(first);
 
-    *ext.panic_after_next_left.lock() = true;
-    let error = builder().extension(ext.clone()).serve().await.unwrap_err();
-    assert!(format!("{error:#}").contains("injected failure after cleaning up one member"));
+    let store = Arc::new(FaultStore::default());
+    // The replacement writes its pinned store entry before it attaches extensions.
+    let gate = store.gate_next_put();
+    let replacement = builder()
+        .store(store)
+        .velo(velo_builder())
+        .extension(ext.clone());
+    let delayed_write = async {
+        gate.entered().await;
+        let recipients = ext.members.update_global(|state| state.value = 1).push_to;
+        let error = ext.set(&old_auth, 7).err().map(|error| error.code());
+        gate.release();
+        (recipients.len(), error)
+    };
+    let (second, (recipients, error)) = tokio::join!(replacement.serve(), delayed_write);
+    let second = second.unwrap();
+    let peer = new_velo().await;
+    let first_reply = reply(&join(&second, &peer.peer_info(), None).await);
+    second.shutdown().await.unwrap();
+    peer.shutdown(velo_hub::velo::ShutdownPolicy::WaitForever)
+        .await;
 
-    let (_, next) = config_hub(ext.clone()).await;
-    next.shutdown().await.unwrap();
-    assert_eq!(ext.counts(), (2, 2), "each old member must receive left");
+    assert_eq!(
+        (recipients, error, first_reply),
+        (0, Some(ErrorCode::Conflict), Some(1))
+    );
+}
+
+/// `admit` refuses too, not only `check`: it runs for every registrant,
+/// so it can refuse one that did not opt in, which never reaches `check`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admit_can_refuse_a_registrant_that_never_reaches_check() {
+    #[derive(Default)]
+    struct RequiredConfig(Members<()>);
+
+    impl MemberExtension for RequiredConfig {
+        type Protocol = ConfigProtocol;
+        type State = ();
+
+        fn members(&self) -> &Members<()> {
+            &self.0
+        }
+
+        fn admit(
+            &self,
+            _: &velo_hub::RegistrationView<'_>,
+            payload: Option<&()>,
+        ) -> Result<(), velo_hub::Rejection> {
+            payload
+                .copied()
+                .ok_or_else(|| velo_hub::Rejection::conflict("config opt-in required"))
+        }
+
+        fn joined(&self, _: &mut (), _: InstanceId, _: ()) -> Option<u64> {
+            Some(0)
+        }
+    }
+
+    let hub = builder()
+        .extension(RequiredConfig::default())
+        .serve()
+        .await
+        .unwrap();
+    let opted_in = join(&hub, &make_peer(), None).await;
+    assert_eq!(reply(&opted_in), Some(0));
+    let response = post_register(&hub, &request(&make_peer()), None).await;
+    hub.shutdown().await.unwrap();
+
+    assert_eq!(response.status(), 409, "admit refuses before check");
+}
+
+/// An extension's `start` can panic while it builds its future, before the
+/// hub polls it. The blanket `start` calls it inside its own future, so the
+/// panic happens under the hub's catch, and the failed startup removes its
+/// pinned store entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_while_building_the_start_future_removes_the_pinned_entry() {
+    use velo_hub::store::HubStore;
+    let store = Arc::new(FaultStore::default());
+    let ext = Config {
+        panic_before_start_future: true,
+        ..Config::default()
+    };
+    let error = builder()
+        .store(store.clone())
+        .velo(velo_builder())
+        .extension(ext)
+        .serve()
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("injected eager start failure"));
+    assert_eq!(
+        store.list().len(),
+        0,
+        "failed startup must remove its pinned entry"
+    );
 }

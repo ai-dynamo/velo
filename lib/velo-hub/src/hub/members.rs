@@ -68,9 +68,9 @@ pub struct Update<R> {
 ///   [`update_global`](Self::update_global), and push the new state to the
 ///   members it returns, after it returns.
 /// - Call [`clear`](Self::clear) first in `attach`, the first hook a hub
-///   runs. A new hub has no registrations, so members left from an earlier
-///   hub that ran the same extension must go before any route or task can
-///   see them, or their leases could still write.
+///   runs, and last in `shutdown`. A hub that stopped holds no
+///   registrations, and neither does a new one, so their members must not
+///   stay for a route or task to see, or their leases could still write.
 /// - The lock is a plain mutex. A closure passed to any method must not
 ///   call back into the same `Members`, or it deadlocks. It must not block
 ///   either: `commit` calls [`join`](Self::join) under the hub-wide
@@ -313,9 +313,11 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 ///   section: `left`, then `joined`.
 /// - A removal runs `left` once. A removal that names an older incarnation
 ///   than the one that joined, or that comes a second time, is ignored.
-/// - A hub starts with no members. If the extension ran in an earlier hub,
-///   `attach` removes those members and runs `left` for each, before your
-///   [`attach`](Self::attach) runs, so a lease from that hub cannot write.
+/// - A hub starts and ends with no members. After your
+///   [`shutdown`](Self::shutdown), the hub's `shutdown` removes every member
+///   and runs `left` for each. Before your [`attach`](Self::attach), the
+///   hub's `attach` does the same for members that a failed shutdown left.
+///   So a lease from a stopped hub cannot write.
 ///
 /// # Ordering
 ///
@@ -466,7 +468,8 @@ pub trait MemberExtension: Send + Sync + 'static {
         serde_json::Value::Null
     }
 
-    /// Reject a registration before the hub takes its lock. See
+    /// Reject a registration before the hub takes its lock. Runs for every
+    /// registrant, so it can refuse one that did not opt in. See
     /// [`Extension::admit`].
     fn admit(
         &self,
@@ -479,9 +482,9 @@ pub trait MemberExtension: Send + Sync + 'static {
     /// Check an opted-in payload under the registration lock, before the
     /// store write. Runs only for a registrant that opted in.
     ///
-    /// This is the only place a `MemberExtension` can refuse a registrant:
-    /// [`joined`](Self::joined) cannot, and the member joins whatever it
-    /// returns. A check of the state with [`Members::read`] sees one point
+    /// [`admit`](Self::admit) and `check` are the only hooks that can refuse
+    /// a registrant. [`joined`](Self::joined) cannot: the member joins
+    /// whatever it returns. A check of the state with [`Members::read`] sees one point
     /// in time. An update does not take the registration lock, so it can
     /// change the state before the commit. A rule on the state that must
     /// still hold at the commit needs the full [`Extension`], whose `Staged`
@@ -493,8 +496,8 @@ pub trait MemberExtension: Send + Sync + 'static {
     /// `owner` joined with `payload`. Runs under the [`Members`] lock, after
     /// the member is added; record what the owner brings in `state`, and
     /// return the reply from `state`. It cannot refuse: `None` sends no
-    /// reply, and the owner is still a member that updates push to. Must not block or call back into
-    /// [`members`](Self::members).
+    /// reply, and the owner is still a member that updates push to. Must not
+    /// block or call back into [`members`](Self::members).
     fn joined(
         &self,
         state: &mut Self::State,
@@ -531,12 +534,18 @@ impl<E: MemberExtension> Extension for E {
         MemberExtension::attach(self, ctx).await
     }
 
-    fn start(&self, ctx: &StartContext<'_>) -> impl Future<Output = anyhow::Result<()>> + Send {
-        MemberExtension::start(self, ctx)
+    async fn start(&self, ctx: &StartContext<'_>) -> anyhow::Result<()> {
+        // Inside the future, so a panic while the extension builds its own
+        // start future happens while the hub polls it, under its catch.
+        MemberExtension::start(self, ctx).await
     }
 
-    fn shutdown(&self) -> impl Future<Output = ()> + Send {
-        MemberExtension::shutdown(self)
+    async fn shutdown(&self) {
+        MemberExtension::shutdown(self).await;
+        // A stopped hub holds no registrations. Its members would stay live
+        // until the next hub's attach, so an old lease could still write.
+        self.members()
+            .clear(|state, member| self.left(state, member.id));
     }
 
     fn public_routes(self: Arc<Self>) -> Router {

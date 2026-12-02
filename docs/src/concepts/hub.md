@@ -124,18 +124,18 @@ Most extensions keep a set of members and push state to them. `MemberExtension` 
 
 | Hook | When |
 |---|---|
-| `check` | in `prepare`, for a registrant that opted in; the only hook that can reject; sees the state at one point in time |
+| `check` | in `prepare`, for a registrant that opted in; can reject; sees the state at one point in time |
 | `joined` | in `commit`, for a registrant that opted in; returns the reply; cannot reject |
 | `left` | when a member leaves: a removal, or a registration that does not opt in |
 
 `Members<T>` holds the members and the state `T` under one lock. Each member has the incarnation and the epoch of the registration that joined. `joined` and `left` get `&mut T` and run under that lock. A member that registers again leaves and joins again in one critical section.
 
-An update can run between `check` and the commit, because it does not take the registration lock. So a check of the state sees one point in time. `joined` cannot refuse: a registrant that passed `check` is a member whatever `joined` returns, and updates push to it. A rule on the state that must still hold at the commit needs the full `Extension`, whose staged value holds that state still from `prepare` to `commit`.
+Two hooks can refuse a registrant: `admit`, before the registration lock, for every registrant, so it can refuse one that did not opt in; and `check`. An update can run between `check` and the commit, because it does not take the registration lock. So a check of the state sees one point in time. `joined` cannot refuse: a registrant that passed `admit` and `check` is a member whatever `joined` returns, and updates push to it. A rule on the state that must still hold at the commit needs the full `Extension`, whose staged value holds that state still from `prepare` to `commit`.
 
 The blanket impl does the fencing that each extension must get right:
 
 - A removal that names an older incarnation than the one that joined is ignored. A removal that arrives twice runs `left` once.
-- A hub starts with no members. An extension instance can run in a second hub after the first one stops. Then `attach`, the first hook the hub runs, removes the first hub's members before the extension's own `attach`, and runs `left` for each. So they get no pushes and their leases cannot write. It removes one member at a time, so a panic in one `left` leaves the rest for the next start.
+- A hub starts and ends with no members. An extension instance can run in a second hub after the first one stops. `shutdown` removes every member after the extension's own `shutdown`, and runs `left` for each. `attach`, the first hook a hub runs, does the same before the extension's own `attach`, for members that a failed shutdown left. So a stopped hub's members get no pushes, and their leases cannot write. The clear removes one member at a time, so a panic in one `left` leaves the rest for the next clear.
 - `Members::update(&auth, |state| ..)` is the owner-scoped write. It applies only if the lease's epoch is the epoch the owner joined with, checked under the lock of the write. Otherwise it answers 409 and changes nothing, so a route that authorized before the owner registered again cannot write with that stale lease.
 - `Members::update_global(|state| ..)` is the write of a writer that is not a member, such as an operator's route or a tier change that the hub makes. No member owns it, so no lease fences it. An owner-scoped write must not use it, because it would let a stale lease through.
 
