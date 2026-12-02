@@ -188,8 +188,8 @@ use velo_hub::velo::{Handler, Velo};
 /// Within one registration it keeps the highest version, from the reply or
 /// from a push, whichever comes first. A new registration's reply replaces
 /// what the copy held, so a restarted hub's config wins even when its
-/// version is not higher. Only the latest join's reply applies, and only
-/// while its client holds that registration. A push applies only for the
+/// version is not higher. A join's reply applies only while its client
+/// holds that registration, and not after the reply of a later join. A push applies only for the
 /// registration the client holds, or while a join runs.
 #[derive(Default)]
 pub struct LatestConfig {
@@ -198,11 +198,13 @@ pub struct LatestConfig {
 
 #[derive(Default)]
 struct Held {
-    /// The client of the latest join. It reads the client's registration
-    /// without holding it.
+    /// The client of the latest join to start or to apply its reply. It
+    /// reads the client's registration without holding it.
     client: Option<TypedExtClient<LiveConfigProtocol>>,
-    /// The number of the latest join.
-    latest_join: u64,
+    /// The number of the latest join to start.
+    started: u64,
+    /// The number of the latest join whose reply applied.
+    applied: u64,
     /// Joins in progress.
     joins: usize,
     /// The registration whose reply was applied, and its config.
@@ -214,7 +216,7 @@ struct Held {
 }
 
 impl Held {
-    /// The registration the latest join's client holds now.
+    /// The registration the copy's client holds now.
     fn held_epoch(&self) -> Option<RegistrationEpoch> {
         self.client.as_ref().and_then(TypedExtClient::epoch)
     }
@@ -249,17 +251,17 @@ impl LatestConfig {
         }
     }
 
-    /// Start a join on `client`. It becomes the latest join: a reply from
-    /// an earlier join no longer applies.
+    /// Start a join on `client`. Once its reply applies, the reply of an
+    /// earlier join no longer does. A join that fails changes nothing.
     pub fn begin_join(&self, client: &HubClient) -> Joining<'_> {
         let client = client.ext_typed::<LiveConfigProtocol>();
         let mut copy = self.copy.lock();
-        copy.latest_join += 1;
+        copy.started += 1;
         copy.joins += 1;
         copy.client = Some(client.clone());
         Joining {
             latest: self,
-            join: copy.latest_join,
+            join: copy.started,
             client,
         }
     }
@@ -287,19 +289,22 @@ pub struct Joining<'a> {
 }
 
 impl Joining<'_> {
-    /// Apply `reply`, the reply of registration `epoch`, if this is the
-    /// latest join and its client holds that registration. Returns whether
+    /// Apply `reply`, the reply of registration `epoch`, if no later join
+    /// has applied its reply and this join's client holds that
+    /// registration. Returns whether
     /// the copy now holds `reply`: false when the reply does not apply, or
     /// when the copy holds a newer version of the same registration.
     pub fn apply_reply(&self, epoch: RegistrationEpoch, reply: Versioned) -> bool {
         let mut guard = self.latest.copy.lock();
         let copy = &mut *guard;
-        // Both under this lock. A later join takes a new number first, and
-        // a later registration applies its reply only once the client
-        // holds it.
-        if copy.latest_join != self.join || self.client.epoch() != Some(epoch) {
+        // Both under this lock. A later registration applies its reply
+        // only once the client holds it. A later join that failed took a
+        // number but applied nothing, so it does not block this one.
+        if self.join < copy.applied || self.client.epoch() != Some(epoch) {
             return false;
         }
+        copy.applied = self.join;
+        copy.client = Some(self.client.clone());
         match &mut copy.current {
             // The same registration again: keep the highest.
             Some((current, config)) if *current == epoch => {
