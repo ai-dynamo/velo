@@ -869,3 +869,41 @@ async fn replacing_the_new_epoch_keeps_a_stopped_hubs_reply_out() {
     new_client.unregister().await.unwrap();
     new_hub.shutdown().await.unwrap();
 }
+
+/// A replacement has registered and is about to apply its reply. An
+/// unrelated failed join must not make the previous client win.
+#[ignore = "F2: a failed join vetoes the replacement reply and its pushes"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_join_cannot_veto_a_successful_replacement() {
+    let (old_hub, _) = live_config_hub().await;
+    assert_eq!(operator_sets(&old_hub, "old").await.status(), 200);
+    let (old_client, velo, latest) = member(&old_hub).await;
+    join(&old_client, &velo, &latest).await.unwrap();
+    old_hub.shutdown().await.unwrap();
+
+    let (hub, _) = live_config_hub().await;
+    assert_eq!(operator_sets(&hub, "replacement").await.status(), 200);
+    let client = client_for(&hub);
+    let joining = latest.begin_join(&client);
+    let extensions = Extensions::new().with::<LiveConfigProtocol>(()).unwrap();
+    let response = client.register(&velo, extensions).await.unwrap();
+
+    // A fresh client has no credential for the already registered instance.
+    let failed = client_for(&hub);
+    assert!(join(&failed, &velo, &latest).await.is_err());
+    assert!(!failed.is_registered());
+    joining.apply_reply(
+        response.epoch,
+        response.reply::<LiveConfigProtocol>().unwrap(),
+    );
+    drop(joining);
+    assert_eq!(operator_sets(&hub, "updated").await.status(), 200);
+    assert!(pushed(&latest, 1).await);
+    assert_eq!(
+        latest.get().unwrap().config,
+        "updated",
+        "a failed join blocked the replacement"
+    );
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+}
