@@ -110,7 +110,7 @@ pub use transport::{
 pub(crate) use transport::{AdmissionState, ShutdownPolicy, Transport};
 
 pub(crate) use peer_lookup::{
-    LookupTimedOut, MAX_CONCURRENT_LOOKUPS, MAX_PENDING_LOOKUPS, PeerKey,
+    LookupFor, LookupTimedOut, MAX_CONCURRENT_LOOKUPS, MAX_PENDING_LOOKUPS, PeerKey,
 };
 
 /// Errors from the transport backend that routes a messenger's sends. A send
@@ -871,7 +871,9 @@ impl VeloBackend {
         // fallback bound.
         let deadline = tokio::time::Instant::now().checked_add(bound);
         // Boxed, so a hit's future does not carry the lookup's state.
-        let target = Box::pin(self.resolve_peer(PeerKey::Worker(worker_id), deadline)).await?;
+        let target =
+            Box::pin(self.resolve_peer(PeerKey::Worker(worker_id), deadline, LookupFor::Reply))
+                .await?;
         let outcome = self.send_routed(target, route, 0, unsent.frame, unsent.on_error)?;
         admitted(outcome).await
     }

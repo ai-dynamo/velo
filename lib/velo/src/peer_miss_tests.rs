@@ -13,7 +13,7 @@
 //! A send that names a peer by instance id resolves the same way.
 
 use super::*;
-use crate::transports::PeerKey;
+use crate::transports::{LookupFor, PeerKey};
 use crate::transports::{MessageType, OutboundFrame, TransportErrorHandler, VeloBackend};
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -819,36 +819,37 @@ async fn a_reply_bound_too_large_to_add_falls_back() {
     close(&[&node_a, &peer]).await;
 }
 
-/// A reply's bound refuses a lookup answer that is read after it. The lookup
-/// runs on its own task, so `timeout_at` can read the answer after the bound
-/// and before the timer; the blocked thread makes that order certain.
+/// A reply uses a discovery answer read after its bound. The bound is the
+/// callee's own, not the caller's, and here the caller still waits: dropping
+/// a reply whose peer is in hand would save nothing and leave the caller to
+/// its timeout. The lookup blocks the one runtime thread past the bound, so
+/// `timeout_at` reads the answer before its timer. A send refuses such an
+/// answer; see `a_lookup_answer_after_the_deadline_never_sends`.
 #[tokio::test]
-async fn a_reply_lookup_answer_after_the_bound_sends_nothing() {
+async fn a_reply_lookup_answer_after_the_bound_still_replies() {
     let discovery = SharedDiscovery::blocking(Duration::from_millis(110));
-    let node_a = node_with(Some(discovery.clone()), Some(Duration::from_millis(15))).await;
-    let peer = node(None).await;
-    discovery.learn(peer.peer_info());
+    let callee = node_with(Some(discovery.clone()), Some(Duration::from_millis(15))).await;
+    let caller = node(None).await;
+    discovery.learn(caller.peer_info());
+    forget_then_answer(&callee, &caller);
 
-    let error = backend(&node_a)
-        .send_reply_to_worker(
-            peer.instance_id().worker_id(),
-            None,
-            OutboundFrame {
-                header: Bytes::new(),
-                payload: Bytes::new(),
-                message_type: MessageType::Response,
-            },
-            Arc::new(NoopErrorHandler),
-        )
-        .await
-        .expect_err("discovery answered after the reply's bound");
-    assert!(
-        format!("{error:#}").contains("ran out of time"),
-        "{error:#}"
+    caller.register_peer(callee.peer_info()).unwrap();
+    let reply = caller
+        .unary("forget_and_answer")
+        .unwrap()
+        .instance(callee.instance_id())
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await;
+
+    assert_eq!(
+        reply.expect("the reply was dropped after the callee's bound"),
+        Bytes::from_static(b"answer")
     );
     assert_eq!(discovery.lookups(), 1);
+    assert!(backend(&callee).is_registered(caller.instance_id()));
 
-    close(&[&node_a, &peer]).await;
+    close(&[&callee, &caller]).await;
 }
 
 /// A reply names its peer only by worker id. Discovery that answers with a
@@ -1024,7 +1025,11 @@ async fn a_miss_whose_route_came_back_is_answered_from_the_table() {
 
     let backend = backend(&node_a);
     let found = backend
-        .resolve_peer(PeerKey::Worker(peer.instance_id().worker_id()), None)
+        .resolve_peer(
+            PeerKey::Worker(peer.instance_id().worker_id()),
+            None,
+            LookupFor::Send,
+        )
         .await
         .expect("the table holds the peer");
     assert_eq!(found, peer.instance_id());
@@ -1139,7 +1144,11 @@ async fn a_burst_of_misses_is_capped() {
         let backend = backend.clone();
         misses.spawn(async move {
             backend
-                .resolve_peer(PeerKey::Worker(WorkerId::from_u64(worker)), None)
+                .resolve_peer(
+                    PeerKey::Worker(WorkerId::from_u64(worker)),
+                    None,
+                    LookupFor::Send,
+                )
                 .await
         });
     }
@@ -1160,6 +1169,7 @@ async fn a_burst_of_misses_is_capped() {
         .resolve_peer(
             PeerKey::Worker(WorkerId::from_u64(u64::MAX)),
             Some(deadline),
+            LookupFor::Send,
         )
         .await
         .expect_err("no permit came within the bound");
@@ -1197,7 +1207,11 @@ async fn a_miss_past_the_pending_limit_is_refused() {
         let backend = backend.clone();
         misses.spawn(async move {
             backend
-                .resolve_peer(PeerKey::Worker(WorkerId::from_u64(worker)), None)
+                .resolve_peer(
+                    PeerKey::Worker(WorkerId::from_u64(worker)),
+                    None,
+                    LookupFor::Send,
+                )
                 .await
         });
     }
@@ -1207,7 +1221,11 @@ async fn a_miss_past_the_pending_limit_is_refused() {
     .await;
 
     let error = backend
-        .resolve_peer(PeerKey::Worker(WorkerId::from_u64(u64::MAX)), None)
+        .resolve_peer(
+            PeerKey::Worker(WorkerId::from_u64(u64::MAX)),
+            None,
+            LookupFor::Send,
+        )
         .await
         .expect_err("the queue is full");
     assert!(format!("{error:#}").contains("pending"), "{error:#}");
@@ -1240,7 +1258,11 @@ async fn teardown_ends_a_lookup_and_frees_its_permit() {
         let backend = backend.clone();
         misses.spawn(async move {
             backend
-                .resolve_peer(PeerKey::Worker(WorkerId::from_u64(worker)), None)
+                .resolve_peer(
+                    PeerKey::Worker(WorkerId::from_u64(worker)),
+                    None,
+                    LookupFor::Send,
+                )
                 .await
         });
     }
@@ -1260,7 +1282,11 @@ async fn teardown_ends_a_lookup_and_frees_its_permit() {
     assert_eq!(discovery.live(), 0, "discovery was left running");
     assert_eq!(backend.lookups_held(), 0, "a permit was not returned");
     backend
-        .resolve_peer(PeerKey::Worker(WorkerId::from_u64(9)), None)
+        .resolve_peer(
+            PeerKey::Worker(WorkerId::from_u64(9)),
+            None,
+            LookupFor::Send,
+        )
         .await
         .expect_err("a node that tore down starts no lookup");
     assert_eq!(discovery.lookups(), 3);
@@ -1286,7 +1312,7 @@ async fn a_discovery_answer_after_teardown_registers_nothing() {
 
     let waiting = backend.clone();
     let key = PeerKey::Instance(peer.instance_id());
-    let miss = tokio::spawn(async move { waiting.resolve_peer(key, None).await });
+    let miss = tokio::spawn(async move { waiting.resolve_peer(key, None, LookupFor::Send).await });
     eventually("the lookup never reached discovery", || {
         discovery.live() == 1
     })
@@ -1330,7 +1356,11 @@ async fn a_miss_that_got_its_permit_late_does_not_send() {
         let backend = backend.clone();
         holders.spawn(async move {
             backend
-                .resolve_peer(PeerKey::Worker(WorkerId::from_u64(worker)), None)
+                .resolve_peer(
+                    PeerKey::Worker(WorkerId::from_u64(worker)),
+                    None,
+                    LookupFor::Send,
+                )
                 .await
         });
     }
@@ -1342,7 +1372,11 @@ async fn a_miss_that_got_its_permit_late_does_not_send() {
     let queued = backend.clone();
     let key = PeerKey::Instance(peer.instance_id());
     let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
-    let miss = tokio::spawn(async move { queued.resolve_peer(key, Some(deadline)).await });
+    let miss = tokio::spawn(async move {
+        queued
+            .resolve_peer(key, Some(deadline), LookupFor::Send)
+            .await
+    });
     eventually("the miss never queued", || {
         backend.lookups_held() == MAX_CONCURRENT_LOOKUPS + 1
     })
@@ -1371,7 +1405,11 @@ async fn a_late_discovery_refusal_is_a_timeout() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
     let error = backend(&node_a)
-        .resolve_peer(PeerKey::Worker(WorkerId::from_u64(7)), Some(deadline))
+        .resolve_peer(
+            PeerKey::Worker(WorkerId::from_u64(7)),
+            Some(deadline),
+            LookupFor::Send,
+        )
         .await
         .expect_err("discovery refused, late");
     assert!(error.is::<LookupTimedOut>(), "{error:#}");
@@ -1502,7 +1540,11 @@ async fn a_registration_that_ends_late_starts_no_send() {
     slow.register_ms.store(120, Ordering::SeqCst);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
     let error = backend(&node_a)
-        .resolve_peer(PeerKey::Instance(peer.instance_id()), Some(deadline))
+        .resolve_peer(
+            PeerKey::Instance(peer.instance_id()),
+            Some(deadline),
+            LookupFor::Send,
+        )
         .await
         .expect_err("the registration ended after the deadline");
     assert!(error.is::<LookupTimedOut>(), "{error:#}");
@@ -1514,6 +1556,47 @@ async fn a_registration_that_ends_late_starts_no_send() {
 
     slow.register_ms.store(0, Ordering::SeqCst);
     close(&[&node_a, &peer]).await;
+}
+
+/// A reply is sent when its peer's registration ends after the bound. One
+/// transport took longer than the callee's reply bound to register the
+/// caller; the peer is in the table by then, and the caller still waits. A
+/// send's lookup fails here instead; see
+/// `a_registration_that_ends_late_starts_no_send`.
+#[tokio::test]
+async fn a_reply_whose_registration_ends_late_is_still_sent() {
+    let discovery = SharedDiscovery::new();
+    let (slow, _release) = SlowTransport::new();
+    let callee = Velo::builder()
+        .add_transport(tcp_transport())
+        .add_transport(slow.clone())
+        .discovery(discovery.clone())
+        .reply_lookup_timeout(Duration::from_millis(20))
+        .build()
+        .await
+        .unwrap();
+    let caller = node(None).await;
+    discovery.learn(caller.peer_info());
+    forget_then_answer(&callee, &caller);
+
+    caller.register_peer(callee.peer_info()).unwrap();
+    slow.register_ms.store(120, Ordering::SeqCst);
+    let reply = caller
+        .unary("forget_and_answer")
+        .unwrap()
+        .instance(callee.instance_id())
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await;
+
+    assert_eq!(
+        reply.expect("the reply was dropped after a slow registration"),
+        Bytes::from_static(b"answer")
+    );
+    assert_eq!(discovery.lookups(), 1);
+
+    slow.register_ms.store(0, Ordering::SeqCst);
+    close(&[&callee, &caller]).await;
 }
 
 /// A registration that every transport refuses after the deadline is a
@@ -1540,6 +1623,7 @@ async fn a_registration_refused_late_is_a_timeout() {
         backend.resolve_peer(
             PeerKey::Instance(peer.instance_id()),
             Some(tokio::time::Instant::now() + within),
+            LookupFor::Send,
         )
     };
 
@@ -1584,7 +1668,7 @@ async fn a_registration_that_teardown_overtakes_is_taken_out() {
 
     let waiting = backend.clone();
     let key = PeerKey::Instance(peer.instance_id());
-    let miss = tokio::spawn(async move { waiting.resolve_peer(key, None).await });
+    let miss = tokio::spawn(async move { waiting.resolve_peer(key, None, LookupFor::Send).await });
     eventually("the lookup never reached the transport", || {
         slow.registers.load(Ordering::SeqCst) == 1
     })
@@ -1616,7 +1700,11 @@ async fn a_lookup_ends_before_the_teardown_hooks_run() {
     let waiting = backend.clone();
     let miss = tokio::spawn(async move {
         waiting
-            .resolve_peer(PeerKey::Worker(WorkerId::from_u64(7)), None)
+            .resolve_peer(
+                PeerKey::Worker(WorkerId::from_u64(7)),
+                None,
+                LookupFor::Send,
+            )
             .await
     });
     eventually("the lookup never reached discovery", || {

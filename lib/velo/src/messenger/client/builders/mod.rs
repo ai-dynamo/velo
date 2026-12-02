@@ -19,7 +19,7 @@ use crate::messenger::common::{ActiveMessage, MessageMetadata};
 use crate::observability::ClientResolution;
 use crate::transports::SendOutcome;
 use crate::transports::choice::{Route, TransportChoiceError, TransportRoute};
-use crate::transports::{LookupTimedOut, PeerKey};
+use crate::transports::{LookupFor, LookupTimedOut, PeerKey};
 use velo_ext::{InstanceId, TransportKey, WorkerId};
 
 mod results;
@@ -612,7 +612,7 @@ impl SlowPath {
             return Ok(target);
         }
         backend
-            .resolve_peer(self.target, self.lookup_by)
+            .resolve_peer(self.target, self.lookup_by, LookupFor::Send)
             .await
             .map_err(|e| {
                 tracing::error!(
@@ -1078,10 +1078,11 @@ impl MessageBuilder {
         let gate = Arc::new(results::SendGate::default());
         let task_gate = Arc::clone(&gate);
         let task = tokio::spawn(async move {
-            let lookup = self
-                .client
-                .backend
-                .resolve_peer(PeerKey::Worker(worker), lookup_by);
+            let lookup = self.client.backend.resolve_peer(
+                PeerKey::Worker(worker),
+                lookup_by,
+                LookupFor::Send,
+            );
             let target = match lookup.await {
                 Ok(target) => target,
                 Err(e) => {

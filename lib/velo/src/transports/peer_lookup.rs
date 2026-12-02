@@ -77,6 +77,18 @@ impl fmt::Display for PeerKey {
     }
 }
 
+/// What a lookup is for, which decides what its deadline means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LookupFor {
+    /// A send. The deadline is the caller's: at it the caller has given up,
+    /// so an answer read after it is refused and the handler never runs.
+    Send,
+    /// A reply. The deadline is this node's own bound, and the caller may
+    /// still be waiting. An answer in hand is used even when it is read after
+    /// the bound, so the reply is sent whenever its peer gets registered.
+    Reply,
+}
+
 /// A lookup that did not answer before its caller's deadline.
 #[derive(Debug, thiserror::Error)]
 #[error("Discovery for {0} ran out of time")]
@@ -98,6 +110,7 @@ impl VeloBackend {
         &self,
         key: PeerKey,
         deadline: Option<tokio::time::Instant>,
+        lookup_for: LookupFor,
     ) -> anyhow::Result<InstanceId> {
         let deadline =
             deadline.unwrap_or_else(|| tokio::time::Instant::now() + UNTIMED_LOOKUP_TIMEOUT);
@@ -106,7 +119,7 @@ impl VeloBackend {
             () = self.lookup_cancel.cancelled() => Err(anyhow::anyhow!(
                 "the node is shutting down; discovery for {key} was cancelled"
             )),
-            found = tokio::time::timeout_at(deadline, self.discover(key, deadline)) => {
+            found = tokio::time::timeout_at(deadline, self.discover(key, deadline, lookup_for)) => {
                 found.unwrap_or_else(|_| Err(LookupTimedOut(key).into()))
             }
         };
@@ -125,18 +138,21 @@ impl VeloBackend {
     /// empty entry does.
     ///
     /// `timeout_at` polls this future before its timer, so a step that ends
-    /// at a late poll would pass as in time. The caller has given up by then.
-    /// So the deadline is read again after each wait, before anything is
-    /// returned or registered.
+    /// at a late poll would pass as in time. For a send the caller has given
+    /// up by then, so the deadline is read again after each wait, before
+    /// anything is returned or registered. A reply skips those checks: its
+    /// bound is this node's own, and dropping a reply whose peer is in hand
+    /// saves nothing and leaves the caller to its timeout.
     async fn discover(
         &self,
         key: PeerKey,
         deadline: tokio::time::Instant,
+        lookup_for: LookupFor,
     ) -> anyhow::Result<InstanceId> {
         let Some(discovery) = self.peer_discovery.get() else {
             anyhow::bail!("No discovery backend configured. Cannot resolve {key}");
         };
-        let timed_out = || tokio::time::Instant::now() >= deadline;
+        let timed_out = || lookup_for == LookupFor::Send && tokio::time::Instant::now() >= deadline;
         let teardown = &self.lookup_cancel;
         let Ok(_place) = self.lookup_places.try_acquire() else {
             anyhow::bail!(
@@ -190,8 +206,8 @@ impl VeloBackend {
             self.unregister_peer(instance);
             anyhow::bail!("the node is shutting down; not registering {instance}");
         }
-        // A transport can take its time to register. The peer stays, but the
-        // caller has given up: nothing is sent for it.
+        // A transport can take its time to register. The peer stays, but a
+        // send's caller has given up: nothing is sent for it.
         if timed_out() {
             return Err(LookupTimedOut(key).into());
         }

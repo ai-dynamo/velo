@@ -557,8 +557,9 @@ impl VeloBuilder {
     ///
     /// A reply goes back through this node's peer table. When the table has
     /// forgotten the peer, the reply resolves it through [`PeerDiscovery`]
-    /// and registers it before sending. This bounds that lookup; at the bound
-    /// the reply is dropped and the caller waits for its own timeout.
+    /// and registers it before sending. This bounds that lookup. When the
+    /// bound passes before discovery answers, the reply is dropped and the
+    /// caller waits for its own timeout.
     ///
     /// Default 5 s. A bound too large to add to the clock, such as
     /// `Duration::MAX`, leaves the lookup the 30 s limit every lookup has. It
@@ -567,8 +568,9 @@ impl VeloBuilder {
     ///
     /// This bounds the lookup, not the handler that sends the reply. Each
     /// transport registers the found peer synchronously, and the bound does
-    /// not interrupt that. A registration that runs past the bound ends
-    /// first; then the reply is dropped, and the peer stays registered.
+    /// not interrupt that. The bound is this node's own, not the caller's,
+    /// so a reply whose peer is registered is sent, also when the answer is
+    /// read or the registration ends after the bound.
     pub fn reply_lookup_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.inner = self.inner.reply_lookup_timeout(timeout);
         self

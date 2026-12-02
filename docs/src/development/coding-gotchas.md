@@ -858,8 +858,9 @@ on the answer. Give each boundary its own test.
 took 120 ms on a busy thread. The answer was there at the next poll, so the
 send went and the remote ran a handler for a caller that had given up. The
 first fix put the check after the handshake, which also dropped sends that
-main had always made. The check now sits in the lookup, before it registers
-the peer, so a reply's lookup has it too.
+main had always made. The check now sits in the lookup of a send, before it
+registers the peer. A reply's lookup skips it: its bound is the node's own,
+and its caller may still be waiting.
 
 **Test.** Use a discovery that blocks the one runtime thread past the call's
 timeout: the call times out and the handler never runs. A second test stalls
