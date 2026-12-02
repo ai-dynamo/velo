@@ -568,6 +568,8 @@ pub struct Ledger {
     /// How many undos of a hide took effect, that is, made an owner's
     /// entries visible again.
     revealed: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many commits ran to the end.
+    commits: std::sync::atomic::AtomicUsize,
     faults: Mutex<LedgerFaults>,
     pub attached: AtomicBool,
 }
@@ -675,6 +677,11 @@ impl Ledger {
                 removal.id == owner && held.is_some_and(|held| held > removal.incarnation)
             })
             .count()
+    }
+
+    /// How many commits ran to the end.
+    pub fn commits(&self) -> usize {
+        self.commits.load(Ordering::Acquire)
     }
 
     pub fn has_owner(&self, owner: InstanceId) -> bool {
@@ -857,6 +864,7 @@ impl Extension for Ledger {
         } else {
             state.owners.remove(&registration.owner);
         }
+        self.commits.fetch_add(1, Ordering::AcqRel);
         None
     }
 

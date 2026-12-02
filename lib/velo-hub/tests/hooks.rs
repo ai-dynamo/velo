@@ -626,6 +626,7 @@ async fn a_reply_that_fails_to_serialize_fails_the_registration_closed() {
     let prior = register(&hub, &body, None).await;
     assert_eq!(roster.registered(), 1);
 
+    let commits = ledger.commits();
     roster.next_reply(NextReply::Unserializable);
     let response = post_register(&hub, &body, Some(&prior.credential)).await;
     assert_eq!(response.status(), 409);
@@ -638,6 +639,11 @@ async fn a_reply_that_fails_to_serialize_fails_the_registration_closed() {
     );
     assert!(!store.contains(owner), "no entry");
     assert!(!roster.is_member(owner), "on_removed reached the roster");
+    assert_eq!(
+        ledger.commits(),
+        commits + 1,
+        "the ledger, after the roster, committed before the cleanup"
+    );
     assert!(!ledger.has_owner(owner), "on_removed reached the ledger");
     assert_eq!(roster.registered(), 1, "on_registered did not run");
     assert_eq!(
@@ -659,6 +665,7 @@ async fn a_reply_over_64_kib_fails_the_registration_closed() {
     let owner = peer.instance_id();
     let body = request_with(&peer, &[roster_opt_in(), ledger_opt_in()]);
 
+    let commits = ledger.commits();
     roster.next_reply(NextReply::Bytes(LIMIT + 1));
     let response = post_register(&hub, &body, None).await;
     assert_eq!(response.status(), 409);
@@ -672,6 +679,11 @@ async fn a_reply_over_64_kib_fails_the_registration_closed() {
     );
     assert!(!store.contains(owner), "no entry");
     assert!(!roster.is_member(owner), "on_removed reached the roster");
+    assert_eq!(
+        ledger.commits(),
+        commits + 1,
+        "the ledger, after the roster, committed before the cleanup"
+    );
     assert!(!ledger.has_owner(owner), "on_removed reached the ledger");
     assert_eq!(roster.registered(), 0, "on_registered did not run");
     assert!(
