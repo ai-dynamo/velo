@@ -728,3 +728,50 @@ async fn a_stopped_hubs_lease_cannot_write_before_replacement_attach() {
         (0, Some(ErrorCode::Conflict), Some(1))
     );
 }
+
+#[tokio::test]
+#[ignore = "F2: admit can also refuse a registrant"]
+async fn a_registrant_outside_check_can_still_be_refused_by_admit() {
+    #[derive(Default)]
+    struct RequiredConfig(Members<()>);
+
+    impl MemberExtension for RequiredConfig {
+        type Protocol = ConfigProtocol;
+        type State = ();
+
+        fn members(&self) -> &Members<()> {
+            &self.0
+        }
+
+        fn admit(
+            &self,
+            _: &velo_hub::RegistrationView<'_>,
+            payload: Option<&()>,
+        ) -> Result<(), velo_hub::Rejection> {
+            payload
+                .copied()
+                .ok_or_else(|| velo_hub::Rejection::conflict("config opt-in required"))
+        }
+
+        fn joined(&self, _: &mut (), _: InstanceId, _: ()) -> Option<u64> {
+            Some(0)
+        }
+    }
+
+    let hub = builder()
+        .extension(RequiredConfig::default())
+        .serve()
+        .await
+        .unwrap();
+    let opted_in = join(&hub, &make_peer(), None).await;
+    assert_eq!(reply(&opted_in), Some(0));
+    let response = post_register(&hub, &request(&make_peer()), None).await;
+    hub.shutdown().await.unwrap();
+
+    // The documented claim would allow this request: it never reaches check.
+    assert_eq!(
+        response.status(),
+        200,
+        "check is documented as the only refusal hook"
+    );
+}
