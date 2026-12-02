@@ -108,13 +108,18 @@ The hub checks the graph before it binds a socket. These are errors: two bundles
 
 ### Replies
 
-`commit` can return a reply. The hub puts it in the register answer, in `extensions`, under the extension's name. A client decodes it to the protocol's `Reply`. The answer carries a reply only for an extension that the registrant opted into and that returned `Some`.
+`commit` can return a reply. The hub puts it in the register answer, in `extensions`, under the extension's name. The value is the JSON text that the reply serialized to, unchanged. A client decodes that text to the protocol's `Reply`. The answer carries a reply only for an extension that the registrant opted into and that returned `Some`.
 
 The reply is the extension's state at the moment the registrant became a member. The extension reads it under its own lock, in the critical section that makes the new member visible to its own pushes, or after it. An update that changes the state and picks the members to push to under that same lock then lands in the reply or reaches the new member as a push. It cannot miss both.
 
 Each alternative fails. A client that reads the state over HTTP and then registers loses a change made between the two. A push from `commit` reaches the worker before the worker has its answer and its credential. A reply made in `prepare` is stale, because the member is not visible yet. A reply made in `on_registered` can be dropped at that hook's deadline.
 
-A lost reply loses the state that it carries, so the hub does not send an answer without it. A reply that fails to serialize, or that is over 64 KiB serialized, fails the registration before the credential is live. It fails as any failure after the write does (409 `register_again`), and the message names the extension.
+A lost reply loses the state that it carries, so the hub does not send an answer without it. A reply fails the registration before the credential is live when it fails to serialize, when it is over 64 KiB serialized, or when its text does not decode back to `Reply` with the protocol's own `Deserialize`. So the nesting limit is the depth that the protocol's decoder walks. `serde_json` refuses a value when its own walk reaches 128 levels. A decoder that does not walk raw JSON, such as a `Box<RawValue>` field, can take deeper text. The hub decodes each reply with its concrete `Reply` type, so a reply that is sent is a reply that its client decodes. The hub also decodes the whole answer before the credential is live. The message names the extension. The failure takes the path of any failure after the write, and the answer is one of two codes:
+
+- 409 `register_again`: no credential can recover the entry. The client drops its credential and registers again without one. Usually the hub removed the entry, and that register succeeds. If the hub could not remove the entry of a first registration, the entry stays reserved, and a register without a credential gets 401 until the entry leaves the store. The client then retries the register until it succeeds. The entry leaves at the registrant TTL, or, when the hub runs velo, after `heartbeat_max_failures` probes that a client with no registration answers not `ok` (see [Client](#client)).
+- 409 `recovered`: on a re-registration with a credential, the hub could not remove the new entry, so the entry stays reserved for that credential. The client keeps the credential and registers again with it. A register without it gets 401 until the entry leaves the store.
+
+The rejected alternative put a `serde_json::Value` in the answer. A `Value` changes the text. A `u128` above `u64::MAX` becomes a float that no longer decodes as `u128`. An `f32` written as `1e+13` comes back as `10000000000000.0`. A reply of 4,096 such samples measured 24,577 bytes, took 69,633 bytes in the answer, and passed the size check.
 
 The hub leaves `extensions` out of an answer that has no reply, and a client reads an answer without the field as empty. A client from before replies ignores the field. So old and new clients and hubs still work together.
 
@@ -191,7 +196,7 @@ task      decode payloads; check registration_requires; admit           400
           commit the credential; on_registered each extension; unlock     200
             any failure after the write: remove the new entry,
             on_removed on each extension, forget the velo peer,
-            refuse the credential                                        409 register_again
+            refuse the credential                       409 register_again or recovered
 ```
 
 The transaction is a task of the hub. hyper drops a request handler when its client closes the connection. If the handler ran the transaction, a disconnect could leave the owner `busy` for ever. Decoding and `admit` run in the task as well, so a panic in any extension hook answers 500.

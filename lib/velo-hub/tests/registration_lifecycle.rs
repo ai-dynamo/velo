@@ -15,7 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::*;
-use velo_hub::protocol::ExtensionProtocol;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
+use velo_hub::protocol::{ErrorBody, ErrorCode, ExtensionProtocol, RegisterResponse};
 use velo_hub::store::testing::{FaultStore, PutFault};
 use velo_hub::store::{HubStore, RegistrationRecord};
 use velo_hub::velo::discovery::PeerDiscovery;
@@ -63,13 +66,13 @@ async fn a_commit_reply_reaches_the_registrant_under_the_extension_name() {
         "the ledger replied None, so it has no entry"
     );
     let reply: <RosterProtocol as ExtensionProtocol>::Reply =
-        serde_json::from_value(response.extensions[RosterProtocol::NAME].clone()).unwrap();
+        serde_json::from_str(response.extensions[RosterProtocol::NAME].get()).unwrap();
     assert_eq!(reply.members, vec![first.instance_id()]);
 
     let second = make_peer();
     let response = register(&hub, &request_with(&second, &[roster_opt_in()]), None).await;
     let reply: RosterReply =
-        serde_json::from_value(response.extensions[RosterProtocol::NAME].clone()).unwrap();
+        serde_json::from_str(response.extensions[RosterProtocol::NAME].get()).unwrap();
     let members: std::collections::HashSet<_> = reply.members.into_iter().collect();
     assert_eq!(
         members,
@@ -85,6 +88,146 @@ async fn a_commit_reply_reaches_the_registrant_under_the_extension_name() {
         !raw.contains("extensions"),
         "no reply for a registrant that did not opt in: {raw}"
     );
+}
+
+/// An extension that answers every registrant with the same reply.
+struct FixedReply<T>(T);
+
+impl<T: Serialize + DeserializeOwned + Send + 'static> ExtensionProtocol for FixedReply<T> {
+    const NAME: &'static str = "fixed";
+    type Registration = ();
+    type Reply = T;
+}
+
+impl<T: Clone + Serialize + DeserializeOwned + Send + Sync + 'static> Extension for FixedReply<T> {
+    type Protocol = Self;
+    type Staged = ();
+
+    async fn prepare(&self, _: &Txn<'_>, _: Option<()>) -> Result<(), Rejection> {
+        Ok(())
+    }
+
+    fn commit(&self, (): (), _: &Committed<'_>) -> Option<T> {
+        Some(self.0.clone())
+    }
+
+    fn on_removed(&self, _: velo_hub::store::Removal) {}
+}
+
+/// Register one fresh peer, opted in, with a hub whose one extension
+/// replies `reply`.
+async fn register_fixed<T: Clone + Serialize + DeserializeOwned + Send + Sync + 'static>(
+    reply: T,
+) -> reqwest::Response {
+    let hub = builder()
+        .extension(FixedReply(reply))
+        .serve()
+        .await
+        .unwrap();
+    let body = request_with(&make_peer(), &[("fixed", serde_json::Value::Null)]);
+    post_register(&hub, &body, None).await
+}
+
+/// The reply, as the register answer carries it, and the answer's own
+/// bytes decoded as the protocol type.
+async fn fixed_reply(response: reqwest::Response) -> Box<RawValue> {
+    assert_eq!(response.status(), 200);
+    let body = response.bytes().await.unwrap();
+    let answer: RegisterResponse = serde_json::from_slice(&body)
+        .expect("a client must be able to read a successful register answer");
+    answer.extensions["fixed"].clone()
+}
+
+async fn assert_refused(response: reqwest::Response, needle: &str) {
+    assert_eq!(response.status(), 409);
+    let error: ErrorBody = response.json().await.unwrap();
+    assert_eq!(error.code, ErrorCode::RegisterAgain);
+    assert!(
+        error.message.contains(r#"extension "fixed""#) && error.message.contains(needle),
+        "the error names the extension and says {needle:?}: {}",
+        error.message
+    );
+}
+
+/// A `u128` above `u64::MAX` has no exact `serde_json::Value`: a reply
+/// sent through one becomes a float, and the client cannot decode it as
+/// the protocol's `u128`. The hub sends the reply's own JSON text.
+#[tokio::test]
+async fn a_wide_integer_reply_reaches_the_client_exactly() {
+    let revision = u128::from(u64::MAX) + 2;
+    let reply = fixed_reply(register_fixed(revision).await).await;
+    assert_eq!(reply.get(), "18446744073709551617");
+    assert_eq!(serde_json::from_str::<u128>(reply.get()).unwrap(), revision);
+}
+
+/// The size check reads the bytes the client gets. A `Value` would write
+/// each `f32` 1e13 (`1e+13`) as `10000000000000.0`, so a reply that measured 24,577
+/// bytes took 69,633 on the wire and passed the 64 KiB limit. The reply
+/// is now sent as measured, and a reply over the limit as measured fails.
+#[tokio::test]
+async fn the_size_limit_reads_the_bytes_on_the_wire() {
+    let samples = vec![1e13_f32; 4096];
+    let typed = serde_json::to_string(&samples).unwrap();
+    assert_eq!(typed.len(), 24_577);
+    let reply = fixed_reply(register_fixed(samples).await).await;
+    assert_eq!(reply.get(), typed, "the bytes sent are the bytes measured");
+
+    // Each sample is `1e+13`, 5 bytes, plus a comma: 16,000 are 96,001 bytes.
+    let over = vec![1e13_f32; 16_000];
+    assert!(serde_json::to_string(&over).unwrap().len() > 64 * 1024);
+    assert_refused(register_fixed(over).await, "over the limit").await;
+}
+
+/// `serde_json` decodes at most 127 nested arrays into a `Value`. The client
+/// reads the answer's replies as raw JSON text, which has no depth limit,
+/// and then decodes each reply from its own root. So a reply that
+/// decodes by itself also decodes from the answer, and one that does not
+/// fails the registration instead of reaching a client that cannot read
+/// it.
+#[tokio::test]
+async fn a_reply_the_client_cannot_decode_fails_the_registration() {
+    fn nested(depth: usize) -> serde_json::Value {
+        let mut value = serde_json::Value::Null;
+        for _ in 0..depth {
+            value = serde_json::Value::Array(vec![value]);
+        }
+        value
+    }
+
+    let deepest = nested(127);
+    let reply = fixed_reply(register_fixed(deepest.clone()).await).await;
+    let decoded: serde_json::Value = serde_json::from_str(reply.get()).unwrap();
+    assert_eq!(decoded, deepest);
+
+    assert_refused(register_fixed(nested(128)).await, "does not decode").await;
+}
+
+/// The nesting limit is the depth that the protocol's decoder walks, not
+/// a fixed number. A `Reply` of `Box<RawValue>`, or a struct with a
+/// `Box<RawValue>` field, does not walk that text, so 128 levels, one more
+/// than a `Value` decodes, still reach the client.
+#[tokio::test]
+async fn a_reply_with_raw_text_takes_deeper_nesting_than_a_value() {
+    #[derive(Clone, Serialize, serde::Deserialize)]
+    struct ConfigReply {
+        revision: u64,
+        config: Box<RawValue>,
+    }
+
+    let text = format!("{}null{}", "[".repeat(128), "]".repeat(128));
+    let raw = RawValue::from_string(text.clone()).unwrap();
+    let received = fixed_reply(register_fixed(raw.clone()).await).await;
+    let decoded: Box<RawValue> = serde_json::from_str(received.get()).unwrap();
+    assert_eq!(decoded.get(), text);
+
+    let reply = ConfigReply {
+        revision: 7,
+        config: raw,
+    };
+    let received = fixed_reply(register_fixed(reply).await).await;
+    let decoded: ConfigReply = serde_json::from_str(received.get()).unwrap();
+    assert_eq!(decoded.revision, 7);
+    assert_eq!(decoded.config.get(), text);
 }
 
 #[tokio::test]

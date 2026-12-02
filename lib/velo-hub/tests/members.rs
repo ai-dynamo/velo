@@ -181,7 +181,7 @@ fn reply(response: &RegisterResponse) -> Option<u64> {
     response
         .extensions
         .get(ConfigProtocol::NAME)
-        .map(|value| serde_json::from_value(value.clone()).unwrap())
+        .map(|value| serde_json::from_str(value.get()).unwrap())
 }
 
 fn authorized(hub: &Hub, owner: InstanceId, response: &RegisterResponse) -> Authorized {
