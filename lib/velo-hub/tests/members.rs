@@ -1070,3 +1070,41 @@ async fn a_stopping_hubs_last_commit_keeps_the_replacement_member() {
         "the next push must target the registration on the running hub"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "F2: an old removal drops the member on the replacement hub"]
+async fn a_stopping_hubs_last_removal_keeps_the_replacement_member() {
+    use futures::FutureExt;
+
+    let ext = Arc::new(Config::default());
+    let (store, first) = config_hub(ext.clone()).await;
+    let peer = make_peer();
+    let owner = peer.instance_id();
+    let old_registration = join(&first, &peer, None).await;
+
+    let gate = store.gate_next_remove();
+    let leaving = tokio::spawn({
+        let first = first.clone();
+        async move { unregister_status(&first, owner, Some(&old_registration.credential)).await }
+    });
+    gate.entered().await;
+    let mut stop = Box::pin(first.shutdown());
+    assert!(stop.as_mut().now_or_never().is_none());
+    let (_, second) = config_hub(ext.clone()).await;
+    let new_registration = join(&second, &peer, None).await;
+    assert_eq!(
+        ext.members.member(owner).unwrap().epoch,
+        new_registration.epoch
+    );
+
+    gate.release();
+    assert_eq!(leaving.await.unwrap(), 204);
+    stop.await.unwrap();
+    let member = ext.members.member(owner);
+    second.shutdown().await.unwrap();
+    assert_eq!(
+        member.map(|m| m.epoch),
+        Some(new_registration.epoch),
+        "finishing an old removal must keep the member on the new hub"
+    );
+}
