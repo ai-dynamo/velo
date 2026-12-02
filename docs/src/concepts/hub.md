@@ -181,6 +181,10 @@ async fn set(State(ext): State<Arc<EngineConfig>>, auth: Authorized, HubJson(con
 
 The doc comment of `MemberExtension` has this example in full, and `cargo test --doc` compiles it. The full `Extension` stays for an extension that hides or revokes in `prepare`. velo-hub can have only one blanket impl of `Extension`.
 
+### Refusals
+
+An extension route that refuses a request returns `Refusal`. The hub then answers 409 with an `ErrorBody`: its code is `conflict` and its message is the reason. An extension's own refusal must not be 401 or 404. When a call that presents the credential gets 401 (`unauthorized`), the client drops its registration, because it cannot tell an extension's 401 from the hub's. A 404 on an extension route does not drop the registration, but a client reads it as "no such item". So keep 404 for a real miss, such as a lookup of a key that is not there. `HubError` can answer any code, so it can send a 401 by mistake. `Refusal` answers only 409. The rejected alternative was to state the rule in the docs alone, which every extension author then had to find and follow.
+
 ## Registration
 
 ```text
