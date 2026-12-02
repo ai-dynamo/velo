@@ -902,3 +902,14 @@ Test: `a_reply_decoder_can_wait_for_the_last_client_to_drop`
 
 Test: `a_recovery_observer_can_open_a_typed_client_while_registration_finishes`
 (`lib/velo-hub/tests/client.rs`).
+
+## Send the work that follows a state change from a task, not from the request handler
+
+**Rule.** When an HTTP handler changes shared state and then owes more work for that change, such as pushes to every member, run that work in a spawned task that outlives the request. Do not await it in the handler. hyper drops a handler's future when its caller closes the socket, at whatever await it is on.
+
+**Failure.** The hub guide's live-config route changed the config and then awaited one push per member. An operator's client that timed out after the state changed dropped the handler at the first member's send. The state had changed, so later registrants got the new config in their reply, but the members after the first kept the old config until the next write. A member whose send waited long held back every member after it for as long. The hub's own registration runs as a task (`hub_task`) for the same reason.
+
+**Test.** Drive the handler as hyper does: poll its future once, then drop it. Check that the state changed and that every member still gets the push. With the pushes awaited in the handler, one member of three got it.
+
+Test: `live_config::a_write_whose_request_is_dropped_still_pushes_to_every_member`
+(`lib/velo-hub/tests/hub_guide/live_config.rs`).

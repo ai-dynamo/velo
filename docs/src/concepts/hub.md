@@ -144,7 +144,7 @@ The blanket impl does the fencing that each extension must get right:
 - `Members::update(&auth, |state| ..)` is the owner-scoped write. It applies only if the lease's epoch is the epoch the owner joined with, checked under the lock of the write. Otherwise it answers 409 and changes nothing, so a route that authorized before the owner registered again cannot write with that stale lease.
 - `Members::update_global(|state| ..)` is the write of a writer that is not a member, such as an operator's route or a tier change that the hub makes. No member owns it, so no lease fences it. An owner-scoped write must not use it, because it would let a stale lease through.
 
-`update` and `update_global` change the state and return the members to push to, under the lock where `joined` adds a member and makes the reply. So the guarantee from [Replies](#replies) holds by construction: an update that runs before the commit is in the reply, and an update after it pushes to the new member. The extension sends the pushes after the update returns. A push can reach a member before its register answer does, so the reply and each push carry a version. Within one registration the client keeps the highest; a new registration's reply replaces what it held; a reply or a push for another registration changes nothing. [Write a hub extension](hub-extensions.md#5-keep-the-highest-version-within-a-registration) shows the rule and tests it.
+`update` and `update_global` change the state and return the members to push to, under the lock where `joined` adds a member and makes the reply. So the guarantee from [Replies](#replies) holds by construction: an update that runs before the commit is in the reply, and an update after it pushes to the new member. The extension sends the pushes after the update returns, from a task that outlives the request. hyper drops a handler's future when its caller closes the socket, and the state has changed by then. A handler that awaited its pushes would stop at the member whose send was in flight, and the rest would keep the old state until the next update. A push can reach a member before its register answer does, so the reply and each push carry a version. Within one registration the client keeps the highest; a new registration's reply replaces what it held; a reply or a push for another registration changes nothing. [Write a hub extension](hub-extensions.md#5-keep-the-highest-version-within-a-registration) shows the rule and tests it.
 
 ```rust,ignore
 #[derive(Default)]
@@ -174,7 +174,8 @@ async fn set(State(ext): State<Arc<EngineConfig>>, auth: Authorized, HubJson(con
         state.config = config;
         state.clone()
     })?;
-    push(&update.push_to, &update.value); // after the lock
+    // After the lock, in a task: hyper drops this future if the caller goes away.
+    tokio::spawn(async move { push(&update.push_to, &update.value).await });
     Ok(())
 }
 ```
