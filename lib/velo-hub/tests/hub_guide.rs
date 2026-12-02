@@ -819,3 +819,15 @@ async fn the_last_registration_can_apply_when_its_join_started_first() {
         "the last registration must receive updates"
     );
 }
+
+/// `Committed` has a new public field, `hub_id`, so a struct literal of it,
+/// as in a test that calls `commit` directly, fails with E0063. The
+/// migration guide must say to add the field.
+#[test]
+fn migration_covers_the_required_hub_id_in_committed_literals() {
+    let migration = include_str!("../../../docs/src/guides/migrate-hub-extensions.md");
+    assert!(
+        migration.contains("Committed") && migration.contains("hub_id"),
+        "a downstream Committed literal needs the new hub_id field"
+    );
+}

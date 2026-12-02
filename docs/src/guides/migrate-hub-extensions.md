@@ -5,13 +5,14 @@ SPDX-License-Identifier: Apache-2.0
 
 # Move a hub extension to 0.23.0
 
-velo-hub 0.23.0 changes how an extension and its client are written. It makes five breaking changes:
+velo-hub 0.23.0 changes how an extension and its client are written. It makes six breaking changes:
 
 - `Extension::NAME` and `Extension::Registration` move to a protocol type, `Extension::Protocol`.
 - `Extension::commit` returns the extension's reply.
 - `velo_hub::client::Extensions` is a struct, not a `BTreeMap`.
 - `RegisterResponse` has a new public field, `extensions`.
 - `ClientError` has a new variant, `Reply`.
+- `Committed` has a new public field, `hub_id`.
 
 The wire format stays compatible. A client from before 0.23.0 ignores the replies in a register answer, and a client from 0.23.0 reads an answer without them as empty. So old and new clients and hubs still work together.
 
@@ -94,6 +95,19 @@ match error {
 ```
 
 `ReplyError` is in `velo_hub::protocol`. A `match` with a `_` arm needs no change.
+
+## Add `hub_id` to a `Committed` literal
+
+`Committed`, the registration that `commit` and `on_registered` see, has a new public field, `hub_id`: the hub that holds the registration. After a new hub attached, an extension can still get a late commit from the hub before it, and `hub_id` tells the two apart. Code that builds a `Committed` with a struct literal, such as a test that calls `commit` directly, fails with E0063 until it sets the field:
+
+```rust,ignore
+let committed = Committed {
+    // the fields you had
+    hub_id: HubId::new(),
+};
+```
+
+`HubId` is in `velo_hub::protocol`. Use the id of the hub the test stands for: `Hub::hub_id()`, or `AttachContext::hub_id()` in `attach`.
 
 ## New in 0.23.0, not required
 
