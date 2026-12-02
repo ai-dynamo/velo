@@ -35,5 +35,19 @@ class HubGuide(unittest.TestCase):
         compile_example("\n".join(excerpt(name) for name in ("protocol", "extension", "update", "client")))
 
 
+    @unittest.skip("the protocol does not supply the response type of GET /config")
+    def test_the_protocol_supplies_the_route_response_type(self):
+        compile_example(excerpt("protocol") + """
+use velo_hub::client::{ClientError, HubClient};
+
+pub async fn config_changed(client: &HubClient) -> Result<bool, ClientError> {
+    let live_config = client.ext_typed::<LiveConfigProtocol>();
+    let joined = live_config.reply()?;
+    let now = live_config.get("/config").await?;
+    Ok(now.version != joined.version)
+}
+""")
+
+
 if __name__ == "__main__":
     unittest.main()
