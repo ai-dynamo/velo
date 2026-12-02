@@ -1676,3 +1676,58 @@ async fn a_re_registration_cancelled_unanswered_clears_the_reply_watch() {
     );
     hub.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "F1: reply decoding holds the watch read lock"]
+async fn a_reply_decoder_can_wait_for_the_last_client_to_drop() {
+    use std::cell::Cell;
+    use std::sync::mpsc;
+
+    thread_local! {
+        static CLIENT: Cell<Option<HubClient>> = const { Cell::new(None) };
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    #[serde(try_from = "Badge")]
+    struct Decoded;
+
+    impl TryFrom<Badge> for Decoded {
+        type Error = &'static str;
+
+        fn try_from(_: Badge) -> Result<Self, Self::Error> {
+            let client = CLIENT.take().unwrap();
+            let (done, dropped) = mpsc::channel();
+            std::thread::spawn(move || {
+                drop(client);
+                let _ = done.send(());
+            });
+            dropped
+                .recv_timeout(Duration::from_secs(1))
+                .map_err(|_| "last HubClient drop blocked during reply decode")?;
+            Ok(Decoded)
+        }
+    }
+
+    struct Protocol;
+    impl ExtensionProtocol for Protocol {
+        const NAME: &'static str = BadgeProtocol::NAME;
+        type Registration = Label;
+        type Reply = Decoded;
+    }
+
+    let hub = badge_hub().await;
+    let mut results = Vec::new();
+    for use_watch in [false, true] {
+        let client = client_for(&hub);
+        client.register_peer(make_peer(), badge("a")).await.unwrap();
+        let ext = client.ext_typed::<Protocol>();
+        CLIENT.set(Some(client));
+        results.push(if use_watch {
+            ext.watch_reply().current()
+        } else {
+            ext.reply()
+        });
+    }
+    hub.shutdown().await.unwrap();
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+}
