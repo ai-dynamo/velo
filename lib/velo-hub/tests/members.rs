@@ -1,0 +1,479 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! `Members<T>` and `MemberExtension`, from a downstream crate.
+//!
+//! `Config` below is the shape the type is for: members share one value,
+//! a registrant learns it in its reply, and an update pushes it to the
+//! members. The reply's guarantee is that a member never misses an update:
+//! the update either lands in the reply or pushes to the new member. That
+//! holds only because `Members` adds the member and reads the reply under
+//! the lock under which `update` changes the value and takes its push set.
+//! The hub's registration lock does not cover an update route.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use common::*;
+use parking_lot::Mutex;
+use velo_hub::axum::extract::State;
+use velo_hub::axum::routing::post;
+use velo_hub::axum::{Json, Router};
+use velo_hub::protocol::{
+    CREDENTIAL_HEADER, Credential, ErrorCode, ExtensionProtocol, RegisterResponse,
+    RegistrationEpoch, extension_root,
+};
+use velo_hub::store::testing::FaultStore;
+use velo_hub::store::{Incarnation, Removal};
+use velo_hub::velo::{InstanceId, PeerInfo};
+use velo_hub::{
+    Authorized, Committed, Extension, Hub, HubError, Lease, MemberExtension, Members, Txn,
+};
+
+// ---- the extension under test ---------------------------------------------
+
+pub struct ConfigProtocol;
+
+impl ExtensionProtocol for ConfigProtocol {
+    const NAME: &'static str = "config";
+    type Registration = ();
+    /// The value at the moment the registrant joined.
+    type Reply = u64;
+}
+
+#[derive(Default)]
+struct ConfigState {
+    value: u64,
+    joins: usize,
+    lefts: usize,
+    /// Each join, leave and update, in lock order.
+    log: Vec<String>,
+}
+
+#[derive(Default)]
+struct Config {
+    members: Members<ConfigState>,
+    /// The next `joined` waits here, inside the critical section that
+    /// adds the member, so a test can start an update while it is held.
+    pause_next_join: Mutex<Option<Arc<std::sync::Barrier>>>,
+}
+
+impl Config {
+    fn set(&self, auth: &Authorized, value: u64) -> Result<velo_hub::Update<()>, HubError> {
+        self.members.update(auth, |state| {
+            state.value = value;
+            state.log.push(format!("update {value}"));
+        })
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.members.read(|state, _| state.log.clone())
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        self.members.read(|state, _| (state.joins, state.lefts))
+    }
+}
+
+impl MemberExtension for Config {
+    type Protocol = ConfigProtocol;
+    type State = ConfigState;
+
+    fn members(&self) -> &Members<ConfigState> {
+        &self.members
+    }
+
+    fn joined(&self, state: &mut ConfigState, owner: InstanceId, _payload: ()) -> Option<u64> {
+        state.joins += 1;
+        state.log.push(format!("join {owner}"));
+        if let Some(barrier) = self.pause_next_join.lock().take() {
+            // A worker thread blocked in a plain wait can strand a task in
+            // its LIFO slot; see the coding gotchas.
+            tokio::task::block_in_place(|| barrier.wait());
+        }
+        Some(state.value)
+    }
+
+    fn left(&self, state: &mut ConfigState, owner: InstanceId) {
+        state.lefts += 1;
+        state.log.push(format!("leave {owner}"));
+    }
+
+    fn control_routes(self: Arc<Self>) -> Router {
+        Router::new()
+            .route(
+                "/instances/{instance_id}/value",
+                post(
+                    |State(config): State<Arc<Config>>,
+                     auth: Authorized,
+                     Json(value): Json<u64>| async move {
+                        let update = config.set(&auth, value)?;
+                        let ids: Vec<InstanceId> =
+                            update.push_to.iter().map(|member| member.id).collect();
+                        Ok::<_, HubError>(Json(ids))
+                    },
+                ),
+            )
+            .with_state(self)
+    }
+}
+
+// ---- helpers --------------------------------------------------------------
+
+async fn config_hub(config: Arc<Config>) -> (Arc<FaultStore>, Hub) {
+    let store = Arc::new(FaultStore::default());
+    let hub = builder()
+        .store(store.clone())
+        .extension(config)
+        .serve()
+        .await
+        .unwrap();
+    (store, hub)
+}
+
+/// Register `peer`, opted into `config`.
+async fn join(hub: &Hub, peer: &PeerInfo, credential: Option<&Credential>) -> RegisterResponse {
+    register(
+        hub,
+        &request_with(peer, &[(ConfigProtocol::NAME, serde_json::Value::Null)]),
+        credential,
+    )
+    .await
+}
+
+fn reply(response: &RegisterResponse) -> Option<u64> {
+    response
+        .extensions
+        .get(ConfigProtocol::NAME)
+        .map(|value| serde_json::from_value(value.clone()).unwrap())
+}
+
+fn authorized(hub: &Hub, owner: InstanceId, response: &RegisterResponse) -> Authorized {
+    let lease = hub
+        .authority()
+        .authorize(owner, Some(&response.credential))
+        .unwrap();
+    Authorized { owner, lease }
+}
+
+/// Commit a registration of `owner` straight through the `Extension`
+/// impl, as the hub does under its lock.
+fn commit(
+    config: &Config,
+    owner: InstanceId,
+    incarnation: u64,
+    opted_in: bool,
+) -> (Lease, Option<u64>) {
+    let peer = make_peer();
+    let epoch = RegistrationEpoch::new();
+    let incarnation = Incarnation::from_u64(incarnation);
+    let previous = config.members.member(owner).map(|member| Lease {
+        incarnation: member.incarnation,
+        epoch: member.epoch,
+    });
+    let mut extensions = BTreeMap::new();
+    if opted_in {
+        extensions.insert(ConfigProtocol::NAME.to_string(), serde_json::Value::Null);
+    }
+    let reply = Extension::commit(
+        config,
+        opted_in.then_some(()),
+        &Committed {
+            owner,
+            peer: &peer,
+            incarnation,
+            epoch,
+            previous,
+            extensions: &extensions,
+        },
+    );
+    (Lease { incarnation, epoch }, reply)
+}
+
+// ---- ordering -------------------------------------------------------------
+
+/// An update that runs beside a registration either runs before the
+/// commit, and the reply carries the new value, or includes the new member
+/// in its push set. The test forces each order with a barrier, and holds
+/// the two calls in flight together each time:
+///
+/// 1. The update waits on a barrier that `joined` releases from inside the
+///    critical section that adds the member. The update then runs into the
+///    held lock: it must see the new member, and the reply is the old value.
+/// 2. The registration stops before its store write, ahead of the commit.
+///    The update releases it from inside its own critical section, so the
+///    commit runs into the held lock: the update's push set lacks the new
+///    member, and the reply must carry the new value.
+///
+/// A `Members` that made the reply in one critical section and added the
+/// member in a second one fails order 1 in about 1 run of 5: the update
+/// takes the lock between the two, so it misses the member that got the
+/// old value. A `Members` that took the push set and then changed the
+/// value in a second critical section would miss a member the same way.
+/// No test can hold a commit inside that gap. What rules it out is the
+/// shape of `update`: its closure runs inside the lock that takes the
+/// push set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_beside_a_registration_reaches_the_new_member() {
+    let config = Arc::new(Config::default());
+    let (store, hub) = config_hub(config.clone()).await;
+    let writer = make_peer();
+    let response = join(&hub, &writer, None).await;
+    assert_eq!(reply(&response), Some(0));
+    let auth = authorized(&hub, writer.instance_id(), &response);
+
+    // 1. The update meets the join's critical section.
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    *config.pause_next_join.lock() = Some(barrier.clone());
+    let updater = tokio::task::spawn_blocking({
+        let config = config.clone();
+        move || {
+            barrier.wait();
+            config.set(&auth, 1).unwrap()
+        }
+    });
+    let early = make_peer();
+    let early_reply = reply(&join(&hub, &early, None).await);
+    let update = updater.await.unwrap();
+    let pushed: Vec<InstanceId> = update.push_to.iter().map(|member| member.id).collect();
+    assert_eq!(
+        config.log()[1..],
+        [
+            format!("join {}", early.instance_id()),
+            "update 1".to_string()
+        ],
+        "the update ran after the join"
+    );
+    assert_eq!(early_reply, Some(0), "the join replied before the update");
+    assert!(
+        pushed.contains(&early.instance_id()),
+        "an update after the join must push to the new member: {pushed:?}"
+    );
+
+    // 2. The commit meets the update's critical section.
+    let late = make_peer();
+    let gate = store.gate_next_put();
+    let registration = tokio::spawn({
+        let hub_url = control(&hub, "");
+        let late = late.clone();
+        async move {
+            let body = request_with(&late, &[(ConfigProtocol::NAME, serde_json::Value::Null)]);
+            let response = http()
+                .post(format!("{hub_url}{}", velo_hub::protocol::paths::INSTANCES))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            response.json::<RegisterResponse>().await.unwrap()
+        }
+    });
+    gate.entered().await;
+    let update = config
+        .members
+        .update(&auth, |state| {
+            state.value = 2;
+            state.log.push("update 2".to_string());
+            gate.release();
+        })
+        .unwrap();
+    let late_reply = reply(&registration.await.unwrap());
+    let pushed: Vec<InstanceId> = update.push_to.iter().map(|member| member.id).collect();
+    assert_eq!(
+        config.log()[3..],
+        [
+            "update 2".to_string(),
+            format!("join {}", late.instance_id())
+        ],
+        "the update ran before the commit"
+    );
+    assert!(
+        !pushed.contains(&late.instance_id()),
+        "the update ran before the member joined: {pushed:?}"
+    );
+    assert_eq!(
+        late_reply,
+        Some(2),
+        "an update before the commit must be in the reply"
+    );
+
+    hub.shutdown().await.unwrap();
+}
+
+// ---- fencing --------------------------------------------------------------
+
+/// `on_removed` can name an incarnation older than the one that joined
+/// (a removal of the previous registration that arrives after the owner
+/// registered again), and can arrive twice. Both are ignored: the later
+/// registration stays, and `left` runs once per member.
+#[test]
+fn a_stale_or_repeated_removal_is_ignored() {
+    let config = Config::default();
+    let owner = InstanceId::new_v4();
+    commit(&config, owner, 1, true);
+    commit(&config, owner, 2, true);
+    // A re-registration leaves and joins again.
+    assert_eq!(config.counts(), (2, 1));
+
+    Extension::on_removed(
+        &config,
+        Removal {
+            id: owner,
+            incarnation: Incarnation::from_u64(1),
+        },
+    );
+    assert_eq!(
+        config.members.member(owner).map(|m| m.incarnation),
+        Some(Incarnation::from_u64(2)),
+        "a removal of an older incarnation removed the later one"
+    );
+    assert_eq!(config.counts(), (2, 1));
+
+    let removal = Removal {
+        id: owner,
+        incarnation: Incarnation::from_u64(2),
+    };
+    Extension::on_removed(&config, removal);
+    assert_eq!(config.members.member(owner), None);
+    assert_eq!(config.counts(), (2, 2));
+    Extension::on_removed(&config, removal);
+    assert_eq!(config.counts(), (2, 2), "a second delivery ran left again");
+}
+
+/// A route authorizes, then pauses; the owner registers again, so its
+/// epoch moves from A to B; the route then writes with the lease of A. The
+/// write must be refused with 409 and change nothing, because `update`
+/// checks the lease against the epoch the owner joined with under the lock
+/// of the write. Recording the epoch without that check would let the
+/// stale write through. A writer that is not a member is refused the same
+/// way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_under_a_stale_lease_is_refused() {
+    let config = Arc::new(Config::default());
+    let (_store, hub) = config_hub(config.clone()).await;
+    let owner = make_peer();
+    let first = join(&hub, &owner, None).await;
+    let stale = authorized(&hub, owner.instance_id(), &first);
+
+    let second = join(&hub, &owner, Some(&first.credential)).await;
+    let current = authorized(&hub, owner.instance_id(), &second);
+    assert_ne!(stale.lease.epoch, current.lease.epoch);
+
+    let error = config.set(&stale, 7).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Conflict);
+    assert_eq!(config.members.read(|state, _| state.value), 0);
+
+    let update = config.set(&current, 7).unwrap();
+    assert_eq!(config.members.read(|state, _| state.value), 7);
+    assert_eq!(
+        update
+            .push_to
+            .iter()
+            .map(|member| member.id)
+            .collect::<Vec<_>>(),
+        [owner.instance_id()]
+    );
+
+    // Registered, but not a member.
+    let outsider = make_peer();
+    let response = register_plain(&hub, &outsider, None).await;
+    let error = config
+        .set(&authorized(&hub, outsider.instance_id(), &response), 8)
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Conflict);
+    assert_eq!(config.members.read(|state, _| state.value), 7);
+
+    hub.shutdown().await.unwrap();
+}
+
+// ---- opt-out --------------------------------------------------------------
+
+/// A registrant that did not opt in never reaches `joined`, and `commit`
+/// returns no reply for it, even before the hub strips replies for
+/// registrants that did not opt in. A member that registers again without
+/// opting in leaves.
+#[tokio::test]
+async fn a_registrant_that_did_not_opt_in_never_joins() {
+    let config = Config::default();
+    let owner = InstanceId::new_v4();
+    let peer = make_peer();
+    let extensions = BTreeMap::new();
+    let txn = Txn {
+        owner,
+        peer: &peer,
+        epoch: RegistrationEpoch::new(),
+        previous: None,
+        extensions: &extensions,
+    };
+    let staged = Extension::prepare(&config, &txn, None).await.unwrap();
+    assert!(staged.is_none());
+    let (_, reply) = commit(&config, owner, 1, false);
+    assert_eq!(reply, None);
+    assert_eq!(config.counts(), (0, 0));
+    assert!(config.members.members().is_empty());
+
+    let (_, reply) = commit(&config, owner, 2, true);
+    assert_eq!(reply, Some(0));
+    let (_, reply) = commit(&config, owner, 3, false);
+    assert_eq!(reply, None);
+    assert_eq!(config.counts(), (1, 1));
+    assert!(config.members.members().is_empty());
+}
+
+/// Through a hub: the answer to a registrant that did not opt in has no
+/// reply from the extension, and the registrant is not a member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_registrant_that_did_not_opt_in_gets_no_reply() {
+    let config = Arc::new(Config::default());
+    let (_store, hub) = config_hub(config.clone()).await;
+    let response = register_plain(&hub, &make_peer(), None).await;
+    assert_eq!(reply(&response), None);
+    assert!(config.members.members().is_empty());
+    assert_eq!(config.counts(), (0, 0));
+    hub.shutdown().await.unwrap();
+}
+
+// ---- a downstream type ----------------------------------------------------
+
+/// A type in this crate implements `MemberExtension` and the hub takes it
+/// by value or in an `Arc`, with no type named at the call. Its control
+/// route updates through `Members::update` with the route's `Authorized`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_downstream_member_extension_is_added_by_value_or_in_an_arc() {
+    let by_value = builder()
+        .extension(Config::default())
+        .serve()
+        .await
+        .unwrap();
+    assert!(by_value.extension::<Config>().is_some());
+    by_value.shutdown().await.unwrap();
+
+    let config = Arc::new(Config::default());
+    let hub = builder().extension(config.clone()).serve().await.unwrap();
+    assert!(Arc::ptr_eq(&hub.extension::<Config>().unwrap(), &config));
+
+    let peer = make_peer();
+    let response = join(&hub, &peer, None).await;
+    let pushed: Vec<InstanceId> = http()
+        .post(control(
+            &hub,
+            &format!(
+                "{}/instances/{}/value",
+                extension_root(ConfigProtocol::NAME),
+                peer.instance_id()
+            ),
+        ))
+        .header(CREDENTIAL_HEADER, response.credential.to_header_value())
+        .json(&5u64)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pushed, [peer.instance_id()]);
+    assert_eq!(config.members.read(|state, _| state.value), 5);
+    hub.shutdown().await.unwrap();
+}

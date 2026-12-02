@@ -118,6 +118,60 @@ A lost reply loses the state that it carries, so the hub does not send an answer
 
 The hub leaves `extensions` out of an answer that has no reply, and a client reads an answer without the field as empty. A client from before replies ignores the field. So old and new clients and hubs still work together.
 
+### Member extensions
+
+Most extensions keep a set of members and push state to them. `MemberExtension` is the short form of `Extension` for them. A blanket impl makes each `MemberExtension` an `Extension`, so the hub takes it by value or in an `Arc`. You write three hooks:
+
+| Hook | When |
+|---|---|
+| `check` | in `prepare`, for a registrant that opted in; can reject |
+| `joined` | in `commit`, for a registrant that opted in; returns the reply |
+| `left` | when a member leaves: a removal, or a registration that does not opt in |
+
+`Members<T>` holds the members and the state `T` under one lock. Each member has the incarnation and the epoch of the registration that joined. `joined` and `left` get `&mut T` and run under that lock. A member that registers again leaves and joins again in one critical section.
+
+The blanket impl does the fencing that each extension must get right:
+
+- A removal that names an older incarnation than the one that joined is ignored. A removal that arrives twice runs `left` once.
+- `Members::update(&auth, |state| ..)` is the owner-scoped write. It applies only if the lease's epoch is the epoch the owner joined with, checked under the lock of the write. Otherwise it answers 409 and changes nothing, so a route that authorized before the owner registered again cannot write with that stale lease.
+
+`update` changes the state and returns the members to push to, under the lock where `joined` adds a member and makes the reply. So the guarantee from [Replies](#replies) holds by construction: an update that runs before the commit is in the reply, and an update after it pushes to the new member. The extension sends the pushes after `update` returns. A push can reach a member before its register answer does, so the reply and each push carry a version, and the client keeps the highest.
+
+```rust,ignore
+#[derive(Default)]
+struct EngineConfig {
+    members: Members<Versioned>, // Versioned { version: u64, config: String }
+}
+
+impl MemberExtension for EngineConfig {
+    type Protocol = EngineConfigProtocol; // Registration = (), Reply = Versioned
+    type State = Versioned;
+
+    fn members(&self) -> &Members<Versioned> {
+        &self.members
+    }
+
+    fn joined(&self, state: &mut Versioned, _owner: InstanceId, _payload: ()) -> Option<Versioned> {
+        Some(state.clone())
+    }
+}
+
+// A control route at /instances/{instance_id}/config.
+async fn set(State(ext): State<Arc<EngineConfig>>, auth: Authorized, HubJson(config): HubJson<String>)
+    -> Result<(), HubError>
+{
+    let update = ext.members().update(&auth, |state| {
+        state.version += 1;
+        state.config = config;
+        state.clone()
+    })?;
+    push(&update.push_to, &update.value); // after the lock
+    Ok(())
+}
+```
+
+The doc comment of `MemberExtension` has this example in full, and `cargo test --doc` compiles it. The full `Extension` stays for an extension that hides or revokes in `prepare`. velo-hub can have only one blanket impl of `Extension`.
+
 ## Registration
 
 ```text

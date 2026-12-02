@@ -123,6 +123,11 @@ path = "tests/client_unregister.rs"
 required-features = ["test-support", "client"]
 
 [[test]]
+name = "members"
+path = "tests/members.rs"
+required-features = ["test-support"]
+
+[[test]]
 name = "services"
 path = "tests/services.rs"
 required-features = ["test-support", "client"]
