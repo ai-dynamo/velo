@@ -831,3 +831,41 @@ fn migration_covers_the_required_hub_id_in_committed_literals() {
         "a downstream Committed literal needs the new hub_id field"
     );
 }
+
+/// Re-registering the replacement client changes its epoch before its new
+/// reply applies. That gap must not let a stopped hub's late reply back in.
+#[ignore = "F1: a delayed reply restores the stopped hub's config"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacing_the_new_epoch_keeps_a_stopped_hubs_reply_out() {
+    let (old_hub, _) = live_config_hub().await;
+    assert_eq!(operator_sets(&old_hub, "old").await.status(), 200);
+    let (old_client, velo, latest) = member(&old_hub).await;
+    let old_join = latest.begin_join(&old_client);
+    let extensions = Extensions::new().with::<LiveConfigProtocol>(()).unwrap();
+    let old = old_client
+        .register(&velo, extensions.clone())
+        .await
+        .unwrap();
+    old_hub.shutdown().await.unwrap();
+
+    let (new_hub, _) = live_config_hub().await;
+    assert_eq!(operator_sets(&new_hub, "replacement").await.status(), 200);
+    let new_client = client_for(&new_hub);
+    join(&new_client, &velo, &latest).await.unwrap();
+    let before = latest.get().unwrap();
+    assert_eq!(before.config, "replacement");
+    let renewing = latest.begin_join(&new_client);
+    let previous = new_client.registration().unwrap().epoch;
+    let renewed = new_client.register(&velo, extensions).await.unwrap();
+    assert_ne!(previous, renewed.epoch);
+    drop(renewing); // Cancel after registration, before applying its reply.
+
+    old_join.apply_reply(old.epoch, old.reply::<LiveConfigProtocol>().unwrap());
+    assert_eq!(
+        latest.get(),
+        Some(before),
+        "a stopped hub replaced the new config"
+    );
+    new_client.unregister().await.unwrap();
+    new_hub.shutdown().await.unwrap();
+}
