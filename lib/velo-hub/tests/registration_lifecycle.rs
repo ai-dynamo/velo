@@ -709,3 +709,29 @@ async fn successful_reregistration_starts_a_fresh_bundle_generation_domain() {
     assert_eq!(hit.generation, 1);
     assert_eq!(hit.epoch, replacement.epoch);
 }
+
+#[tokio::test]
+#[ignore = "F6: a struct with a raw field accepts deeper JSON than the book states"]
+async fn a_struct_reply_can_preserve_a_raw_field_beyond_127_levels() {
+    #[derive(Clone, Serialize, serde::Deserialize)]
+    struct ConfigReply {
+        revision: u64,
+        config: Box<RawValue>,
+    }
+
+    let text = format!("{}null{}", "[".repeat(128), "]".repeat(128));
+    let reply = ConfigReply {
+        revision: 7,
+        config: RawValue::from_string(text.clone()).unwrap(),
+    };
+    let received = fixed_reply(register_fixed(reply).await).await;
+    let decoded: ConfigReply = serde_json::from_str(received.get()).unwrap();
+    assert_eq!(decoded.revision, 7);
+    assert_eq!(decoded.config.get(), text);
+
+    let book = include_str!("../../../docs/src/concepts/hub.md");
+    assert!(
+        !book.contains("or a struct decodes at most 127 levels"),
+        "a struct reply with a raw config field decoded all 128 arrays after HTTP 200"
+    );
+}
