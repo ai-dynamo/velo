@@ -249,7 +249,27 @@ The client is a cheap handle; its clones share the one registration. Dropping th
 
 velo keeps its discovery for as long as it lives, so the discovery that `velo_builder()` installs is a separate handle, `HubDiscovery`, that holds no registration. If velo held the client itself, the registration would live as long as velo does, and dropping the client would not unregister. The heartbeat handler and `ExtClient` hold the registration weakly for the same reason.
 
-`client.ext(name)` makes JSON calls under `/v1/ext/{name}`. `get` and `post` use the public listener. `control_get`, `control_post`, and `control_delete` use the control listener and send the registration's credential; once every `HubClient` clone is dropped, they answer `NotRegistered`. A bundle crate builds its typed client on it. Every error that the hub answers is a `ClientError::Hub` with the hub's `ErrorCode`, so a caller acts on the code.
+`client.ext(name)` makes JSON calls under `/v1/ext/{name}`. `get` and `post` use the public listener. `control_get`, `control_post`, and `control_delete` use the control listener and send the registration's credential; once every `HubClient` clone is dropped, they answer `NotRegistered`. Every error that the hub answers is a `ClientError::Hub` with the hub's `ErrorCode`, so a caller acts on the code.
+
+### Typed client
+
+A client that has an extension's `ExtensionProtocol` type uses it for the opt-in, the reply, and the calls. It does not write the extension's name or a `serde_json::Value`:
+
+```rust,ignore
+use velo_hub::client::Extensions;
+
+let extensions = Extensions::new().with::<Badge>(Label { label: "a".into() })?;
+let response = hub.register(&velo, extensions).await?;
+let reply: BadgeReply = response.reply::<Badge>()?;
+
+let badges = hub.ext_typed::<Badge>();
+let read: BadgeReply = badges.get(&format!("/badges/{}", response.instance_id)).await?;
+let now = badges.reply()?; // the reply in the registration the client holds now
+```
+
+`Extensions::with::<P>` puts the payload under `P::NAME`. `Extensions::insert` takes a name and a JSON value, for a caller without the protocol type. `RegisterResponse::reply::<P>()` is in `velo-hub-ext`, so a client without the velo runtime reads replies too. It fails with `ReplyError::Missing` when the answer has no reply from that extension. Then the registrant did not opt in, the extension replied nothing, or the hub is from before replies. It fails with `ReplyError::Decode` when the reply is not `P::Reply`. Both errors name the extension.
+
+`ext_typed::<P>()` returns a `TypedExtClient<P>`. It has the calls of `ext(P::NAME)`, and `reply()`, which answers `NotRegistered` while the client holds no registration. A reply belongs to one registration. After a hub restart, the client registers again and gets a new reply. `watch_reply()` follows it: `changed()` gives the new reply after each registration, and `NotRegistered` as soon as the client drops its registration. The client drops it on a rejected credential, on a re-registration that got no answer, and on `unregister`. The watch never shows a reply while `registration()` is `None`, because the client writes both under one lock. It ends (`changed()` gives `None`) when the last `HubClient` is dropped, also while an extension call is still running.
 
 The default HTTP client has a 5 s connect timeout and a 60 s request timeout. A registration on a hub with default settings and up to two extensions of its own takes at most 50 s: 5 s to wait for the lock, and 5 s for each step under it (the built-in service directory counts as an extension). A caller that passes its own `reqwest::Client` sets its own timeouts.
 

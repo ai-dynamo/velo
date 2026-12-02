@@ -7,13 +7,12 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use common::*;
 use serde::{Deserialize, Serialize};
 use velo_hub::Hub;
-use velo_hub::client::{ClientError, HubClient, HubClientBuilder};
+use velo_hub::client::{ClientError, Extensions, HubClient, HubClientBuilder, ReplyWatch};
 use velo_hub::protocol::{ErrorCode, ExtensionProtocol, peers_by_instance};
 use velo_hub::store::HubStore;
 use velo_hub::velo::discovery::PeerDiscovery;
@@ -28,8 +27,8 @@ fn client_for(hub: &Hub) -> HubClient {
         .expect("build client")
 }
 
-fn none() -> BTreeMap<String, serde_json::Value> {
-    BTreeMap::new()
+fn none() -> Extensions {
+    Extensions::new()
 }
 
 async fn lookup_status(hub: &Hub, peer: &velo_hub::velo::PeerInfo) -> u16 {
@@ -1148,8 +1147,8 @@ async fn a_slow_registration_after_an_orphan_keeps_its_entry() {
         .await
         .unwrap();
     // Install the handler; refuse the payload so nothing is held.
-    let mut unknown: std::collections::BTreeMap<String, serde_json::Value> = Default::default();
-    unknown.insert("no-such-extension".into(), serde_json::Value::Null);
+    let mut unknown = Extensions::new();
+    unknown.insert("no-such-extension", serde_json::Value::Null);
     assert!(client.register(&velo, unknown).await.is_err());
     // An orphan: a registration the client never got.
     let _orphan = register(&hub, &request(&velo.peer_info()), None).await;
@@ -1176,9 +1175,9 @@ async fn a_slow_registration_after_an_orphan_keeps_its_entry() {
     hub.shutdown().await.unwrap();
 }
 
-fn slow_opt_in() -> std::collections::BTreeMap<String, serde_json::Value> {
-    let mut m = std::collections::BTreeMap::new();
-    m.insert("slow".to_string(), serde_json::Value::Null);
+fn slow_opt_in() -> Extensions {
+    let mut m = Extensions::new();
+    m.insert("slow", serde_json::Value::Null);
     m
 }
 
@@ -1272,4 +1271,755 @@ async fn an_unresolved_write_answers_recovered_and_the_credential_recovers() {
         .expect("the credential recovers the reserved entry");
     assert_ne!(again.epoch, first.epoch);
     assert!(!*client.recovered().borrow());
+}
+
+// ---- typed extension clients ----------------------------------------------
+
+/// The badge extension's wire contract. A registrant opts in with a label;
+/// the reply is its badge, which carries the registration's epoch, so a
+/// reply from one registration differs from the reply of the next.
+struct BadgeProtocol;
+
+impl ExtensionProtocol for BadgeProtocol {
+    const NAME: &'static str = "badge";
+    type Registration = Label;
+    type Reply = Badge;
+}
+
+/// The same name as [`BadgeProtocol`] with another reply type: a client
+/// built against another version of the protocol.
+struct WrongBadgeProtocol;
+
+impl ExtensionProtocol for WrongBadgeProtocol {
+    const NAME: &'static str = "badge";
+    type Registration = Label;
+    type Reply = u64;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Label {
+    label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Badge {
+    label: String,
+    epoch: velo_hub::protocol::RegistrationEpoch,
+}
+
+/// Badges by owner. It replies only to a registrant that opted in. It
+/// fences nothing: each test has one registrant at a time.
+#[derive(Default)]
+struct Badges {
+    held: parking_lot::Mutex<std::collections::HashMap<velo_hub::velo::InstanceId, Badge>>,
+}
+
+impl velo_hub::Extension for Badges {
+    type Protocol = BadgeProtocol;
+    type Staged = Option<Label>;
+
+    async fn prepare(
+        &self,
+        _: &velo_hub::Txn<'_>,
+        payload: Option<Label>,
+    ) -> Result<Option<Label>, velo_hub::Rejection> {
+        Ok(payload)
+    }
+
+    fn commit(&self, staged: Option<Label>, reg: &velo_hub::Committed<'_>) -> Option<Badge> {
+        let mut held = self.held.lock();
+        let Some(Label { label }) = staged else {
+            held.remove(&reg.owner);
+            return None;
+        };
+        let badge = Badge {
+            label,
+            epoch: reg.epoch,
+        };
+        held.insert(reg.owner, badge.clone());
+        Some(badge)
+    }
+
+    fn on_removed(&self, removal: velo_hub::store::Removal) {
+        self.held.lock().remove(&removal.id);
+    }
+
+    fn public_routes(self: std::sync::Arc<Self>) -> velo_hub::axum::Router {
+        velo_hub::axum::Router::new()
+            .route(
+                "/badges/{instance_id}",
+                velo_hub::axum::routing::get(public_badge),
+            )
+            .with_state(self)
+    }
+
+    fn control_routes(self: std::sync::Arc<Self>) -> velo_hub::axum::Router {
+        velo_hub::axum::Router::new()
+            .route(
+                "/instances/{instance_id}",
+                velo_hub::axum::routing::get(own_badge).post(relabel),
+            )
+            .with_state(self)
+    }
+}
+
+type BadgeState = velo_hub::axum::extract::State<std::sync::Arc<Badges>>;
+type BadgeAnswer = Result<velo_hub::axum::Json<Badge>, velo_hub::HubError>;
+
+fn badge_of(badges: &Badges, owner: velo_hub::velo::InstanceId) -> BadgeAnswer {
+    badges
+        .held
+        .lock()
+        .get(&owner)
+        .cloned()
+        .map(velo_hub::axum::Json)
+        .ok_or_else(|| velo_hub::HubError::not_found("no badge"))
+}
+
+async fn public_badge(
+    velo_hub::axum::extract::State(badges): BadgeState,
+    velo_hub::HubPath(owner): velo_hub::HubPath<velo_hub::velo::InstanceId>,
+) -> BadgeAnswer {
+    badge_of(&badges, owner)
+}
+
+async fn own_badge(
+    velo_hub::axum::extract::State(badges): BadgeState,
+    auth: velo_hub::Authorized,
+) -> BadgeAnswer {
+    badge_of(&badges, auth.owner)
+}
+
+async fn relabel(
+    velo_hub::axum::extract::State(badges): BadgeState,
+    auth: velo_hub::Authorized,
+    velo_hub::HubJson(Label { label }): velo_hub::HubJson<Label>,
+) -> BadgeAnswer {
+    let mut held = badges.held.lock();
+    let badge = held
+        .get_mut(&auth.owner)
+        .ok_or_else(|| velo_hub::HubError::not_found("no badge"))?;
+    badge.label = label;
+    Ok(velo_hub::axum::Json(badge.clone()))
+}
+
+fn badge(label: &str) -> Extensions {
+    Extensions::new()
+        .with::<BadgeProtocol>(Label {
+            label: label.to_string(),
+        })
+        .unwrap()
+}
+
+async fn badge_hub() -> Hub {
+    builder()
+        .extension(Badges::default())
+        .serve()
+        .await
+        .unwrap()
+}
+
+/// Wait for the watch's next value; it must come at once, because every
+/// step that changes it has returned before the test looks.
+async fn next_reply(watch: &mut ReplyWatch<BadgeProtocol>) -> Result<Badge, ClientError> {
+    tokio::time::timeout(Duration::from_secs(1), watch.changed())
+        .await
+        .expect("the registration changed, so the watch must have changed")
+        .expect("the client is alive")
+}
+
+/// `with::<P>` puts the payload under `P::NAME`, as JSON; the raw insert
+/// is for a caller without the protocol type.
+#[test]
+fn extensions_key_a_typed_payload_by_the_protocols_name() {
+    let mut extensions = badge("a");
+    assert_eq!(
+        extensions.get(BadgeProtocol::NAME),
+        Some(&serde_json::json!({"label": "a"}))
+    );
+    extensions.insert("other", serde_json::Value::Null);
+    assert_eq!(extensions.get("other"), Some(&serde_json::Value::Null));
+    let map = extensions.into_inner();
+    assert_eq!(map.keys().collect::<Vec<_>>(), ["badge", "other"]);
+}
+
+/// A client opts in with the protocol's payload type, reads the reply as
+/// the protocol's reply type, and calls the routes with types: no
+/// extension name and no `serde_json::Value` in the caller's code.
+#[tokio::test]
+async fn a_typed_client_opts_in_reads_its_reply_and_calls_its_routes() {
+    let hub = badge_hub().await;
+    let client = client_for(&hub);
+    let badges = client.ext_typed::<BadgeProtocol>();
+    assert!(matches!(badges.reply(), Err(ClientError::NotRegistered)));
+
+    let peer = make_peer();
+    let me = peer.instance_id();
+    let response = client.register_peer(peer, badge("a")).await.unwrap();
+    let reply: Badge = response.reply::<BadgeProtocol>().unwrap();
+    assert_eq!(
+        reply,
+        Badge {
+            label: "a".into(),
+            epoch: response.epoch
+        }
+    );
+    assert_eq!(badges.reply().unwrap(), reply);
+
+    let public: Badge = badges.get(&format!("/badges/{me}")).await.unwrap();
+    assert_eq!(public, reply);
+    let relabeled: Badge = badges
+        .control_post(&format!("/instances/{me}"), &Label { label: "b".into() })
+        .await
+        .unwrap();
+    assert_eq!(relabeled.label, "b");
+    let own: Badge = badges
+        .control_get(&format!("/instances/{me}"))
+        .await
+        .unwrap();
+    assert_eq!(own, relabeled);
+    // The reply is the state at registration; a later change does not
+    // rewrite it.
+    assert_eq!(badges.reply().unwrap().label, "a");
+
+    let mut watch = badges.watch_reply();
+    client.unregister().await.unwrap();
+    assert!(matches!(badges.reply(), Err(ClientError::NotRegistered)));
+    assert!(matches!(
+        watch.changed().await,
+        Some(Err(ClientError::NotRegistered))
+    ));
+    // Neither the typed client nor its watch keeps the client alive, and
+    // the watch ends with the client.
+    drop(client);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), watch.changed())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    hub.shutdown().await.unwrap();
+}
+
+/// No reply and a reply of the wrong shape are two errors. No reply means
+/// the registrant did not opt in, the extension replied nothing, or the
+/// hub is from before replies; the error names the extension.
+#[tokio::test]
+async fn a_missing_reply_and_an_undecodable_reply_are_distinct_errors() {
+    use velo_hub::protocol::ReplyError;
+
+    let hub = badge_hub().await;
+    let client = client_for(&hub);
+    let peer = make_peer();
+    let response = client
+        .register_peer(peer.clone(), Extensions::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        response.reply::<BadgeProtocol>(),
+        Err(ReplyError::Missing { extension: "badge" })
+    ));
+    let error = client.ext_typed::<BadgeProtocol>().reply().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ClientError::Reply(ReplyError::Missing { extension: "badge" })
+        ),
+        "{error:?}"
+    );
+
+    client.register_peer(peer, badge("a")).await.unwrap();
+    let error = client
+        .ext_typed::<WrongBadgeProtocol>()
+        .reply()
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ClientError::Reply(ReplyError::Decode {
+                extension: "badge",
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+}
+
+/// The reply belongs to one registration. A hub that restarts without its
+/// store does not know the old credential: the first register after the
+/// restart is refused, and the watch must say "no reply" at once, not keep
+/// the old hub's. The next register gets a new reply, and the watch shows
+/// it.
+#[tokio::test]
+async fn the_reply_watch_follows_the_registration_across_a_hub_restart() {
+    check_reply_watch_across_restart(|_| ()).await;
+}
+
+/// Run the restart test. `between_hubs` runs after the first hub stops and
+/// before the second starts, with the first hub's public address, and what
+/// it returns lives to the end.
+async fn check_reply_watch_across_restart<T>(between_hubs: impl FnOnce(std::net::SocketAddr) -> T) {
+    let hub_a = badge_hub().await;
+    let front = Front::new(&hub_a).await;
+    let client = front.client();
+    let mut watch = client.ext_typed::<BadgeProtocol>().watch_reply();
+    assert!(matches!(watch.current(), Err(ClientError::NotRegistered)));
+
+    let peer = make_peer();
+    let first = client
+        .register_peer(peer.clone(), badge("a"))
+        .await
+        .unwrap();
+    assert_eq!(next_reply(&mut watch).await.unwrap().epoch, first.epoch);
+
+    hub_a.shutdown().await.unwrap();
+    let _between = between_hubs(hub_a.public_addr());
+    let hub_b = badge_hub().await;
+    front.point_at(&hub_b);
+
+    let refused = client
+        .register_peer(peer.clone(), badge("a"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::Unauthorized), "{refused}");
+    assert!(
+        matches!(
+            next_reply(&mut watch).await,
+            Err(ClientError::NotRegistered)
+        ),
+        "the watch kept the old hub's reply while the client holds no registration"
+    );
+    assert!(client.registration().is_none());
+
+    let second = client.register_peer(peer, badge("a")).await.unwrap();
+    assert_ne!(second.epoch, first.epoch);
+    let reply = next_reply(&mut watch).await.unwrap();
+    assert_eq!(reply.epoch, second.epoch);
+    assert_eq!(reply, second.reply::<BadgeProtocol>().unwrap());
+    client.unregister().await.unwrap();
+    hub_b.shutdown().await.unwrap();
+}
+
+/// The hub's two addresses as a client reaches them.
+fn hub_addrs(hub: &Hub) -> [std::net::SocketAddr; 2] {
+    [hub.public_addr(), hub.control_addr()]
+        .map(|addr| std::net::SocketAddr::from(([127, 0, 0, 1], addr.port())))
+}
+
+/// Fixed ports in front of a hub that restarts. The test binds them once
+/// and holds them to the end, and each hub binds a free port behind them.
+/// A second hub that binds the first hub's ports again can find one taken:
+/// between the two binds the ports are free, and any other socket on the
+/// host may take one.
+struct Front {
+    addrs: [std::net::SocketAddr; 2],
+    target: std::sync::Arc<parking_lot::Mutex<[std::net::SocketAddr; 2]>>,
+    accept: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Front {
+    async fn new(hub: &Hub) -> Self {
+        let target = std::sync::Arc::new(parking_lot::Mutex::new(hub_addrs(hub)));
+        let mut addrs = Vec::new();
+        let mut accept = Vec::new();
+        for index in 0..2 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(listener.local_addr().unwrap());
+            let target = std::sync::Arc::clone(&target);
+            accept.push(tokio::spawn(async move {
+                while let Ok((mut inbound, _)) = listener.accept().await {
+                    let to = target.lock()[index];
+                    tokio::spawn(async move {
+                        if let Ok(mut outbound) = tokio::net::TcpStream::connect(to).await {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    });
+                }
+            }));
+        }
+        Self {
+            addrs: [addrs[0], addrs[1]],
+            target,
+            accept,
+        }
+    }
+
+    /// Send new connections to `hub`.
+    fn point_at(&self, hub: &Hub) {
+        *self.target.lock() = hub_addrs(hub);
+    }
+
+    /// A client of the front. It opens a connection per request, so no
+    /// pooled connection to the first hub carries a request after the
+    /// switch.
+    fn client(&self) -> HubClient {
+        let http = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        HubClient::builder()
+            .host("127.0.0.1")
+            .public_port(self.addrs[0].port())
+            .control_port(self.addrs[1].port())
+            .http_client(http)
+            .build()
+            .unwrap()
+    }
+}
+
+impl Drop for Front {
+    fn drop(&mut self) {
+        for task in &self.accept {
+            task.abort();
+        }
+    }
+}
+
+/// Someone with the credential re-registered around the client, so the
+/// client's next re-registration is refused with 401 and the client drops
+/// its registration. The watch reports the loss.
+#[tokio::test]
+async fn a_re_registration_refused_with_401_clears_the_reply_watch() {
+    let hub = badge_hub().await;
+    let client = client_for(&hub);
+    let peer = make_peer();
+    let first = client
+        .register_peer(peer.clone(), badge("a"))
+        .await
+        .unwrap();
+    let mut watch = client.ext_typed::<BadgeProtocol>().watch_reply();
+    assert_eq!(watch.current().unwrap().epoch, first.epoch);
+
+    let _around = register(
+        &hub,
+        &request_with(&peer, &[("badge", serde_json::json!({"label": "x"}))]),
+        Some(&first.credential),
+    )
+    .await;
+    let refused = client.register_peer(peer, badge("a")).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::Unauthorized), "{refused}");
+    assert!(!client.is_registered());
+    assert!(
+        matches!(
+            next_reply(&mut watch).await,
+            Err(ClientError::NotRegistered)
+        ),
+        "the watch kept a reply of a registration the client dropped"
+    );
+    hub.shutdown().await.unwrap();
+}
+
+/// A re-registration whose future is dropped before the hub answers: the
+/// hub may have rotated the credential, so the client fails closed and
+/// holds nothing. The watch reports that loss too, or it would show a
+/// reply while `registration()` is `None`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_registration_cancelled_unanswered_clears_the_reply_watch() {
+    let store = std::sync::Arc::new(velo_hub::store::testing::FaultStore::default());
+    let hub = builder()
+        .store(store.clone())
+        .extension(Badges::default())
+        .serve()
+        .await
+        .unwrap();
+    let client = client_for(&hub);
+    let peer = make_peer();
+    let first = client
+        .register_peer(peer.clone(), badge("a"))
+        .await
+        .unwrap();
+    let mut watch = client.ext_typed::<BadgeProtocol>().watch_reply();
+    assert_eq!(watch.current().unwrap().epoch, first.epoch);
+
+    let gate = store.gate_next_put();
+    cancel_badge_registration_at_put(&gate, client.register_peer(peer, badge("b"))).await;
+    gate.release();
+    assert!(!client.is_registered());
+    assert!(
+        matches!(
+            next_reply(&mut watch).await,
+            Err(ClientError::NotRegistered)
+        ),
+        "the watch kept a reply of a registration the client dropped"
+    );
+    hub.shutdown().await.unwrap();
+}
+
+/// A reply's `Deserialize` is the caller's code, and it may wait for
+/// anything, here for the last `HubClient` to drop on another thread. That
+/// drop writes the watch under the state lock. A decode that still holds
+/// the watch's read guard (a guard borrowed in the statement that decodes
+/// lives to its end) deadlocks with it. Both `reply()` and
+/// `ReplyWatch::current()` copy the registration out first.
+#[tokio::test]
+async fn a_reply_decoder_can_wait_for_the_last_client_to_drop() {
+    use std::cell::Cell;
+    use std::sync::mpsc;
+
+    thread_local! {
+        static CLIENT: Cell<Option<HubClient>> = const { Cell::new(None) };
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    #[serde(try_from = "Badge")]
+    struct Decoded;
+
+    impl TryFrom<Badge> for Decoded {
+        type Error = &'static str;
+
+        fn try_from(_: Badge) -> Result<Self, Self::Error> {
+            let client = CLIENT.take().unwrap();
+            let (done, dropped) = mpsc::channel();
+            std::thread::spawn(move || {
+                drop(client);
+                let _ = done.send(());
+            });
+            dropped
+                .recv_timeout(Duration::from_secs(1))
+                .map_err(|_| "last HubClient drop blocked during reply decode")?;
+            Ok(Decoded)
+        }
+    }
+
+    struct Protocol;
+    impl ExtensionProtocol for Protocol {
+        const NAME: &'static str = BadgeProtocol::NAME;
+        type Registration = Label;
+        type Reply = Decoded;
+    }
+
+    let hub = badge_hub().await;
+    let mut results = Vec::new();
+    for use_watch in [false, true] {
+        let client = client_for(&hub);
+        client.register_peer(make_peer(), badge("a")).await.unwrap();
+        let ext = client.ext_typed::<Protocol>();
+        CLIENT.set(Some(client));
+        results.push(if use_watch {
+            ext.watch_reply().current()
+        } else {
+            ext.reply()
+        });
+    }
+    hub.shutdown().await.unwrap();
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+}
+
+/// An extension call in flight holds the client's shared state until it
+/// ends. If that state owned the watch's sender, the watch would stay open
+/// after the last `HubClient` dropped, and `changed()` would wait for the
+/// call instead of answering `None`. The drop closes the watch itself.
+#[tokio::test]
+async fn dropping_the_client_ends_the_watch_with_a_control_call_in_flight() {
+    use futures::FutureExt;
+
+    let hub = badge_hub().await;
+    let client = client_for(&hub);
+    let peer = make_peer();
+    let path = format!("/instances/{}", peer.instance_id());
+    client.register_peer(peer, badge("a")).await.unwrap();
+
+    let badges = client.ext_typed::<BadgeProtocol>();
+    let mut watch = badges.watch_reply();
+    let mut request = Box::pin(badges.control_get::<Badge>(&path));
+    assert!(futures::poll!(&mut request).is_pending());
+    drop(client);
+    assert!(matches!(
+        watch.changed().await,
+        Some(Err(ClientError::NotRegistered))
+    ));
+
+    let end = watch.changed().now_or_never();
+    drop(request);
+    hub.shutdown().await.unwrap();
+    assert!(matches!(end, Some(None)), "watch still pending: {end:?}");
+}
+
+/// Drop `register` once its put has reached `gate`, so the hub has the
+/// request and the client gets no answer. A deadline that starts with the
+/// request can fire first: the request never reaches the gate, and a wait
+/// for it never ends.
+async fn cancel_badge_registration_at_put(
+    gate: &velo_hub::store::testing::Gate,
+    register: impl Future,
+) {
+    let register = std::pin::pin!(register);
+    let reached = async {
+        tokio::select! {
+            () = gate.entered() => {}
+            _ = register => panic!("the registration finished while its put was gated"),
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), reached)
+        .await
+        .expect("the registration never reached its put");
+}
+
+/// The cancel helper must wait for the put to reach the gate before it
+/// cancels. A request slower than a fixed deadline never reaches the gate,
+/// and the helper would wait for it for ever.
+#[tokio::test(start_paused = true)]
+async fn cancellation_fixture_handles_a_delayed_request() {
+    let gate = velo_hub::store::testing::Gate::default();
+    let request = async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        gate.pass().await;
+    };
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        cancel_badge_registration_at_put(&gate, request),
+    )
+    .await
+    .expect("cancellation fixture is still waiting for a cancelled request");
+}
+
+/// Another socket takes the first hub's port while no hub holds it. The
+/// restart test still runs, because its client reaches both hubs through
+/// [`Front`], whose ports the test holds from start to end.
+#[tokio::test]
+async fn the_reply_restart_fixture_survives_a_competing_port_allocation() {
+    check_reply_watch_across_restart(|addr| std::net::TcpListener::bind(addr).ok()).await;
+}
+
+/// An observer holds a borrow of `recovered()` and opens a typed client,
+/// which takes the client's state lock. A registration that sent on
+/// `recovered` while it held the state lock would wait for that borrow,
+/// and the observer would wait for the lock. The client decides the flag
+/// under the state lock and sends it after the lock is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_observer_can_open_a_typed_client_while_registration_finishes() {
+    use std::sync::mpsc;
+    use tokio::sync::oneshot;
+
+    let hub = badge_hub().await;
+    let client = client_for(&hub);
+    let mut watch = client.ext_typed::<BadgeProtocol>().watch_reply();
+    let peer = make_peer();
+    client
+        .register_peer(peer.clone(), badge("a"))
+        .await
+        .unwrap();
+    watch.current().unwrap();
+
+    let observer = client.clone();
+    let (borrowed, ready) = oneshot::channel();
+    let (published, read_reply) = oneshot::channel();
+    let reader = tokio::task::spawn_blocking(move || {
+        let recovered = observer.recovered();
+        match *recovered.borrow() {
+            true => panic!("the hub did not restart"),
+            false => {
+                borrowed.send(()).unwrap();
+                read_reply.blocking_recv().unwrap();
+                // Bound the lookup so a lock cycle can unwind on failure.
+                let (done, result) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let reply = observer.ext_typed::<BadgeProtocol>().reply();
+                    let _ = done.send(reply);
+                });
+                result.recv_timeout(Duration::from_secs(2))
+            }
+        }
+    });
+
+    ready.await.unwrap();
+    let writer = client.clone();
+    let registration = tokio::spawn(async move { writer.register_peer(peer, badge("b")).await });
+    assert_eq!(next_reply(&mut watch).await.unwrap().label, "b");
+    published.send(()).unwrap();
+    let lookup = reader.await.unwrap();
+    registration.await.unwrap().unwrap();
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    assert_eq!(
+        lookup
+            .expect("typed lookup blocked behind the recovered watch")
+            .unwrap()
+            .label,
+        "b"
+    );
+}
+
+/// Raw JSON that a `serde_json::Value` would rewrite: unsorted keys,
+/// `2.50`, and `1e+13`.
+const EXACT_RAW: &str = r#"{"b":1e+13,"a":[1,2.50]}"#;
+
+/// A reply whose text a `serde_json::Value` would change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ExactReply {
+    wide: u128,
+    raw: Box<serde_json::value::RawValue>,
+}
+
+struct ExactProtocol;
+
+impl ExtensionProtocol for ExactProtocol {
+    const NAME: &'static str = "exact";
+    type Registration = ();
+    type Reply = ExactReply;
+}
+
+/// Replies [`ExactReply`] with a `u128` above `u64::MAX` and [`EXACT_RAW`].
+struct Exact;
+
+impl velo_hub::Extension for Exact {
+    type Protocol = ExactProtocol;
+    type Staged = ();
+
+    async fn prepare(
+        &self,
+        _: &velo_hub::Txn<'_>,
+        _: Option<()>,
+    ) -> Result<(), velo_hub::Rejection> {
+        Ok(())
+    }
+
+    fn commit(&self, (): (), _: &velo_hub::Committed<'_>) -> Option<ExactReply> {
+        Some(ExactReply {
+            wide: u128::from(u64::MAX) + 2,
+            raw: serde_json::value::RawValue::from_string(EXACT_RAW.to_string()).unwrap(),
+        })
+    }
+
+    fn on_removed(&self, _: velo_hub::store::Removal) {}
+}
+
+/// The typed client reads a reply from the hub's text exactly, in all
+/// three places a caller reads it: the register answer, `reply()`, and
+/// the watch. A trip through `serde_json::Value` would turn the wide
+/// integer into a float that does not decode as `u128`, and rewrite the
+/// raw field.
+#[tokio::test]
+async fn a_typed_reply_reaches_the_caller_exactly() {
+    let hub = builder().extension(Exact).serve().await.unwrap();
+    let client = client_for(&hub);
+    let exact = client.ext_typed::<ExactProtocol>();
+    let mut watch = exact.watch_reply();
+    let response = client
+        .register_peer(
+            make_peer(),
+            Extensions::new().with::<ExactProtocol>(()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let check = |reply: ExactReply| {
+        assert_eq!(reply.wide, u128::from(u64::MAX) + 2);
+        assert_eq!(reply.raw.get(), EXACT_RAW);
+    };
+    check(response.reply::<ExactProtocol>().unwrap());
+    check(exact.reply().unwrap());
+    check(
+        tokio::time::timeout(Duration::from_secs(1), watch.changed())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    );
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
 }
