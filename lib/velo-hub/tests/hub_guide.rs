@@ -448,3 +448,27 @@ async fn overlapping_joins_keep_the_current_registrations_config() {
     hub.shutdown().await.unwrap();
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a delayed push can change the copy after unregister"]
+async fn an_unregistered_workers_last_epoch_cannot_apply_a_push() {
+    let (hub, ext) = live_config_hub().await;
+    let (client, velo, latest) = member(&hub).await;
+    join(&client, &velo, &latest).await.unwrap();
+    let update = ext.members().update_global(|state| {
+        state.version += 1;
+        state.config = "delayed".into();
+        state.clone()
+    });
+    assert_eq!(update.push_to.len(), 1);
+    let push = Push {
+        epoch: update.push_to[0].epoch,
+        config: update.value,
+    };
+    client.unregister().await.unwrap();
+    assert!(client.registration().is_none());
+    let before = latest.get();
+    latest.apply_push(push);
+    hub.shutdown().await.unwrap();
+    assert_eq!(latest.get(), before, "retired epoch changed the copy");
+}
