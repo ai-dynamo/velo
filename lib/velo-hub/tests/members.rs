@@ -57,6 +57,7 @@ struct Config {
     members: Members<ConfigState>,
     pause_next_attach: Mutex<Option<Arc<Gate>>>,
     panic_after_next_left: Mutex<bool>,
+    panic_before_start_future: bool,
     /// The next `joined` waits here, inside the critical section that
     /// adds the member, so a test can start an update while it is held.
     pause_next_join: Mutex<Option<Arc<std::sync::Barrier>>>,
@@ -93,6 +94,17 @@ impl MemberExtension for Config {
             gate.pass().await;
         }
         Ok(())
+    }
+
+    fn start(
+        &self,
+        _: &velo_hub::StartContext<'_>,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send {
+        assert!(
+            !self.panic_before_start_future,
+            "injected eager start failure"
+        );
+        std::future::ready(Ok(()))
     }
 
     fn joined(&self, state: &mut ConfigState, owner: InstanceId, _payload: ()) -> Option<u64> {
@@ -773,5 +785,29 @@ async fn a_registrant_outside_check_can_still_be_refused_by_admit() {
         response.status(),
         200,
         "check is documented as the only refusal hook"
+    );
+}
+
+#[tokio::test]
+#[ignore = "F5: eager start panics bypass startup cleanup"]
+async fn a_panic_while_building_the_start_future_removes_the_pinned_entry() {
+    use velo_hub::store::HubStore;
+    let store = Arc::new(FaultStore::default());
+    let ext = Config {
+        panic_before_start_future: true,
+        ..Config::default()
+    };
+    let error = builder()
+        .store(store.clone())
+        .velo(velo_builder())
+        .extension(ext)
+        .serve()
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("injected eager start failure"));
+    assert_eq!(
+        store.list().len(),
+        0,
+        "failed startup must remove its pinned entry"
     );
 }
