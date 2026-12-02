@@ -582,3 +582,6 @@ async fn successful_reregistration_starts_a_fresh_bundle_generation_domain() {
     assert_eq!(hit.generation, 1);
     assert_eq!(hit.epoch, replacement.epoch);
 }
+
+#[path = "registration_lifecycle/commit_replies.rs"]
+mod commit_replies;
