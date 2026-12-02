@@ -351,7 +351,8 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 /// includes the new member in its push set. The member cannot miss it.
 /// A push can still reach the member before its register answer does, so
 /// give the reply and each push a version. Within one registration keep
-/// the highest; a new registration's reply replaces what the member held.
+/// the highest; a new registration's reply replaces what the member held;
+/// a reply or a push for another registration changes nothing.
 ///
 /// # Fencing
 ///
