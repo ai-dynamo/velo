@@ -777,3 +777,29 @@ async fn a_failed_replacement_client_keeps_the_held_clients_pushes() {
         "a failed join diverted later pushes"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "F4: join start order hides a newer epoch held by the same client"]
+async fn the_last_registration_can_apply_when_its_join_started_first() {
+    let (hub, _) = live_config_hub().await;
+    let (client, velo, latest) = member(&hub).await;
+    // Pause the first task between numbering its join and calling register.
+    let first = latest.begin_join(&client);
+    join(&client, &velo, &latest).await.unwrap();
+    let previous = client.registration().unwrap().epoch;
+    let extensions = Extensions::new().with::<LiveConfigProtocol>(()).unwrap();
+    let last = client.register(&velo, extensions).await.unwrap();
+    assert_ne!(last.epoch, previous);
+    first.apply_reply(last.epoch, last.reply::<LiveConfigProtocol>().unwrap());
+    drop(first);
+
+    assert_eq!(operator_sets(&hub, "current").await.status(), 200);
+    assert!(pushed(&latest, 1).await);
+    let config = latest.get().unwrap();
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    assert_eq!(
+        config.config, "current",
+        "the last registration must receive updates"
+    );
+}
