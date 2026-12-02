@@ -24,6 +24,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use axum::Router;
+use tokio_util::sync::CancellationToken;
 use velo::InstanceId;
 
 use super::context::{AttachContext, StartContext};
@@ -67,13 +68,25 @@ pub struct Update<R> {
 /// - Change the state only through [`update`](Self::update) or
 ///   [`update_global`](Self::update_global), and push the new state to the
 ///   members it returns, after it returns.
-/// - Call [`retire`](Self::retire) first in `shutdown`, and
-///   [`clear`](Self::clear) last in it and first in `attach`, the first
-///   hook a hub runs. A hub that stopped holds no registrations, and
-///   neither does a new one. Retiring takes every member out of the push
-///   sets and the lease fence at once, so no write or push sees it, even if
-///   the hub drops `shutdown` at its timeout. `left` runs later, from a
-///   pending list.
+/// - Call [`attach`](Self::attach) first in `attach`, the first hook a hub
+///   runs, with the hub's [`AttachContext::cancellation`]. Call
+///   [`retire`](Self::retire) first in `shutdown`, and [`clear`](Self::clear)
+///   last in it. A hub that stopped holds no registrations, and neither
+///   does a new one. Retiring takes a member out of the push sets and the
+///   lease fence at once, so no write or push sees it, even if the hub
+///   drops `shutdown` at its timeout. `left` runs later, from a pending
+///   list.
+/// - One extension instance serves one hub at a time, but a new hub can
+///   attach while an earlier one still stops. Each member belongs to the
+///   hub it joined under, and `retire` takes only the members of a hub
+///   whose cancellation token is cancelled. The hub cancels it before it
+///   shuts extensions down, so a late `shutdown` of an earlier hub cannot
+///   retire the members of a newer one.
+/// - Send pushes from a task that outlives the request that made the
+///   update, such as one from `tokio::spawn`. A route handler that awaits
+///   its pushes one by one stops at the first await after its client
+///   disconnects, and the members it has not pushed to yet miss the
+///   update.
 /// - The lock is a plain mutex. A closure passed to any method must not
 ///   call back into the same `Members`, or it deadlocks. It must not block
 ///   either: `commit` calls [`join`](Self::join) under the hub-wide
@@ -84,10 +97,23 @@ pub struct Members<T> {
 
 struct Table<T> {
     state: T,
-    members: HashMap<InstanceId, Member>,
+    members: HashMap<InstanceId, Joined>,
     /// Retired members whose `left` has not returned yet, sorted by id.
     /// No push set or lease fence sees them.
     retired: Vec<Member>,
+    /// The newest hub that attached; a member joins under it. 0 before any
+    /// hub attached.
+    hub: u64,
+    /// The hubs that attached and whose members `retire` has not taken
+    /// yet, each with the token the hub cancels when it stops.
+    hubs: Vec<(u64, CancellationToken)>,
+}
+
+/// A member and the hub it joined under.
+#[derive(Clone, Copy)]
+struct Joined {
+    member: Member,
+    hub: u64,
 }
 
 impl<T: Default> Default for Members<T> {
@@ -104,6 +130,8 @@ impl<T> Members<T> {
                 state,
                 members: HashMap::new(),
                 retired: Vec::new(),
+                hub: 0,
+                hubs: Vec::new(),
             }),
         }
     }
@@ -118,16 +146,19 @@ impl<T> Members<T> {
         join: impl FnOnce(&mut T, Option<Member>) -> R,
     ) -> R {
         let mut table = self.table.lock();
-        let Table { state, members, .. } = &mut *table;
-        let previous = members.insert(
-            registration.owner,
-            Member {
-                id: registration.owner,
-                incarnation: registration.incarnation,
-                epoch: registration.epoch,
-            },
-        );
-        join(state, previous)
+        let Table {
+            state,
+            members,
+            hub,
+            ..
+        } = &mut *table;
+        let member = Member {
+            id: registration.owner,
+            incarnation: registration.incarnation,
+            epoch: registration.epoch,
+        };
+        let previous = members.insert(member.id, Joined { member, hub: *hub });
+        join(state, previous.map(|joined| joined.member))
     }
 
     /// Remove `owner`, whatever registration it joined with, and run
@@ -138,8 +169,8 @@ impl<T> Members<T> {
         let mut table = self.table.lock();
         let Table { state, members, .. } = &mut *table;
         match members.remove(&owner) {
-            Some(member) => {
-                leave(state, member);
+            Some(joined) => {
+                leave(state, joined.member);
                 true
             }
             None => false,
@@ -157,8 +188,8 @@ impl<T> Members<T> {
         // A member that joined with a later incarnation registered again
         // after this removal's registration: the removal is stale.
         match members.get(&removal.id) {
-            Some(member) if member.incarnation <= removal.incarnation => {
-                let member = *member;
+            Some(joined) if joined.member.incarnation <= removal.incarnation => {
+                let member = joined.member;
                 members.remove(&removal.id);
                 leave(state, member);
                 true
@@ -167,29 +198,70 @@ impl<T> Members<T> {
         }
     }
 
-    /// Retire every member, in one critical section: no push set from
-    /// [`update`](Self::update) or [`update_global`](Self::update_global)
-    /// includes it from then on, and no lease of it writes. Their `leave`
-    /// waits in a pending list for [`clear`](Self::clear). See the rules
-    /// above for when to call it.
+    /// Start the members of a new hub, which stops when `stopping` is
+    /// cancelled. Every member of an earlier hub is retired, whether or not
+    /// that hub's `shutdown` ran, and then `leave` runs for every pending
+    /// member, as in [`clear`](Self::clear). See the rules above.
+    pub fn attach(&self, stopping: CancellationToken, leave: impl FnMut(&mut T, Member)) {
+        {
+            let mut table = self.table.lock();
+            table.hub += 1;
+            let hub = table.hub;
+            table.hubs.clear();
+            table.hubs.push((hub, stopping));
+            Self::retire_where(&mut table, |joined| joined.hub != hub);
+        }
+        self.deliver(leave);
+    }
+
+    /// Retire every member of a hub that stops, in one critical section:
+    /// no push set from [`update`](Self::update) or
+    /// [`update_global`](Self::update_global) includes it from then on,
+    /// and no lease of it writes. Their `leave` waits in a pending list for
+    /// [`clear`](Self::clear).
+    ///
+    /// A hub stops once the token passed to [`attach`](Self::attach) for
+    /// it is cancelled. A member that joined before any `attach` belongs to
+    /// no hub and is retired too. The members of a hub that still runs
+    /// stay.
     pub fn retire(&self) {
         let mut table = self.table.lock();
+        table.hubs.retain(|(_, stopping)| !stopping.is_cancelled());
+        let running: Vec<u64> = table.hubs.iter().map(|(hub, _)| *hub).collect();
+        Self::retire_where(&mut table, |joined| !running.contains(&joined.hub));
+    }
+
+    fn retire_where(table: &mut Table<T>, gone: impl Fn(&Joined) -> bool) {
         let Table {
             members, retired, ..
-        } = &mut *table;
-        retired.extend(members.drain().map(|(_, member)| member));
+        } = table;
+        let ids: Vec<InstanceId> = members
+            .values()
+            .filter(|joined| gone(joined))
+            .map(|joined| joined.member.id)
+            .collect();
+        for id in ids {
+            let joined = members.remove(&id).expect("listed under this lock");
+            retired.push(joined.member);
+        }
         retired.sort_by_key(|member| member.id.as_u128());
     }
 
-    /// [`Retire`](Self::retire) every member, then run `leave` for each
-    /// retired member, one at a time, in the same critical section.
+    /// [`Retire`](Self::retire) the members of every hub that stops, then
+    /// run `leave` for each pending member, one at a time, in one critical
+    /// section.
     ///
     /// A member leaves the pending list only after its `leave` returns. So
     /// if a `leave` panics, that member and the rest stay pending, still
-    /// retired, and the next `clear` runs `leave` for them, again for the
-    /// one that panicked. Delivery is best-effort; retiring is not.
-    pub fn clear(&self, mut leave: impl FnMut(&mut T, Member)) {
+    /// retired, and the next `clear` or `attach` runs `leave` for them,
+    /// again for the one that panicked. Delivery is best-effort; retiring
+    /// is not.
+    pub fn clear(&self, leave: impl FnMut(&mut T, Member)) {
         self.retire();
+        self.deliver(leave);
+    }
+
+    fn deliver(&self, mut leave: impl FnMut(&mut T, Member)) {
         let mut table = self.table.lock();
         let Table { state, retired, .. } = &mut *table;
         while let Some(&member) = retired.first() {
@@ -206,6 +278,11 @@ impl<T> Members<T> {
     /// Otherwise it answers 409 `conflict` and runs nothing: a route that
     /// authorized before the owner registered again holds stale authority.
     /// (A 409, not a 401 or a 404, so the client keeps its registration.)
+    ///
+    /// Push the new state to the members it returns from a task that
+    /// outlives the request, such as one from `tokio::spawn`, not in the
+    /// route handler: the handler stops at its next await once its client
+    /// disconnects, and the members not yet pushed to miss the update.
     pub fn update<R>(
         &self,
         auth: &Authorized,
@@ -217,7 +294,7 @@ impl<T> Members<T> {
         // under the lock of the write, not before it.
         if members
             .get(&auth.owner)
-            .is_none_or(|member| member.epoch != auth.lease.epoch)
+            .is_none_or(|joined| joined.member.epoch != auth.lease.epoch)
         {
             return Err(HubError::new(
                 ErrorCode::Conflict,
@@ -229,7 +306,7 @@ impl<T> Members<T> {
             ));
         }
         let value = update(state);
-        let push_to = members.values().copied().collect();
+        let push_to = members.values().map(|joined| joined.member).collect();
         drop(table);
         Ok(Update {
             value,
@@ -243,12 +320,13 @@ impl<T> Members<T> {
     ///
     /// No lease fences it, because no member owns it. An owner-scoped
     /// write must use [`update`](Self::update): a stale lease would pass
-    /// here.
+    /// here. Push from a task that outlives the request, as for
+    /// [`update`](Self::update).
     pub fn update_global<R>(&self, update: impl FnOnce(&mut T) -> R) -> Update<R> {
         let mut table = self.table.lock();
         let Table { state, members, .. } = &mut *table;
         let value = update(state);
-        let push_to = members.values().copied().collect();
+        let push_to = members.values().map(|joined| joined.member).collect();
         drop(table);
         Update {
             value,
@@ -269,13 +347,23 @@ impl<T> Members<T> {
 
     /// The members, sorted by id.
     pub fn members(&self) -> Vec<Member> {
-        let members = self.table.lock().members.values().copied().collect();
+        let members = self
+            .table
+            .lock()
+            .members
+            .values()
+            .map(|joined| joined.member)
+            .collect();
         sorted(members)
     }
 
     /// `owner`'s membership, if it is a member.
     pub fn member(&self, owner: InstanceId) -> Option<Member> {
-        self.table.lock().members.get(&owner).copied()
+        self.table
+            .lock()
+            .members
+            .get(&owner)
+            .map(|joined| joined.member)
     }
 }
 
@@ -286,13 +374,13 @@ fn sorted(mut members: Vec<Member>) -> Vec<Member> {
 
 /// The members, as [`Members::read`] sees them.
 pub struct MemberSet<'a> {
-    members: &'a HashMap<InstanceId, Member>,
+    members: &'a HashMap<InstanceId, Joined>,
 }
 
 impl MemberSet<'_> {
     /// `owner`'s membership, if it is a member.
     pub fn get(&self, owner: InstanceId) -> Option<Member> {
-        self.members.get(&owner).copied()
+        self.members.get(&owner).map(|joined| joined.member)
     }
 
     /// How many members there are.
@@ -307,7 +395,7 @@ impl MemberSet<'_> {
 
     /// The members, in no order.
     pub fn iter(&self) -> impl Iterator<Item = Member> + '_ {
-        self.members.values().copied()
+        self.members.values().map(|joined| joined.member)
     }
 }
 
@@ -334,7 +422,8 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 ///   than the one that joined, or that comes a second time, is ignored.
 /// - A hub starts and ends with no members. Before your
 ///   [`shutdown`](Self::shutdown), the hub's `shutdown` retires every
-///   member at once: no push and no lease write sees it from then on. After
+///   member of that hub at once: no push and no lease write sees it from
+///   then on. A newer hub that already attached keeps its members. After
 ///   your `shutdown`, it runs `left` for each, one at a time. If a `left`
 ///   panics, or the hub stops waiting for `shutdown`, the rest stay
 ///   pending, and the next hub's `attach` runs their `left` before your
@@ -370,7 +459,8 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 ///
 /// Members share a versioned config. A registrant gets the current config
 /// in its reply. A member's `POST` changes it, and the route pushes the new
-/// config to the members that `update` returns.
+/// config to the members that `update` returns. The pushes run in a spawned
+/// task, so a client that disconnects does not cut them off.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -430,11 +520,21 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 ///         state.config = config;
 ///         state.clone()
 ///     })?;
-///     for member in &update.push_to {
-///         // Push `update.value` to `member.id`, after the lock.
-///         let _ = (member.id, &update.value);
-///     }
+///     // After the lock, and in a task of its own: axum drops this handler
+///     // when its client disconnects, which would stop a loop here at its
+///     // next await, and the rest of the members would miss the update.
+///     tokio::spawn(async move {
+///         for member in update.push_to {
+///             push(member.id, &update.value).await;
+///         }
+///     });
 ///     Ok(())
+/// }
+///
+/// /// Sends `config` to `member`, over velo or a watch route. A member
+/// /// keeps the highest version it has seen, from a reply or a push.
+/// async fn push(member: InstanceId, config: &Versioned) {
+///     let _ = (member, config);
 /// }
 ///
 /// // The hub takes it like any extension.
@@ -550,11 +650,13 @@ impl<E: MemberExtension> Extension for E {
     }
 
     async fn attach(&self, ctx: &AttachContext<'_>) -> anyhow::Result<()> {
-        // A new hub has no registrations. Deliver the `left` an earlier hub
-        // left pending, and retire any member it left. Attach is the first
+        // A new hub has no registrations. Retire every member of an earlier
+        // hub, and deliver the `left` it left pending. Attach is the first
         // hook a hub runs.
         self.members()
-            .clear(|state, member| self.left(state, member.id));
+            .attach(ctx.cancellation().clone(), |state, member| {
+                self.left(state, member.id)
+            });
         MemberExtension::attach(self, ctx).await
     }
 
