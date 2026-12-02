@@ -1,202 +1,32 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The live-config extension of the book chapter "Write a hub extension"
-//! (`docs/src/concepts/hub-extensions.md`). The chapter includes the code
-//! between the `ANCHOR` lines, so what it shows compiles and runs here.
+//! Tests of the live-config extension of the book chapter "Write a hub
+//! extension" (`docs/src/concepts/hub-extensions.md`).
+//!
+//! The extension and its client are in `hub_guide/live_config.rs`, which
+//! the chapter includes. The chapter also includes the excerpts between
+//! the `ANCHOR` lines below.
 //!
 //! An operator sets one config string. Each member gets the config in its
-//! register reply, and each change as a velo push. The reply and every
-//! push carry a version, and the member keeps the highest it has seen.
+//! register reply, and each change as a velo push. Within one registration
+//! the member keeps the highest version it has seen; a new registration's
+//! reply replaces what it held.
 
 mod common;
+
+#[path = "hub_guide/live_config.rs"]
+mod live_config;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::{config, eventually, tcp_transport, velo_builder};
-use velo_hub::Hub;
-
-// ANCHOR: protocol
-use serde::{Deserialize, Serialize};
-use velo_hub::protocol::ExtensionProtocol;
-
-/// The live config's wire contract, shared by the hub and its clients.
-pub struct LiveConfigProtocol;
-
-/// The config and its version. The reply and each push carry one.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Versioned {
-    pub version: u64,
-    pub config: String,
-}
-
-impl ExtensionProtocol for LiveConfigProtocol {
-    const NAME: &'static str = "live-config";
-    /// A registrant opts in with no payload.
-    type Registration = ();
-    /// The config at the moment the registrant became a member.
-    type Reply = Versioned;
-}
-
-/// The velo handler on each member that takes a push.
-pub const PUSH_HANDLER: &str = "live-config-push";
-// ANCHOR_END: protocol
-
-// ANCHOR: extension
-use parking_lot::Mutex;
-use velo_hub::axum::Router;
-use velo_hub::axum::routing::{get, post};
-use velo_hub::velo::{InstanceId, WeakVelo};
-use velo_hub::{AttachContext, MemberExtension, Members};
-
-#[derive(Default)]
-pub struct LiveConfig {
-    members: Members<Versioned>,
-    /// The hub's velo, to push with. Weak: the hub's velo must not hold
-    /// itself alive through an extension.
-    velo: Mutex<Option<WeakVelo>>,
-}
-
-impl MemberExtension for LiveConfig {
-    type Protocol = LiveConfigProtocol;
-    type State = Versioned;
-
-    fn members(&self) -> &Members<Versioned> {
-        &self.members
-    }
-
-    async fn attach(&self, ctx: &AttachContext<'_>) -> anyhow::Result<()> {
-        // Replace, not set once: one instance can run in a second hub.
-        *self.velo.lock() = ctx.velo().map(|velo| velo.downgrade());
-        Ok(())
-    }
-
-    /// Runs under the `Members` lock, in the critical section that adds
-    /// the member, so the reply is the config that no update has passed.
-    fn joined(&self, state: &mut Versioned, _owner: InstanceId, _payload: ()) -> Option<Versioned> {
-        Some(state.clone())
-    }
-
-    fn public_routes(self: Arc<Self>) -> Router {
-        Router::new()
-            .route("/config", get(read_config))
-            .with_state(self)
-    }
-
-    fn control_routes(self: Arc<Self>) -> Router {
-        Router::new()
-            .route("/config", post(set_config))
-            .with_state(self)
-    }
-}
-// ANCHOR_END: extension
-
-// ANCHOR: update
-use velo_hub::axum::Json;
-use velo_hub::axum::extract::State;
-use velo_hub::{HubJson, Refusal, Update};
-
-/// An operator's write. No member owns the config, so no lease fences it:
-/// it goes through `update_global`.
-async fn set_config(
-    State(ext): State<Arc<LiveConfig>>,
-    HubJson(config): HubJson<String>,
-) -> Result<Json<Versioned>, Refusal> {
-    if config.is_empty() {
-        // 409 `conflict`: the caller's registration stays.
-        return Err(Refusal::new("the config is empty"));
-    }
-    // Bump the version inside the lock, so the versions follow the order
-    // of the changes. Two pushes can still arrive out of order; the member
-    // keeps the higher version.
-    let update = ext.members.update_global(|state| {
-        state.version += 1;
-        state.config = config;
-        state.clone()
-    });
-    ext.push(&update).await; // after the lock
-    Ok(Json(update.value))
-}
-
-async fn read_config(State(ext): State<Arc<LiveConfig>>) -> Json<Versioned> {
-    Json(ext.members.read(|state, _| state.clone()))
-}
-
-impl LiveConfig {
-    /// Send the new config to each member that `update` returned, with
-    /// no answer. A member that misses a push keeps the old config until
-    /// the next push reaches it.
-    async fn push(&self, update: &Update<Versioned>) {
-        let velo = self.velo.lock().as_ref().and_then(WeakVelo::upgrade);
-        let Some(velo) = velo else { return };
-        for member in &update.push_to {
-            let sent = match velo
-                .am_send(PUSH_HANDLER)
-                .and_then(|send| send.payload(&update.value))
-            {
-                // Completes when the transport takes the frame.
-                Ok(send) => send.instance(member.id).send().await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = sent {
-                tracing::warn!(member = %member.id, %error, "live-config push failed");
-            }
-        }
-    }
-}
-// ANCHOR_END: update
-
-// ANCHOR: client
-use velo_hub::client::{Extensions, HubClient};
-use velo_hub::velo::{Handler, Velo};
-
-/// A member's copy of the config. It keeps the highest version it has
-/// seen, from the reply or from a push, whichever comes first.
-#[derive(Default)]
-pub struct LatestConfig {
-    current: Mutex<Option<Versioned>>,
-}
-
-impl LatestConfig {
-    /// Take `seen` if it is newer than the copy. Returns whether it did.
-    pub fn apply(&self, seen: Versioned) -> bool {
-        let mut current = self.current.lock();
-        if current
-            .as_ref()
-            .is_some_and(|held| held.version >= seen.version)
-        {
-            return false;
-        }
-        *current = Some(seen);
-        true
-    }
-
-    pub fn get(&self) -> Option<Versioned> {
-        self.current.lock().clone()
-    }
-}
-
-/// Take pushes into `latest`. Install it before `register`: the hub can
-/// push as soon as it commits, before its answer arrives.
-pub fn take_pushes(velo: &Velo, latest: Arc<LatestConfig>) -> anyhow::Result<()> {
-    velo.register_handler(
-        Handler::am_handler(PUSH_HANDLER, move |ctx| {
-            latest.apply(serde_json::from_slice(&ctx.payload)?);
-            Ok(())
-        })
-        .build(),
-    )
-}
-
-/// Register with the live config, and apply its reply.
-pub async fn join(client: &HubClient, velo: &Velo, latest: &LatestConfig) -> anyhow::Result<()> {
-    let extensions = Extensions::new().with::<LiveConfigProtocol>(())?;
-    let response = client.register(velo, extensions).await?;
-    latest.apply(response.reply::<LiveConfigProtocol>()?);
-    Ok(())
-}
-// ANCHOR_END: client
+use live_config::*;
+use velo_hub::client::{ClientError, Extensions, HubClient};
+use velo_hub::protocol::{ErrorCode, ExtensionProtocol};
+use velo_hub::velo::Velo;
+use velo_hub::{Hub, MemberExtension};
 
 // ---- fixtures ---------------------------------------------------------------
 
@@ -252,13 +82,34 @@ async fn operator_sets(hub: &Hub, config: &str) -> reqwest::Response {
         .unwrap()
 }
 
-/// Wait until `latest` holds `version`. A version only goes up, so once
-/// this holds it stays true.
+/// Wait until `latest` holds `version` or higher. Within one registration
+/// a version only goes up, so once this holds it stays true.
 async fn holds(latest: &LatestConfig, version: u64) -> bool {
     eventually(Duration::from_secs(5), || {
         latest.get().is_some_and(|held| held.version >= version)
     })
     .await
+}
+
+/// Wait until `latest` has taken `count` pushes. The count only grows.
+async fn pushed(latest: &LatestConfig, count: u64) -> bool {
+    eventually(Duration::from_secs(5), || latest.pushes() >= count).await
+}
+
+/// `error` is the hub's 409 `conflict` with `reason`.
+fn assert_refused(error: &ClientError, reason: impl Fn(&str) -> bool) {
+    match error {
+        ClientError::Hub {
+            status,
+            code,
+            message,
+        } => {
+            assert_eq!(status.as_u16(), 409, "{error}");
+            assert_eq!(*code, ErrorCode::Conflict, "{error}");
+            assert!(reason(message), "{error}");
+        }
+        other => panic!("expected the hub's ErrorBody, got {other}"),
+    }
 }
 
 // ---- tests ------------------------------------------------------------------
@@ -267,8 +118,8 @@ async fn holds(latest: &LatestConfig, version: u64) -> bool {
 /// joined, a change reaches the member as a push, and the public route and
 /// the typed client read the same config.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_gets_the_config_in_its_reply_and_each_change_as_a_push()
--> Result<(), velo_hub::client::ClientError> {
+async fn a_member_gets_the_config_in_its_reply_and_each_change_as_a_push() -> Result<(), ClientError>
+{
     let (hub, _ext) = live_config_hub().await;
     assert_eq!(operator_sets(&hub, "a").await.status(), 200);
 
@@ -282,9 +133,11 @@ async fn a_member_gets_the_config_in_its_reply_and_each_change_as_a_push()
 
     // ANCHOR: typed_client
     let live_config = client.ext_typed::<LiveConfigProtocol>();
-    // The reply of the registration the client holds now.
+    // The reply of the registration the client holds now, typed by the
+    // protocol.
     let reply: Versioned = live_config.reply()?;
-    // A call to the extension's public route, typed by the protocol.
+    // A call to the extension's public route. The caller names the
+    // response type; the protocol does not give it.
     let now: Versioned = live_config.get("/config").await?;
     // ANCHOR_END: typed_client
     assert_eq!(reply, joined);
@@ -306,10 +159,10 @@ async fn a_member_gets_the_config_in_its_reply_and_each_change_as_a_push()
 /// runs after the commit pushes to the new member, and that push can reach
 /// the member before the member reads its register answer. The test holds
 /// the answer to force that order: the reply carries version 1, the push
-/// carries version 2, and the push is applied first. Then the late reply
-/// must not take the member back to version 1. A copy that took the last
-/// value it was given would hold the old config until the next update,
-/// with nothing to tell it so.
+/// carries version 2, and the push arrives first. Then the late reply must
+/// not take the member back to version 1. A copy that took the last value
+/// it was given would hold the old config until the next update, with
+/// nothing to tell it so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_reply_does_not_undo_a_newer_push() {
     let (hub, _ext) = live_config_hub().await;
@@ -325,10 +178,16 @@ async fn a_late_reply_does_not_undo_a_newer_push() {
     // ANCHOR: version_rule
     // A change after the commit: the hub pushes version 2 to the new member.
     assert_eq!(operator_sets(&hub, "v2").await.status(), 200);
-    assert!(holds(&latest, 2).await, "the push for version 2 never came");
+    assert!(
+        pushed(&latest, 1).await,
+        "the push for version 2 never came"
+    );
 
     // The answer, with version 1, arrives after the push.
-    assert!(!latest.apply(reply), "a late reply replaced a newer push");
+    assert!(
+        !latest.apply_reply(response.epoch, reply),
+        "a late reply replaced a newer push"
+    );
     let held = latest.get().unwrap();
     assert_eq!((held.version, held.config.as_str()), (2, "v2"));
     // ANCHOR_END: version_rule
@@ -338,14 +197,45 @@ async fn a_late_reply_does_not_undo_a_newer_push() {
     drop(velo);
 }
 
+/// The registration boundary of the version rule. A new hub starts with
+/// its own state, and its versions start again. Here the operator resyncs
+/// the new hub to version 1, the version the worker already holds from the
+/// old hub. A copy that kept the highest version across registrations
+/// would keep the old hub's config, because version 1 is not higher than
+/// version 1. The new registration's reply must replace it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_hubs_resynced_config_wins_at_an_equal_version() {
+    let (old_hub, _) = live_config_hub().await;
+    assert_eq!(operator_sets(&old_hub, "old").await.status(), 200);
+    let (old_client, velo, latest) = member(&old_hub).await;
+    join(&old_client, &velo, &latest).await.unwrap();
+    let old = latest.get().unwrap();
+    old_hub.shutdown().await.unwrap();
+
+    let (new_hub, _) = live_config_hub().await;
+    assert_ne!(old_hub.hub_id(), new_hub.hub_id());
+    assert_eq!(operator_sets(&new_hub, "resynced").await.status(), 200);
+    let client = client_for(&new_hub);
+    join(&client, &velo, &latest).await.unwrap();
+    let reply = client.ext_typed::<LiveConfigProtocol>().reply().unwrap();
+    assert_eq!(reply.version, old.version);
+    assert_eq!(reply.config, "resynced");
+    assert_eq!(latest.get(), Some(reply));
+
+    // Pushes from the new hub apply on top of its reply.
+    assert_eq!(operator_sets(&new_hub, "next").await.status(), 200);
+    assert!(holds(&latest, 2).await, "the push for version 2 never came");
+    assert_eq!(latest.get().unwrap().config, "next");
+
+    client.unregister().await.unwrap();
+    new_hub.shutdown().await.unwrap();
+}
+
 /// An extension's "no" is a `Refusal`: 409 `conflict`, with the reason.
 /// The caller's registration stays, because a client drops its
 /// registration only on 401 or `register_again`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_empty_config_is_refused_with_409_and_the_member_stays() {
-    use velo_hub::client::ClientError;
-    use velo_hub::protocol::ErrorCode;
-
     let (hub, _ext) = live_config_hub().await;
     let (client, velo, latest) = member(&hub).await;
     join(&client, &velo, &latest).await.unwrap();
@@ -355,18 +245,7 @@ async fn an_empty_config_is_refused_with_409_and_the_member_stays() {
         .control_post::<_, Versioned>("/config", "")
         .await
         .unwrap_err();
-    match &error {
-        ClientError::Hub {
-            status,
-            code,
-            message,
-        } => {
-            assert_eq!(status.as_u16(), 409, "{error}");
-            assert_eq!(*code, ErrorCode::Conflict, "{error}");
-            assert_eq!(message, "the config is empty", "{error}");
-        }
-        other => panic!("expected the hub's ErrorBody, got {other}"),
-    }
+    assert_refused(&error, |message| message == "the config is empty");
     assert!(client.is_registered(), "a refusal dropped the registration");
     client.send_heartbeat().await.unwrap();
     assert_eq!(latest.get().unwrap().version, 0, "a refusal changed state");
@@ -374,6 +253,65 @@ async fn an_empty_config_is_refused_with_409_and_the_member_stays() {
     client.unregister().await.unwrap();
     hub.shutdown().await.unwrap();
     drop(velo);
+}
+
+/// The hub fails a registration whose reply is over 64 KiB. The config is
+/// every later member's reply, so a config one byte too large would fail
+/// every later registration with 409 `register_again`, while the write
+/// that set it succeeded. The extension refuses such a config at the
+/// write. The largest config it accepts still lets a member join.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_config_too_large_for_the_reply_is_refused_and_members_still_join() {
+    let (hub, _ext) = live_config_hub().await;
+    let overhead = serde_json::to_vec(&Versioned {
+        version: u64::MAX,
+        config: String::new(),
+    })
+    .unwrap()
+    .len();
+    let largest = "a".repeat(MAX_REPLY_BYTES - overhead);
+
+    let (client, velo, latest) = member(&hub).await;
+    join(&client, &velo, &latest).await.unwrap();
+    let too_large = format!("{largest}a");
+    let error = client
+        .ext_typed::<LiveConfigProtocol>()
+        .control_post::<_, Versioned>("/config", &too_large)
+        .await
+        .unwrap_err();
+    assert_refused(&error, |message| {
+        message.contains(&format!("over {MAX_REPLY_BYTES}"))
+    });
+    assert!(client.is_registered(), "a refusal dropped the registration");
+    assert_eq!(latest.get().unwrap().version, 0, "a refusal changed state");
+
+    assert_eq!(operator_sets(&hub, &largest).await.status(), 200);
+    assert!(holds(&latest, 1).await, "the push for version 1 never came");
+    let (next, next_velo, next_latest) = member(&hub).await;
+    join(&next, &next_velo, &next_latest)
+        .await
+        .expect("the largest accepted config must fit in a register answer");
+    assert_eq!(next_latest.get().unwrap().config, largest);
+
+    client.unregister().await.unwrap();
+    next.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    drop((velo, next_velo));
+}
+
+/// The live config pushes over velo. On a hub without velo, an operator's
+/// write would succeed and reach no member, so the extension refuses to
+/// attach and the hub does not start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_without_velo_does_not_start_the_live_config() {
+    let Err(error) = Hub::builder(config())
+        .extension(LiveConfig::default())
+        .serve()
+        .await
+    else {
+        panic!("a live config hub without velo started");
+    };
+    assert!(format!("{error:#}").contains("velo"), "{error:#}");
 }
 
 /// A stopped hub has no members. Its `shutdown` retires every member in
@@ -397,6 +335,7 @@ async fn a_stopped_hub_pushes_to_no_one() {
     );
 
     let next = Hub::builder(config())
+        .velo(velo_builder())
         .extension(ext.clone())
         .serve()
         .await
