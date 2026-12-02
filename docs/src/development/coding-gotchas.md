@@ -308,13 +308,24 @@ A stall forced after the first poll fails it every time. The test now holds
 the owner's progress thread, aborts the GET task, and asserts that the task
 was cancelled and the GET is still in flight.
 
+A gate that opens by itself after a timeout is the same mistake. The hub
+guide's overlapping-joins test held the first join's peer lookup until the
+second join finished, or for at most 3 s. With the check under test removed
+and the second join stalled for 4 s, the gate opened first, the joins ran
+in the order that needs no check, and the test passed. The gate now opens
+only after the second join, the test asserts that the first join had not
+finished by then, and one outer limit fails the test if the joins cannot
+overlap.
+
 **Test.** Put the gate in the code under test as a `#[cfg(test)]` seam if it
 has none. Hold it, check that the state is in place, run the check, then
 release it. Run the test in a loop with many copies at once, for example 16.
 
 Tests: `transports::ucx::transport::tests::an_endpoint_with_an_inflight_get_is_not_reaped`
 and `transports::ucx::transport::tests::get_cancel_still_releases_the_region`
-(`lib/velo/src/transports/ucx/tests.rs`).
+(`lib/velo/src/transports/ucx/tests.rs`), and
+`overlapping_joins_keep_the_current_registrations_config`
+(`lib/velo-hub/tests/hub_guide.rs`).
 
 ## Count the failure, not the time it costs
 

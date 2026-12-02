@@ -77,9 +77,11 @@ So the reply and every push carry a version, and the client tracks the registrat
 
 - Within one registration, the client keeps the highest version it has seen, from the reply or from a push. Reading the same registration's reply again does not lower it.
 - A new registration's reply replaces what the client held. A restarted hub starts with its own state and its own versions, so its config must win even when its version is equal or lower.
-- A reply or a push for any other registration changes nothing. Two joins on one client can finish in the reverse order of their registrations, and the older answer must not replace the newer one.
+- A reply or a push for any other registration changes nothing. Two joins can finish in the reverse order of their registrations, on one client or on an old and a new client after a hub restart, and the older answer must not replace the newer one. A push that arrives after the client unregistered must not change the copy either.
 
-`apply_reply` checks that the reply's epoch is the registration the client holds, under the copy's lock. A later registration applies its reply only after the client holds it, so an older reply cannot pass the check after that. A push that comes before its registration's answer waits in `early`, and the higher of the two wins when the reply is applied. `early` holds pushes only while a join runs (`begin_join` until its guard drops), so pushes for registrations that are gone do not pile up.
+Each join starts with `begin_join`, which numbers the join and makes its client the copy's client. `apply_reply` applies a reply only if it comes from the latest join and that join's client holds the reply's registration. It checks both under the copy's lock. A later join takes its number first, and a later registration applies its reply only once the client holds it, so an older reply cannot pass the check after that. The copy reads the client's registration with `TypedExtClient::epoch`, which does not hold the registration. A copy that held a `HubClient` would sit in the push handler, and velo would then keep the registration alive for as long as it lives.
+
+A push applies to the copy only for the registration that the client holds. A push that comes before its reply waits in `early`, and the higher of the two wins when the reply is applied. `early` keeps pushes for other registrations only while a join runs. When the last join ends, it keeps only the push for the registration the client holds, so a join cancelled after the answer does not lose a push. Pushes for registrations that are gone do not pile up.
 
 ```rust,ignore
 {{#include ../../../lib/velo-hub/tests/hub_guide/live_config.rs:client}}
@@ -87,7 +89,7 @@ So the reply and every push carry a version, and the client tracks the registrat
 
 Install the push handler before `register`. The hub can push as soon as it commits, before its answer arrives.
 
-The test `a_late_reply_does_not_undo_a_newer_push` forces that order. It starts a join, holds the register answer (version 1), lets an update push version 2, and then applies the late reply. `joining` is the guard from `begin_join`, taken before `register`. `operator_sets` posts a config to the operator route, and `pushed` waits until the copy has taken the given number of pushes:
+The test `a_late_reply_does_not_undo_a_newer_push` forces that order. It starts a join, holds the register answer (version 1), lets an update push version 2, and then applies the late reply. `joining` is the guard from `begin_join(&client)`, taken before `register`. `operator_sets` posts a config to the operator route, and `pushed` waits until the copy has taken the given number of pushes:
 
 ```rust,ignore
 {{#include ../../../lib/velo-hub/tests/hub_guide.rs:version_rule}}
@@ -96,7 +98,11 @@ The test `a_late_reply_does_not_undo_a_newer_push` forces that order. It starts 
 With a copy that takes the last value it gets, this test fails. The test `a_restarted_hubs_resynced_config_wins_at_an_equal_version` checks the registration boundary: after a restart, the operator resyncs the new hub to version 1, and the worker takes the new config although it already held version 1. With a copy that keeps the highest version across registrations, that test fails. These tests check the other parts, and each fails when its part of the rule is removed:
 
 - `the_same_registrations_reply_again_keeps_the_newer_push`: a reply read again after a newer push for the same registration.
+- `rereading_an_unchanged_reply_reports_that_the_copy_holds_it`: the same reply read again, with no newer push, reports that the copy holds it.
 - `overlapping_joins_keep_the_current_registrations_config`: two joins on one client that finish in the reverse order.
+- `a_join_finishing_after_hub_replacement_keeps_the_new_config`: the old client's join finishes after the new client's join.
+- `an_unregistered_workers_last_epoch_cannot_apply_a_push`: a push that arrives after the unregister.
+- `reading_a_held_reply_after_join_cancellation_keeps_an_earlier_push`: a join cancelled after the answer, with a push already taken.
 - `pushes_for_registrations_that_are_gone_are_not_kept`: late pushes with no join running.
 
 The reply does not close these cases:
