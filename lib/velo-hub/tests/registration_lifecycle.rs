@@ -697,3 +697,19 @@ async fn successful_reregistration_starts_a_fresh_bundle_generation_domain() {
     assert_eq!(hit.generation, 1);
     assert_eq!(hit.epoch, replacement.epoch);
 }
+
+#[tokio::test]
+#[ignore = "F6: the documented depth limit differs for raw replies"]
+async fn a_raw_protocol_reply_decodes_beyond_the_value_depth_limit() {
+    let text = format!("{}null{}", "[".repeat(128), "]".repeat(128));
+    let raw = RawValue::from_string(text.clone()).unwrap();
+    let received = fixed_reply(register_fixed(raw).await).await;
+    let decoded: Box<RawValue> = serde_json::from_str(received.get()).unwrap();
+    assert_eq!(decoded.get(), text);
+
+    let book = include_str!("../../../docs/src/concepts/hub.md");
+    assert!(
+        !book.contains("`serde_json` decodes at most 127 levels of nesting."),
+        "the hub accepted 128 nested arrays and the protocol's RawValue decoded them"
+    );
+}
