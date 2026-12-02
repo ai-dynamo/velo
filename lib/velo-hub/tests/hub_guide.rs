@@ -472,3 +472,37 @@ async fn an_unregistered_workers_last_epoch_cannot_apply_a_push() {
     hub.shutdown().await.unwrap();
     assert_eq!(latest.get(), before, "retired epoch changed the copy");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "cancelling the peer lookup discards a push for the held registration"]
+async fn reading_a_held_reply_after_join_cancellation_keeps_an_earlier_push() {
+    let (hub, _) = live_config_hub().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = HubClient::builder()
+        .host("127.0.0.1")
+        .public_port(listener.local_addr().unwrap().port())
+        .control_port(hub.control_addr().port())
+        .build()
+        .unwrap();
+    let velo = common::new_velo().await;
+    let latest = Arc::new(LatestConfig::default());
+    take_pushes(&velo, latest.clone()).unwrap();
+    let mut joining = Box::pin(join(&client, &velo, &latest));
+    let (_lookup, _) = tokio::select! {
+        result = &mut joining => panic!("lookup finished early: {result:?}"),
+        connection = listener.accept() => connection.unwrap(),
+    };
+    let epoch = client.registration().unwrap().epoch;
+    assert_eq!(operator_sets(&hub, "current").await.status(), 200);
+    assert!(pushed(&latest, 1).await);
+    drop(joining);
+
+    let held = client.registration().expect("the client still holds its answer");
+    assert_eq!(held.epoch, epoch);
+    let reply = held.reply::<LiveConfigProtocol>().unwrap();
+    assert_eq!(reply.version, 0);
+    latest.begin_join().apply_reply(&client, epoch, reply);
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    assert_eq!(latest.get().unwrap().config, "current");
+}
