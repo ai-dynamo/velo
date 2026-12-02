@@ -1452,6 +1452,7 @@ async fn a_typed_client_opts_in_reads_its_reply_and_calls_its_routes() {
     let client = client_for(&hub);
     let badges = client.ext_typed::<BadgeProtocol>();
     assert!(matches!(badges.reply(), Err(ClientError::NotRegistered)));
+    assert_eq!(badges.epoch(), None);
 
     let peer = make_peer();
     let me = peer.instance_id();
@@ -1465,6 +1466,7 @@ async fn a_typed_client_opts_in_reads_its_reply_and_calls_its_routes() {
         }
     );
     assert_eq!(badges.reply().unwrap(), reply);
+    assert_eq!(badges.epoch(), Some(response.epoch));
 
     let public: Badge = badges.get(&format!("/badges/{me}")).await.unwrap();
     assert_eq!(public, reply);
@@ -1485,6 +1487,7 @@ async fn a_typed_client_opts_in_reads_its_reply_and_calls_its_routes() {
     let mut watch = badges.watch_reply();
     client.unregister().await.unwrap();
     assert!(matches!(badges.reply(), Err(ClientError::NotRegistered)));
+    assert_eq!(badges.epoch(), None);
     assert!(matches!(
         watch.changed().await,
         Some(Err(ClientError::NotRegistered))
