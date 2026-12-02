@@ -2223,3 +2223,29 @@ fn typed_opt_in_refuses_an_integer_a_json_value_cannot_hold() {
         );
     }
 }
+
+#[test]
+#[ignore = "F7: enable serde_json/arbitrary_precision to reproduce the documented range mismatch"]
+fn typed_opt_in_documents_when_a_wide_integer_is_representable() {
+    struct Wide;
+    impl ExtensionProtocol for Wide {
+        const NAME: &'static str = "wide";
+        type Registration = u128;
+        type Reply = ();
+    }
+
+    let value = u128::MAX;
+    if serde_json::to_value(value).is_err() {
+        return;
+    }
+    let extensions = Extensions::new().with::<Wide>(value).unwrap();
+    assert_eq!(
+        extensions.get(Wide::NAME).unwrap().to_string(),
+        value.to_string()
+    );
+    let docs = include_str!("../src/client/typed.rs");
+    assert!(
+        docs.contains("arbitrary_precision"),
+        "typed opt-in preserved the wide integer but its documented range says it fails"
+    );
+}
