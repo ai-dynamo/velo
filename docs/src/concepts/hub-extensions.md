@@ -91,7 +91,7 @@ The reply does not close these cases:
 
 - **A push before the answer is read.** The version rule closes it.
 - **A lost answer.** The client has no reply and no credential. The hub removes the entry after `heartbeat_max_failures` failed probes, or at the store's TTL when the hub runs no velo, and the next registration gets a new reply.
-- **A hub restart.** The new hub starts with its own state, and the client registers again for a new reply. If the versions start again from 0, the client keeps the old hub's config, so keep the state and its version where they outlive the hub.
+- **A hub restart.** The client registers again, and its reply is the new hub's state. That state can be the default until the operator sets the config again. In gdl, the instance ends instead. A client that keeps the highest version also keeps the old hub's config while the new hub's versions are lower.
 - **A value too large for the reply.** A reply over 64 KiB fails the registration with 409 `register_again`, or `recovered` when the hub could not remove the entry of a re-registration. Reply with a version and a key, and serve the value from a route.
 
 ## 6. Refuse with `Refusal`
