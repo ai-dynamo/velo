@@ -366,12 +366,15 @@ pub struct RegisterResponse {
     /// The hub that answered. Its heartbeat probes carry the same id.
     pub hub_id: HubId,
     /// One reply per extension the registrant opted into that answered,
-    /// keyed by extension name. Each decodes to that extension's
-    /// [`ExtensionProtocol::Reply`]. The hub leaves the field out when it
-    /// is empty, and an answer without it decodes as empty, so a client
-    /// and a hub from before replies still work with each other.
+    /// keyed by extension name. Each is the JSON text that the extension's
+    /// [`ExtensionProtocol::Reply`] serialized to, unchanged: decode it with
+    /// `serde_json::from_str(reply.get())`. A `serde_json::Value` would
+    /// change it: a `u128` above `u64::MAX` becomes a float, and a float
+    /// can grow. The hub leaves the field out when it is empty, and an
+    /// answer without it decodes as empty, so a client and a hub from
+    /// before replies still work with each other.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub extensions: BTreeMap<String, serde_json::Value>,
+    pub extensions: BTreeMap<String, Box<serde_json::value::RawValue>>,
 }
 
 /// Body of a successful peer lookup.
@@ -646,14 +649,17 @@ mod tests {
         }
 
         let mut response: RegisterResponse = serde_json::from_str(&response_json("")).unwrap();
-        response
-            .extensions
-            .insert("tally".to_string(), serde_json::json!({"at": 7}));
+        response.extensions.insert(
+            "tally".to_string(),
+            serde_json::value::RawValue::from_string(r#"{"at":7}"#.to_string()).unwrap(),
+        );
         let encoded = serde_json::to_string(&response).unwrap();
         assert!(encoded.contains(r#""extensions":{"tally":{"at":7}}"#));
         let old: OldRegisterResponse = serde_json::from_str(&encoded).unwrap();
         assert_eq!(old.instance_id, response.instance_id);
         assert_eq!(old.credential, response.credential);
+        let new: RegisterResponse = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(new.extensions["tally"].get(), r#"{"at":7}"#);
     }
 
     #[test]
