@@ -428,3 +428,19 @@ async fn a_surviving_worker_reads_the_resynced_config() {
     new_hub.shutdown().await.unwrap();
     assert_eq!(latest.get(), Some(reply));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "the operator can publish a config that the next member cannot read"]
+async fn an_accepted_config_allows_the_next_worker_to_join() {
+    let (hub, _) = live_config_hub().await;
+    let value = "a".repeat(64 * 1024);
+    let write = operator_sets(&hub, &value).await;
+    let (client, velo, latest) = member(&hub).await;
+    let joined = join(&client, &velo, &latest).await;
+    hub.shutdown().await.unwrap();
+
+    joined.expect("the current config must fit in a register answer");
+    if write.status().is_success() {
+        assert_eq!(latest.get().unwrap().config, value);
+    }
+}
