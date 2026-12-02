@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! One error type for every route, mapped to [`ErrorBody`].
+//! One error type for every route, mapped to [`ErrorBody`], and the
+//! refusal an extension route answers with.
 
 use axum::Json;
 use axum::response::{IntoResponse, Response};
@@ -12,7 +13,8 @@ use crate::protocol::{ErrorBody, ErrorCode};
 use crate::store::StoreError;
 
 /// A route's failure: an [`ErrorCode`] and a message. Extension routes may
-/// return it too.
+/// return it too, but an extension that refuses a request returns
+/// [`Refusal`].
 #[derive(Debug, Clone)]
 pub struct HubError {
     code: ErrorCode,
@@ -104,5 +106,64 @@ impl IntoResponse for HubError {
             }),
         )
             .into_response()
+    }
+}
+
+/// An extension route's refusal: the hub answers 409 with an [`ErrorBody`]
+/// whose code is `conflict` and whose message is the reason.
+///
+/// An extension's own refusals must not be 401 or 404. A client that gets
+/// 401 on a call that presents its credential drops its registration,
+/// because it cannot tell an extension's 401 from the hub's. A client reads
+/// 404 as "no such item", so keep it for a real miss. [`HubError`] can
+/// answer any code. This type answers only 409.
+///
+/// ```
+/// use velo_hub::axum::Router;
+/// use velo_hub::axum::routing::post;
+/// use velo_hub::{Authorized, Refusal};
+///
+/// async fn take_slot(_auth: Authorized) -> Result<(), Refusal> {
+///     Err(Refusal::new("the slot is taken"))
+/// }
+///
+/// let routes: Router = Router::new().route("/instances/{instance_id}/slot", post(take_slot));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    reason: String,
+}
+
+impl Refusal {
+    /// A refusal for `reason`, which the client reads as the error message.
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+
+    /// The reason.
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "refused: {}", self.reason)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+impl From<Refusal> for HubError {
+    fn from(refusal: Refusal) -> Self {
+        Self::new(ErrorCode::Conflict, refusal.reason)
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        HubError::from(self).into_response()
     }
 }
