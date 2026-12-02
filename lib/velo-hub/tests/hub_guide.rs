@@ -660,3 +660,43 @@ async fn a_push_after_join_cancellation_is_kept_for_the_held_registration() {
     assert!(!took_reply, "the held reply replaced a newer push");
     assert_eq!(latest.get().unwrap().config, "current");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "F3: a failed join suppresses the held registration's reply"]
+async fn a_failed_second_join_preserves_the_first_joins_reply() {
+    let (hub, _) = live_config_hub().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = HubClient::builder()
+        .host("127.0.0.1")
+        .public_port(listener.local_addr().unwrap().port())
+        .control_port(hub.control_addr().port())
+        .build()
+        .unwrap();
+    let first_peer = common::new_velo().await;
+    let other_peer = common::new_velo().await;
+    let latest = LatestConfig::default();
+
+    let mut first = Box::pin(join(&client, &first_peer, &latest));
+    let lookup = tokio::select! {
+        result = &mut first => panic!("first join returned before peer lookup: {result:?}"),
+        connection = listener.accept() => connection.unwrap(),
+    };
+    let held = client.registration().unwrap();
+    let error = join(&client, &other_peer, &latest).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<ClientError>(),
+        Some(ClientError::AlreadyRegistered(_))
+    ));
+    assert_eq!(client.registration().unwrap().epoch, held.epoch);
+    drop((listener, lookup));
+    first.await.unwrap();
+
+    let reply = held.reply::<LiveConfigProtocol>().unwrap();
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    assert_eq!(
+        latest.get(),
+        Some(reply),
+        "the successful join must apply its reply"
+    );
+}
