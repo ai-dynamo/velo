@@ -58,6 +58,7 @@ struct Config {
     pause_next_attach: Mutex<Option<Arc<Gate>>>,
     panic_after_next_left: Mutex<bool>,
     panic_before_start_future: bool,
+    stall_next_shutdown: Mutex<bool>,
     /// The next `joined` waits here, inside the critical section that
     /// adds the member, so a test can start an update while it is held.
     pause_next_join: Mutex<Option<Arc<std::sync::Barrier>>>,
@@ -105,6 +106,12 @@ impl MemberExtension for Config {
             "injected eager start failure"
         );
         std::future::ready(Ok(()))
+    }
+
+    async fn shutdown(&self) {
+        if std::mem::take(&mut *self.stall_next_shutdown.lock()) {
+            std::future::pending::<()>().await;
+        }
     }
 
     fn joined(&self, state: &mut ConfigState, owner: InstanceId, _payload: ()) -> Option<u64> {
@@ -814,5 +821,50 @@ async fn a_panic_while_building_the_start_future_removes_the_pinned_entry() {
         store.list().len(),
         0,
         "failed startup must remove its pinned entry"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "F1: interrupted shutdown cleanup leaves old members writable and eligible for pushes"]
+async fn interrupted_shutdown_cleanup_cannot_leave_live_writers_or_push_recipients() {
+    let mut outcomes = Vec::new();
+    for stall_shutdown in [true, false] {
+        let ext = Arc::new(Config::default());
+        let mut settings = config();
+        settings.server.shutdown_timeout = std::time::Duration::from_millis(250);
+        let first = Hub::builder(settings)
+            .extension(ext.clone())
+            .serve()
+            .await
+            .unwrap();
+        let mut writers = Vec::new();
+        for _ in 0..2 {
+            let owner = make_peer();
+            let registered = join(&first, &owner, None).await;
+            writers.push(authorized(&first, owner.instance_id(), &registered));
+        }
+
+        if stall_shutdown {
+            *ext.stall_next_shutdown.lock() = true;
+        } else {
+            *ext.panic_after_next_left.lock() = true;
+        }
+        first.shutdown().await.unwrap();
+        drop(first);
+
+        let recipients = ext.members.update_global(|state| state.value = 1).push_to;
+        let accepted = writers
+            .iter()
+            .filter(|auth| ext.set(auth, 7).is_ok())
+            .count();
+        let (_, second) = config_hub(ext.clone()).await;
+        let first_reply = reply(&join(&second, &make_peer(), None).await);
+        second.shutdown().await.unwrap();
+        outcomes.push((recipients.len(), accepted, first_reply));
+    }
+    assert_eq!(
+        outcomes,
+        [(0, 0, Some(1)); 2],
+        "shutdown timeout, then panic in left"
     );
 }
