@@ -459,8 +459,11 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 ///
 /// Members share a versioned config. A registrant gets the current config
 /// in its reply. A member's `POST` changes it, and the route pushes the new
-/// config to the members that `update` returns. The pushes run in a spawned
-/// task, so a client that disconnects does not cut them off.
+/// config to the members that `update` returns. Each push carries the
+/// epoch of the member's registration: two registrations of one instance
+/// can both see version 9, and only the epoch tells the member which one a
+/// push is for. The pushes run in a spawned task, so a client that
+/// disconnects does not cut them off.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -469,8 +472,9 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 /// use velo_hub::axum::routing::post;
 /// use velo_hub::axum::Router;
 /// use velo_hub::protocol::ExtensionProtocol;
+/// use velo_hub::protocol::RegistrationEpoch;
 /// use velo_hub::velo::InstanceId;
-/// use velo_hub::{Authorized, HubError, HubJson, MemberExtension, Members};
+/// use velo_hub::{Authorized, HubError, HubJson, Member, MemberExtension, Members};
 ///
 /// #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 /// pub struct Versioned {
@@ -525,16 +529,25 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 ///     // next await, and the rest of the members would miss the update.
 ///     tokio::spawn(async move {
 ///         for member in update.push_to {
-///             push(member.id, &update.value).await;
+///             push(member, &update.value).await;
 ///         }
 ///     });
 ///     Ok(())
 /// }
 ///
-/// /// Sends `config` to `member`, over velo or a watch route. A member
-/// /// keeps the highest version it has seen, from a reply or a push.
-/// async fn push(member: InstanceId, config: &Versioned) {
-///     let _ = (member, config);
+/// /// What a push carries: the config, and the registration it is for.
+/// #[derive(serde::Serialize)]
+/// pub struct Push<'a> {
+///     pub epoch: RegistrationEpoch,
+///     pub config: &'a Versioned,
+/// }
+///
+/// /// Sends `config` to `member.id`, over velo or a watch route. The member
+/// /// applies a push only for the registration it holds, and keeps the
+/// /// highest version within it.
+/// async fn push(member: Member, config: &Versioned) {
+///     let push = Push { epoch: member.epoch, config };
+///     let _ = (member.id, push);
 /// }
 ///
 /// // The hub takes it like any extension.

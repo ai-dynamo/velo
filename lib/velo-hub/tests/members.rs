@@ -1035,3 +1035,20 @@ async fn attach_retires_members_that_no_shutdown_retired() {
     assert_eq!(write, Err(ErrorCode::Conflict));
     assert_eq!(ext.counts(), (1, 1), "attach delivers the member's left");
 }
+
+/// The `MemberExtension` example must send each push with the member's
+/// registration epoch. Two registrations of one instance can both see the
+/// same version, so a push that carries only the instance and the config
+/// cannot tell the member which registration it is for, and the trait's
+/// rule says a push for any other registration changes nothing.
+#[test]
+fn the_member_extension_example_keeps_the_recipient_epoch() {
+    let source = include_str!("../src/hub/members.rs");
+    let (_, example) = source.split_once("/// # Example").unwrap();
+    let (example, _) = example.split_once("pub trait MemberExtension").unwrap();
+    // These arguments are identical for two registrations of the same peer.
+    assert!(
+        !example.contains("push(member.id, &update.value)"),
+        "the example hands the sender an instance id and a config with no registration epoch"
+    );
+}
