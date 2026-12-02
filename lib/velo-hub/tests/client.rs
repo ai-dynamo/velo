@@ -2158,3 +2158,44 @@ async fn an_extensions_own_401_drops_a_live_registration() {
     );
     hub.shutdown().await.unwrap();
 }
+
+/// T4-F3. A caller that reads `reply()` and then opens `watch_reply()` to
+/// follow it loses a registration made between the two calls.
+/// `watch_reply` marks the registration it finds as seen, so `changed()`
+/// waits for the one after it. The caller keeps the first reply, of a
+/// registration the client no longer holds, and nothing tells it so. This
+/// is the case the watch exists for: one task re-registers after
+/// `recovered()` while another reads the reply.
+///
+/// `ReplyWatch::current` after `watch_reply` has no such gap, but no doc
+/// says to read the first reply that way, and no test pins the
+/// `mark_unchanged` in `watch_reply`: without that line every test passes,
+/// this one too.
+#[tokio::test]
+#[ignore = "T4-F3: watch_reply marks a registration seen that the caller's reply() \
+            did not read; changed() then waits for ever"]
+async fn a_registration_between_reply_and_watch_reply_reaches_the_watch() {
+    let hub = badge_hub().await;
+    let client = client_for(&hub);
+    let badges = client.ext_typed::<BadgeProtocol>();
+    let peer = make_peer();
+    client
+        .register_peer(peer.clone(), badge("a"))
+        .await
+        .unwrap();
+
+    let read = badges.reply().unwrap();
+    // Another task registers again here.
+    let second = client.register_peer(peer, badge("b")).await.unwrap();
+    let mut watch = badges.watch_reply();
+
+    let next = tokio::time::timeout(Duration::from_secs(1), watch.changed()).await;
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    assert_ne!(read.epoch, second.epoch);
+    let next = next
+        .expect("the caller holds the first reply, and the watch never reports the second")
+        .expect("the client is alive")
+        .unwrap();
+    assert_eq!(next.epoch, second.epoch);
+}
