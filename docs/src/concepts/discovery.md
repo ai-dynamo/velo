@@ -53,6 +53,6 @@ A forgotten peer that still talks to the node comes back in two ways. A `_hello`
 
 Unregister only an idle peer. A send, stream, or handshake in flight to it may fail, and one that finishes after the call can register the peer again. A `_hello` handshake from the peer registers it again too, and so can a reply, as above. The messenger mux keeps small per-peer receive tables, and this call does not drop them.
 
-A node that forgets a peer it is still serving spends a discovery lookup to reach it again, and a burst of replies that all miss spends one each, up to the cap. A node that forgets a peer for good should publish no discovery record for it, so a reply that misses has nothing to resolve.
+A node that forgets a peer it is still serving spends a discovery lookup to reach it again, and a burst of replies that all miss spends one each, up to the cap. A peer that is gone for good should have no discovery record, so a reply that misses has nothing to resolve.
 
 The etcd backend uses leases. If a test process stops and does not revoke its lease, its keys stay until the lease expires.
