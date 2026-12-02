@@ -193,7 +193,8 @@ pub trait ExtensionProtocol {
     type Registration: Serialize + serde::de::DeserializeOwned + Send + 'static;
 
     /// What the extension answers a registrant that opted in, in
-    /// [`RegisterResponse::extensions`] under [`NAME`](Self::NAME). It is
+    /// [`RegisterResponse::extensions`] under [`NAME`](Self::NAME); read it
+    /// with [`RegisterResponse::reply`]. It is
     /// the extension's state at the moment the registrant became a member.
     /// Use `()` for no answer.
     type Reply: Serialize + serde::de::DeserializeOwned + Send + 'static;
@@ -372,6 +373,65 @@ pub struct RegisterResponse {
     /// and a hub from before replies still work with each other.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions: BTreeMap<String, serde_json::Value>,
+}
+
+impl RegisterResponse {
+    /// The reply of extension `P`, decoded as [`ExtensionProtocol::Reply`].
+    pub fn reply<P: ExtensionProtocol>(&self) -> Result<P::Reply, ReplyError> {
+        let value = self
+            .extensions
+            .get(P::NAME)
+            .ok_or(ReplyError::Missing { extension: P::NAME })?;
+        P::Reply::deserialize(value).map_err(|source| ReplyError::Decode {
+            extension: P::NAME,
+            source,
+        })
+    }
+}
+
+/// Why [`RegisterResponse::reply`] has no reply.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ReplyError {
+    /// The answer has no reply from the extension: the hub is from before
+    /// replies, the extension replied nothing, or the registrant did not
+    /// opt in.
+    Missing {
+        /// The extension's name.
+        extension: &'static str,
+    },
+    /// The reply is not the protocol's `Reply`: the client and the hub
+    /// disagree on the extension's protocol.
+    Decode {
+        /// The extension's name.
+        extension: &'static str,
+        /// Why it did not decode.
+        source: serde_json::Error,
+    },
+}
+
+impl std::fmt::Display for ReplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing { extension } => write!(
+                f,
+                "the register answer has no reply from extension {extension:?}"
+            ),
+            Self::Decode { extension, source } => write!(
+                f,
+                "the reply of extension {extension:?} does not decode: {source}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReplyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Missing { .. } => None,
+            Self::Decode { source, .. } => Some(source),
+        }
+    }
 }
 
 /// Body of a successful peer lookup.
@@ -781,6 +841,69 @@ mod tests {
             serde_json::from_value(decoded.extensions[Tally::NAME].clone()).unwrap();
         assert_eq!(payload, Start { at: 7 });
         assert_eq!(extension_root(Tally::NAME), "/v1/ext/tally");
+    }
+
+    /// What the hub answers a member that opted into the "tally" extension.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Tallied {
+        count: u64,
+    }
+
+    struct TallyReplies;
+
+    impl ExtensionProtocol for TallyReplies {
+        const NAME: &'static str = "tally";
+        type Registration = ();
+        type Reply = Tallied;
+    }
+
+    fn response_with(extensions: &str) -> RegisterResponse {
+        serde_json::from_str(&response_json(extensions)).unwrap()
+    }
+
+    /// A client reads its reply as the protocol's `Reply`, by the
+    /// protocol's name, and never names the extension by hand.
+    #[test]
+    fn a_reply_decodes_to_the_protocols_reply_type() {
+        let response = response_with(r#","extensions":{"tally":{"count":3},"other":7}"#);
+        assert_eq!(
+            response.reply::<TallyReplies>().unwrap(),
+            Tallied { count: 3 }
+        );
+    }
+
+    /// No entry is not the same failure as an entry that does not decode.
+    /// No entry means a hub from before replies, or an extension that
+    /// replied nothing; the error names the extension so the caller can
+    /// tell which one.
+    #[test]
+    fn a_missing_reply_names_the_extension() {
+        let error = response_with("").reply::<TallyReplies>().unwrap_err();
+        assert!(
+            matches!(error, ReplyError::Missing { extension: "tally" }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("\"tally\""), "{error}");
+    }
+
+    /// An entry of the wrong shape (a client and a hub on two versions of
+    /// the protocol) is a decode error, with serde's reason as its source.
+    #[test]
+    fn a_reply_that_does_not_decode_is_a_distinct_error() {
+        let response = response_with(r#","extensions":{"tally":"three"}"#);
+        let error = response.reply::<TallyReplies>().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ReplyError::Decode {
+                    extension: "tally",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(std::error::Error::source(&error).is_some());
+        assert!(error.to_string().contains("\"tally\""), "{error}");
     }
 
     /// The service directory's client and the hub both name
