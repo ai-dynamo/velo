@@ -13,7 +13,7 @@
 //! A send that names a peer by instance id resolves the same way.
 
 use super::*;
-use crate::messenger::client::PeerKey;
+use crate::transports::PeerKey;
 use crate::transports::{MessageType, OutboundFrame, TransportErrorHandler, VeloBackend};
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -1316,7 +1316,7 @@ async fn a_discovery_answer_after_teardown_registers_nothing() {
 /// is held, and the thread is blocked past the deadline while they come free.
 #[tokio::test]
 async fn a_miss_that_got_its_permit_late_does_not_send() {
-    use crate::messenger::client::LookupTimedOut;
+    use crate::transports::LookupTimedOut;
     use crate::transports::MAX_CONCURRENT_LOOKUPS;
 
     let discovery = SharedDiscovery::gated();
@@ -1363,7 +1363,7 @@ async fn a_miss_that_got_its_permit_late_does_not_send() {
 /// why the call failed, and a send must still read as `RequestTimeout`.
 #[tokio::test]
 async fn a_late_discovery_refusal_is_a_timeout() {
-    use crate::messenger::client::LookupTimedOut;
+    use crate::transports::LookupTimedOut;
 
     // Knows no peer: it blocks its thread, then refuses.
     let discovery = SharedDiscovery::blocking(Duration::from_millis(120));
@@ -1492,7 +1492,7 @@ async fn slow_node(
 /// so the lookup must fail, not hand back an instance to send to.
 #[tokio::test]
 async fn a_registration_that_ends_late_starts_no_send() {
-    use crate::messenger::client::LookupTimedOut;
+    use crate::transports::LookupTimedOut;
 
     let discovery = SharedDiscovery::new();
     let (node_a, slow, _release) = slow_node(discovery.clone()).await;
@@ -1523,7 +1523,7 @@ async fn a_registration_that_ends_late_starts_no_send() {
 /// `RequestTimeout` from its result, so the refusal cannot be a plain error.
 #[tokio::test]
 async fn a_registration_refused_late_is_a_timeout() {
-    use crate::messenger::client::LookupTimedOut;
+    use crate::transports::LookupTimedOut;
 
     let discovery = SharedDiscovery::new();
     let (slow, _release) = SlowTransport::new();

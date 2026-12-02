@@ -13,12 +13,13 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::oneshot;
 
-use super::{ActiveMessageClient, LookupTimedOut, PeerKey};
+use super::ActiveMessageClient;
 use crate::messenger::common::responses::{ResponseAwaiter, ResponseId, SlotBackpressure};
 use crate::messenger::common::{ActiveMessage, MessageMetadata};
 use crate::observability::ClientResolution;
 use crate::transports::SendOutcome;
 use crate::transports::choice::{Route, TransportChoiceError, TransportRoute};
+use crate::transports::{LookupTimedOut, PeerKey};
 use velo_ext::{InstanceId, TransportKey, WorkerId};
 
 mod results;

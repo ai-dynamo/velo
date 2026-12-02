@@ -4,7 +4,6 @@
 //! Active message client.
 
 pub(crate) mod builders;
-mod peer_lookup;
 mod peer_registry;
 
 #[cfg(test)]
@@ -21,7 +20,6 @@ use crate::messenger::common::{ActiveMessage, responses::ResponseManager};
 use crate::observability::{ClientResolution, VeloMetrics};
 use crate::transports::choice::{Route, TransportChoiceError};
 use crate::transports::{OutboundFrame, SendOutcome, TransportErrorHandler, VeloBackend};
-pub(crate) use peer_lookup::{LookupTimedOut, PeerKey};
 use peer_registry::PeerRegistry;
 use velo_ext::InstanceId;
 
