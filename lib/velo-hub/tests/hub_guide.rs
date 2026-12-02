@@ -750,3 +750,30 @@ async fn applying_an_old_hubs_reply_keeps_a_push_for_the_replacement() {
         "the replacement's delivered push was lost"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "F3: a failed replacement client diverts pushes from the held client"]
+async fn a_failed_replacement_client_keeps_the_held_clients_pushes() {
+    let (hub, _) = live_config_hub().await;
+    let (client, velo, latest) = member(&hub).await;
+    join(&client, &velo, &latest).await.unwrap();
+    let held = client.registration().unwrap().epoch;
+
+    // The replacement hub does not have the live-config extension.
+    let other_hub = Hub::builder(config()).serve().await.unwrap();
+    let replacement = client_for(&other_hub);
+    assert!(join(&replacement, &velo, &latest).await.is_err());
+    assert!(replacement.registration().is_none());
+    assert_eq!(client.registration().unwrap().epoch, held);
+
+    assert_eq!(operator_sets(&hub, "current").await.status(), 200);
+    assert!(pushed(&latest, 1).await, "the held hub delivered its push");
+    let config = latest.get().unwrap();
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    other_hub.shutdown().await.unwrap();
+    assert_eq!(
+        config.config, "current",
+        "a failed join diverted later pushes"
+    );
+}
