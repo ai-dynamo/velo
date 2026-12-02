@@ -307,7 +307,7 @@ impl Extension for ServiceDirectory {
         Ok(payload)
     }
 
-    fn commit(&self, names: Option<BTreeSet<String>>, registration: &Committed<'_>) {
+    fn commit(&self, names: Option<BTreeSet<String>>, registration: &Committed<'_>) -> Option<()> {
         let mut state = self.state.lock();
         let id = registration.owner;
         // Without a payload, a fresh registration (no credential presented)
@@ -342,6 +342,7 @@ impl Extension for ServiceDirectory {
                 names: wanted,
             },
         );
+        None
     }
 
     fn on_removed(&self, removal: Removal) {

@@ -1089,7 +1089,9 @@ impl velo_hub::Extension for Slow {
     ) -> Result<(), velo_hub::Rejection> {
         Ok(())
     }
-    fn commit(&self, _: (), _: &velo_hub::Committed<'_>) {}
+    fn commit(&self, _: (), _: &velo_hub::Committed<'_>) -> Option<()> {
+        None
+    }
     async fn on_registered(&self, reg: &velo_hub::Committed<'_>) {
         if reg.extensions.contains_key("slow") {
             tokio::time::sleep(Duration::from_millis(700)).await;
@@ -1317,7 +1319,9 @@ impl velo_hub::Extension for Gate {
     ) -> Result<(), velo_hub::Rejection> {
         Ok(())
     }
-    fn commit(&self, _: (), _: &velo_hub::Committed<'_>) {}
+    fn commit(&self, _: (), _: &velo_hub::Committed<'_>) -> Option<()> {
+        None
+    }
     fn on_removed(&self, _: velo_hub::store::Removal) {}
     fn control_routes(self: std::sync::Arc<Self>) -> velo_hub::axum::Router {
         velo_hub::axum::Router::new().route(
