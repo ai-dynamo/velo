@@ -1885,3 +1885,58 @@ async fn cancellation_fixture_handles_a_delayed_request() {
 async fn the_reply_restart_fixture_survives_a_competing_port_allocation() {
     check_reply_watch_across_restart(|addr| std::net::TcpListener::bind(addr).ok()).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "F5: typed client lookup can deadlock with a recovery observer"]
+async fn a_recovery_observer_can_open_a_typed_client_while_registration_finishes() {
+    use std::sync::mpsc;
+    use tokio::sync::oneshot;
+
+    let hub = badge_hub().await;
+    let client = client_for(&hub);
+    let mut watch = client.ext_typed::<BadgeProtocol>().watch_reply();
+    let peer = make_peer();
+    client
+        .register_peer(peer.clone(), badge("a"))
+        .await
+        .unwrap();
+    watch.current().unwrap();
+
+    let observer = client.clone();
+    let (borrowed, ready) = oneshot::channel();
+    let (published, read_reply) = oneshot::channel();
+    let reader = tokio::task::spawn_blocking(move || {
+        let recovered = observer.recovered();
+        match *recovered.borrow() {
+            true => panic!("the hub did not restart"),
+            false => {
+                borrowed.send(()).unwrap();
+                read_reply.blocking_recv().unwrap();
+                // Bound the lookup so a lock cycle can unwind on failure.
+                let (done, result) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let reply = observer.ext_typed::<BadgeProtocol>().reply();
+                    let _ = done.send(reply);
+                });
+                result.recv_timeout(Duration::from_secs(2))
+            }
+        }
+    });
+
+    ready.await.unwrap();
+    let writer = client.clone();
+    let registration = tokio::spawn(async move { writer.register_peer(peer, badge("b")).await });
+    assert_eq!(next_reply(&mut watch).await.unwrap().label, "b");
+    published.send(()).unwrap();
+    let lookup = reader.await.unwrap();
+    registration.await.unwrap().unwrap();
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    assert_eq!(
+        lookup
+            .expect("typed lookup blocked behind the recovered watch")
+            .unwrap()
+            .label,
+        "b"
+    );
+}
