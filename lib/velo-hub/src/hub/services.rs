@@ -379,6 +379,7 @@ pub(crate) fn check_name(name: &str) -> Result<(), HubError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::HubId;
     use std::collections::BTreeMap;
     use velo::{PeerInfo, WorkerAddress};
 
@@ -416,6 +417,7 @@ mod tests {
                 epoch,
                 previous,
                 extensions: &extensions,
+                hub_id: HubId::new(),
             },
         );
         Lease { incarnation, epoch }

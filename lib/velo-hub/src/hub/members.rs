@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use axum::Router;
 use tokio_util::sync::CancellationToken;
@@ -30,8 +30,8 @@ use velo::InstanceId;
 use super::context::{AttachContext, StartContext};
 use super::extension::{Committed, Extension, RegistrationView, Rejection, Txn};
 use super::{Authorized, HubError};
-use crate::protocol::{ErrorCode, ExtensionProtocol, RegistrationEpoch};
-use crate::store::{Incarnation, Removal};
+use crate::protocol::{ErrorCode, ExtensionProtocol, HubId, RegistrationEpoch};
+use crate::store::{HubStore, Incarnation, Removal};
 
 /// One member: the registration that joined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,19 +69,22 @@ pub struct Update<R> {
 ///   [`update_global`](Self::update_global), and push the new state to the
 ///   members it returns, after it returns.
 /// - Call [`attach`](Self::attach) first in `attach`, the first hook a hub
-///   runs, with the hub's [`AttachContext::cancellation`]. Call
-///   [`retire`](Self::retire) first in `shutdown`, and [`clear`](Self::clear)
-///   last in it. A hub that stopped holds no registrations, and neither
-///   does a new one. Retiring takes a member out of the push sets and the
-///   lease fence at once, so no write or push sees it, even if the hub
-///   drops `shutdown` at its timeout. `left` runs later, from a pending
-///   list.
+///   runs, with the hub's [`AttachContext`]. Call [`retire`](Self::retire)
+///   first in `shutdown`, and [`clear`](Self::clear) last in it. A hub that
+///   stopped holds no registrations, and neither does a new one. Retiring
+///   takes a member out of the push sets and the lease fence at once, so no
+///   write or push sees it, even if the hub drops `shutdown` at its
+///   timeout. `left` runs later, from a pending list.
 /// - One extension instance serves one hub at a time, but a new hub can
-///   attach while an earlier one still stops. Each member belongs to the
-///   hub it joined under, and `retire` takes only the members of a hub
-///   whose cancellation token is cancelled. The hub cancels it before it
-///   shuts extensions down, so a late `shutdown` of an earlier hub cannot
-///   retire the members of a newer one.
+///   attach while an earlier one still stops. Every member belongs to the
+///   running hub, the one that attached last. `retire` takes them only
+///   once that hub's cancellation token is cancelled, which the hub does
+///   before it shuts extensions down, so a late `shutdown` of an earlier
+///   hub cannot retire the members of a newer one. A commit from any other
+///   hub joins nothing (see [`join`](Self::join)), and a removal counts
+///   only if the running hub's store no longer holds the member (see
+///   [`remove`](Self::remove)): an earlier hub's store can issue the same
+///   incarnation.
 /// - Send pushes from a task that outlives the request that made the
 ///   update, such as one from `tokio::spawn`. A route handler that awaits
 ///   its pushes one by one stops at the first await after its client
@@ -97,23 +100,25 @@ pub struct Members<T> {
 
 struct Table<T> {
     state: T,
-    members: HashMap<InstanceId, Joined>,
+    /// The members of `running`, or, before any hub attached, of no hub.
+    members: HashMap<InstanceId, Member>,
     /// Retired members whose `left` has not returned yet, sorted by id.
     /// No push set or lease fence sees them.
     retired: Vec<Member>,
-    /// The newest hub that attached; a member joins under it. 0 before any
-    /// hub attached.
-    hub: u64,
-    /// The hubs that attached and whose members `retire` has not taken
-    /// yet, each with the token the hub cancels when it stops.
-    hubs: Vec<(u64, CancellationToken)>,
+    /// The hub that attached last, until `retire` sees it stop.
+    running: Option<Running>,
+    /// Whether any hub attached.
+    attached: bool,
 }
 
-/// A member and the hub it joined under.
-#[derive(Clone, Copy)]
-struct Joined {
-    member: Member,
-    hub: u64,
+/// The hub whose members the table holds.
+struct Running {
+    id: HubId,
+    /// The token the hub cancels when it stops.
+    stopping: CancellationToken,
+    /// The store that issued the members' incarnations. Weak, so an
+    /// extension that outlives its hub does not keep the store running.
+    store: Weak<dyn HubStore>,
 }
 
 impl<T: Default> Default for Members<T> {
@@ -130,8 +135,8 @@ impl<T> Members<T> {
                 state,
                 members: HashMap::new(),
                 retired: Vec::new(),
-                hub: 0,
-                hubs: Vec::new(),
+                running: None,
+                attached: false,
             }),
         }
     }
@@ -140,37 +145,45 @@ impl<T> Members<T> {
     /// same critical section. `join` gets the state and the member this
     /// registration replaces, if the owner was one. Its result is
     /// typically the reply.
+    ///
+    /// Only the running hub adds members. A registration that another hub
+    /// holds, or that commits after its hub's cancellation token was
+    /// cancelled, joins nothing: `join` does not run, and this returns
+    /// `None`. That hub stops, and its registrations go with it. Before any
+    /// hub attached, every registration joins.
     pub fn join<R>(
         &self,
         registration: &Committed<'_>,
         join: impl FnOnce(&mut T, Option<Member>) -> R,
-    ) -> R {
+    ) -> Option<R> {
         let mut table = self.table.lock();
-        let Table {
-            state,
-            members,
-            hub,
-            ..
-        } = &mut *table;
+        if !table.runs(registration.hub_id) {
+            return None;
+        }
+        let Table { state, members, .. } = &mut *table;
         let member = Member {
             id: registration.owner,
             incarnation: registration.incarnation,
             epoch: registration.epoch,
         };
-        let previous = members.insert(member.id, Joined { member, hub: *hub });
-        join(state, previous.map(|joined| joined.member))
+        let previous = members.insert(member.id, member);
+        Some(join(state, previous))
     }
 
-    /// Remove `owner`, whatever registration it joined with, and run
-    /// `leave` in the same critical section if it was a member. For a
-    /// registration of the owner that does not opt in. Returns whether it
-    /// was a member.
-    pub fn leave(&self, owner: InstanceId, leave: impl FnOnce(&mut T, Member)) -> bool {
+    /// Remove the owner of `registration`, whatever registration it joined
+    /// with, and run `leave` in the same critical section if it was a
+    /// member. For a registration of the owner that does not opt in. As
+    /// in [`join`](Self::join), only a registration that the running hub
+    /// holds removes anyone. Returns whether it removed a member.
+    pub fn leave(&self, registration: &Committed<'_>, leave: impl FnOnce(&mut T, Member)) -> bool {
         let mut table = self.table.lock();
+        if !table.runs(registration.hub_id) {
+            return false;
+        }
         let Table { state, members, .. } = &mut *table;
-        match members.remove(&owner) {
-            Some(joined) => {
-                leave(state, joined.member);
+        match members.remove(&registration.owner) {
+            Some(member) => {
+                leave(state, member);
                 true
             }
             None => false,
@@ -178,38 +191,62 @@ impl<T> Members<T> {
     }
 
     /// Remove the member that `removal` names, and run `leave` in the same
-    /// critical section, if the member joined with `removal.incarnation` or
-    /// an older one. A removal that names an older incarnation than the one
-    /// that joined, or that comes a second time, does nothing. Returns
+    /// critical section, if the removal is about that member. Returns
     /// whether it removed the member.
+    ///
+    /// The removal is about the member if the member joined with
+    /// `removal.incarnation` or an older one, and the running hub's store
+    /// no longer holds the member's incarnation. A removal that names an
+    /// older incarnation than the one that joined, or that comes a second
+    /// time, does nothing. Neither does one from an earlier hub's store,
+    /// which can issue the same incarnation as the running hub's store.
+    /// The store is read outside the lock.
     pub fn remove(&self, removal: Removal, leave: impl FnOnce(&mut T, Member)) -> bool {
+        let (member, store) = {
+            let table = self.table.lock();
+            // A member that joined with a later incarnation registered
+            // again after this removal's registration: the removal is stale.
+            match table.members.get(&removal.id) {
+                Some(&member) if member.incarnation <= removal.incarnation => (
+                    member,
+                    table.running.as_ref().and_then(|hub| hub.store.upgrade()),
+                ),
+                _ => return false,
+            }
+        };
+        // A store calls the removal hook after its reads stop showing the
+        // entry, so a store that still holds the member's incarnation did
+        // not remove it: the removal came from another store.
+        if let Some(store) = store
+            && store.current_incarnation(removal.id) == Some(member.incarnation)
+        {
+            return false;
+        }
         let mut table = self.table.lock();
         let Table { state, members, .. } = &mut *table;
-        // A member that joined with a later incarnation registered again
-        // after this removal's registration: the removal is stale.
-        match members.get(&removal.id) {
-            Some(joined) if joined.member.incarnation <= removal.incarnation => {
-                let member = joined.member;
-                members.remove(&removal.id);
-                leave(state, member);
-                true
-            }
-            _ => false,
+        // Unchanged since the read: no registration replaced it.
+        if members.get(&removal.id) != Some(&member) {
+            return false;
         }
+        members.remove(&removal.id);
+        leave(state, member);
+        true
     }
 
-    /// Start the members of a new hub, which stops when `stopping` is
-    /// cancelled. Every member of an earlier hub is retired, whether or not
-    /// that hub's `shutdown` ran, and then `leave` runs for every pending
-    /// member, as in [`clear`](Self::clear). See the rules above.
-    pub fn attach(&self, stopping: CancellationToken, leave: impl FnMut(&mut T, Member)) {
+    /// Start the members of the hub that `ctx` attaches. Every member of
+    /// an earlier hub is retired, whether or not that hub's `shutdown`
+    /// ran, and then `leave` runs for every pending member, as in
+    /// [`clear`](Self::clear). See the rules above.
+    pub fn attach(&self, ctx: &AttachContext<'_>, leave: impl FnMut(&mut T, Member)) {
         {
             let mut table = self.table.lock();
-            table.hub += 1;
-            let hub = table.hub;
-            table.hubs.clear();
-            table.hubs.push((hub, stopping));
-            Self::retire_where(&mut table, |joined| joined.hub != hub);
+            table.running = Some(Running {
+                id: ctx.hub_id(),
+                stopping: ctx.cancellation().clone(),
+                store: Arc::downgrade(ctx.store()),
+            });
+            table.attached = true;
+            Self::retire_all(&mut table);
         }
         self.deliver(leave);
     }
@@ -220,30 +257,28 @@ impl<T> Members<T> {
     /// and no lease of it writes. Their `leave` waits in a pending list for
     /// [`clear`](Self::clear).
     ///
-    /// A hub stops once the token passed to [`attach`](Self::attach) for
-    /// it is cancelled. A member that joined before any `attach` belongs to
-    /// no hub and is retired too. The members of a hub that still runs
-    /// stay.
+    /// A hub stops once the cancellation token of the
+    /// [`AttachContext`] passed to [`attach`](Self::attach) for it is
+    /// cancelled. A member that joined before any `attach` belongs to no
+    /// hub and is retired too. The members of a hub that still runs stay.
     pub fn retire(&self) {
         let mut table = self.table.lock();
-        table.hubs.retain(|(_, stopping)| !stopping.is_cancelled());
-        let running: Vec<u64> = table.hubs.iter().map(|(hub, _)| *hub).collect();
-        Self::retire_where(&mut table, |joined| !running.contains(&joined.hub));
+        if table
+            .running
+            .as_ref()
+            .is_some_and(|hub| !hub.stopping.is_cancelled())
+        {
+            return;
+        }
+        table.running = None;
+        Self::retire_all(&mut table);
     }
 
-    fn retire_where(table: &mut Table<T>, gone: impl Fn(&Joined) -> bool) {
+    fn retire_all(table: &mut Table<T>) {
         let Table {
             members, retired, ..
         } = table;
-        let ids: Vec<InstanceId> = members
-            .values()
-            .filter(|joined| gone(joined))
-            .map(|joined| joined.member.id)
-            .collect();
-        for id in ids {
-            let joined = members.remove(&id).expect("listed under this lock");
-            retired.push(joined.member);
-        }
+        retired.extend(members.drain().map(|(_, member)| member));
         retired.sort_by_key(|member| member.id.as_u128());
     }
 
@@ -294,7 +329,7 @@ impl<T> Members<T> {
         // under the lock of the write, not before it.
         if members
             .get(&auth.owner)
-            .is_none_or(|joined| joined.member.epoch != auth.lease.epoch)
+            .is_none_or(|member| member.epoch != auth.lease.epoch)
         {
             return Err(HubError::new(
                 ErrorCode::Conflict,
@@ -306,7 +341,7 @@ impl<T> Members<T> {
             ));
         }
         let value = update(state);
-        let push_to = members.values().map(|joined| joined.member).collect();
+        let push_to = members.values().copied().collect();
         drop(table);
         Ok(Update {
             value,
@@ -326,7 +361,7 @@ impl<T> Members<T> {
         let mut table = self.table.lock();
         let Table { state, members, .. } = &mut *table;
         let value = update(state);
-        let push_to = members.values().map(|joined| joined.member).collect();
+        let push_to = members.values().copied().collect();
         drop(table);
         Update {
             value,
@@ -347,23 +382,24 @@ impl<T> Members<T> {
 
     /// The members, sorted by id.
     pub fn members(&self) -> Vec<Member> {
-        let members = self
-            .table
-            .lock()
-            .members
-            .values()
-            .map(|joined| joined.member)
-            .collect();
+        let members = self.table.lock().members.values().copied().collect();
         sorted(members)
     }
 
     /// `owner`'s membership, if it is a member.
     pub fn member(&self, owner: InstanceId) -> Option<Member> {
-        self.table
-            .lock()
-            .members
-            .get(&owner)
-            .map(|joined| joined.member)
+        self.table.lock().members.get(&owner).copied()
+    }
+}
+
+impl<T> Table<T> {
+    /// Whether `hub` is the running hub and has not begun to stop. Before
+    /// any hub attached, every hub counts.
+    fn runs(&self, hub: HubId) -> bool {
+        match &self.running {
+            Some(running) => running.id == hub && !running.stopping.is_cancelled(),
+            None => !self.attached,
+        }
     }
 }
 
@@ -374,13 +410,13 @@ fn sorted(mut members: Vec<Member>) -> Vec<Member> {
 
 /// The members, as [`Members::read`] sees them.
 pub struct MemberSet<'a> {
-    members: &'a HashMap<InstanceId, Joined>,
+    members: &'a HashMap<InstanceId, Member>,
 }
 
 impl MemberSet<'_> {
     /// `owner`'s membership, if it is a member.
     pub fn get(&self, owner: InstanceId) -> Option<Member> {
-        self.members.get(&owner).map(|joined| joined.member)
+        self.members.get(&owner).copied()
     }
 
     /// How many members there are.
@@ -395,7 +431,7 @@ impl MemberSet<'_> {
 
     /// The members, in no order.
     pub fn iter(&self) -> impl Iterator<Item = Member> + '_ {
-        self.members.values().map(|joined| joined.member)
+        self.members.values().copied()
     }
 }
 
@@ -419,7 +455,9 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 /// - A member that registers again leaves and joins again in one critical
 ///   section: `left`, then `joined`.
 /// - A removal runs `left` once. A removal that names an older incarnation
-///   than the one that joined, or that comes a second time, is ignored.
+///   than the one that joined, that comes a second time, or that comes
+///   from an earlier hub's store, is ignored. So is a late commit from a
+///   hub that stops: only the running hub adds or removes members.
 /// - A hub starts and ends with no members. Before your
 ///   [`shutdown`](Self::shutdown), the hub's `shutdown` retires every
 ///   member of that hub at once: no push and no lease write sees it from
@@ -667,9 +705,7 @@ impl<E: MemberExtension> Extension for E {
         // hub, and deliver the `left` it left pending. Attach is the first
         // hook a hub runs.
         self.members()
-            .attach(ctx.cancellation().clone(), |state, member| {
-                self.left(state, member.id)
-            });
+            .attach(ctx, |state, member| self.left(state, member.id));
         MemberExtension::attach(self, ctx).await
     }
 
@@ -729,15 +765,20 @@ impl<E: MemberExtension> Extension for E {
         match staged {
             // A member that registers again leaves and joins again, in one
             // critical section, so `joined` never sees what it had before.
-            Some(payload) => self.members().join(registration, |state, previous| {
-                if previous.is_some() {
-                    self.left(state, owner);
-                }
-                self.joined(state, owner, payload)
-            }),
+            // A registration of a hub that stops joins nothing and gets no
+            // reply.
+            Some(payload) => self
+                .members()
+                .join(registration, |state, previous| {
+                    if previous.is_some() {
+                        self.left(state, owner);
+                    }
+                    self.joined(state, owner, payload)
+                })
+                .flatten(),
             None => {
                 self.members()
-                    .leave(owner, |state, _| self.left(state, owner));
+                    .leave(registration, |state, _| self.left(state, owner));
                 None
             }
         }

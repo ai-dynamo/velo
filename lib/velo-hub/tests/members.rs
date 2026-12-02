@@ -23,7 +23,7 @@ use velo_hub::axum::extract::State;
 use velo_hub::axum::routing::post;
 use velo_hub::axum::{Json, Router};
 use velo_hub::protocol::{
-    CREDENTIAL_HEADER, Credential, ErrorCode, ExtensionProtocol, RegisterResponse,
+    CREDENTIAL_HEADER, Credential, ErrorCode, ExtensionProtocol, HubId, RegisterResponse,
     RegistrationEpoch, extension_root,
 };
 use velo_hub::store::testing::{FaultStore, Gate};
@@ -228,6 +228,9 @@ fn commit(
             epoch,
             previous,
             extensions: &extensions,
+            // No test that commits this way attached a hub, and before any
+            // hub attached every registration joins.
+            hub_id: HubId::new(),
         },
     );
     (Lease { incarnation, epoch }, reply)
@@ -1050,5 +1053,136 @@ fn the_member_extension_example_keeps_the_recipient_epoch() {
     assert!(
         !example.contains("push(member.id, &update.value)"),
         "the example hands the sender an instance id and a config with no registration epoch"
+    );
+}
+
+/// A registration on a hub that stops can commit after a new hub attached
+/// and registered the same peer. The first hub's store write is held, the
+/// first hub begins to stop, and the second hub attaches and registers the
+/// peer; then the write goes through and the first hub commits.
+///
+/// That late commit must join nothing. `Members::join` once tagged the
+/// member with the hub that attached last, read at the commit, so the old
+/// registration replaced the new hub's member and kept its place when the
+/// first hub's shutdown retired: the next push went to the old epoch, and
+/// the new registration never got one. `join` now adds a member only for
+/// the running hub, named by `Committed::hub_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopping_hubs_last_commit_keeps_the_replacement_member() {
+    use futures::FutureExt;
+
+    let ext = Arc::new(Config::default());
+    let (store, first) = config_hub(ext.clone()).await;
+    let peer = make_peer();
+    let gate = store.gate_next_put();
+    let old_join = tokio::spawn({
+        let first = first.clone();
+        let peer = peer.clone();
+        async move { join(&first, &peer, None).await }
+    });
+    gate.entered().await;
+    // Close admission. The stop task must wait for the held store write.
+    let mut stop = Box::pin(first.shutdown());
+    assert!(stop.as_mut().now_or_never().is_none());
+
+    let (_, second) = config_hub(ext.clone()).await;
+    let new_registration = join(&second, &peer, None).await;
+    gate.release();
+    let old_registration = old_join.await.unwrap();
+    stop.await.unwrap();
+
+    let snapshot = ext.members.update_global(|_| ()).push_to;
+    second.shutdown().await.unwrap();
+    assert_ne!(old_registration.epoch, new_registration.epoch);
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(
+        snapshot[0].epoch, new_registration.epoch,
+        "the next push must target the registration on the running hub"
+    );
+}
+
+/// A removal from the store of a hub that stops can arrive after a new hub
+/// registered the same peer. Each hub has its own store, and both issued
+/// the same incarnation, so the incarnation alone does not tell the two
+/// registrations apart: the old removal erased the new hub's member.
+///
+/// `Members::remove` now also asks the running hub's store. That store
+/// still holds the member's incarnation, so the removal came from another
+/// store and is ignored. The store contract this needs, that a removal
+/// hook runs only after the store's reads stop showing the entry, is in
+/// `RemovalHook` and the store conformance suite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopping_hubs_last_removal_keeps_the_replacement_member() {
+    use futures::FutureExt;
+
+    let ext = Arc::new(Config::default());
+    let (store, first) = config_hub(ext.clone()).await;
+    let peer = make_peer();
+    let owner = peer.instance_id();
+    let old_registration = join(&first, &peer, None).await;
+
+    let gate = store.gate_next_remove();
+    let leaving = tokio::spawn({
+        let first = first.clone();
+        async move { unregister_status(&first, owner, Some(&old_registration.credential)).await }
+    });
+    gate.entered().await;
+    let mut stop = Box::pin(first.shutdown());
+    assert!(stop.as_mut().now_or_never().is_none());
+    let (_, second) = config_hub(ext.clone()).await;
+    let new_registration = join(&second, &peer, None).await;
+    assert_eq!(
+        ext.members.member(owner).unwrap().epoch,
+        new_registration.epoch
+    );
+
+    gate.release();
+    assert_eq!(leaving.await.unwrap(), 204);
+    stop.await.unwrap();
+    let member = ext.members.member(owner);
+    second.shutdown().await.unwrap();
+    assert_eq!(
+        member.map(|m| m.epoch),
+        Some(new_registration.epoch),
+        "finishing an old removal must keep the member on the new hub"
+    );
+}
+
+/// The same race as `a_stopping_hubs_last_commit_keeps_the_replacement_member`,
+/// through the other arm of the commit: the first hub's late registration
+/// did not opt in. A registration that does not opt in removes the owner's
+/// membership, and `Members::leave` once removed whatever member the owner
+/// had, so the old hub's commit erased the new hub's member. It must remove
+/// only a member of the hub that holds the registration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopping_hubs_last_opt_out_keeps_the_replacement_member() {
+    use futures::FutureExt;
+
+    let ext = Arc::new(Config::default());
+    let (store, first) = config_hub(ext.clone()).await;
+    let peer = make_peer();
+    let owner = peer.instance_id();
+    let gate = store.gate_next_put();
+    let old_registration = tokio::spawn({
+        let first = first.clone();
+        let peer = peer.clone();
+        async move { register_plain(&first, &peer, None).await }
+    });
+    gate.entered().await;
+    let mut stop = Box::pin(first.shutdown());
+    assert!(stop.as_mut().now_or_never().is_none());
+
+    let (_, second) = config_hub(ext.clone()).await;
+    let new_registration = join(&second, &peer, None).await;
+    gate.release();
+    old_registration.await.unwrap();
+    stop.await.unwrap();
+
+    let member = ext.members.member(owner);
+    second.shutdown().await.unwrap();
+    assert_eq!(
+        member.map(|m| m.epoch),
+        Some(new_registration.epoch),
+        "an old hub's registration that did not opt in must keep the new hub's member"
     );
 }

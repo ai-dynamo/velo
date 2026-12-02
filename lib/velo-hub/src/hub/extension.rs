@@ -44,7 +44,7 @@ use velo::{InstanceId, PeerInfo};
 use super::authority::Lease;
 use super::context::{AttachContext, StartContext};
 use super::error::HubError;
-use crate::protocol::{ErrorCode, ExtensionProtocol, RegistrationEpoch};
+use crate::protocol::{ErrorCode, ExtensionProtocol, HubId, RegistrationEpoch};
 use crate::store::{Incarnation, Removal};
 
 /// A hub extension. See the module docs for the hook order.
@@ -346,6 +346,10 @@ pub struct Committed<'a> {
     pub previous: Option<Lease>,
     /// Every payload, keyed by extension name.
     pub extensions: &'a BTreeMap<String, serde_json::Value>,
+    /// The hub that holds it, as [`AttachContext::hub_id`] names it. An
+    /// extension that one hub replaced while it stopped can see a late
+    /// commit from the earlier hub.
+    pub hub_id: HubId,
 }
 
 impl Committed<'_> {
