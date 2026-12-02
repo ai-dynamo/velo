@@ -7,13 +7,12 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use common::*;
 use serde::{Deserialize, Serialize};
 use velo_hub::Hub;
-use velo_hub::client::{ClientError, HubClient, HubClientBuilder};
+use velo_hub::client::{ClientError, Extensions, HubClient, HubClientBuilder, ReplyWatch};
 use velo_hub::protocol::{ErrorCode, ExtensionProtocol, peers_by_instance};
 use velo_hub::store::HubStore;
 use velo_hub::velo::discovery::PeerDiscovery;
@@ -28,8 +27,8 @@ fn client_for(hub: &Hub) -> HubClient {
         .expect("build client")
 }
 
-fn none() -> BTreeMap<String, serde_json::Value> {
-    BTreeMap::new()
+fn none() -> Extensions {
+    Extensions::new()
 }
 
 async fn lookup_status(hub: &Hub, peer: &velo_hub::velo::PeerInfo) -> u16 {
@@ -1148,8 +1147,8 @@ async fn a_slow_registration_after_an_orphan_keeps_its_entry() {
         .await
         .unwrap();
     // Install the handler; refuse the payload so nothing is held.
-    let mut unknown: std::collections::BTreeMap<String, serde_json::Value> = Default::default();
-    unknown.insert("no-such-extension".into(), serde_json::Value::Null);
+    let mut unknown = Extensions::new();
+    unknown.insert("no-such-extension", serde_json::Value::Null);
     assert!(client.register(&velo, unknown).await.is_err());
     // An orphan: a registration the client never got.
     let _orphan = register(&hub, &request(&velo.peer_info()), None).await;
@@ -1176,9 +1175,9 @@ async fn a_slow_registration_after_an_orphan_keeps_its_entry() {
     hub.shutdown().await.unwrap();
 }
 
-fn slow_opt_in() -> std::collections::BTreeMap<String, serde_json::Value> {
-    let mut m = std::collections::BTreeMap::new();
-    m.insert("slow".to_string(), serde_json::Value::Null);
+fn slow_opt_in() -> Extensions {
+    let mut m = Extensions::new();
+    m.insert("slow", serde_json::Value::Null);
     m
 }
 
@@ -1272,4 +1271,408 @@ async fn an_unresolved_write_answers_recovered_and_the_credential_recovers() {
         .expect("the credential recovers the reserved entry");
     assert_ne!(again.epoch, first.epoch);
     assert!(!*client.recovered().borrow());
+}
+
+// ---- typed extension clients ----------------------------------------------
+
+/// The badge extension's wire contract. A registrant opts in with a label;
+/// the reply is its badge, which carries the registration's epoch, so a
+/// reply from one registration differs from the reply of the next.
+struct BadgeProtocol;
+
+impl ExtensionProtocol for BadgeProtocol {
+    const NAME: &'static str = "badge";
+    type Registration = Label;
+    type Reply = Badge;
+}
+
+/// The same name as [`BadgeProtocol`] with another reply type: a client
+/// built against another version of the protocol.
+struct WrongBadgeProtocol;
+
+impl ExtensionProtocol for WrongBadgeProtocol {
+    const NAME: &'static str = "badge";
+    type Registration = Label;
+    type Reply = u64;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Label {
+    label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Badge {
+    label: String,
+    epoch: velo_hub::protocol::RegistrationEpoch,
+}
+
+/// Badges by owner. It replies only to a registrant that opted in. It
+/// fences nothing: each test has one registrant at a time.
+#[derive(Default)]
+struct Badges {
+    held: parking_lot::Mutex<std::collections::HashMap<velo_hub::velo::InstanceId, Badge>>,
+}
+
+impl velo_hub::Extension for Badges {
+    type Protocol = BadgeProtocol;
+    type Staged = Option<Label>;
+
+    async fn prepare(
+        &self,
+        _: &velo_hub::Txn<'_>,
+        payload: Option<Label>,
+    ) -> Result<Option<Label>, velo_hub::Rejection> {
+        Ok(payload)
+    }
+
+    fn commit(&self, staged: Option<Label>, reg: &velo_hub::Committed<'_>) -> Option<Badge> {
+        let mut held = self.held.lock();
+        let Some(Label { label }) = staged else {
+            held.remove(&reg.owner);
+            return None;
+        };
+        let badge = Badge {
+            label,
+            epoch: reg.epoch,
+        };
+        held.insert(reg.owner, badge.clone());
+        Some(badge)
+    }
+
+    fn on_removed(&self, removal: velo_hub::store::Removal) {
+        self.held.lock().remove(&removal.id);
+    }
+
+    fn public_routes(self: std::sync::Arc<Self>) -> velo_hub::axum::Router {
+        velo_hub::axum::Router::new()
+            .route(
+                "/badges/{instance_id}",
+                velo_hub::axum::routing::get(public_badge),
+            )
+            .with_state(self)
+    }
+
+    fn control_routes(self: std::sync::Arc<Self>) -> velo_hub::axum::Router {
+        velo_hub::axum::Router::new()
+            .route(
+                "/instances/{instance_id}",
+                velo_hub::axum::routing::get(own_badge).post(relabel),
+            )
+            .with_state(self)
+    }
+}
+
+type BadgeState = velo_hub::axum::extract::State<std::sync::Arc<Badges>>;
+type BadgeAnswer = Result<velo_hub::axum::Json<Badge>, velo_hub::HubError>;
+
+fn badge_of(badges: &Badges, owner: velo_hub::velo::InstanceId) -> BadgeAnswer {
+    badges
+        .held
+        .lock()
+        .get(&owner)
+        .cloned()
+        .map(velo_hub::axum::Json)
+        .ok_or_else(|| velo_hub::HubError::not_found("no badge"))
+}
+
+async fn public_badge(
+    velo_hub::axum::extract::State(badges): BadgeState,
+    velo_hub::HubPath(owner): velo_hub::HubPath<velo_hub::velo::InstanceId>,
+) -> BadgeAnswer {
+    badge_of(&badges, owner)
+}
+
+async fn own_badge(
+    velo_hub::axum::extract::State(badges): BadgeState,
+    auth: velo_hub::Authorized,
+) -> BadgeAnswer {
+    badge_of(&badges, auth.owner)
+}
+
+async fn relabel(
+    velo_hub::axum::extract::State(badges): BadgeState,
+    auth: velo_hub::Authorized,
+    velo_hub::HubJson(Label { label }): velo_hub::HubJson<Label>,
+) -> BadgeAnswer {
+    let mut held = badges.held.lock();
+    let badge = held
+        .get_mut(&auth.owner)
+        .ok_or_else(|| velo_hub::HubError::not_found("no badge"))?;
+    badge.label = label;
+    Ok(velo_hub::axum::Json(badge.clone()))
+}
+
+fn badge(label: &str) -> Extensions {
+    Extensions::new()
+        .with::<BadgeProtocol>(Label {
+            label: label.to_string(),
+        })
+        .unwrap()
+}
+
+async fn badge_hub() -> Hub {
+    builder()
+        .extension(Badges::default())
+        .serve()
+        .await
+        .unwrap()
+}
+
+/// Wait for the watch's next value; it must come at once, because every
+/// step that changes it has returned before the test looks.
+async fn next_reply(watch: &mut ReplyWatch<BadgeProtocol>) -> Result<Badge, ClientError> {
+    tokio::time::timeout(Duration::from_secs(1), watch.changed())
+        .await
+        .expect("the registration changed, so the watch must have changed")
+        .expect("the client is alive")
+}
+
+/// `with::<P>` puts the payload under `P::NAME`, as JSON; the raw insert
+/// is for a caller without the protocol type.
+#[test]
+fn extensions_key_a_typed_payload_by_the_protocols_name() {
+    let mut extensions = badge("a");
+    assert_eq!(
+        extensions.get(BadgeProtocol::NAME),
+        Some(&serde_json::json!({"label": "a"}))
+    );
+    extensions.insert("other", serde_json::Value::Null);
+    assert_eq!(extensions.get("other"), Some(&serde_json::Value::Null));
+    let map = extensions.into_inner();
+    assert_eq!(map.keys().collect::<Vec<_>>(), ["badge", "other"]);
+}
+
+/// A client opts in with the protocol's payload type, reads the reply as
+/// the protocol's reply type, and calls the routes with types: no
+/// extension name and no `serde_json::Value` in the caller's code.
+#[tokio::test]
+async fn a_typed_client_opts_in_reads_its_reply_and_calls_its_routes() {
+    let hub = badge_hub().await;
+    let client = client_for(&hub);
+    let badges = client.ext_typed::<BadgeProtocol>();
+    assert!(matches!(badges.reply(), Err(ClientError::NotRegistered)));
+
+    let peer = make_peer();
+    let me = peer.instance_id();
+    let response = client.register_peer(peer, badge("a")).await.unwrap();
+    let reply: Badge = response.reply::<BadgeProtocol>().unwrap();
+    assert_eq!(
+        reply,
+        Badge {
+            label: "a".into(),
+            epoch: response.epoch
+        }
+    );
+    assert_eq!(badges.reply().unwrap(), reply);
+
+    let public: Badge = badges.get(&format!("/badges/{me}")).await.unwrap();
+    assert_eq!(public, reply);
+    let relabeled: Badge = badges
+        .control_post(&format!("/instances/{me}"), &Label { label: "b".into() })
+        .await
+        .unwrap();
+    assert_eq!(relabeled.label, "b");
+    let own: Badge = badges
+        .control_get(&format!("/instances/{me}"))
+        .await
+        .unwrap();
+    assert_eq!(own, relabeled);
+    // The reply is the state at registration; a later change does not
+    // rewrite it.
+    assert_eq!(badges.reply().unwrap().label, "a");
+
+    let mut watch = badges.watch_reply();
+    client.unregister().await.unwrap();
+    assert!(matches!(badges.reply(), Err(ClientError::NotRegistered)));
+    assert!(matches!(
+        watch.changed().await,
+        Some(Err(ClientError::NotRegistered))
+    ));
+    // Neither the typed client nor its watch keeps the client alive, and
+    // the watch ends with the client.
+    drop(client);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), watch.changed())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    hub.shutdown().await.unwrap();
+}
+
+/// No reply and a reply of the wrong shape are two errors. No reply means
+/// the registrant did not opt in, the extension replied nothing, or the
+/// hub is from before replies; the error names the extension.
+#[tokio::test]
+async fn a_missing_reply_and_an_undecodable_reply_are_distinct_errors() {
+    use velo_hub::protocol::ReplyError;
+
+    let hub = badge_hub().await;
+    let client = client_for(&hub);
+    let peer = make_peer();
+    let response = client
+        .register_peer(peer.clone(), Extensions::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        response.reply::<BadgeProtocol>(),
+        Err(ReplyError::Missing { extension: "badge" })
+    ));
+    let error = client.ext_typed::<BadgeProtocol>().reply().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ClientError::Reply(ReplyError::Missing { extension: "badge" })
+        ),
+        "{error:?}"
+    );
+
+    client.register_peer(peer, badge("a")).await.unwrap();
+    let error = client
+        .ext_typed::<WrongBadgeProtocol>()
+        .reply()
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ClientError::Reply(ReplyError::Decode {
+                extension: "badge",
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+}
+
+/// The reply belongs to one registration. A hub that restarts without its
+/// store does not know the old credential: the first register after the
+/// restart is refused, and the watch must say "no reply" at once, not keep
+/// the old hub's. The next register gets a new reply, and the watch shows
+/// it.
+#[tokio::test]
+async fn the_reply_watch_follows_the_registration_across_a_hub_restart() {
+    let hub_a = badge_hub().await;
+    let client = client_for(&hub_a);
+    let mut watch = client.ext_typed::<BadgeProtocol>().watch_reply();
+    assert!(matches!(watch.current(), Err(ClientError::NotRegistered)));
+
+    let peer = make_peer();
+    let first = client
+        .register_peer(peer.clone(), badge("a"))
+        .await
+        .unwrap();
+    assert_eq!(next_reply(&mut watch).await.unwrap().epoch, first.epoch);
+
+    let ports = (hub_a.public_addr().port(), hub_a.control_addr().port());
+    hub_a.shutdown().await.unwrap();
+    let mut config = config();
+    config.server.public_port = ports.0;
+    config.server.control_port = ports.1;
+    let hub_b = Hub::builder(config)
+        .extension(Badges::default())
+        .serve()
+        .await
+        .unwrap();
+
+    let refused = client
+        .register_peer(peer.clone(), badge("a"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::Unauthorized), "{refused}");
+    assert!(
+        matches!(
+            next_reply(&mut watch).await,
+            Err(ClientError::NotRegistered)
+        ),
+        "the watch kept the old hub's reply while the client holds no registration"
+    );
+    assert!(client.registration().is_none());
+
+    let second = client.register_peer(peer, badge("a")).await.unwrap();
+    assert_ne!(second.epoch, first.epoch);
+    let reply = next_reply(&mut watch).await.unwrap();
+    assert_eq!(reply.epoch, second.epoch);
+    assert_eq!(reply, second.reply::<BadgeProtocol>().unwrap());
+    client.unregister().await.unwrap();
+    hub_b.shutdown().await.unwrap();
+}
+
+/// Someone with the credential re-registered around the client, so the
+/// client's next re-registration is refused with 401 and the client drops
+/// its registration. The watch reports the loss.
+#[tokio::test]
+async fn a_re_registration_refused_with_401_clears_the_reply_watch() {
+    let hub = badge_hub().await;
+    let client = client_for(&hub);
+    let peer = make_peer();
+    let first = client
+        .register_peer(peer.clone(), badge("a"))
+        .await
+        .unwrap();
+    let mut watch = client.ext_typed::<BadgeProtocol>().watch_reply();
+    assert_eq!(watch.current().unwrap().epoch, first.epoch);
+
+    let _around = register(
+        &hub,
+        &request_with(&peer, &[("badge", serde_json::json!({"label": "x"}))]),
+        Some(&first.credential),
+    )
+    .await;
+    let refused = client.register_peer(peer, badge("a")).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::Unauthorized), "{refused}");
+    assert!(!client.is_registered());
+    assert!(
+        matches!(
+            next_reply(&mut watch).await,
+            Err(ClientError::NotRegistered)
+        ),
+        "the watch kept a reply of a registration the client dropped"
+    );
+    hub.shutdown().await.unwrap();
+}
+
+/// A re-registration whose future is dropped before the hub answers: the
+/// hub may have rotated the credential, so the client fails closed and
+/// holds nothing. The watch reports that loss too, or it would show a
+/// reply while `registration()` is `None`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_registration_cancelled_unanswered_clears_the_reply_watch() {
+    let store = std::sync::Arc::new(velo_hub::store::testing::FaultStore::default());
+    let hub = builder()
+        .store(store.clone())
+        .extension(Badges::default())
+        .serve()
+        .await
+        .unwrap();
+    let client = client_for(&hub);
+    let peer = make_peer();
+    let first = client
+        .register_peer(peer.clone(), badge("a"))
+        .await
+        .unwrap();
+    let mut watch = client.ext_typed::<BadgeProtocol>().watch_reply();
+    assert_eq!(watch.current().unwrap().epoch, first.epoch);
+
+    let gate = store.gate_next_put();
+    let (timed_out, ()) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            client.register_peer(peer, badge("b"))
+        ),
+        gate.entered()
+    );
+    assert!(timed_out.is_err());
+    gate.release();
+    assert!(!client.is_registered());
+    assert!(
+        matches!(
+            next_reply(&mut watch).await,
+            Err(ClientError::NotRegistered)
+        ),
+        "the watch kept a reply of a registration the client dropped"
+    );
+    hub.shutdown().await.unwrap();
 }

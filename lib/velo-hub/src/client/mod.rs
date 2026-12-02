@@ -13,6 +13,8 @@
 //! HubServiceRegistration  one per name the client serves; the names follow
 //!              the registration
 //! ExtClient    JSON calls under /v1/ext/{name}; control calls carry the credential
+//! TypedExtClient<P>  ExtClient for protocol P, plus P's reply in the
+//!              registration the client holds (ReplyWatch<P> to follow it)
 //! ```
 //!
 //! A typical program:
@@ -29,7 +31,7 @@
 //! # }
 //! ```
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -43,18 +45,17 @@ use velo::{Handler, InstanceId, PeerInfo, Velo, VeloBuilder, WorkerId};
 
 mod services;
 mod sse;
+mod typed;
 
 pub use services::{HubServiceRegistration, HubServices};
+pub use typed::{Extensions, ReplyWatch, TypedExtClient};
 
 use crate::protocol::{
     self, CREDENTIAL_HEADER, Credential, DEFAULT_CONTROL_PORT, DEFAULT_PUBLIC_PORT, ErrorBody,
     ErrorCode, ExtensionProtocol, HEARTBEAT_HANDLER, HeartbeatAck, HeartbeatRequest,
     HeartbeatResponse, HubDescriptor, PeerLookupResponse, RegisterRequest, RegisterResponse,
-    ServicesProtocol,
+    ReplyError, ServicesProtocol,
 };
-
-/// Extension payloads of a registration, keyed by extension name.
-pub type Extensions = BTreeMap<String, serde_json::Value>;
 
 /// A failed hub call.
 #[derive(Debug, thiserror::Error)]
@@ -102,6 +103,10 @@ pub enum ClientError {
     /// handler).
     #[error("velo: {0:#}")]
     Velo(anyhow::Error),
+    /// The registration the client holds has no reply of the extension
+    /// asked for, or it does not decode.
+    #[error(transparent)]
+    Reply(#[from] ReplyError),
 }
 
 impl ClientError {
@@ -353,6 +358,10 @@ struct Shared {
     /// answered the registration: the hub restarted. Cleared by the next
     /// successful registration.
     recovered: tokio::sync::watch::Sender<bool>,
+    /// A copy of [`State::response`]. Only [`Shared::set_response`] writes
+    /// either, under the state lock, so the watch sees the same writes in
+    /// the same order, losses included.
+    registration: tokio::sync::watch::Sender<Option<RegisterResponse>>,
     /// The services this client serves, one guard each.
     serving: parking_lot::Mutex<BTreeSet<String>>,
     /// The services the hub holds for the registration, as far as the
@@ -373,6 +382,7 @@ impl Default for Shared {
         Self {
             state: parking_lot::Mutex::default(),
             recovered: tokio::sync::watch::Sender::new(false),
+            registration: tokio::sync::watch::Sender::new(None),
             serving: parking_lot::Mutex::default(),
             confirmed: parking_lot::Mutex::default(),
             unsettled: parking_lot::Mutex::default(),
@@ -383,6 +393,22 @@ impl Default for Shared {
 }
 
 impl Shared {
+    /// Set the registration the client holds and tell its watchers. Every
+    /// write of [`State::response`] goes through here. Returns the one it
+    /// replaced.
+    fn set_response(
+        &self,
+        state: &mut State,
+        response: Option<RegisterResponse>,
+    ) -> Option<RegisterResponse> {
+        // `send_replace` stores the value even with no receiver, so a
+        // watcher that subscribes later starts from the truth. It waits for
+        // the watch's write lock under the state lock, so no receiver may
+        // hold a borrow: the crate hands out none, and copies out of each.
+        self.registration.send_replace(response.clone());
+        std::mem::replace(&mut state.response, response)
+    }
+
     fn credential(&self) -> Option<(InstanceId, Credential)> {
         self.state
             .lock()
@@ -395,12 +421,17 @@ impl Shared {
     /// concurrent re-registration may have replaced it.
     fn forget(&self, credential: &Credential) {
         let mut state = self.state.lock();
+        self.forget_locked(&mut state, credential);
+    }
+
+    /// [`forget`](Self::forget) under a state lock the caller holds.
+    fn forget_locked(&self, state: &mut State, credential: &Credential) {
         if state
             .response
             .as_ref()
             .is_some_and(|response| &response.credential == credential)
         {
-            state.response = None;
+            self.set_response(state, None);
             self.confirmed.lock().clear();
             self.unsettled.lock().clear();
         }
@@ -478,14 +509,8 @@ impl Drop for Acquiring<'_> {
         let mut state = self.shared.state.lock();
         if !self.answered
             && let Some(credential) = &self.presented
-            && state
-                .response
-                .as_ref()
-                .is_some_and(|response| &response.credential == credential)
         {
-            state.response = None;
-            self.shared.confirmed.lock().clear();
-            self.shared.unsettled.lock().clear();
+            self.shared.forget_locked(&mut state, credential);
         }
         state.acquiring = false;
     }
@@ -521,7 +546,14 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        let Some(response) = self.shared.state.lock().response.take() else {
+        let taken = {
+            let mut state = self.shared.state.lock();
+            match state.response {
+                Some(_) => self.shared.set_response(&mut state, None),
+                None => None,
+            }
+        };
+        let Some(response) = taken else {
             return;
         };
         // Best effort: a program that can await calls `unregister`. Without
@@ -709,7 +741,10 @@ impl HubClient {
             );
             let endpoints = &self.inner.endpoints;
             let url = Endpoints::join(&endpoints.control, protocol::paths::INSTANCES)?;
-            let request = RegisterRequest { peer, extensions };
+            let request = RegisterRequest {
+                peer,
+                extensions: extensions.into_inner(),
+            };
             // From here to the answer, no early return: a drop of `call`
             // without an answer means "the request may have reached the hub".
             let mut call = Acquiring::start(shared, presented.clone());
@@ -731,7 +766,7 @@ impl HubClient {
                     // Set before `call` clears `acquiring`, so a probe never
                     // finds neither.
                     let mut state = shared.state.lock();
-                    state.response = Some(response.clone());
+                    shared.set_response(&mut state, Some(response.clone()));
                     state.orphaned = false;
                     *shared.confirmed.lock() = serving;
                     shared.unsettled.lock().clear();
@@ -862,6 +897,16 @@ impl HubClient {
             root: protocol::extension_root(name),
         }
     }
+
+    /// Calls to the routes of extension `P`, and `P`'s reply in the
+    /// registration the client holds. Like [`ext`](Self::ext), it does not
+    /// keep the registration alive.
+    pub fn ext_typed<P: ExtensionProtocol>(&self) -> TypedExtClient<P> {
+        TypedExtClient::new(
+            self.ext(P::NAME),
+            self.inner.shared.registration.subscribe(),
+        )
+    }
 }
 
 /// The client's velo heartbeat handler. It answers ok only while the client
@@ -941,9 +986,9 @@ impl PeerDiscovery for HubDiscovery {
 
 /// JSON calls to one extension's routes, under `/v1/ext/{name}`. Paths are
 /// relative to that root (`"/instances/{id}/publish"`). Calls on the
-/// control listener carry the registration's credential. A bundle crate
-/// builds its typed client on this. For a route whose body you do not need,
-/// decode `serde::de::IgnoredAny`.
+/// control listener carry the registration's credential. With the
+/// extension's protocol type, use [`TypedExtClient`] instead. For a route
+/// whose body you do not need, decode `serde::de::IgnoredAny`.
 #[derive(Debug, Clone)]
 pub struct ExtClient {
     endpoints: Arc<Endpoints>,
