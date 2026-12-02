@@ -86,7 +86,9 @@ A lease alone does not fence a mutation. A registration can start after `authori
 
 ## Extensions
 
-An extension implements `Extension`. It has a wire name, a payload type, a staged type, the extensions it requires, and these hooks:
+An extension implements `Extension`. Its `Protocol` type implements `ExtensionProtocol` from `velo-hub-ext` and holds the extension's wire contract: the name (`NAME`), the payload that a registrant sends when it opts in (`Registration`), and the reply (`Reply`). The hub does not send the reply. A client of the extension names the same type, so the hub and the client cannot disagree on the name or the payload. The client needs `velo-hub-ext`, not the velo runtime. The rejected alternative put the name and the payload type on `Extension`. That trait is in the server crate, so each client repeated them by hand.
+
+An extension also has a staged type, the extensions it requires, and these hooks:
 
 | Hook | When | Rule |
 |---|---|---|
@@ -190,7 +192,7 @@ A registered instance can serve named services. Another program asks the hub whi
 | `GET /v1/services/{name}/watch` | both | server-sent events: `initial`, then `added` and `removed` |
 | `PUT`, `DELETE /v1/services/{name}/instances/{id}` | control | add or remove an instance, with that instance's credential |
 
-The services are a built-in extension, named `services`, first in the start order. So a service entry follows the same transaction and removal rules as an extension's state: it goes when its registration goes (unregister, expiry, or heartbeat eviction), and there is no second cleanup path that could leave an orphan. A registration may carry the names the instance serves, as the `services` payload: the hub then sets the instance's services to exactly those names. Without the payload, a re-registration with the credential keeps the instance's services, because the peer still serves them, and a registration without a credential starts with none. A `PUT` or `DELETE` applies only if its lease's epoch is the one the directory committed, under the directory's own lock. The hub does not list the built-in in `GET /v1/hub`, and no other extension can take its name.
+The services are a built-in extension, named `services`, first in the start order. So a service entry follows the same transaction and removal rules as an extension's state: it goes when its registration goes (unregister, expiry, or heartbeat eviction), and there is no second cleanup path that could leave an orphan. A registration may carry the names the instance serves, as the `services` payload: the hub then sets the instance's services to exactly those names. The directory's wire contract is `ServicesProtocol` in `velo-hub-ext`, and both the directory and `HubClient` name it. The payload is a JSON array of names. Without the payload, a re-registration with the credential keeps the instance's services, because the peer still serves them, and a registration without a credential starts with none. A `PUT` or `DELETE` applies only if its lease's epoch is the one the directory committed, under the directory's own lock. The hub does not list the built-in in `GET /v1/hub`, and no other extension can take its name.
 
 A watch takes its snapshot and subscribes in one step, under the directory's lock, so a watcher never misses a change or sees one twice. A watcher that falls more than 128 changes behind gets `disconnected`, and its stream ends: its set is stale, so it watches again. At shutdown the directory's `shutdown` hook ends every watch stream, before the hub drains its listeners, so an open watch does not hold the drain. The hub sends a keep-alive comment every 10 s. A watch of a name that nobody serves costs the hub a small entry and a 128-slot event ring until the watch ends.
 

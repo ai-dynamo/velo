@@ -29,9 +29,9 @@ use velo_hub::axum::http::StatusCode;
 use velo_hub::axum::routing::{get, post};
 use velo_hub::axum::{Json, Router};
 use velo_hub::protocol::{
-    CREDENTIAL_HEADER, Credential, ErrorBody, HEARTBEAT_HANDLER, HeartbeatAck, HeartbeatRequest,
-    RegisterRequest, RegisterResponse, RegistrationEpoch, instance_by_id, instance_heartbeat,
-    paths,
+    CREDENTIAL_HEADER, Credential, ErrorBody, ExtensionProtocol, HEARTBEAT_HANDLER, HeartbeatAck,
+    HeartbeatRequest, RegisterRequest, RegisterResponse, RegistrationEpoch, instance_by_id,
+    instance_heartbeat, paths,
 };
 use velo_hub::store::testing::Gate;
 use velo_hub::store::{Incarnation, Removal};
@@ -342,6 +342,33 @@ pub async fn eventually(within: Duration, mut condition: impl FnMut() -> bool) -
     }
 }
 
+/// A test extension's wire contract:
+/// `ext_protocol!(Name, "wire-name")` takes no payload, and
+/// `ext_protocol!(Name, "wire-name", Payload)` takes `Payload`. Neither
+/// replies.
+macro_rules! ext_protocol {
+    ($protocol:ident, $name:expr) => {
+        pub struct $protocol;
+
+        impl velo_hub::protocol::ExtensionProtocol for $protocol {
+            const NAME: &'static str = $name;
+            type Registration = ();
+            type Reply = ();
+        }
+    };
+    ($protocol:ident, $name:expr, $registration:ty) => {
+        pub struct $protocol;
+
+        impl velo_hub::protocol::ExtensionProtocol for $protocol {
+            const NAME: &'static str = $name;
+            type Registration = $registration;
+            type Reply = ();
+        }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use ext_protocol;
+
 // ---- Role: kvbm's ConditionalDisagg semantics -----------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,7 +385,7 @@ pub struct RoleConfig {
 
 pub fn role_payload(kind: RoleKind) -> (&'static str, serde_json::Value) {
     (
-        Role::NAME,
+        RoleProtocol::NAME,
         serde_json::to_value(RoleConfig { role: kind }).unwrap(),
     )
 }
@@ -399,9 +426,10 @@ impl Role {
     }
 }
 
+ext_protocol!(RoleProtocol, "role", RoleConfig);
+
 impl Extension for Role {
-    const NAME: &'static str = "role";
-    type Registration = RoleConfig;
+    type Protocol = RoleProtocol;
     type Staged = Option<RoleKind>;
 
     async fn prepare(
@@ -733,9 +761,10 @@ async fn query_route(
         .ok_or_else(|| HubError::not_found("miss"))
 }
 
+ext_protocol!(LedgerProtocol, "ledger");
+
 impl Extension for Ledger {
-    const NAME: &'static str = "ledger";
-    type Registration = ();
+    type Protocol = LedgerProtocol;
     type Staged = LedgerStaged;
 
     async fn attach(&self, _ctx: &velo_hub::AttachContext<'_>) -> anyhow::Result<()> {
@@ -881,7 +910,7 @@ impl Extension for Ledger {
 }
 
 pub fn ledger_opt_in() -> (&'static str, serde_json::Value) {
-    (Ledger::NAME, serde_json::Value::Null)
+    (LedgerProtocol::NAME, serde_json::Value::Null)
 }
 
 pub async fn publish(

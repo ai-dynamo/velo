@@ -13,7 +13,7 @@
 //! JSON, except the `ok` text of [`paths::HEALTH`] and the empty 204 of a
 //! successful unregister. Every error body is an [`ErrorBody`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use velo_ext::{InstanceId, PeerInfo, WorkerId};
@@ -83,6 +83,18 @@ pub fn service_instance(name: &str, id: InstanceId) -> String {
 /// serves; the hub sets the owner's services to exactly that set.
 pub const SERVICES_EXTENSION: &str = "services";
 
+/// The wire contract of the hub's built-in service directory. The hub's
+/// directory and `velo_hub::client::HubClient` both name it.
+pub struct ServicesProtocol;
+
+impl ExtensionProtocol for ServicesProtocol {
+    const NAME: &'static str = SERVICES_EXTENSION;
+    /// The names the registrant serves, sent as a JSON array. The hub sets
+    /// the owner's services to exactly these.
+    type Registration = BTreeSet<String>;
+    type Reply = ();
+}
+
 /// The rule for service names, as error messages state it.
 pub const SERVICE_NAME_RULE: &str = "1 to 128 of A-Z a-z 0-9 . _ -, not . or ..";
 
@@ -141,6 +153,48 @@ pub fn instance_probe(id: InstanceId) -> String {
 /// `/v1/ext/{name}`, the root of one extension's routes.
 pub fn extension_root(name: &str) -> String {
     format!("{}/{name}", paths::EXT)
+}
+
+/// The wire contract of one hub extension: its name, what a registrant
+/// sends when it opts in, and what the extension answers.
+///
+/// The hub-side extension (`velo_hub::Extension::Protocol`) and every
+/// client of it name the same type, so the two cannot drift apart. The
+/// type is serde only, so a client crate needs this crate and not the velo
+/// runtime. It is usually a unit struct:
+///
+/// ```
+/// use serde::{Deserialize, Serialize};
+/// use velo_hub_ext::ExtensionProtocol;
+///
+/// pub struct Counter;
+///
+/// #[derive(Serialize, Deserialize)]
+/// pub struct CounterRegistration {
+///     pub start: u64,
+/// }
+///
+/// impl ExtensionProtocol for Counter {
+///     const NAME: &'static str = "counter";
+///     type Registration = CounterRegistration;
+///     type Reply = ();
+/// }
+///
+/// assert_eq!(velo_hub_ext::extension_root(Counter::NAME), "/v1/ext/counter");
+/// ```
+pub trait ExtensionProtocol {
+    /// Wire name: 1 to 64 of `a-z 0-9 _ -`, so it is one URL path segment.
+    /// The extension's routes mount at [`extension_root`]`(NAME)`, and a
+    /// registrant's payload is keyed on it in [`RegisterRequest::extensions`].
+    const NAME: &'static str;
+
+    /// What a registrant sends when it opts in. Use `()` for "nothing"
+    /// (sent as `null`).
+    type Registration: Serialize + serde::de::DeserializeOwned + Send + 'static;
+
+    /// What the extension answers a registrant that opted in. Use `()` for
+    /// no answer. The hub does not send it.
+    type Reply: Serialize + serde::de::DeserializeOwned + Send + 'static;
 }
 
 /// Bearer secret that authorizes the mutations one registration owns:
@@ -629,5 +683,55 @@ mod tests {
             paths::INSTANCE_HEARTBEAT.replace("{instance_id}", &id.to_string())
         );
         assert_eq!(extension_root("probe"), "/v1/ext/probe");
+    }
+
+    /// A client crate defines an extension's wire contract with this crate
+    /// alone, and puts its payload in a [`RegisterRequest`] by the
+    /// protocol's name.
+    #[test]
+    fn a_protocol_keys_its_payload_by_name() {
+        struct Tally;
+
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Start {
+            at: u64,
+        }
+
+        impl ExtensionProtocol for Tally {
+            const NAME: &'static str = "tally";
+            type Registration = Start;
+            type Reply = ();
+        }
+
+        let mut extensions = BTreeMap::new();
+        extensions.insert(
+            Tally::NAME.to_string(),
+            serde_json::to_value(Start { at: 7 }).unwrap(),
+        );
+        let request = RegisterRequest {
+            peer: peer(),
+            extensions,
+        };
+        let decoded: RegisterRequest =
+            serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
+        let payload: <Tally as ExtensionProtocol>::Registration =
+            serde_json::from_value(decoded.extensions[Tally::NAME].clone()).unwrap();
+        assert_eq!(payload, Start { at: 7 });
+        assert_eq!(extension_root(Tally::NAME), "/v1/ext/tally");
+    }
+
+    /// The service directory's client and the hub both name
+    /// [`ServicesProtocol`], and its payload stays a JSON array of names:
+    /// clients that predate the protocol type send exactly these bytes.
+    #[test]
+    fn the_services_payload_is_a_list_of_names() {
+        assert_eq!(ServicesProtocol::NAME, SERVICES_EXTENSION);
+        let names: <ServicesProtocol as ExtensionProtocol>::Registration =
+            ["workers".to_string(), "api".to_string()].into();
+        let json = serde_json::to_string(&names).unwrap();
+        assert_eq!(json, r#"["api","workers"]"#);
+        let decoded: <ServicesProtocol as ExtensionProtocol>::Registration =
+            serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, names);
     }
 }

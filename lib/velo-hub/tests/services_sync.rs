@@ -42,9 +42,10 @@ async fn hub_instances(hub: &Hub, name: &str) -> Vec<InstanceId> {
 #[derive(Default)]
 struct Slow;
 
+ext_protocol!(SlowProtocol, "slow");
+
 impl velo_hub::Extension for Slow {
-    const NAME: &'static str = "slow";
-    type Registration = ();
+    type Protocol = SlowProtocol;
     type Staged = ();
     async fn prepare(
         &self,
