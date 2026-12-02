@@ -1657,14 +1657,7 @@ async fn a_re_registration_cancelled_unanswered_clears_the_reply_watch() {
     assert_eq!(watch.current().unwrap().epoch, first.epoch);
 
     let gate = store.gate_next_put();
-    let (timed_out, ()) = tokio::join!(
-        tokio::time::timeout(
-            Duration::from_millis(200),
-            client.register_peer(peer, badge("b"))
-        ),
-        gate.entered()
-    );
-    assert!(timed_out.is_err());
+    cancel_badge_registration_at_put(&gate, client.register_peer(peer, badge("b"))).await;
     gate.release();
     assert!(!client.is_registered());
     assert!(
@@ -1757,4 +1750,32 @@ async fn dropping_the_client_ends_the_watch_with_a_control_call_in_flight() {
     drop(request);
     hub.shutdown().await.unwrap();
     assert!(matches!(end, Some(None)), "watch still pending: {end:?}");
+}
+
+async fn cancel_badge_registration_at_put(
+    gate: &velo_hub::store::testing::Gate,
+    register: impl Future,
+) {
+    let (timed_out, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_millis(200), register),
+        gate.entered()
+    );
+    assert!(timed_out.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "F3: cancellation can fire before the request reaches the gate"]
+async fn cancellation_fixture_handles_a_delayed_request() {
+    let gate = velo_hub::store::testing::Gate::default();
+    let request = async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        gate.pass().await;
+    };
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        cancel_badge_registration_at_put(&gate, request),
+    )
+    .await
+    .expect("cancellation fixture is still waiting for a cancelled request");
 }
