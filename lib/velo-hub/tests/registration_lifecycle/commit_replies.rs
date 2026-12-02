@@ -83,3 +83,25 @@ async fn a_successful_nested_reply_decodes_inside_the_register_answer() {
         .expect("the client must be able to read a successful register answer");
     assert_eq!(answer.extensions["fixed"], nested);
 }
+
+#[tokio::test]
+#[ignore = "F3: the reply grows past 64 KiB when the hub writes the answer"]
+async fn each_reply_fits_the_size_limit_on_the_wire() {
+    #[derive(serde::Deserialize)]
+    struct WireAnswer {
+        extensions: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>,
+    }
+
+    let samples = vec![1e13_f32; 4096];
+    let response = register_with(samples).await;
+    if !response.status().is_success() {
+        assert_reply_refused(response).await;
+        return;
+    }
+    let answer: WireAnswer = response.json().await.unwrap();
+    let wire_bytes = answer.extensions["fixed"].get().len();
+    assert!(
+        wire_bytes <= 64 * 1024,
+        "a successful register answer sent {wire_bytes} bytes for one extension"
+    );
+}
