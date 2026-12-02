@@ -2195,12 +2195,15 @@ async fn a_registration_between_reply_and_watch_reply_reaches_the_watch() {
 }
 
 /// A registration payload travels as a `serde_json::Value`
-/// (`RegisterRequest::extensions`), unlike a reply. A `Value` holds an
-/// integer only up to `u64::MAX` (or down to `i64::MIN`), so `with::<P>`
-/// refuses a wider one with serde_json's "number out of range" error,
-/// although the number has exact JSON text. Up to `u64::MAX` it is exact.
+/// (`RegisterRequest::extensions`), unlike a reply. So `with::<P>` takes
+/// a number exactly when a `Value` can hold it. Without serde_json's
+/// `arbitrary_precision` feature, that is an integer from `i64::MIN` to
+/// `u64::MAX`, and a wider one fails with "number out of range". With the
+/// feature anywhere in the build, a `Value` holds any JSON number, and the
+/// wide integer goes through exactly. The test checks the rule that holds
+/// in both builds: `with` agrees with `serde_json::to_value`.
 #[test]
-fn typed_opt_in_refuses_an_integer_a_json_value_cannot_hold() {
+fn typed_opt_in_takes_an_integer_exactly_when_a_json_value_can_hold_it() {
     struct Wide;
     impl ExtensionProtocol for Wide {
         const NAME: &'static str = "wide";
@@ -2208,18 +2211,51 @@ fn typed_opt_in_refuses_an_integer_a_json_value_cannot_hold() {
         type Reply = ();
     }
 
-    let widest = u128::from(u64::MAX);
-    let extensions = Extensions::new().with::<Wide>(widest).unwrap();
+    for value in [u128::from(u64::MAX), u128::from(u64::MAX) + 1, u128::MAX] {
+        match (
+            serde_json::to_value(value),
+            Extensions::new().with::<Wide>(value),
+        ) {
+            (Ok(_), Ok(extensions)) => assert_eq!(
+                extensions.get(Wide::NAME).unwrap().to_string(),
+                value.to_string(),
+                "a payload a Value holds goes through exactly"
+            ),
+            (Err(_), Err(error)) => assert!(
+                error.to_string().contains("number out of range"),
+                "{value}: {error}"
+            ),
+            (value_answer, with_answer) => {
+                panic!("{value}: to_value answered {value_answer:?}, with answered {with_answer:?}")
+            }
+        }
+    }
+}
+
+/// When the build holds a `u128::MAX` in a `Value` (serde_json's
+/// `arbitrary_precision`), typed opt-in takes it, and the `with` doc must
+/// name that feature rather than promise a range error.
+#[test]
+fn typed_opt_in_documents_when_a_wide_integer_is_representable() {
+    struct Wide;
+    impl ExtensionProtocol for Wide {
+        const NAME: &'static str = "wide";
+        type Registration = u128;
+        type Reply = ();
+    }
+
+    let value = u128::MAX;
+    if serde_json::to_value(value).is_err() {
+        return;
+    }
+    let extensions = Extensions::new().with::<Wide>(value).unwrap();
     assert_eq!(
         extensions.get(Wide::NAME).unwrap().to_string(),
-        widest.to_string()
+        value.to_string()
     );
-
-    for value in [widest + 1, u128::MAX] {
-        let error = Extensions::new().with::<Wide>(value).unwrap_err();
-        assert!(
-            error.to_string().contains("number out of range"),
-            "{value}: {error}"
-        );
-    }
+    let docs = include_str!("../src/client/typed.rs");
+    assert!(
+        docs.contains("arbitrary_precision"),
+        "typed opt-in preserved the wide integer but its documented range says it fails"
+    );
 }

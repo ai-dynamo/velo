@@ -47,9 +47,12 @@ impl Extensions {
     ///
     /// The payload goes on the wire as a `serde_json::Value`, so this fails
     /// when the payload does not serialize to one. That includes a payload
-    /// that serializes to JSON but holds a number a `Value` cannot hold
-    /// exactly: an integer above `u64::MAX` or below `i64::MIN` fails with
-    /// serde_json's "number out of range" error.
+    /// that serializes to JSON but holds a number a `Value` cannot hold.
+    /// Without serde_json's `arbitrary_precision` feature, an integer above
+    /// `u64::MAX` or below `i64::MIN` fails with serde_json's "number out of
+    /// range" error. With that feature enabled anywhere in the build, a
+    /// `Value` holds any JSON number, and such an integer goes through
+    /// exactly.
     pub fn with<P: ExtensionProtocol>(
         mut self,
         payload: P::Registration,
