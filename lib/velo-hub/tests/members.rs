@@ -15,6 +15,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::*;
 use parking_lot::Mutex;
@@ -29,7 +30,8 @@ use velo_hub::store::testing::{FaultStore, Gate};
 use velo_hub::store::{Incarnation, Removal};
 use velo_hub::velo::{InstanceId, PeerInfo};
 use velo_hub::{
-    Authorized, Committed, Extension, Hub, HubError, Lease, MemberExtension, Members, Txn,
+    Authorized, Committed, DEFAULT_SHUTDOWN_TIMEOUT, Extension, Hub, HubError, Lease,
+    MemberExtension, Members, Txn,
 };
 
 // ---- the extension under test ---------------------------------------------
@@ -58,6 +60,7 @@ struct Config {
     pause_next_attach: Mutex<Option<Arc<Gate>>>,
     panic_after_next_left: Mutex<bool>,
     panic_before_start_future: bool,
+    stall_next_shutdown: Mutex<bool>,
     /// The next `joined` waits here, inside the critical section that
     /// adds the member, so a test can start an update while it is held.
     pause_next_join: Mutex<Option<Arc<std::sync::Barrier>>>,
@@ -105,6 +108,12 @@ impl MemberExtension for Config {
             "injected eager start failure"
         );
         std::future::ready(Ok(()))
+    }
+
+    async fn shutdown(&self) {
+        if std::mem::take(&mut *self.stall_next_shutdown.lock()) {
+            std::future::pending::<()>().await;
+        }
     }
 
     fn joined(&self, state: &mut ConfigState, owner: InstanceId, _payload: ()) -> Option<u64> {
@@ -680,30 +689,6 @@ async fn an_old_lease_cannot_change_the_new_hubs_first_reply_during_attach() {
     );
 }
 
-/// A clear removes one member and runs its `left` before the next. Here
-/// the stopping hub's clear panics in the first `left`: the hub catches it,
-/// and the member not yet removed stays. The next hub's `attach` clears it
-/// and runs its `left`: two joins, two leaves. A clear that drained every
-/// member first would lose the second `left`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_panic_in_left_leaves_the_rest_for_the_next_clear() {
-    let ext = Arc::new(Config::default());
-    let (_, first) = config_hub(ext.clone()).await;
-    join(&first, &make_peer(), None).await;
-    join(&first, &make_peer(), None).await;
-
-    *ext.panic_after_next_left.lock() = true;
-    first.shutdown().await.unwrap();
-    drop(first);
-    assert_eq!(ext.counts(), (2, 1));
-    assert_eq!(ext.members.members().len(), 1, "the panic kept one member");
-
-    let (_, next) = config_hub(ext.clone()).await;
-    assert_eq!(ext.counts(), (2, 2), "each old member must receive left");
-    assert!(ext.members.members().is_empty());
-    next.shutdown().await.unwrap();
-}
-
 /// A stopped hub's members must go at its shutdown, not at the next hub's
 /// attach. The replacement hub writes its pinned store entry before it
 /// attaches extensions; a write held there must push to nobody, a lease
@@ -815,4 +800,105 @@ async fn a_panic_while_building_the_start_future_removes_the_pinned_entry() {
         0,
         "failed startup must remove its pinned entry"
     );
+}
+
+// ---- retiring a stopped hub's members -------------------------------------
+
+/// A hub with two members, opted in, and the leases they hold.
+async fn two_member_hub(ext: &Arc<Config>, shutdown_timeout: Duration) -> (Hub, Vec<Authorized>) {
+    let mut settings = config();
+    settings.server.shutdown_timeout = shutdown_timeout;
+    let hub = Hub::builder(settings)
+        .extension(ext.clone())
+        .serve()
+        .await
+        .unwrap();
+    let mut leases = Vec::new();
+    for _ in 0..2 {
+        let owner = make_peer();
+        let registered = join(&hub, &owner, None).await;
+        leases.push(authorized(&hub, owner.instance_id(), &registered));
+    }
+    (hub, leases)
+}
+
+/// The extension's own `shutdown` stalls past `shutdown_timeout`, so the
+/// hub drops the shutdown future before any `left` runs. Both owners must
+/// already be retired: a global update pushes to neither, and neither
+/// lease writes. Their `left` stays pending, and the next hub's `attach`
+/// delivers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_owners_are_retired_when_shutdown_times_out() {
+    let ext = Arc::new(Config::default());
+    let (first, leases) = two_member_hub(&ext, Duration::from_millis(250)).await;
+    *ext.stall_next_shutdown.lock() = true;
+    first.shutdown().await.unwrap();
+    drop(first);
+
+    assert_eq!(ext.counts(), (2, 0), "no left ran before the timeout");
+    let recipients = ext.members.update_global(|state| state.value = 1).push_to;
+    assert!(
+        recipients.is_empty(),
+        "a retired owner got a push: {recipients:?}"
+    );
+    for lease in &leases {
+        let error = ext.set(lease, 7).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Conflict);
+    }
+
+    let (_, second) = config_hub(ext.clone()).await;
+    assert_eq!(ext.counts(), (2, 2), "attach delivers the pending left");
+    second.shutdown().await.unwrap();
+}
+
+/// The first `left` panics while the stopping hub delivers it. The hub
+/// catches the panic. Both owners must already be retired, not only the one
+/// whose `left` ran: a global update pushes to neither, and neither lease
+/// writes. Delivery is best-effort: an owner leaves the pending list only
+/// after its `left` returns, so the next hub's `attach` runs `left` again
+/// for the owner whose `left` panicked, then for the other: three calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_in_the_first_left_retires_every_owner() {
+    let ext = Arc::new(Config::default());
+    let (first, leases) = two_member_hub(&ext, DEFAULT_SHUTDOWN_TIMEOUT).await;
+    *ext.panic_after_next_left.lock() = true;
+    first.shutdown().await.unwrap();
+    drop(first);
+
+    assert_eq!(ext.counts(), (2, 1), "the first left ran, then panicked");
+    let recipients = ext.members.update_global(|state| state.value = 1).push_to;
+    assert!(
+        recipients.is_empty(),
+        "a retired owner got a push: {recipients:?}"
+    );
+    for lease in &leases {
+        let error = ext.set(lease, 7).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Conflict);
+    }
+
+    let (_, second) = config_hub(ext.clone()).await;
+    assert_eq!(ext.counts(), (2, 3), "attach delivers every pending left");
+    second.shutdown().await.unwrap();
+}
+
+/// A lease saved from a hub whose shutdown did not finish must not
+/// overwrite a global change: the write is refused, and the next hub's
+/// first registrant gets the global value in its reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_lease_cannot_overwrite_a_global_change() {
+    let ext = Arc::new(Config::default());
+    let (first, leases) = two_member_hub(&ext, Duration::from_millis(250)).await;
+    *ext.stall_next_shutdown.lock() = true;
+    first.shutdown().await.unwrap();
+    drop(first);
+
+    ext.members.update_global(|state| state.value = 1);
+    let accepted = leases
+        .iter()
+        .filter(|lease| ext.set(lease, 7).is_ok())
+        .count();
+    let (_, second) = config_hub(ext.clone()).await;
+    let first_reply = reply(&join(&second, &make_peer(), None).await);
+    second.shutdown().await.unwrap();
+    assert_eq!((accepted, first_reply), (0, Some(1)));
 }
