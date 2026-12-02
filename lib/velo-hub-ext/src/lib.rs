@@ -13,7 +13,7 @@
 //! JSON, except the `ok` text of [`paths::HEALTH`] and the empty 204 of a
 //! successful unregister. Every error body is an [`ErrorBody`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use velo_ext::{InstanceId, PeerInfo, WorkerId};
@@ -82,6 +82,18 @@ pub fn service_instance(name: &str, id: InstanceId) -> String {
 /// payload under this name is the set of service names the registrant
 /// serves; the hub sets the owner's services to exactly that set.
 pub const SERVICES_EXTENSION: &str = "services";
+
+/// The wire contract of the hub's built-in service directory. The hub's
+/// directory and `velo_hub::client::HubClient` both name it.
+pub struct ServicesProtocol;
+
+impl ExtensionProtocol for ServicesProtocol {
+    const NAME: &'static str = SERVICES_EXTENSION;
+    /// The names the registrant serves, sent as a JSON array. The hub sets
+    /// the owner's services to exactly these.
+    type Registration = BTreeSet<String>;
+    type Reply = ();
+}
 
 /// The rule for service names, as error messages state it.
 pub const SERVICE_NAME_RULE: &str = "1 to 128 of A-Z a-z 0-9 . _ -, not . or ..";
@@ -706,5 +718,20 @@ mod tests {
             serde_json::from_value(decoded.extensions[Tally::NAME].clone()).unwrap();
         assert_eq!(payload, Start { at: 7 });
         assert_eq!(extension_root(Tally::NAME), "/v1/ext/tally");
+    }
+
+    /// The service directory's client and the hub both name
+    /// [`ServicesProtocol`], and its payload stays a JSON array of names:
+    /// clients that predate the protocol type send exactly these bytes.
+    #[test]
+    fn the_services_payload_is_a_list_of_names() {
+        assert_eq!(ServicesProtocol::NAME, SERVICES_EXTENSION);
+        let names: <ServicesProtocol as ExtensionProtocol>::Registration =
+            ["workers".to_string(), "api".to_string()].into();
+        let json = serde_json::to_string(&names).unwrap();
+        assert_eq!(json, r#"["api","workers"]"#);
+        let decoded: <ServicesProtocol as ExtensionProtocol>::Registration =
+            serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, names);
     }
 }
