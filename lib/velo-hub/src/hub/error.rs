@@ -167,3 +167,34 @@ impl IntoResponse for Refusal {
         HubError::from(self).into_response()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reason survives every form a route can return: the accessor,
+    /// `Display`, and the `HubError` a `?` converts it into.
+    #[test]
+    fn a_refusal_keeps_its_reason_in_every_form() {
+        let refusal = Refusal::new("the slot is taken");
+        assert_eq!(refusal.reason(), "the slot is taken");
+        assert_eq!(refusal.to_string(), "refused: the slot is taken");
+        let error = HubError::from(refusal);
+        assert_eq!(error.code(), ErrorCode::Conflict);
+        assert_eq!(error.to_string(), "Conflict: the slot is taken");
+    }
+
+    /// The response is 409 with an `ErrorBody` the client decodes: code
+    /// `conflict`, and the reason as the message.
+    #[tokio::test]
+    async fn a_refusal_answers_409_with_an_error_body() {
+        let response = Refusal::new("the slot is taken").into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: ErrorBody = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.code, ErrorCode::Conflict);
+        assert_eq!(body.message, "the slot is taken");
+    }
+}
