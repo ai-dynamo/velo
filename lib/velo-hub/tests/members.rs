@@ -1212,3 +1212,55 @@ async fn a_reserved_record_is_not_a_member_after_an_unresolved_write() {
         "a failed registration remained in the push set"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "F5: a foreign removal splits the running hub's atomic replacement"]
+async fn an_old_removal_cannot_split_the_new_hubs_replacement_commit() {
+    use futures::FutureExt;
+
+    let ext = Arc::new(Config::default());
+    let (store, old_hub) = config_hub(ext.clone()).await;
+    let peer = make_peer();
+    let owner = peer.instance_id();
+    let original = join(&old_hub, &peer, None).await;
+    let removing = store.gate_next_remove();
+    let leaving = tokio::spawn({
+        let hub = old_hub.clone();
+        async move { unregister_status(&hub, owner, Some(&original.credential)).await }
+    });
+    removing.entered().await;
+    let mut stop = Box::pin(old_hub.shutdown());
+    assert!(stop.as_mut().now_or_never().is_none());
+
+    let ledger = Arc::new(Ledger::default());
+    let hub = builder()
+        .extension(ledger.clone())
+        .extension(ext.clone())
+        .serve()
+        .await
+        .unwrap();
+    let current = join(&hub, &peer, None).await;
+    // The new store has replaced the row, but Config has not committed yet.
+    let (at_commit, resume) = ledger.block_next_commit();
+    let replacing = tokio::spawn({
+        let hub = hub.clone();
+        async move { join(&hub, &peer, Some(&current.credential)).await }
+    });
+    tokio::task::spawn_blocking(move || at_commit.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .unwrap();
+
+    removing.release();
+    assert_eq!(leaving.await.unwrap(), 204);
+    let between = ext.members.update_global(|_| ()).push_to;
+    drop(resume);
+    replacing.await.unwrap();
+    stop.await.unwrap();
+    hub.shutdown().await.unwrap();
+    assert_eq!(
+        between.len(),
+        1,
+        "foreign removal split a replacement into a leave and a later join"
+    );
+}
