@@ -1035,3 +1035,38 @@ async fn attach_retires_members_that_no_shutdown_retired() {
     assert_eq!(write, Err(ErrorCode::Conflict));
     assert_eq!(ext.counts(), (1, 1), "attach delivers the member's left");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "F1: a late commit replaces the running hub's member"]
+async fn a_stopping_hubs_last_commit_keeps_the_replacement_member() {
+    use futures::FutureExt;
+
+    let ext = Arc::new(Config::default());
+    let (store, first) = config_hub(ext.clone()).await;
+    let peer = make_peer();
+    let gate = store.gate_next_put();
+    let old_join = tokio::spawn({
+        let first = first.clone();
+        let peer = peer.clone();
+        async move { join(&first, &peer, None).await }
+    });
+    gate.entered().await;
+    // Close admission. The stop task must wait for the held store write.
+    let mut stop = Box::pin(first.shutdown());
+    assert!(stop.as_mut().now_or_never().is_none());
+
+    let (_, second) = config_hub(ext.clone()).await;
+    let new_registration = join(&second, &peer, None).await;
+    gate.release();
+    let old_registration = old_join.await.unwrap();
+    stop.await.unwrap();
+
+    let snapshot = ext.members.update_global(|_| ()).push_to;
+    second.shutdown().await.unwrap();
+    assert_ne!(old_registration.epoch, new_registration.epoch);
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(
+        snapshot[0].epoch, new_registration.epoch,
+        "the next push must target the registration on the running hub"
+    );
+}
