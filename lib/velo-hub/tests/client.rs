@@ -1089,7 +1089,9 @@ impl velo_hub::Extension for Slow {
     ) -> Result<(), velo_hub::Rejection> {
         Ok(())
     }
-    fn commit(&self, _: (), _: &velo_hub::Committed<'_>) {}
+    fn commit(&self, _: (), _: &velo_hub::Committed<'_>) -> Option<()> {
+        None
+    }
     async fn on_registered(&self, reg: &velo_hub::Committed<'_>) {
         if reg.extensions.contains_key("slow") {
             tokio::time::sleep(Duration::from_millis(700)).await;

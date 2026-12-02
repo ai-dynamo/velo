@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::*;
+use velo_hub::protocol::ExtensionProtocol;
 use velo_hub::store::testing::{FaultStore, PutFault};
 use velo_hub::store::{HubStore, RegistrationRecord};
 use velo_hub::velo::discovery::PeerDiscovery;
@@ -27,6 +28,63 @@ async fn start_custom(store: &Arc<FaultStore>, with_velo: bool) -> Hub {
         builder = builder.velo(velo_builder());
     }
     builder.serve().await.unwrap()
+}
+
+/// A worker that reads an extension's state and then registers loses any
+/// change made between the two. So `commit` returns a reply, made under the
+/// extension's own lock once the registrant is a member, and the hub sends
+/// it in the register answer under the extension's name. The roster's
+/// reply lists its members, so a reply that names the registrant shows it
+/// was read after the registrant joined.
+///
+/// Only an extension the registrant opted into, and that returned `Some`,
+/// has an entry: the ledger returns `None`, and the roster replies to every
+/// registrant, also one that did not opt in, whose answer then carries no
+/// `extensions` field at all.
+#[tokio::test]
+async fn a_commit_reply_reaches_the_registrant_under_the_extension_name() {
+    let hub = builder()
+        .extension(Ledger::default())
+        .extension(Roster::default())
+        .serve()
+        .await
+        .unwrap();
+
+    let first = make_peer();
+    let response = register(
+        &hub,
+        &request_with(&first, &[roster_opt_in(), ledger_opt_in()]),
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.extensions.keys().collect::<Vec<_>>(),
+        vec![RosterProtocol::NAME],
+        "the ledger replied None, so it has no entry"
+    );
+    let reply: <RosterProtocol as ExtensionProtocol>::Reply =
+        serde_json::from_value(response.extensions[RosterProtocol::NAME].clone()).unwrap();
+    assert_eq!(reply.members, vec![first.instance_id()]);
+
+    let second = make_peer();
+    let response = register(&hub, &request_with(&second, &[roster_opt_in()]), None).await;
+    let reply: RosterReply =
+        serde_json::from_value(response.extensions[RosterProtocol::NAME].clone()).unwrap();
+    let members: std::collections::HashSet<_> = reply.members.into_iter().collect();
+    assert_eq!(
+        members,
+        [first.instance_id(), second.instance_id()].into(),
+        "the reply is read after the registrant joined"
+    );
+
+    let outsider = make_peer();
+    let answer = post_register(&hub, &request(&outsider), None).await;
+    assert_eq!(answer.status(), 200);
+    let raw = answer.text().await.unwrap();
+    assert!(
+        !raw.contains("extensions"),
+        "no reply for a registrant that did not opt in: {raw}"
+    );
 }
 
 #[tokio::test]
@@ -191,7 +249,9 @@ impl Extension for FailingAttach {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
     fn on_removed(&self, _removal: velo_hub::store::Removal) {}
 }

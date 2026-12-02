@@ -86,7 +86,7 @@ A lease alone does not fence a mutation. A registration can start after `authori
 
 ## Extensions
 
-An extension implements `Extension`. Its `Protocol` type implements `ExtensionProtocol` from `velo-hub-ext` and holds the extension's wire contract: the name (`NAME`), the payload that a registrant sends when it opts in (`Registration`), and the reply (`Reply`). The hub does not send the reply. A client of the extension names the same type, so the hub and the client cannot disagree on the name or the payload. The client needs `velo-hub-ext`, not the velo runtime. The rejected alternative put the name and the payload type on `Extension`. That trait is in the server crate, so each client repeated them by hand.
+An extension implements `Extension`. Its `Protocol` type implements `ExtensionProtocol` from `velo-hub-ext` and holds the extension's wire contract: the name (`NAME`), the payload that a registrant sends when it opts in (`Registration`), and the reply (`Reply`), which the hub sends in the register answer. A client of the extension names the same type, so the hub and the client cannot disagree on the name or the payload. The client needs `velo-hub-ext`, not the velo runtime. The rejected alternative put the name and the payload type on `Extension`. That trait is in the server crate, so each client repeated them by hand.
 
 An extension also has a staged type, the extensions it requires, and these hooks:
 
@@ -94,7 +94,7 @@ An extension also has a staged type, the extensions it requires, and these hooks
 |---|---|---|
 | `admit` | before the registration lock | reject a payload that does not fit the hub's config |
 | `prepare` | under the lock, before the store write | can fail; can only hide or revoke, and the staged value undoes that when it drops |
-| `commit` | after the write | cannot fail |
+| `commit` | after the write | cannot fail; can return a reply for the registrant |
 | `on_registered` | after the credential is live | runs under `step_timeout_ms` and is dropped at the deadline; spawn work that awaits |
 | `on_removed` | when an incarnation leaves the store | drop the owner's state if it belongs to that incarnation or an older one |
 
@@ -105,6 +105,18 @@ Each extension sees each registration. The payload is `None` when the registrant
 A bundle (`Bundle`) adds a set of extensions and can require other bundles. A bundle never builds another bundle: the program adds each bundle once, and two bundles that require a third share one instance of it. A bundle reads its own section, `bundles.{name}`, of `HubConfig`.
 
 The hub checks the graph before it binds a socket. These are errors: two bundles or two extensions with one name, a required bundle or extension that is not added, a cycle, a name that is not one URL segment, and a config section that no bundle owns.
+
+### Replies
+
+`commit` can return a reply. The hub puts it in the register answer, in `extensions`, under the extension's name. A client decodes it to the protocol's `Reply`. The answer carries a reply only for an extension that the registrant opted into and that returned `Some`.
+
+The reply is the extension's state at the moment the registrant became a member. The extension reads it under its own lock, in the critical section that makes the new member visible to its own pushes, or after it. An update that changes the state and picks the members to push to under that same lock then lands in the reply or reaches the new member as a push. It cannot miss both.
+
+Each alternative fails. A client that reads the state over HTTP and then registers loses a change made between the two. A push from `commit` reaches the worker before the worker has its answer and its credential. A reply made in `prepare` is stale, because the member is not visible yet. A reply made in `on_registered` can be dropped at that hook's deadline.
+
+A lost reply loses the state that it carries, so the hub does not send an answer without it. A reply that fails to serialize, or that is over 64 KiB serialized, fails the registration before the credential is live. It fails as any failure after the write does (409 `register_again`), and the message names the extension.
+
+The hub leaves `extensions` out of an answer that has no reply, and a client reads an answer without the field as empty. A client from before replies ignores the field. So old and new clients and hubs still work together.
 
 ## Registration
 
@@ -117,6 +129,7 @@ task      decode payloads; check registration_requires; admit           400
           write to the store, under step_timeout_ms
             Indeterminate or timeout: resolve the write by its op id
           record the write; velo register_peer; commit each extension;
+          a reply that cannot be sent fails, as below
           commit the credential; on_registered each extension; unlock     200
             any failure after the write: remove the new entry,
             on_removed on each extension, forget the velo peer,

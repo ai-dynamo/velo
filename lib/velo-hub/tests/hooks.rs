@@ -145,7 +145,9 @@ impl Extension for NeedsLedger {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &velo_hub::Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &velo_hub::Committed<'_>) -> Option<()> {
+        None
+    }
 
     fn on_removed(&self, _removal: velo_hub::store::Removal) {}
 }
@@ -594,6 +596,99 @@ async fn panicking_commit_fails_closed() {
     );
 }
 
+/// A hub with the roster first, so the ledger still commits after the
+/// roster's reply has failed.
+async fn roster_hub() -> (Arc<FaultStore>, Hub, Arc<Roster>, Arc<Ledger>) {
+    let store = Arc::new(FaultStore::default());
+    let hub = builder()
+        .store(store.clone())
+        .extension(Roster::default())
+        .extension(Ledger::default())
+        .serve()
+        .await
+        .unwrap();
+    let roster = hub.extension::<Roster>().unwrap();
+    let ledger = hub.extension::<Ledger>().unwrap();
+    (store, hub, roster, ledger)
+}
+
+/// A reply that does not reach the registrant brings back the race that
+/// replies close, so a reply that fails to serialize fails the
+/// registration, after the write, through the one fail-closed path: no
+/// entry, `on_removed` delivered to every extension, no `on_registered`,
+/// and the prior credential is dead. The error names the extension.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_that_fails_to_serialize_fails_the_registration_closed() {
+    let (store, hub, roster, ledger) = roster_hub().await;
+    let peer = make_peer();
+    let owner = peer.instance_id();
+    let body = request_with(&peer, &[roster_opt_in(), ledger_opt_in()]);
+    let prior = register(&hub, &body, None).await;
+    assert_eq!(roster.registered(), 1);
+
+    roster.next_reply(NextReply::Unserializable);
+    let response = post_register(&hub, &body, Some(&prior.credential)).await;
+    assert_eq!(response.status(), 409);
+    let error: velo_hub::protocol::ErrorBody = response.json().await.unwrap();
+    assert_eq!(error.code, ErrorCode::RegisterAgain);
+    assert!(
+        error.message.contains(r#"extension "roster""#) && error.message.contains("serialize"),
+        "the error names the extension: {}",
+        error.message
+    );
+    assert!(!store.contains(owner), "no entry");
+    assert!(!roster.is_member(owner), "on_removed reached the roster");
+    assert!(!ledger.has_owner(owner), "on_removed reached the ledger");
+    assert_eq!(roster.registered(), 1, "on_registered did not run");
+    assert_eq!(
+        heartbeat_status(&hub, owner, Some(&prior.credential)).await,
+        404,
+        "the prior credential is dead"
+    );
+    assert_eq!(post_register(&hub, &body, None).await.status(), 200);
+}
+
+/// A reply over 64 KiB, once serialized, fails the registration as a
+/// serialize failure does, and the error names the extension and the
+/// size. A reply of exactly 64 KiB is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_over_64_kib_fails_the_registration_closed() {
+    const LIMIT: usize = 64 * 1024;
+    let (store, hub, roster, ledger) = roster_hub().await;
+    let peer = make_peer();
+    let owner = peer.instance_id();
+    let body = request_with(&peer, &[roster_opt_in(), ledger_opt_in()]);
+
+    roster.next_reply(NextReply::Bytes(LIMIT + 1));
+    let response = post_register(&hub, &body, None).await;
+    assert_eq!(response.status(), 409);
+    let error: velo_hub::protocol::ErrorBody = response.json().await.unwrap();
+    assert_eq!(error.code, ErrorCode::RegisterAgain);
+    assert!(
+        error.message.contains(r#"extension "roster""#)
+            && error.message.contains(&(LIMIT + 1).to_string()),
+        "the error names the extension and the size: {}",
+        error.message
+    );
+    assert!(!store.contains(owner), "no entry");
+    assert!(!roster.is_member(owner), "on_removed reached the roster");
+    assert!(!ledger.has_owner(owner), "on_removed reached the ledger");
+    assert_eq!(roster.registered(), 0, "on_registered did not run");
+    assert!(
+        eventually(Duration::from_secs(1), || matches!(
+            hub.authority().authorize(owner, None),
+            Err(AuthorityError::NotFound { .. })
+        ))
+        .await,
+        "the credential never went live"
+    );
+
+    roster.next_reply(NextReply::Bytes(LIMIT));
+    let response = register(&hub, &body, None).await;
+    let reply = &response.extensions["roster"];
+    assert_eq!(serde_json::to_vec(reply).unwrap().len(), LIMIT);
+}
+
 /// DELETE delivers its own removal; the copy the hook queued arrives after
 /// the owner registered again. That late copy must not forget the
 /// replacement's velo peer, and the ledger must ignore it.
@@ -764,10 +859,11 @@ impl Extension for PanicsInCommit {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &velo_hub::Committed<'_>) {
+    fn commit(&self, _staged: (), _registration: &velo_hub::Committed<'_>) -> Option<()> {
         if self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             panic!("injected commit panic");
         }
+        None
     }
 
     fn on_removed(&self, _removal: velo_hub::store::Removal) {}
@@ -884,11 +980,12 @@ impl Extension for ExpiresThenPanics {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), registration: &velo_hub::Committed<'_>) {
+    fn commit(&self, _staged: (), registration: &velo_hub::Committed<'_>) -> Option<()> {
         if self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             self.store.expire(registration.owner);
             panic!("injected commit panic after a removal");
         }
+        None
     }
 
     fn on_removed(&self, _removal: velo_hub::store::Removal) {}
@@ -1019,7 +1116,9 @@ impl Extension for PanicsOnRemoved {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &velo_hub::Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &velo_hub::Committed<'_>) -> Option<()> {
+        None
+    }
 
     fn on_removed(&self, _removal: velo_hub::store::Removal) {
         panic!("injected on_removed panic");
@@ -1286,7 +1385,9 @@ impl Extension for PanicsInPrepare {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &velo_hub::Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &velo_hub::Committed<'_>) -> Option<()> {
+        None
+    }
 
     fn on_removed(&self, _removal: velo_hub::store::Removal) {}
 }

@@ -12,6 +12,7 @@
 //!            fail: abort -> the prior registration is untouched
 //!          put, under a deadline; Indeterminate -> resolve by op id
 //!          record_write -> velo register_peer -> commit each extension
+//!          and collect its reply -> a reply that cannot be sent fails
 //!          -> commit the credential -> on_registered each -> unlock
 //!            any failure after put: remove the new entry, on_removed on
 //!            every extension, forget the velo peer, fail the credential
@@ -498,11 +499,29 @@ async fn transact(
     // delivers the removal before it drops them. The panicking extension's
     // own value is in its commit frame and drops during the unwind, first;
     // the Extension rules say so.
+    //
+    // Every commit runs before a reply that cannot be sent fails the
+    // registration, so each staged value is committed, not dropped, when
+    // the removal arrives. The credential is not live yet, so the failure
+    // takes the same path as any other after the write.
+    let mut replies = BTreeMap::new();
+    let mut unsendable = None;
     for (index, extension) in shared.extensions.iter().enumerate() {
         let value = txn.staged[index]
             .take()
             .expect("every extension prepared before the write");
-        extension.commit(value, &committed);
+        match extension.commit(value, &committed) {
+            Ok(Some(reply)) => {
+                replies.insert(extension.name().to_string(), reply);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                unsendable.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = unsendable {
+        return Err(txn.fail_after_write(incarnation, error).await);
     }
     let lease = match shared
         .authority
@@ -544,7 +563,7 @@ async fn transact(
         credential,
         epoch: lease.epoch,
         hub_id: shared.hub_id,
-        extensions: BTreeMap::new(),
+        extensions: replies,
     })
 }
 
