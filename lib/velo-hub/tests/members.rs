@@ -61,6 +61,9 @@ struct Config {
     panic_after_next_left: Mutex<bool>,
     panic_before_start_future: bool,
     stall_next_shutdown: Mutex<bool>,
+    /// The next `shutdown` of the extension waits here, after the blanket
+    /// impl retired the members and before it runs their `left`.
+    pause_next_shutdown: Mutex<Option<Arc<Gate>>>,
     /// The next `joined` waits here, inside the critical section that
     /// adds the member, so a test can start an update while it is held.
     pause_next_join: Mutex<Option<Arc<std::sync::Barrier>>>,
@@ -111,6 +114,10 @@ impl MemberExtension for Config {
     }
 
     async fn shutdown(&self) {
+        let gate = self.pause_next_shutdown.lock().take();
+        if let Some(gate) = gate {
+            gate.pass().await;
+        }
         if std::mem::take(&mut *self.stall_next_shutdown.lock()) {
             std::future::pending::<()>().await;
         }
@@ -901,4 +908,130 @@ async fn a_saved_lease_cannot_overwrite_a_global_change() {
     let first_reply = reply(&join(&second, &make_peer(), None).await);
     second.shutdown().await.unwrap();
     assert_eq!((accepted, first_reply), (0, Some(1)));
+}
+
+// ---- T4 review findings ---------------------------------------------------
+
+/// T4-F1. `Members` does not know which hub a member belongs to, so the
+/// `shutdown` of a first hub retires the members of a second hub that the
+/// same extension instance already runs in.
+///
+/// A hub stops in a task of its own: a dropped `Hub` stops in the
+/// background, and a caller can stop waiting for `Hub::shutdown`. So a
+/// program that replaces its hub in one process can start the second hub
+/// while the first one still stops. The first hub's blanket `shutdown`
+/// then runs its last `clear` after the second hub's `attach` and after a
+/// registration there. `clear` retires every member, whichever hub it
+/// joined: the second hub's member gets `left`, drops out of every push
+/// set, and its lease answers 409, although the second hub still holds its
+/// registration. Nothing tells the member, so it misses every later
+/// update. The pending `left` of the first hub is thus delivered after a
+/// `joined` of the second.
+///
+/// The test holds the first hub's `shutdown` in the extension's own
+/// `shutdown`, between `retire` and `clear`, with a gate. It starts the
+/// second hub, registers one member there, and releases the gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_hubs_late_shutdown_keeps_the_second_hubs_members() {
+    let ext = Arc::new(Config::default());
+    let (first, _) = two_member_hub(&ext, DEFAULT_SHUTDOWN_TIMEOUT).await;
+    let gate = Arc::new(Gate::default());
+    *ext.pause_next_shutdown.lock() = Some(gate.clone());
+    let stop = tokio::spawn({
+        let first = first.clone();
+        async move { first.shutdown().await }
+    });
+    // The first hub's members are retired; its `shutdown` has not finished.
+    gate.entered().await;
+
+    let (_, second) = config_hub(ext.clone()).await;
+    let owner = make_peer();
+    let registered = join(&second, &owner, None).await;
+    let lease = authorized(&second, owner.instance_id(), &registered);
+    assert_eq!(ext.members.members().len(), 1, "the second hub's member");
+
+    gate.release();
+    stop.await.unwrap().unwrap();
+
+    let still_registered = second
+        .authority()
+        .authorize(owner.instance_id(), Some(&registered.credential))
+        .is_ok();
+    let pushed: Vec<InstanceId> = ext
+        .members
+        .update_global(|state| state.value = 1)
+        .push_to
+        .iter()
+        .map(|member| member.id)
+        .collect();
+    let write = ext.set(&lease, 2).map(|_| ()).map_err(|error| error.code());
+    second.shutdown().await.unwrap();
+
+    assert!(still_registered, "the second hub holds the registration");
+    assert_eq!(
+        (pushed, write),
+        (vec![owner.instance_id()], Ok(())),
+        "the first hub's shutdown retired the second hub's member"
+    );
+}
+
+/// T4-F2 (a). A removal can name a newer incarnation than the one the
+/// member joined with. The hub delivers one when a re-registration fails
+/// after its store write and before this extension commits it: velo cannot
+/// reach the peer, `record_write` fails, or an earlier extension's `commit`
+/// panics. The new entry replaced the old one in the store, so that removal
+/// covers both, and the member must leave. `Members::remove` compares with
+/// `<=` for this case.
+///
+/// No other test delivers such a removal. With `==` in `Members::remove`
+/// every test of velo-hub passes, and this one fails: the owner stays a
+/// member for ever, with no registration, and every update pushes to it.
+#[test]
+fn a_removal_of_a_newer_incarnation_removes_the_member() {
+    let config = Config::default();
+    let owner = InstanceId::new_v4();
+    commit(&config, owner, 1, true);
+
+    Extension::on_removed(
+        &config,
+        Removal {
+            id: owner,
+            incarnation: Incarnation::from_u64(2),
+        },
+    );
+    assert_eq!(
+        config.members.member(owner),
+        None,
+        "a failed re-registration left the owner a member"
+    );
+    assert_eq!(config.counts(), (1, 1));
+}
+
+/// T4-F2 (b). `attach` must retire the members that no `shutdown` retired.
+/// A hub can end without the blanket `shutdown`: its runtime stops first,
+/// or the process keeps the extension after a hub that was only dropped.
+/// `Members::clear` retires before it delivers, and `attach` relies on it.
+///
+/// Every other test stops the first hub with `shutdown`, which retires
+/// first, so each passes when `clear` no longer retires. This one fails
+/// then: the old member is in the new hub's push sets, and its lease
+/// writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_retires_members_that_no_shutdown_retired() {
+    let ext = Arc::new(Config::default());
+    let owner = InstanceId::new_v4();
+    // A member of a hub that ended without `shutdown`.
+    let (lease, _) = commit(&ext, owner, 1, true);
+
+    let (_, hub) = config_hub(ext.clone()).await;
+    let members = ext.members.members();
+    let write = ext
+        .set(&Authorized { owner, lease }, 7)
+        .map(|_| ())
+        .map_err(|error| error.code());
+    hub.shutdown().await.unwrap();
+
+    assert!(members.is_empty(), "attach kept {members:?}");
+    assert_eq!(write, Err(ErrorCode::Conflict));
+    assert_eq!(ext.counts(), (1, 1), "attach delivers the member's left");
 }
