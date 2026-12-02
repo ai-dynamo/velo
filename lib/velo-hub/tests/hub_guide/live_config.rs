@@ -441,3 +441,88 @@ async fn a_write_whose_request_is_dropped_still_pushes_to_every_member() {
         "a member missed the push of a write that changed the config"
     );
 }
+
+// Test scheduling point outside the book excerpts. The push worker can pause
+// immediately before its next lock. All reads and writes use the real mutex.
+mod parking_lot {
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use velo_hub::store::testing::Gate;
+
+    thread_local! {
+        pub(super) static BEFORE_LOCK: Cell<Option<Arc<Gate>>> = const { Cell::new(None) };
+    }
+
+    #[derive(Default)]
+    pub struct Mutex<T>(::parking_lot::Mutex<T>);
+
+    impl<T> Mutex<T> {
+        pub fn lock(&self) -> ::parking_lot::MutexGuard<'_, T> {
+            if let Some(gate) = BEFORE_LOCK.take() {
+                futures::executor::block_on(gate.pass());
+            }
+            self.0.lock()
+        }
+    }
+}
+
+/// A push starts after the new member commits but before register returns.
+/// Its worker resumes at the copy lock after the reply has applied.
+#[ignore = "F1: a push reads the held epoch before the copy lock and misses the new reply"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_waiting_for_the_copy_lock_survives_the_register_reply() {
+    use crate::common::{Ledger, config, velo_builder};
+    use velo_hub::Hub;
+    use velo_hub::store::testing::Gate;
+
+    let ext = Arc::new(LiveConfig::default());
+    let ledger = Arc::new(Ledger::default());
+    let hub = Hub::builder(config())
+        .velo(velo_builder())
+        .extension(ext.clone())
+        .extension(ledger.clone())
+        .serve()
+        .await
+        .unwrap();
+    let (client, velo, latest) = crate::member(&hub).await;
+    join(&client, &velo, &latest).await.unwrap();
+    let registered = ledger.gate_next_registered();
+    let mut renewal = Box::pin(join(&client, &velo, &latest));
+    tokio::select! {
+        result = &mut renewal => panic!("renewal finished before the gate: {result:?}"),
+        () = registered.entered() => {}
+    }
+    let epoch = ext.members.members()[0].epoch;
+    assert_ne!(client.registration().unwrap().epoch, epoch);
+
+    let before_lock = Arc::new(Gate::default());
+    let delivered = Arc::new(tokio::sync::Notify::new());
+    velo.register_handler(
+        Handler::am_handler(PUSH_HANDLER, {
+            let gate = before_lock.clone();
+            let latest = latest.clone();
+            let delivered = delivered.clone();
+            move |ctx| {
+                let push = serde_json::from_slice(&ctx.payload)?;
+                parking_lot::BEFORE_LOCK.set(Some(gate.clone()));
+                latest.apply_push(push);
+                delivered.notify_one();
+                Ok(())
+            }
+        })
+        .build(),
+    )
+    .unwrap();
+    assert_eq!(crate::operator_sets(&hub, "delivered").await.status(), 200);
+    before_lock.entered().await;
+    registered.release();
+    let result = renewal.await;
+    before_lock.release();
+    delivered.notified().await;
+    result.unwrap();
+    assert_eq!(client.registration().unwrap().epoch, epoch);
+    assert_eq!(latest.pushes(), 1);
+    assert_eq!(latest.get().unwrap().config, "delivered");
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+}
