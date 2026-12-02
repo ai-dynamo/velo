@@ -67,9 +67,10 @@ pub struct Update<R> {
 /// - Change the state only through [`update`](Self::update) or
 ///   [`update_global`](Self::update_global), and push the new state to the
 ///   members it returns, after it returns.
-/// - Call [`clear`](Self::clear) from `start`. A new hub has no
-///   registrations, so members left from an earlier hub that ran the same
-///   extension must go, or their leases could still write.
+/// - Call [`clear`](Self::clear) first in `attach`, the first hook a hub
+///   runs. A new hub has no registrations, so members left from an earlier
+///   hub that ran the same extension must go before any route or task can
+///   see them, or their leases could still write.
 /// - The lock is a plain mutex. A closure passed to any method must not
 ///   call back into the same `Members`, or it deadlocks. It must not block
 ///   either: `commit` calls [`join`](Self::join) under the hub-wide
@@ -161,11 +162,19 @@ impl<T> Members<T> {
 
     /// Remove every member, and run `leave` for each, in one critical
     /// section. See the rules above for when to call it.
+    ///
+    /// It removes one member and runs its `leave` before it removes the
+    /// next. So if a `leave` panics, the members not yet removed stay, and
+    /// the next `clear` runs `leave` for them.
     pub fn clear(&self, mut leave: impl FnMut(&mut T, Member)) {
         let mut table = self.table.lock();
         let Table { state, members } = &mut *table;
-        let gone: Vec<Member> = members.drain().map(|(_, member)| member).collect();
-        for member in sorted(gone) {
+        let ids: Vec<InstanceId> = sorted(members.values().copied().collect())
+            .into_iter()
+            .map(|member| member.id)
+            .collect();
+        for id in ids {
+            let member = members.remove(&id).expect("listed under this lock");
             leave(state, member);
         }
     }
@@ -305,8 +314,8 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 /// - A removal runs `left` once. A removal that names an older incarnation
 ///   than the one that joined, or that comes a second time, is ignored.
 /// - A hub starts with no members. If the extension ran in an earlier hub,
-///   `start` removes those members and runs `left` for each, so a lease
-///   from that hub cannot write.
+///   `attach` removes those members and runs `left` for each, before your
+///   [`attach`](Self::attach) runs, so a lease from that hub cannot write.
 ///
 /// # Ordering
 ///
@@ -470,18 +479,21 @@ pub trait MemberExtension: Send + Sync + 'static {
     /// Check an opted-in payload under the registration lock, before the
     /// store write. Runs only for a registrant that opted in.
     ///
-    /// A check of the state with [`Members::read`] sees one point in time.
-    /// An update does not take the registration lock, so it can change the
-    /// state before the commit. A rule that must hold when the member joins
-    /// belongs in [`joined`](Self::joined), which runs under the
-    /// [`Members`] lock and sees the state the member joins.
+    /// This is the only place a `MemberExtension` can refuse a registrant:
+    /// [`joined`](Self::joined) cannot, and the member joins whatever it
+    /// returns. A check of the state with [`Members::read`] sees one point
+    /// in time. An update does not take the registration lock, so it can
+    /// change the state before the commit. A rule on the state that must
+    /// still hold at the commit needs the full [`Extension`], whose `Staged`
+    /// holds that state still from `prepare` to `commit`.
     fn check(&self, _txn: &Txn<'_>, _payload: &Registration<Self>) -> Result<(), Rejection> {
         Ok(())
     }
 
     /// `owner` joined with `payload`. Runs under the [`Members`] lock, after
     /// the member is added; record what the owner brings in `state`, and
-    /// return the reply from `state`. Must not block or call back into
+    /// return the reply from `state`. It cannot refuse: `None` sends no
+    /// reply, and the owner is still a member that updates push to. Must not block or call back into
     /// [`members`](Self::members).
     fn joined(
         &self,
@@ -510,17 +522,17 @@ impl<E: MemberExtension> Extension for E {
         <E as MemberExtension>::registration_requires()
     }
 
-    fn attach(&self, ctx: &AttachContext<'_>) -> impl Future<Output = anyhow::Result<()>> + Send {
-        MemberExtension::attach(self, ctx)
-    }
-
-    async fn start(&self, ctx: &StartContext<'_>) -> anyhow::Result<()> {
+    async fn attach(&self, ctx: &AttachContext<'_>) -> anyhow::Result<()> {
         // A new hub has no registrations. Members left from an earlier hub
         // that ran this extension would still get pushes, and their leases
-        // would still pass `update`.
+        // would still pass `update`. Attach is the first hook a hub runs.
         self.members()
             .clear(|state, member| self.left(state, member.id));
-        MemberExtension::start(self, ctx).await
+        MemberExtension::attach(self, ctx).await
+    }
+
+    fn start(&self, ctx: &StartContext<'_>) -> impl Future<Output = anyhow::Result<()>> + Send {
+        MemberExtension::start(self, ctx)
     }
 
     fn shutdown(&self) -> impl Future<Output = ()> + Send {

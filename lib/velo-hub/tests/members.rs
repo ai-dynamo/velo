@@ -25,7 +25,7 @@ use velo_hub::protocol::{
     CREDENTIAL_HEADER, Credential, ErrorCode, ExtensionProtocol, RegisterResponse,
     RegistrationEpoch, extension_root,
 };
-use velo_hub::store::testing::FaultStore;
+use velo_hub::store::testing::{FaultStore, Gate};
 use velo_hub::store::{Incarnation, Removal};
 use velo_hub::velo::{InstanceId, PeerInfo};
 use velo_hub::{
@@ -55,6 +55,8 @@ struct ConfigState {
 #[derive(Default)]
 struct Config {
     members: Members<ConfigState>,
+    pause_next_attach: Mutex<Option<Arc<Gate>>>,
+    panic_after_next_left: Mutex<bool>,
     /// The next `joined` waits here, inside the critical section that
     /// adds the member, so a test can start an update while it is held.
     pause_next_join: Mutex<Option<Arc<std::sync::Barrier>>>,
@@ -85,6 +87,14 @@ impl MemberExtension for Config {
         &self.members
     }
 
+    async fn attach(&self, _: &velo_hub::AttachContext<'_>) -> anyhow::Result<()> {
+        let gate = self.pause_next_attach.lock().take();
+        if let Some(gate) = gate {
+            gate.pass().await;
+        }
+        Ok(())
+    }
+
     fn joined(&self, state: &mut ConfigState, owner: InstanceId, _payload: ()) -> Option<u64> {
         state.joins += 1;
         state.log.push(format!("join {owner}"));
@@ -99,6 +109,9 @@ impl MemberExtension for Config {
     fn left(&self, state: &mut ConfigState, owner: InstanceId) {
         state.lefts += 1;
         state.log.push(format!("leave {owner}"));
+        if std::mem::take(&mut *self.panic_after_next_left.lock()) {
+            panic!("injected failure after cleaning up one member");
+        }
     }
 
     fn control_routes(self: Arc<Self>) -> Router {
@@ -553,10 +566,12 @@ async fn a_new_hub_starts_without_the_previous_hubs_members() {
 /// `check` sees the state at one point in time. An update does not take the
 /// registration lock, so it can change the state between `check` and the
 /// commit: here registration closes after `check` let the registrant in.
-/// `joined` runs under the `Members` lock and sees the closed state, so a
-/// rule that must hold when the member joins belongs there.
+/// `joined` sees the closed state, but cannot refuse: it returns `None`,
+/// and the registrant is still a member that the next update pushes to. A
+/// rule on the state that must hold at the commit needs the full
+/// `Extension`, whose `Staged` holds that state still.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_check_sees_one_point_in_time_and_joined_sees_the_commit() {
+async fn a_check_sees_one_point_in_time_and_joined_cannot_refuse() {
     #[derive(Default)]
     struct GatedConfig {
         members: Members<bool>,
@@ -584,8 +599,9 @@ async fn a_check_sees_one_point_in_time_and_joined_sees_the_commit() {
         fn joined(&self, closed: &mut bool, owner: InstanceId, _: ()) -> Option<u64> {
             if *closed {
                 self.joined_while_closed.lock().push(owner);
+                return None;
             }
-            None
+            Some(0)
         }
     }
 
@@ -608,11 +624,68 @@ async fn a_check_sees_one_point_in_time_and_joined_sees_the_commit() {
         gate.release();
     };
     let (response, ()) = tokio::join!(post_register(&hub, &request, None), close_registration);
+    let recipients = ext.members.update_global(|_| ()).push_to.len();
     hub.shutdown().await.unwrap();
-    assert_eq!(response.status(), 200);
+    assert_eq!(response.status(), 200, "joined cannot refuse");
     assert_eq!(
         ext.joined_while_closed.lock().len(),
         1,
         "joined must see the state that changed after check"
     );
+    assert_eq!(recipients, 1, "a registrant that passed check is a member");
+}
+
+/// The members of an earlier hub must be gone before any code of the new
+/// hub runs, not only before it serves. Here a write runs while the new
+/// hub's `attach` is held: a global update must push to nobody, a lease
+/// from the earlier hub must be refused, and the first registrant must get
+/// the value the global update set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_lease_cannot_change_the_new_hubs_first_reply_during_attach() {
+    let ext = Arc::new(Config::default());
+    let (_, first) = config_hub(ext.clone()).await;
+    let owner = make_peer();
+    let registered = join(&first, &owner, None).await;
+    let old_auth = authorized(&first, owner.instance_id(), &registered);
+    first.shutdown().await.unwrap();
+    drop(first);
+
+    let gate = Arc::new(Gate::default());
+    *ext.pause_next_attach.lock() = Some(gate.clone());
+    let delayed_write = async {
+        gate.entered().await;
+        let recipients = ext.members.update_global(|state| state.value = 1).push_to;
+        let old_write = ext.set(&old_auth, 7);
+        gate.release();
+        (recipients.len(), old_write.err().map(|error| error.code()))
+    };
+    let ((_, second), (recipients, error)) = tokio::join!(config_hub(ext.clone()), delayed_write);
+    let first_reply = reply(&join(&second, &make_peer(), None).await);
+    second.shutdown().await.unwrap();
+    assert_eq!(
+        (recipients, error, first_reply),
+        (0, Some(ErrorCode::Conflict), Some(1))
+    );
+}
+
+/// The startup clear removes one member and runs its `left` before the
+/// next. A `left` that panics fails that startup and leaves the members not
+/// yet removed, so the next startup runs `left` for them: two joins, two
+/// leaves. A clear that drained every member first would lose the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retrying_start_delivers_left_to_the_remaining_member() {
+    let ext = Arc::new(Config::default());
+    let (_, first) = config_hub(ext.clone()).await;
+    join(&first, &make_peer(), None).await;
+    join(&first, &make_peer(), None).await;
+    first.shutdown().await.unwrap();
+    drop(first);
+
+    *ext.panic_after_next_left.lock() = true;
+    let error = builder().extension(ext.clone()).serve().await.unwrap_err();
+    assert!(format!("{error:#}").contains("injected failure after cleaning up one member"));
+
+    let (_, next) = config_hub(ext.clone()).await;
+    next.shutdown().await.unwrap();
+    assert_eq!(ext.counts(), (2, 2), "each old member must receive left");
 }
