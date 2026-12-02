@@ -542,3 +542,18 @@ async fn a_join_finishing_after_hub_replacement_keeps_the_new_config() {
     new_hub.shutdown().await.unwrap();
     assert_eq!(latest.get(), Some(new_reply));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "apply_reply reports false when the copy holds exactly that reply"]
+async fn rereading_an_unchanged_reply_reports_that_the_copy_holds_it() {
+    let (hub, _) = live_config_hub().await;
+    let (client, velo, latest) = member(&hub).await;
+    join(&client, &velo, &latest).await.unwrap();
+    let response = client.registration().unwrap();
+    let reply = response.reply::<LiveConfigProtocol>().unwrap();
+    let held = latest.begin_join().apply_reply(&client, response.epoch, reply.clone());
+    assert_eq!(latest.get(), Some(reply));
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    assert!(held, "the copy holds exactly the reply");
+}
