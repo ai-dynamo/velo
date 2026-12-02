@@ -2058,3 +2058,33 @@ async fn a_registration_between_reply_and_watch_reply_reaches_the_watch() {
         .unwrap();
     assert_eq!(next.epoch, second.epoch);
 }
+
+/// A registration payload travels as a `serde_json::Value`
+/// (`RegisterRequest::extensions`), unlike a reply. A `Value` holds an
+/// integer only up to `u64::MAX` (or down to `i64::MIN`), so `with::<P>`
+/// refuses a wider one with serde_json's "number out of range" error,
+/// although the number has exact JSON text. Up to `u64::MAX` it is exact.
+#[test]
+fn typed_opt_in_refuses_an_integer_a_json_value_cannot_hold() {
+    struct Wide;
+    impl ExtensionProtocol for Wide {
+        const NAME: &'static str = "wide";
+        type Registration = u128;
+        type Reply = ();
+    }
+
+    let widest = u128::from(u64::MAX);
+    let extensions = Extensions::new().with::<Wide>(widest).unwrap();
+    assert_eq!(
+        extensions.get(Wide::NAME).unwrap().to_string(),
+        widest.to_string()
+    );
+
+    for value in [widest + 1, u128::MAX] {
+        let error = Extensions::new().with::<Wide>(value).unwrap_err();
+        assert!(
+            error.to_string().contains("number out of range"),
+            "{value}: {error}"
+        );
+    }
+}

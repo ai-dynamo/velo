@@ -41,8 +41,15 @@ impl Extensions {
     }
 
     /// Opt into extension `P` with `payload`, under `P::NAME`. Replaces a
-    /// payload set for that name before. Fails only if the payload does not
-    /// serialize to JSON.
+    /// payload set for that name before.
+    ///
+    /// # Errors
+    ///
+    /// The payload goes on the wire as a `serde_json::Value`, so this fails
+    /// when the payload does not serialize to one. That includes a payload
+    /// that serializes to JSON but holds a number a `Value` cannot hold
+    /// exactly: an integer above `u64::MAX` or below `i64::MIN` fails with
+    /// serde_json's "number out of range" error.
     pub fn with<P: ExtensionProtocol>(
         mut self,
         payload: P::Registration,
