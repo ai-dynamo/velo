@@ -12,6 +12,7 @@
 - [Transports](concepts/transports.md)
 - [Discovery](concepts/discovery.md)
 - [The hub](concepts/hub.md)
+  - [Write a hub extension](concepts/hub-extensions.md)
 - [Work queues](concepts/queues.md)
 - [Shutdown and drain](concepts/shutdown.md)
 - [Rendezvous and RDMA](concepts/rendezvous.md)
