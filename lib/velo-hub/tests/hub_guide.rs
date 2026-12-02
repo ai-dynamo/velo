@@ -719,3 +719,34 @@ fn migration_covers_the_new_exhaustive_client_error_arm() {
         "downstream exhaustive matches must add a ClientError::Reply arm"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "F2: an earlier reply clears the replacement registration's buffered push"]
+async fn applying_an_old_hubs_reply_keeps_a_push_for_the_replacement() {
+    let (old_hub, _) = live_config_hub().await;
+    let (old_client, velo, latest) = member(&old_hub).await;
+    let extensions = Extensions::new().with::<LiveConfigProtocol>(()).unwrap();
+    let old_join = latest.begin_join(&old_client);
+    let old = old_client
+        .register(&velo, extensions.clone())
+        .await
+        .unwrap();
+    old_hub.shutdown().await.unwrap();
+
+    let (new_hub, _) = live_config_hub().await;
+    let new_client = client_for(&new_hub);
+    let new_join = latest.begin_join(&new_client);
+    let new = new_client.register(&velo, extensions).await.unwrap();
+    assert_eq!(operator_sets(&new_hub, "updated").await.status(), 200);
+    assert!(pushed(&latest, 1).await);
+    old_join.apply_reply(old.epoch, old.reply::<LiveConfigProtocol>().unwrap());
+    new_join.apply_reply(new.epoch, new.reply::<LiveConfigProtocol>().unwrap());
+
+    new_client.unregister().await.unwrap();
+    new_hub.shutdown().await.unwrap();
+    assert_eq!(
+        latest.get().unwrap().config,
+        "updated",
+        "the replacement's delivered push was lost"
+    );
+}
