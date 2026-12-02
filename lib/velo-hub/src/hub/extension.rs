@@ -346,9 +346,9 @@ pub struct Committed<'a> {
     pub previous: Option<Lease>,
     /// Every payload, keyed by extension name.
     pub extensions: &'a BTreeMap<String, serde_json::Value>,
-    /// The hub that holds it, as [`AttachContext::hub_id`] names it. An
-    /// extension that one hub replaced while it stopped can see a late
-    /// commit from the earlier hub.
+    /// The hub that holds it, as [`AttachContext::hub_id`] names it. After
+    /// a new hub attached, an extension can still get a late commit from
+    /// the hub before it.
     pub hub_id: HubId,
 }
 

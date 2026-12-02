@@ -147,10 +147,9 @@ impl<T> Members<T> {
     /// typically the reply.
     ///
     /// Only the running hub adds members. A registration that another hub
-    /// holds, or that commits after its hub's cancellation token was
-    /// cancelled, joins nothing: `join` does not run, and this returns
-    /// `None`. That hub stops, and its registrations go with it. Before any
-    /// hub attached, every registration joins.
+    /// holds joins nothing: `join` does not run, and this returns `None`.
+    /// That hub stops, and its registrations go with it. Before any hub
+    /// attached, every registration joins.
     pub fn join<R>(
         &self,
         registration: &Committed<'_>,
@@ -393,11 +392,12 @@ impl<T> Members<T> {
 }
 
 impl<T> Table<T> {
-    /// Whether `hub` is the running hub and has not begun to stop. Before
-    /// any hub attached, every hub counts.
+    /// Whether `hub` is the running hub. Before any hub attached, every hub
+    /// counts. No check of the hub's token: the hub cancels it only after
+    /// it takes the registration lock, so its own commits come first.
     fn runs(&self, hub: HubId) -> bool {
         match &self.running {
-            Some(running) => running.id == hub && !running.stopping.is_cancelled(),
+            Some(running) => running.id == hub,
             None => !self.attached,
         }
     }
