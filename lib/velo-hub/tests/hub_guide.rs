@@ -275,19 +275,21 @@ async fn a_late_reply_does_not_undo_a_newer_push() {
 }
 
 /// The registration boundary of the version rule, on one client. A hub
-/// restart does not replace the `HubClient`: the client notices the new hub
-/// and registers again, and the new registration has a new epoch and a new
-/// reply. The new hub starts with its own state, and its versions start
+/// restart does not replace the `HubClient`: the worker calls `join` again
+/// on the same client and copy, and the new registration has a new epoch
+/// and a new reply. The new hub starts with its own state, and its versions start
 /// again. Here the operator resyncs the new hub to version 1, the version
 /// the copy already holds from the old hub. A copy that kept the highest
 /// version across registrations would keep the old hub's config, because
 /// version 1 is not higher than version 1. The new registration's reply
 /// must replace it.
 ///
-/// The new hub here has an empty store, so it refuses the old credential
-/// and the client drops it; the next join registers without one. A hub
-/// that recovered the store takes the credential back instead (see
-/// `recovery_etcd.rs`). Either way the client holds a new registration.
+/// The new hub here has an empty store, so nothing signals the restart:
+/// the first `join` presents the old credential and gets 401, the client
+/// drops its registration, and the next `join` registers without one. On
+/// a hub whose store kept the registrations, `recovered()` is the signal
+/// and the credential is taken back (see `recovery_etcd.rs`). Either way
+/// the client holds a new registration.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarted_hubs_resynced_config_wins_at_an_equal_version() {
     let (old_hub, _) = live_config_hub().await;

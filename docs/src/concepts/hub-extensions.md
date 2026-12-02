@@ -75,7 +75,7 @@ An update after the commit pushes to the new member at once. That push can reach
 
 So the reply and every push carry a version, and the copy tracks the registration its client holds, by its epoch. Each push carries the epoch of the registration it goes to, and the register answer carries the same epoch.
 
-The copy belongs to one `HubClient`, and a client holds one registration at a time. The client registers again when the hub restarts, and then it holds a new registration with a new epoch and a new reply. On that one client the rule has three parts:
+The copy belongs to one `HubClient`, and a client holds one registration at a time. After a hub restart the worker calls `join` again on the same client, with the same copy. The client does not register by itself. The new registration has a new epoch and a new reply. On that one client the rule has three parts:
 
 - A new registration's reply replaces what the copy held, even at an equal or lower version. A restarted hub starts with its own state and its own versions.
 - Within one registration, the copy keeps the highest version it has seen, from the reply or from a push. Reading the same registration's reply again does not lower it.
@@ -117,7 +117,11 @@ The reply does not close these cases:
 
 - **A push before the answer is read.** The version rule closes it.
 - **A lost answer.** The client has no reply and no credential. The hub removes the entry after `heartbeat_max_failures` failed probes, or at the store's TTL when the hub runs no velo, and the next registration gets a new reply.
-- **A hub restart.** The client notices the new hub's id (`HubClient::recovered()`) and registers again with its credential. That is a new registration, with a new epoch and a new reply, and extension state is not replayed, so the reply is the new hub's state. That state can be the default until the operator sets the config again. In gdl, the instance ends instead: it never registers twice. The new reply replaces what the copy held, so the copy follows the new hub, and `watch_reply()` gives the new reply to a caller that follows it.
+- **A hub restart.** The worker calls `join` again. The client does not register by itself. What tells the worker to do so depends on the new hub's store:
+  - On a hub whose store kept the registrations, `HubClient::recovered()` is the signal. `join` presents the credential, and the hub takes it back.
+  - On a hub whose store is empty, like the hub in this chapter's tests, there is no such signal. A call with the credential gets 401, the client drops its registration, and `watch_reply()` gives `NotRegistered`. The next `join` registers without a credential.
+
+  Both paths use the same client and the same copy. The new registration has a new epoch and a new reply. Extension state is not replayed, so the reply is the new hub's state. That state can be the default until the operator sets the config again. The new reply replaces what the copy held, so the copy follows the new hub. In gdl, the instance ends instead: it never registers twice.
 - **A value too large for the reply.** A reply over 64 KiB fails the registration with 409 `register_again`, or `recovered` when the hub could not remove the entry of a re-registration. The extension refuses such a value at the write. For a larger value, reply with a version and a key, and serve the value from a route.
 
 ## 6. Refuse with `Refusal`
