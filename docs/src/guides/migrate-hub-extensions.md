@@ -67,7 +67,7 @@ An extension that pushed its state to a worker right after registration can repl
 
 ## Take the hub id in `on_removed`
 
-`on_removed` takes a second argument, `hub_id`: the hub whose store removed the entry. Add it to each implementation:
+`on_removed` takes a second argument, `hub_id`: the hub that delivers the removal. Add it to each implementation:
 
 ```rust,ignore
 // Before
@@ -81,7 +81,9 @@ fn on_removed(&self, removal: Removal, hub_id: HubId) {
 }
 ```
 
-An extension instance that serves a new hub can still get a removal from the hub before it. Each hub can have its own store, and two stores can issue the same incarnation. So the incarnation alone does not say whose entry left. An extension that keeps state per hub drops it only when `hub_id` is the hub that owns it. One that runs under a single hub can ignore the argument, as `_hub_id: HubId`. `HubId` is in `velo_hub::protocol`.
+`on_removed` reports that the owner's membership ended. It can run before the store deletes the row. When a re-registration's write and the hub's check of that write both fail, the hub answers `recovered` and runs `on_removed`, while the row stays reserved for the credential that can recover it. So do not read the callback as "the row is gone".
+
+An extension instance that serves a new hub can still get a removal from the hub before it. Each hub can have its own store, and two stores can issue the same incarnation. So the incarnation alone does not say whose membership ended. An extension that keeps state per hub drops it only when `hub_id` is the hub that owns it. One that runs under a single hub can ignore the argument, as `_hub_id: HubId`. `HubId` is in `velo_hub::protocol`.
 
 ## Build `Extensions` with the protocol type
 
