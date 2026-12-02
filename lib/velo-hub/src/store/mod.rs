@@ -233,6 +233,10 @@ pub struct Removal {
 /// Called once for every entry that leaves the store after the hook is
 /// installed, outside every store lock. A put that replaces an entry is not
 /// a removal: the hub writes replacements itself and knows about them.
+///
+/// When the hook runs, the store's reads no longer show the incarnation
+/// that left. Extensions rely on it to tell a removal from this store from
+/// one from an earlier hub's store, which can issue the same incarnation.
 pub type RemovalHook = Arc<dyn Fn(Removal) + Send + Sync + 'static>;
 
 /// Whether the store's view is current.

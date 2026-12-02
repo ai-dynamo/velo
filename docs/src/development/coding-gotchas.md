@@ -869,3 +869,16 @@ Tests: `two_owners_are_retired_when_shutdown_times_out`,
 `a_panic_in_the_first_left_retires_every_owner`, and
 `a_saved_lease_cannot_overwrite_a_global_change`
 (`lib/velo-hub/tests/members.rs`).
+
+## Tie a registration and a removal to the hub that made them
+
+**Rule.** When one extension instance outlives a hub, check every late commit and every late removal against the hub that runs now. A commit joins only if the registration's hub is the running hub (`Committed::hub_id`), and a removal counts only if the running hub's store no longer holds the member. Do not read "the newest hub" at the commit, and do not trust an incarnation alone: each hub can have its own store, and two stores can issue the same incarnation.
+
+**Failure.** The first hub's store write was held while the hub began to stop. A new hub attached and registered the same peer. Then the old write went through. `Members::join` tagged the old registration with the newest hub, so it replaced the new member, and the first hub's shutdown did not retire it: the next push went to the old epoch. A registration that did not opt in removed the new member the same way. A held unregistration on the first hub, released after the new hub registered the peer, named the same incarnation as the new member, and its removal erased it.
+
+**Test.** Hold the first hub's store write (`gate_next_put`) or remove (`gate_next_remove`), start its shutdown and poll it once, attach a second hub with the same extension and register the same peer, then release the gate. Check that the member's epoch is the second hub's registration.
+
+Tests: `a_stopping_hubs_last_commit_keeps_the_replacement_member`,
+`a_stopping_hubs_last_opt_out_keeps_the_replacement_member`, and
+`a_stopping_hubs_last_removal_keeps_the_replacement_member`
+(`lib/velo-hub/tests/members.rs`).

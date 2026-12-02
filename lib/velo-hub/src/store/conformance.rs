@@ -199,17 +199,26 @@ pub async fn hook_snapshot_and_removals_agree<S: HubStore>(store: &S) {
 /// The hook may read the store. A backend that calls it under its own lock
 /// deadlocks here; the check runs the removal on another thread so the
 /// deadlock fails the test instead of hanging it.
+///
+/// The reads must no longer show the incarnation that left. A member
+/// extension checks the store of the hub it runs under to tell this hub's
+/// removal from a late one of an earlier hub's store, which can issue the
+/// same incarnation; a backend whose reads still show the entry makes it
+/// ignore a real removal, and the member stays in every push set.
 pub async fn hook_runs_outside_store_locks<S: HubStore>(store: Arc<S>) {
     let peer = peer();
     let id = peer.instance_id();
     let incarnation = store.put(record(&peer), None).await.unwrap();
     // Weak: the store holds the hook, so a strong clone would be a cycle.
     let reader = Arc::downgrade(&store);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let saw = Arc::clone(&seen);
     store
         .install_removal_hook(Arc::new(move |removal| {
             if let Some(reader) = reader.upgrade() {
-                let _ = reader.get(removal.id);
+                let current = reader.current_incarnation(removal.id);
                 let _ = reader.list();
+                saw.lock().unwrap().push((removal.incarnation, current));
             }
         }))
         .unwrap();
@@ -231,6 +240,13 @@ pub async fn hook_runs_outside_store_locks<S: HubStore>(store: Arc<S>) {
         finished,
         Ok(true),
         "the removal hook must run outside store locks (a hook that reads the store deadlocked or failed)"
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "one removal, one hook call");
+    assert_ne!(
+        seen[0].1,
+        Some(seen[0].0),
+        "the hook ran while the store's reads still showed the entry that left"
     );
 }
 

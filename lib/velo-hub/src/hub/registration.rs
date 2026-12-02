@@ -494,6 +494,7 @@ async fn transact(
         epoch,
         previous,
         extensions: &raw,
+        hub_id: shared.hub_id,
     };
     // Each slot is taken just before its commit, so if a commit panics the
     // values not yet committed are still in the transaction, and its Drop
