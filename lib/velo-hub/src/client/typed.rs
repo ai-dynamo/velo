@@ -133,7 +133,10 @@ impl<P: ExtensionProtocol> TypedExtClient<P> {
     /// [`ClientError::Reply`] when the answer has no reply of `P` or it does
     /// not decode.
     pub fn reply(&self) -> Result<P::Reply, ClientError> {
-        decode_reply::<P>(self.registration.borrow().clone())
+        // Copy out first: the guard would live to the end of a statement
+        // that decodes, and a decoder is the caller's code.
+        let registration = self.registration.borrow().clone();
+        decode_reply::<P>(registration)
     }
 
     /// Follow `P`'s reply as the registration changes: a new registration
@@ -211,7 +214,8 @@ impl<P: ExtensionProtocol> ReplyWatch<P> {
     /// The reply now, as [`TypedExtClient::reply`] reads it, and mark it
     /// seen.
     pub fn current(&mut self) -> Result<P::Reply, ClientError> {
-        decode_reply::<P>(self.registration.borrow_and_update().clone())
+        let registration = self.registration.borrow_and_update().clone();
+        decode_reply::<P>(registration)
     }
 
     /// Wait until the registration changes, then read the reply as
@@ -225,7 +229,8 @@ impl<P: ExtensionProtocol> ReplyWatch<P> {
 }
 
 /// `P`'s reply in `registration`. The caller copies the registration out of
-/// its lock first, so the decode runs outside it.
+/// the watch first, so the decode holds no lock: a decoder that waits for
+/// the client to drop would deadlock with the drop's write of the watch.
 fn decode_reply<P: ExtensionProtocol>(
     registration: Option<RegisterResponse>,
 ) -> Result<P::Reply, ClientError> {

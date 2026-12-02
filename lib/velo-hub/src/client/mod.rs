@@ -329,8 +329,14 @@ async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, C
 /// two copies disagree.
 #[derive(Debug, Default)]
 struct State {
-    /// The hub's answer to the registration the client holds.
+    /// The hub's answer to the registration the client holds. Write it
+    /// with [`set_response`](Self::set_response) only.
     response: Option<RegisterResponse>,
+    /// Watchers of `response`, fed by `set_response`, so they see the same
+    /// writes in the same order, losses included. Here, not in [`Shared`],
+    /// because an in-flight call keeps `Shared` alive: `Inner::drop` must
+    /// be able to close the watch.
+    watch: Option<tokio::sync::watch::Sender<Option<RegisterResponse>>>,
     /// A register call is running. The hub may commit before the client
     /// sees the answer, and its first probe may arrive first.
     acquiring: bool,
@@ -342,6 +348,19 @@ struct State {
 }
 
 impl State {
+    /// Set the registration the client holds and tell its watchers.
+    /// Returns the one it replaced.
+    fn set_response(&mut self, response: Option<RegisterResponse>) -> Option<RegisterResponse> {
+        // `send_replace` stores the value even with no receiver, so a
+        // watcher that subscribes later starts from the truth. It waits for
+        // the watch's write lock under the state lock, so no receiver may
+        // hold a borrow: the crate hands out none, and copies out of each.
+        if let Some(watch) = &self.watch {
+            watch.send_replace(response.clone());
+        }
+        std::mem::replace(&mut self.response, response)
+    }
+
     /// The heartbeat handler's answer.
     fn answer_ok(&self) -> bool {
         self.response.is_some() || (self.acquiring && !self.orphaned)
@@ -358,10 +377,6 @@ struct Shared {
     /// answered the registration: the hub restarted. Cleared by the next
     /// successful registration.
     recovered: tokio::sync::watch::Sender<bool>,
-    /// A copy of [`State::response`]. Only [`Shared::set_response`] writes
-    /// either, under the state lock, so the watch sees the same writes in
-    /// the same order, losses included.
-    registration: tokio::sync::watch::Sender<Option<RegisterResponse>>,
     /// The services this client serves, one guard each.
     serving: parking_lot::Mutex<BTreeSet<String>>,
     /// The services the hub holds for the registration, as far as the
@@ -380,9 +395,11 @@ struct Shared {
 impl Default for Shared {
     fn default() -> Self {
         Self {
-            state: parking_lot::Mutex::default(),
+            state: parking_lot::Mutex::new(State {
+                watch: Some(tokio::sync::watch::Sender::new(None)),
+                ..State::default()
+            }),
             recovered: tokio::sync::watch::Sender::new(false),
-            registration: tokio::sync::watch::Sender::new(None),
             serving: parking_lot::Mutex::default(),
             confirmed: parking_lot::Mutex::default(),
             unsettled: parking_lot::Mutex::default(),
@@ -393,20 +410,13 @@ impl Default for Shared {
 }
 
 impl Shared {
-    /// Set the registration the client holds and tell its watchers. Every
-    /// write of [`State::response`] goes through here. Returns the one it
-    /// replaced.
-    fn set_response(
-        &self,
-        state: &mut State,
-        response: Option<RegisterResponse>,
-    ) -> Option<RegisterResponse> {
-        // `send_replace` stores the value even with no receiver, so a
-        // watcher that subscribes later starts from the truth. It waits for
-        // the watch's write lock under the state lock, so no receiver may
-        // hold a borrow: the crate hands out none, and copies out of each.
-        self.registration.send_replace(response.clone());
-        std::mem::replace(&mut state.response, response)
+    /// A watch of [`State::response`]. Once the client is dropped, it is
+    /// closed and reads `None`.
+    fn watch_registration(&self) -> tokio::sync::watch::Receiver<Option<RegisterResponse>> {
+        match &self.state.lock().watch {
+            Some(watch) => watch.subscribe(),
+            None => tokio::sync::watch::channel(None).1,
+        }
     }
 
     fn credential(&self) -> Option<(InstanceId, Credential)> {
@@ -431,7 +441,7 @@ impl Shared {
             .as_ref()
             .is_some_and(|response| &response.credential == credential)
         {
-            self.set_response(state, None);
+            state.set_response(None);
             self.confirmed.lock().clear();
             self.unsettled.lock().clear();
         }
@@ -548,10 +558,14 @@ impl Drop for Inner {
     fn drop(&mut self) {
         let taken = {
             let mut state = self.shared.state.lock();
-            match state.response {
-                Some(_) => self.shared.set_response(&mut state, None),
+            let taken = match state.response {
+                Some(_) => state.set_response(None),
                 None => None,
-            }
+            };
+            // Close the watch now. A call still in flight holds `Shared`,
+            // and the watch would stay open for as long as it runs.
+            state.watch = None;
+            taken
         };
         let Some(response) = taken else {
             return;
@@ -766,7 +780,7 @@ impl HubClient {
                     // Set before `call` clears `acquiring`, so a probe never
                     // finds neither.
                     let mut state = shared.state.lock();
-                    shared.set_response(&mut state, Some(response.clone()));
+                    state.set_response(Some(response.clone()));
                     state.orphaned = false;
                     *shared.confirmed.lock() = serving;
                     shared.unsettled.lock().clear();
@@ -902,10 +916,7 @@ impl HubClient {
     /// registration the client holds. Like [`ext`](Self::ext), it does not
     /// keep the registration alive.
     pub fn ext_typed<P: ExtensionProtocol>(&self) -> TypedExtClient<P> {
-        TypedExtClient::new(
-            self.ext(P::NAME),
-            self.inner.shared.registration.subscribe(),
-        )
+        TypedExtClient::new(self.ext(P::NAME), self.inner.shared.watch_registration())
     }
 }
 

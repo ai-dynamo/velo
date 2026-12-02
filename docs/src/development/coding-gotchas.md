@@ -845,3 +845,14 @@ Test: `a_default_node_learns_peers_without_a_per_stream_transport`
 
 Test: `streaming::grpc_transport::tests::a_call_the_server_ended_first_still_reads_as_an_error`
 (`lib/velo/src/streaming/grpc_transport.rs`).
+
+## A watch guard borrowed in a statement lives to the end of that statement
+
+**Rule.** Do not run caller code while you hold a `tokio::sync::watch` read guard. A guard from `borrow()` in `f(rx.borrow().clone())` lives until the end of the statement, so `f` runs under it. Copy the value into a local in one statement, then pass the local on in the next.
+
+**Failure.** `TypedExtClient::reply()` decoded the reply with the caller's `Deserialize` in the same statement that borrowed the watch. The client writes the watch under its state lock. A decoder that waited for the last `HubClient` to drop on another thread then deadlocked: the drop held the state lock and waited for the watch's write lock, and the decoder held the read lock and waited for the drop.
+
+**Test.** Give the reply a `Deserialize` that drops the last client on another thread and waits for that drop with a 1 s limit. With the guard held, the wait times out every time.
+
+Test: `a_reply_decoder_can_wait_for_the_last_client_to_drop`
+(`lib/velo-hub/tests/client.rs`).

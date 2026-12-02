@@ -1554,8 +1554,16 @@ async fn a_missing_reply_and_an_undecodable_reply_are_distinct_errors() {
 /// it.
 #[tokio::test]
 async fn the_reply_watch_follows_the_registration_across_a_hub_restart() {
+    check_reply_watch_across_restart(|_| ()).await;
+}
+
+/// Run the restart test. `between_hubs` runs after the first hub stops and
+/// before the second starts, with the first hub's public address, and what
+/// it returns lives to the end.
+async fn check_reply_watch_across_restart<T>(between_hubs: impl FnOnce(std::net::SocketAddr) -> T) {
     let hub_a = badge_hub().await;
-    let client = client_for(&hub_a);
+    let front = Front::new(&hub_a).await;
+    let client = front.client();
     let mut watch = client.ext_typed::<BadgeProtocol>().watch_reply();
     assert!(matches!(watch.current(), Err(ClientError::NotRegistered)));
 
@@ -1566,16 +1574,10 @@ async fn the_reply_watch_follows_the_registration_across_a_hub_restart() {
         .unwrap();
     assert_eq!(next_reply(&mut watch).await.unwrap().epoch, first.epoch);
 
-    let ports = (hub_a.public_addr().port(), hub_a.control_addr().port());
     hub_a.shutdown().await.unwrap();
-    let mut config = config();
-    config.server.public_port = ports.0;
-    config.server.control_port = ports.1;
-    let hub_b = Hub::builder(config)
-        .extension(Badges::default())
-        .serve()
-        .await
-        .unwrap();
+    let _between = between_hubs(hub_a.public_addr());
+    let hub_b = badge_hub().await;
+    front.point_at(&hub_b);
 
     let refused = client
         .register_peer(peer.clone(), badge("a"))
@@ -1598,6 +1600,83 @@ async fn the_reply_watch_follows_the_registration_across_a_hub_restart() {
     assert_eq!(reply, second.reply::<BadgeProtocol>().unwrap());
     client.unregister().await.unwrap();
     hub_b.shutdown().await.unwrap();
+}
+
+/// The hub's two addresses as a client reaches them.
+fn hub_addrs(hub: &Hub) -> [std::net::SocketAddr; 2] {
+    [hub.public_addr(), hub.control_addr()]
+        .map(|addr| std::net::SocketAddr::from(([127, 0, 0, 1], addr.port())))
+}
+
+/// Fixed ports in front of a hub that restarts. The test binds them once
+/// and holds them to the end, and each hub binds a free port behind them.
+/// A second hub that binds the first hub's ports again can find one taken:
+/// between the two binds the ports are free, and any other socket on the
+/// host may take one.
+struct Front {
+    addrs: [std::net::SocketAddr; 2],
+    target: std::sync::Arc<parking_lot::Mutex<[std::net::SocketAddr; 2]>>,
+    accept: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Front {
+    async fn new(hub: &Hub) -> Self {
+        let target = std::sync::Arc::new(parking_lot::Mutex::new(hub_addrs(hub)));
+        let mut addrs = Vec::new();
+        let mut accept = Vec::new();
+        for index in 0..2 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(listener.local_addr().unwrap());
+            let target = std::sync::Arc::clone(&target);
+            accept.push(tokio::spawn(async move {
+                while let Ok((mut inbound, _)) = listener.accept().await {
+                    let to = target.lock()[index];
+                    tokio::spawn(async move {
+                        if let Ok(mut outbound) = tokio::net::TcpStream::connect(to).await {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    });
+                }
+            }));
+        }
+        Self {
+            addrs: [addrs[0], addrs[1]],
+            target,
+            accept,
+        }
+    }
+
+    /// Send new connections to `hub`.
+    fn point_at(&self, hub: &Hub) {
+        *self.target.lock() = hub_addrs(hub);
+    }
+
+    /// A client of the front. It opens a connection per request, so no
+    /// pooled connection to the first hub carries a request after the
+    /// switch.
+    fn client(&self) -> HubClient {
+        let http = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        HubClient::builder()
+            .host("127.0.0.1")
+            .public_port(self.addrs[0].port())
+            .control_port(self.addrs[1].port())
+            .http_client(http)
+            .build()
+            .unwrap()
+    }
+}
+
+impl Drop for Front {
+    fn drop(&mut self) {
+        for task in &self.accept {
+            task.abort();
+        }
+    }
 }
 
 /// Someone with the credential re-registered around the client, so the
@@ -1657,14 +1736,7 @@ async fn a_re_registration_cancelled_unanswered_clears_the_reply_watch() {
     assert_eq!(watch.current().unwrap().epoch, first.epoch);
 
     let gate = store.gate_next_put();
-    let (timed_out, ()) = tokio::join!(
-        tokio::time::timeout(
-            Duration::from_millis(200),
-            client.register_peer(peer, badge("b"))
-        ),
-        gate.entered()
-    );
-    assert!(timed_out.is_err());
+    cancel_badge_registration_at_put(&gate, client.register_peer(peer, badge("b"))).await;
     gate.release();
     assert!(!client.is_registered());
     assert!(
@@ -1675,4 +1747,141 @@ async fn a_re_registration_cancelled_unanswered_clears_the_reply_watch() {
         "the watch kept a reply of a registration the client dropped"
     );
     hub.shutdown().await.unwrap();
+}
+
+/// A reply's `Deserialize` is the caller's code, and it may wait for
+/// anything, here for the last `HubClient` to drop on another thread. That
+/// drop writes the watch under the state lock. A decode that still holds
+/// the watch's read guard (a guard borrowed in the statement that decodes
+/// lives to its end) deadlocks with it. Both `reply()` and
+/// `ReplyWatch::current()` copy the registration out first.
+#[tokio::test]
+async fn a_reply_decoder_can_wait_for_the_last_client_to_drop() {
+    use std::cell::Cell;
+    use std::sync::mpsc;
+
+    thread_local! {
+        static CLIENT: Cell<Option<HubClient>> = const { Cell::new(None) };
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    #[serde(try_from = "Badge")]
+    struct Decoded;
+
+    impl TryFrom<Badge> for Decoded {
+        type Error = &'static str;
+
+        fn try_from(_: Badge) -> Result<Self, Self::Error> {
+            let client = CLIENT.take().unwrap();
+            let (done, dropped) = mpsc::channel();
+            std::thread::spawn(move || {
+                drop(client);
+                let _ = done.send(());
+            });
+            dropped
+                .recv_timeout(Duration::from_secs(1))
+                .map_err(|_| "last HubClient drop blocked during reply decode")?;
+            Ok(Decoded)
+        }
+    }
+
+    struct Protocol;
+    impl ExtensionProtocol for Protocol {
+        const NAME: &'static str = BadgeProtocol::NAME;
+        type Registration = Label;
+        type Reply = Decoded;
+    }
+
+    let hub = badge_hub().await;
+    let mut results = Vec::new();
+    for use_watch in [false, true] {
+        let client = client_for(&hub);
+        client.register_peer(make_peer(), badge("a")).await.unwrap();
+        let ext = client.ext_typed::<Protocol>();
+        CLIENT.set(Some(client));
+        results.push(if use_watch {
+            ext.watch_reply().current()
+        } else {
+            ext.reply()
+        });
+    }
+    hub.shutdown().await.unwrap();
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+}
+
+/// An extension call in flight holds the client's shared state until it
+/// ends. If that state owned the watch's sender, the watch would stay open
+/// after the last `HubClient` dropped, and `changed()` would wait for the
+/// call instead of answering `None`. The drop closes the watch itself.
+#[tokio::test]
+async fn dropping_the_client_ends_the_watch_with_a_control_call_in_flight() {
+    use futures::FutureExt;
+
+    let hub = badge_hub().await;
+    let client = client_for(&hub);
+    let peer = make_peer();
+    let path = format!("/instances/{}", peer.instance_id());
+    client.register_peer(peer, badge("a")).await.unwrap();
+
+    let badges = client.ext_typed::<BadgeProtocol>();
+    let mut watch = badges.watch_reply();
+    let mut request = Box::pin(badges.control_get::<Badge>(&path));
+    assert!(futures::poll!(&mut request).is_pending());
+    drop(client);
+    assert!(matches!(
+        watch.changed().await,
+        Some(Err(ClientError::NotRegistered))
+    ));
+
+    let end = watch.changed().now_or_never();
+    drop(request);
+    hub.shutdown().await.unwrap();
+    assert!(matches!(end, Some(None)), "watch still pending: {end:?}");
+}
+
+/// Drop `register` once its put has reached `gate`, so the hub has the
+/// request and the client gets no answer. A deadline that starts with the
+/// request can fire first: the request never reaches the gate, and a wait
+/// for it never ends.
+async fn cancel_badge_registration_at_put(
+    gate: &velo_hub::store::testing::Gate,
+    register: impl Future,
+) {
+    let register = std::pin::pin!(register);
+    let reached = async {
+        tokio::select! {
+            () = gate.entered() => {}
+            _ = register => panic!("the registration finished while its put was gated"),
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), reached)
+        .await
+        .expect("the registration never reached its put");
+}
+
+/// The cancel helper must wait for the put to reach the gate before it
+/// cancels. A request slower than a fixed deadline never reaches the gate,
+/// and the helper would wait for it for ever.
+#[tokio::test(start_paused = true)]
+async fn cancellation_fixture_handles_a_delayed_request() {
+    let gate = velo_hub::store::testing::Gate::default();
+    let request = async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        gate.pass().await;
+    };
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        cancel_badge_registration_at_put(&gate, request),
+    )
+    .await
+    .expect("cancellation fixture is still waiting for a cancelled request");
+}
+
+/// Another socket takes the first hub's port while no hub holds it. The
+/// restart test still runs, because its client reaches both hubs through
+/// [`Front`], whose ports the test holds from start to end.
+#[tokio::test]
+async fn the_reply_restart_fixture_survives_a_competing_port_allocation() {
+    check_reply_watch_across_restart(|addr| std::net::TcpListener::bind(addr).ok()).await;
 }
