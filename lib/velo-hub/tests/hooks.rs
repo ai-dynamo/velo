@@ -116,9 +116,10 @@ async fn malformed_payload_is_a_bad_request() {
 
 struct NeedsLedger;
 
+ext_protocol!(NeedsLedgerProtocol, "needs-ledger");
+
 impl Extension for NeedsLedger {
-    const NAME: &'static str = "needs-ledger";
-    type Registration = ();
+    type Protocol = NeedsLedgerProtocol;
     type Staged = ();
 
     fn registration_requires() -> &'static [&'static str] {
@@ -749,9 +750,10 @@ struct PanicsInCommit {
     armed: std::sync::atomic::AtomicBool,
 }
 
+ext_protocol!(PanicsInCommitProtocol, "panics-in-commit");
+
 impl Extension for PanicsInCommit {
-    const NAME: &'static str = "panics-in-commit";
-    type Registration = ();
+    type Protocol = PanicsInCommitProtocol;
     type Staged = ();
 
     async fn prepare(
@@ -868,9 +870,10 @@ struct ExpiresThenPanics {
     armed: std::sync::atomic::AtomicBool,
 }
 
+ext_protocol!(ExpiresThenPanicsProtocol, "expires-then-panics");
+
 impl Extension for ExpiresThenPanics {
-    const NAME: &'static str = "expires-then-panics";
-    type Registration = ();
+    type Protocol = ExpiresThenPanicsProtocol;
     type Staged = ();
 
     async fn prepare(
@@ -1002,9 +1005,10 @@ async fn panicking_on_registered_retires_the_registration() {
 /// first.
 struct PanicsOnRemoved;
 
+ext_protocol!(PanicsOnRemovedProtocol, "panics-on-removed");
+
 impl Extension for PanicsOnRemoved {
-    const NAME: &'static str = "panics-on-removed";
-    type Registration = ();
+    type Protocol = PanicsOnRemovedProtocol;
     type Staged = ();
 
     async fn prepare(
@@ -1259,9 +1263,10 @@ struct PanicsInPrepare {
     gate: parking_lot::Mutex<Option<Arc<velo_hub::store::testing::Gate>>>,
 }
 
+ext_protocol!(PanicsInPrepareProtocol, "panics-in-prepare");
+
 impl Extension for PanicsInPrepare {
-    const NAME: &'static str = "panics-in-prepare";
-    type Registration = ();
+    type Protocol = PanicsInPrepareProtocol;
     type Staged = ();
 
     fn requires() -> &'static [&'static str] {

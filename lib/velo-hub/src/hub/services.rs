@@ -31,12 +31,25 @@ use velo::InstanceId;
 use super::extension::{Committed, Extension, RegistrationView, Rejection, Txn};
 use super::{Authorized, HubError, Lease};
 use crate::protocol::{
-    self, RegistrationEpoch, WATCH_ADDED, WATCH_DISCONNECTED, WATCH_INITIAL, WATCH_REMOVED,
+    self, ExtensionProtocol, RegistrationEpoch, WATCH_ADDED, WATCH_DISCONNECTED, WATCH_INITIAL,
+    WATCH_REMOVED,
 };
 use crate::store::{Incarnation, Removal};
 
 /// The directory's reserved extension name.
 pub(crate) const NAME: &str = protocol::SERVICES_EXTENSION;
+
+/// The directory's wire contract.
+pub(crate) struct ServicesProtocol;
+
+impl ExtensionProtocol for ServicesProtocol {
+    const NAME: &'static str = NAME;
+    /// The names the registrant serves. With a payload, the registration
+    /// sets the owner's services to exactly these, so a client that sends
+    /// its names on every registration never diverges from the hub.
+    type Registration = BTreeSet<String>;
+    type Reply = ();
+}
 
 /// Changes a watcher can fall behind by before its stream ends with
 /// `disconnected`. tokio allocates the whole ring for each watched name, so
@@ -270,11 +283,7 @@ impl Drop for Watch {
 }
 
 impl Extension for ServiceDirectory {
-    const NAME: &'static str = NAME;
-    /// The names the registrant serves. With a payload, the registration
-    /// sets the owner's services to exactly these, so a client that sends
-    /// its names on every registration never diverges from the hub.
-    type Registration = BTreeSet<String>;
+    type Protocol = ServicesProtocol;
     type Staged = Option<BTreeSet<String>>;
 
     async fn shutdown(&self) {

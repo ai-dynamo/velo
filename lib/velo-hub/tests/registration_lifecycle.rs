@@ -171,9 +171,10 @@ struct FailingAttach {
     stopped: Arc<AtomicBool>,
 }
 
+ext_protocol!(FailingAttachProtocol, "failing-attach");
+
 impl Extension for FailingAttach {
-    const NAME: &'static str = "failing-attach";
-    type Registration = ();
+    type Protocol = FailingAttachProtocol;
     type Staged = ();
 
     async fn attach(&self, ctx: &AttachContext<'_>) -> anyhow::Result<()> {

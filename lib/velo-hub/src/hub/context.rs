@@ -15,7 +15,7 @@ use velo::Velo;
 
 use super::authority::Authority;
 use super::extension::Extension;
-use crate::protocol::HubId;
+use crate::protocol::{ExtensionProtocol, HubId};
 use crate::store::HubStore;
 
 /// The hub services every extension context shares.
@@ -70,20 +70,20 @@ impl AttachContext<'_> {
     /// attached already, because `requires` drives the attach order. Fails
     /// for any undeclared extension, so wiring cannot work by accident.
     pub fn extension<T: Extension>(&self) -> anyhow::Result<Arc<T>> {
-        if !self.requires.contains(&T::NAME) {
+        if !self.requires.contains(&T::Protocol::NAME) {
             return Err(anyhow!(
                 "extension {:?} looked up {:?} without declaring it in requires()",
                 self.name,
-                T::NAME
+                T::Protocol::NAME
             ));
         }
         let any = self
             .attached
-            .get(T::NAME)
-            .ok_or_else(|| anyhow!("extension {:?} is not attached", T::NAME))?;
+            .get(T::Protocol::NAME)
+            .ok_or_else(|| anyhow!("extension {:?} is not attached", T::Protocol::NAME))?;
         Arc::clone(any)
             .downcast::<T>()
-            .map_err(|_| anyhow!("extension {:?} has a different type", T::NAME))
+            .map_err(|_| anyhow!("extension {:?} has a different type", T::Protocol::NAME))
     }
 }
 

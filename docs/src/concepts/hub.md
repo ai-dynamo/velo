@@ -86,7 +86,9 @@ A lease alone does not fence a mutation. A registration can start after `authori
 
 ## Extensions
 
-An extension implements `Extension`. It has a wire name, a payload type, a staged type, the extensions it requires, and these hooks:
+An extension implements `Extension`. Its `Protocol` type implements `ExtensionProtocol` from `velo-hub-ext` and holds the extension's wire contract: the name (`NAME`), the payload that a registrant sends when it opts in (`Registration`), and the reply (`Reply`). The hub does not send the reply. A client of the extension names the same type, so the hub and the client cannot disagree on the name or the payload. The client needs `velo-hub-ext`, not the velo runtime. The rejected alternative put the name and the payload type on `Extension`. That trait is in the server crate, so each client repeated them by hand.
+
+An extension also has a staged type, the extensions it requires, and these hooks:
 
 | Hook | When | Rule |
 |---|---|---|

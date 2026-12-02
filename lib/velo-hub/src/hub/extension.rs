@@ -3,8 +3,9 @@
 
 //! Extensions: what a hub hosts besides discovery.
 //!
-//! An extension has a wire name, routes under `/v1/ext/{NAME}`, and hooks
-//! into every registration. The hub stores each one type-erased behind
+//! An extension has a wire contract (its [`ExtensionProtocol`]: name,
+//! payload, reply), routes under `/v1/ext/{NAME}`, and hooks into every
+//! registration. The hub stores each one type-erased behind
 //! [`DynExtension`]; the blanket impl decodes payloads into the
 //! extension's own types once per registration.
 //!
@@ -35,13 +36,11 @@ use std::sync::Arc;
 
 use axum::Router;
 use futures::future::BoxFuture;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use velo::{InstanceId, PeerInfo};
 
 use super::authority::Lease;
 use super::context::{AttachContext, StartContext};
-use crate::protocol::{ErrorCode, RegistrationEpoch};
+use crate::protocol::{ErrorCode, ExtensionProtocol, RegistrationEpoch};
 use crate::store::{Incarnation, Removal};
 
 /// A hub extension. See the module docs for the hook order.
@@ -76,13 +75,11 @@ use crate::store::{Incarnation, Removal};
 ///   [`WeakVelo`](velo::WeakVelo) and upgrade per call. A strong clone in a
 ///   handler registered on that same instance keeps it alive forever.
 pub trait Extension: Send + Sync + 'static {
-    /// Wire name: `[a-z0-9_-]{1,64}`. Routes mount at `/v1/ext/{NAME}`;
-    /// registration payloads key on it.
-    const NAME: &'static str;
-
-    /// What a registrant sends when it opts in. Use `()` for "nothing"
-    /// (sent as `null`).
-    type Registration: DeserializeOwned + Serialize + Send + 'static;
+    /// The wire contract that the extension's clients share. Routes mount
+    /// at `/v1/ext/{NAME}`, and registration payloads are keyed on
+    /// [`ExtensionProtocol::NAME`], which must be `[a-z0-9_-]{1,64}`. The
+    /// hooks get [`ExtensionProtocol::Registration`] as the payload.
+    type Protocol: ExtensionProtocol;
 
     /// A prepared, not yet visible registration. Dropping it aborts.
     type Staged: Send + 'static;
@@ -136,7 +133,7 @@ pub trait Extension: Send + Sync + 'static {
     fn admit(
         &self,
         _view: &RegistrationView<'_>,
-        _payload: Option<&Self::Registration>,
+        _payload: Option<&<Self::Protocol as ExtensionProtocol>::Registration>,
     ) -> Result<(), Rejection> {
         Ok(())
     }
@@ -145,7 +142,7 @@ pub trait Extension: Send + Sync + 'static {
     fn prepare(
         &self,
         txn: &Txn<'_>,
-        payload: Option<Self::Registration>,
+        payload: Option<<Self::Protocol as ExtensionProtocol>::Registration>,
     ) -> impl Future<Output = Result<Self::Staged, Rejection>> + Send;
 
     /// Make the staged registration visible. Cannot fail.
@@ -327,6 +324,9 @@ impl Committed<'_> {
 pub(crate) type AnyPayload = Box<dyn Any + Send>;
 pub(crate) type AnyStaged = Box<dyn Any + Send>;
 
+/// The payload type of extension `E`.
+type Registration<E> = <<E as Extension>::Protocol as ExtensionProtocol>::Registration;
+
 /// An extension with its types erased, as the hub stores it.
 pub(crate) trait DynExtension: Send + Sync {
     fn name(&self) -> &'static str;
@@ -360,7 +360,7 @@ pub(crate) struct Erased<E>(pub(crate) Arc<E>);
 
 impl<E: Extension> DynExtension for Erased<E> {
     fn name(&self) -> &'static str {
-        E::NAME
+        E::Protocol::NAME
     }
 
     fn requires(&self) -> &'static [&'static str] {
@@ -400,7 +400,7 @@ impl<E: Extension> DynExtension for Erased<E> {
     }
 
     fn decode(&self, value: serde_json::Value) -> Result<AnyPayload, serde_json::Error> {
-        serde_json::from_value::<E::Registration>(value)
+        serde_json::from_value::<Registration<E>>(value)
             .map(|payload| Box::new(payload) as AnyPayload)
     }
 
@@ -413,7 +413,7 @@ impl<E: Extension> DynExtension for Erased<E> {
         // a hub bug, not "not opted in", as in `prepare` and `commit`.
         let typed = payload.map(|payload| {
             payload
-                .downcast_ref::<E::Registration>()
+                .downcast_ref::<Registration<E>>()
                 .expect("decode produced this extension's payload type")
         });
         self.0.admit(view, typed)
@@ -426,7 +426,7 @@ impl<E: Extension> DynExtension for Erased<E> {
     ) -> BoxFuture<'a, Result<AnyStaged, Rejection>> {
         let typed = payload.map(|payload| {
             *payload
-                .downcast::<E::Registration>()
+                .downcast::<Registration<E>>()
                 .expect("the hub decodes each payload with its own extension")
         });
         Box::pin(async move {
