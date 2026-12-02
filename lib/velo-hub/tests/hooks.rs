@@ -1977,3 +1977,27 @@ async fn post_write_failure_with_a_failed_remove_answers_recovered() {
         "the hub told the client to drop the one credential that recovers the entry"
     );
 }
+
+#[tokio::test]
+#[ignore = "F5: register_again can leave a first registration reserved"]
+async fn register_again_can_leave_a_first_registration_reserved() {
+    let (store, hub, roster, _) = roster_hub().await;
+    let peer = make_peer();
+    let body = request_with(&peer, &[roster_opt_in()]);
+
+    roster.next_reply(NextReply::Unserializable);
+    store.fail_next_remove();
+    let refused = post_register(&hub, &body, None).await;
+    assert_eq!(refused.status(), 409);
+    assert_eq!(error_code(refused).await, ErrorCode::RegisterAgain);
+    assert!(store.contains(peer.instance_id()));
+    assert_eq!(post_register(&hub, &body, None).await.status(), 401);
+    store.expire(peer.instance_id());
+    assert_eq!(post_register(&hub, &body, None).await.status(), 200);
+
+    let book = include_str!("../../../docs/src/concepts/hub.md");
+    assert!(
+        !book.contains("409 `register_again`: the hub removed the entry."),
+        "register_again left the entry reserved: the bare retry got 401 until expiry"
+    );
+}
