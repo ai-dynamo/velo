@@ -689,3 +689,42 @@ async fn retrying_start_delivers_left_to_the_remaining_member() {
     next.shutdown().await.unwrap();
     assert_eq!(ext.counts(), (2, 2), "each old member must receive left");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "F1: the old lease remains live after shutdown until the next attach"]
+async fn a_stopped_hubs_lease_cannot_write_before_replacement_attach() {
+    let ext = Arc::new(Config::default());
+    let (_, first) = config_hub(ext.clone()).await;
+    let owner = make_peer();
+    let registration = join(&first, &owner, None).await;
+    let old_auth = authorized(&first, owner.instance_id(), &registration);
+    first.shutdown().await.unwrap();
+    drop(first);
+
+    let store = Arc::new(FaultStore::default());
+    // The replacement writes its pinned store entry before it attaches extensions.
+    let gate = store.gate_next_put();
+    let replacement = builder()
+        .store(store)
+        .velo(velo_builder())
+        .extension(ext.clone());
+    let delayed_write = async {
+        gate.entered().await;
+        let recipients = ext.members.update_global(|state| state.value = 1).push_to;
+        let error = ext.set(&old_auth, 7).err().map(|error| error.code());
+        gate.release();
+        (recipients.len(), error)
+    };
+    let (second, (recipients, error)) = tokio::join!(replacement.serve(), delayed_write);
+    let second = second.unwrap();
+    let peer = new_velo().await;
+    let first_reply = reply(&join(&second, &peer.peer_info(), None).await);
+    second.shutdown().await.unwrap();
+    peer.shutdown(velo_hub::velo::ShutdownPolicy::WaitForever)
+        .await;
+
+    assert_eq!(
+        (recipients, error, first_reply),
+        (0, Some(ErrorCode::Conflict), Some(1))
+    );
+}
