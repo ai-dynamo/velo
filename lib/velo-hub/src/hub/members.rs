@@ -6,8 +6,9 @@
 //!
 //! [`Members<T>`] keeps the member set and the extension's state under one
 //! lock. Its commit-side call adds the member and makes the reply in one
-//! critical section, and [`Members::update`] changes the state and takes the
-//! members to push to in one critical section. So an update that runs
+//! critical section, and [`Members::update`] (or
+//! [`Members::update_global`]) changes the state and takes the members to
+//! push to in one critical section. So an update that runs
 //! beside a registration either runs before the commit, and the reply
 //! carries the new state, or it sees the new member and pushes to it. The
 //! only way to change the state returns who to push to, so no extension can
@@ -43,8 +44,8 @@ pub struct Member {
     pub epoch: RegistrationEpoch,
 }
 
-/// What [`Members::update`] returns: the update's own result, and the
-/// members to push the new state to.
+/// What [`Members::update`] and [`Members::update_global`] return: the
+/// update's own result, and the members to push the new state to.
 #[derive(Debug)]
 pub struct Update<R> {
     /// What the update closure returned.
@@ -63,8 +64,9 @@ pub struct Update<R> {
 ///
 /// - Call [`join`](Self::join) from `commit` and make the reply inside its
 ///   closure. A reply made outside it can miss an update.
-/// - Change the state only through [`update`](Self::update), and push the
-///   new state to the members it returns, after it returns.
+/// - Change the state only through [`update`](Self::update) or
+///   [`update_global`](Self::update_global), and push the new state to the
+///   members it returns, after it returns.
 /// - The lock is a plain mutex. A closure passed to any method must not
 ///   call back into the same `Members`, or it deadlocks. It must not block
 ///   either: `commit` calls [`join`](Self::join) under the hub-wide
@@ -193,6 +195,25 @@ impl<T> Members<T> {
         })
     }
 
+    /// A write by a writer that is not a member, such as an operator's
+    /// route or a change the hub makes itself: change the state with
+    /// `update`, and take the members to push to, in one critical section.
+    ///
+    /// No lease fences it, because no member owns it. An owner-scoped
+    /// write must use [`update`](Self::update): a stale lease would pass
+    /// here.
+    pub fn update_global<R>(&self, update: impl FnOnce(&mut T) -> R) -> Update<R> {
+        let mut table = self.table.lock();
+        let Table { state, members } = &mut *table;
+        let value = update(state);
+        let push_to = members.values().copied().collect();
+        drop(table);
+        Update {
+            value,
+            push_to: sorted(push_to),
+        }
+    }
+
     /// Read the state and the members in one critical section.
     pub fn read<R>(&self, read: impl FnOnce(&T, &MemberSet<'_>) -> R) -> R {
         let table = self.table.lock();
@@ -274,8 +295,8 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 ///
 /// `joined` runs under the [`Members`] lock, in the critical section that
 /// adds the member, so make the reply from the state it gets.
-/// [`Members::update`] changes the state and returns the members to push to
-/// under the same lock. An update that runs beside a registration then
+/// [`Members::update`] and [`Members::update_global`] change the state and
+/// return the members to push to under the same lock. An update that runs beside a registration then
 /// either runs before the commit, and the reply carries the new state, or
 /// includes the new member in its push set. The member cannot miss it.
 /// A push can still reach the member before its register answer does, so
@@ -286,7 +307,9 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 /// An owner-scoped write from a route goes through [`Members::update`] with
 /// the route's [`Authorized`]. It applies only under the epoch the owner
 /// joined with, checked under the lock with the write, so a request that
-/// authorized before the owner registered again is refused with 409.
+/// authorized before the owner registered again is refused with 409. A
+/// writer that is not a member, such as an operator's route, uses
+/// [`Members::update_global`], which no lease fences.
 ///
 /// The full [`Extension`] remains for an extension that must hide or revoke
 /// in `prepare`. velo-hub can have only this one blanket helper.

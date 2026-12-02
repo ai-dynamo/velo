@@ -388,6 +388,42 @@ async fn an_update_under_a_stale_lease_is_refused() {
     hub.shutdown().await.unwrap();
 }
 
+/// A writer that is not a member, such as an operator's route, changes the
+/// value with `update_global`, which no lease fences. Its push set is every
+/// current member and no other registrant, and a registrant that joins
+/// after it gets the new value in its reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_global_update_pushes_to_every_member_and_reaches_later_replies() {
+    let config = Arc::new(Config::default());
+    let (_store, hub) = config_hub(config.clone()).await;
+    let first = make_peer();
+    let second = make_peer();
+    join(&hub, &first, None).await;
+    join(&hub, &second, None).await;
+    // Registered, but not a member.
+    register_plain(&hub, &make_peer(), None).await;
+
+    let update = config.members.update_global(|state| {
+        state.value = 9;
+        state.log.push("update 9".to_string());
+    });
+    let mut members = vec![first.instance_id(), second.instance_id()];
+    members.sort_by_key(|id| id.as_u128());
+    assert_eq!(
+        update
+            .push_to
+            .iter()
+            .map(|member| member.id)
+            .collect::<Vec<_>>(),
+        members
+    );
+
+    let late = make_peer();
+    assert_eq!(reply(&join(&hub, &late, None).await), Some(9));
+
+    hub.shutdown().await.unwrap();
+}
+
 // ---- opt-out --------------------------------------------------------------
 
 /// A registrant that did not opt in never reaches `joined`, and `commit`
