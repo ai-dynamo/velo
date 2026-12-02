@@ -907,3 +907,34 @@ async fn a_failed_join_cannot_veto_a_successful_replacement() {
     client.unregister().await.unwrap();
     hub.shutdown().await.unwrap();
 }
+
+/// A cancelled join has a held reply and a delivered push. Trying another
+/// client that cannot register must not discard that push.
+#[ignore = "F3: a failed join discards a delivered push for a held registration"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_join_keeps_a_cancelled_joins_delivered_push() {
+    let (hub, _) = live_config_hub().await;
+    let (client, velo, latest) = member(&hub).await;
+    let joining = latest.begin_join(&client);
+    let extensions = Extensions::new().with::<LiveConfigProtocol>(()).unwrap();
+    let response = client.register(&velo, extensions).await.unwrap();
+    assert_eq!(operator_sets(&hub, "delivered").await.status(), 200);
+    assert!(pushed(&latest, 1).await);
+    drop(joining);
+
+    let failed = client_for(&hub);
+    assert!(join(&failed, &velo, &latest).await.is_err());
+    assert!(!failed.is_registered());
+    let held = client.registration().unwrap();
+    assert_eq!(held.epoch, response.epoch);
+    latest
+        .begin_join(&client)
+        .apply_reply(held.epoch, held.reply::<LiveConfigProtocol>().unwrap());
+    assert_eq!(
+        latest.get().unwrap().config,
+        "delivered",
+        "lost the held registration's push"
+    );
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+}
