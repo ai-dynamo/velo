@@ -5,12 +5,13 @@ SPDX-License-Identifier: Apache-2.0
 
 # Move a hub extension to 0.23.0
 
-velo-hub 0.23.0 changes how an extension and its client are written. It makes four breaking changes:
+velo-hub 0.23.0 changes how an extension and its client are written. It makes five breaking changes:
 
 - `Extension::NAME` and `Extension::Registration` move to a protocol type, `Extension::Protocol`.
 - `Extension::commit` returns the extension's reply.
 - `velo_hub::client::Extensions` is a struct, not a `BTreeMap`.
 - `RegisterResponse` has a new public field, `extensions`.
+- `ClientError` has a new variant, `Reply`.
 
 The wire format stays compatible. A client from before 0.23.0 ignores the replies in a register answer, and a client from 0.23.0 reads an answer without them as empty. So old and new clients and hubs still work together.
 
@@ -80,6 +81,19 @@ A caller without the protocol type keeps a name and a JSON value: `extensions.in
 ## Add `extensions` to a `RegisterResponse` literal
 
 `RegisterResponse` has a new public field, `extensions`: the replies, keyed by extension name. Code that builds a `RegisterResponse` with a struct literal, such as a test double, adds `extensions: Default::default()`. Read a reply with `response.reply::<CounterProtocol>()`.
+
+## Add a `ClientError::Reply` arm
+
+`ClientError` has a new variant, `Reply(ReplyError)`. Reading a reply returns it when the register answer has no reply from the extension, or the reply does not decode. `ClientError` is not `#[non_exhaustive]`, so a `match` that lists every variant no longer compiles (E0004). Add the arm:
+
+```rust,ignore
+match error {
+    // the arms you had
+    ClientError::Reply(reply) => { /* `ReplyError::Missing` or `ReplyError::Decode` */ }
+}
+```
+
+`ReplyError` is in `velo_hub::protocol`. A `match` with a `_` arm needs no change.
 
 ## New in 0.23.0, not required
 

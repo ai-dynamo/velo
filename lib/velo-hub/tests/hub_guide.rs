@@ -707,3 +707,15 @@ async fn a_failed_second_join_preserves_the_first_joins_reply() {
         "the successful join must apply its reply"
     );
 }
+
+/// `ClientError` is not `#[non_exhaustive]`, so its new `Reply` variant
+/// breaks a downstream `match` that lists every variant. The migration
+/// guide must say to add the arm.
+#[test]
+fn migration_covers_the_new_exhaustive_client_error_arm() {
+    let migration = include_str!("../../../docs/src/guides/migrate-hub-extensions.md");
+    assert!(
+        migration.contains("ClientError::Reply"),
+        "downstream exhaustive matches must add a ClientError::Reply arm"
+    );
+}
