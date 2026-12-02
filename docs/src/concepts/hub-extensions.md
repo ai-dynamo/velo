@@ -79,9 +79,13 @@ So the reply and every push carry a version, and the client tracks the registrat
 - A new registration's reply replaces what the client held. A restarted hub starts with its own state and its own versions, so its config must win even when its version is equal or lower.
 - A reply or a push for any other registration changes nothing. Two joins can finish in the reverse order of their registrations, on one client or on an old and a new client after a hub restart, and the older answer must not replace the newer one. A push that arrives after the client unregistered must not change the copy either.
 
-Each join starts with `begin_join`, which numbers the join and makes its client the copy's client. `apply_reply` applies a reply only if no later join has applied its reply, and the join's client holds the reply's registration. It checks both under the copy's lock, so an older reply cannot pass the check after a newer one applied. A join that fails, such as a second join on the same client with another velo instance, which `register` refuses with `AlreadyRegistered`, applies nothing. So it does not stop an earlier join that succeeded from applying its reply. The copy reads the client's registration with `TypedExtClient::epoch`, which does not hold the registration. A copy that held a `HubClient` would sit in the push handler, and velo would then keep the registration alive for as long as it lives.
+A client holds one registration at a time. So on one client, the registration it holds is the check: `apply_reply` applies a reply only while the join's client holds the reply's registration. The order in which joins started does not matter there. The join that started first can be the one that registered last.
 
-A push applies to the copy only for the registration that the client holds. A push that comes before its reply waits in `early`, and the higher of the two wins when the reply is applied. `early` keeps pushes for other registrations only while a join runs. When the last join ends, it keeps only the push for the registration the client holds, so a join cancelled after the answer does not lose a push. Pushes for registrations that are gone do not pile up.
+A worker that replaces its `HubClient` after a hub restart can have two clients, and both can hold a registration for a while. `begin_join` records the client of the newest join. A reply from another client applies only when no registration whose reply applied is still held, so the old client's join, finishing late, cannot replace the new hub's config. A join that fails leaves its client holding nothing. It blocks no reply, and it does not take the copy off the registration it follows.
+
+The copy reads a client's registration with `TypedExtClient::epoch`, which does not hold the registration. A copy that held a `HubClient` would sit in the push handler, and velo would then keep the registration alive for as long as it lives.
+
+A push applies to the copy only for the registration whose reply applied, while its client holds it. A push that comes before its reply waits in `early`, and the higher of the two wins when the reply is applied. Applying one reply leaves the pushes for other registrations in `early`, because another join can still apply one of them. `early` keeps a push for a registration that no client the copy follows holds only while a join runs. When the last join ends, the rest go, so a join cancelled after the answer does not lose its push, and pushes for registrations that are gone do not pile up.
 
 ```rust,ignore
 {{#include ../../../lib/velo-hub/tests/hub_guide/live_config.rs:client}}
@@ -101,6 +105,10 @@ With a copy that takes the last value it gets, this test fails. The test `a_rest
 - `rereading_an_unchanged_reply_reports_that_the_copy_holds_it`: the same reply read again, with no newer push, reports that the copy holds it.
 - `overlapping_joins_keep_the_current_registrations_config`: two joins on one client that finish in the reverse order.
 - `a_join_finishing_after_hub_replacement_keeps_the_new_config`: the old client's join finishes after the new client's join.
+- `applying_an_old_hubs_reply_keeps_a_push_for_the_replacement`: the old client's reply applies first, and a push for the new client's registration is already waiting.
+- `a_failed_replacement_client_keeps_the_held_clients_pushes`: a join on a new client fails, and the held registration still takes its pushes.
+- `the_last_registration_can_apply_when_its_join_started_first`: on one client, the join that started first registers last.
+- `a_failed_second_join_preserves_the_first_joins_reply`: a second join on the client fails with `AlreadyRegistered`, and the first join's reply still applies.
 - `an_unregistered_workers_last_epoch_cannot_apply_a_push`: a push that arrives after the unregister.
 - `reading_a_held_reply_after_join_cancellation_keeps_an_earlier_push`: a join cancelled after the answer, with a push already taken.
 - `pushes_for_registrations_that_are_gone_are_not_kept`: late pushes with no join running.

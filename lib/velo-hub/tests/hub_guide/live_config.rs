@@ -188,37 +188,58 @@ use velo_hub::velo::{Handler, Velo};
 /// Within one registration it keeps the highest version, from the reply or
 /// from a push, whichever comes first. A new registration's reply replaces
 /// what the copy held, so a restarted hub's config wins even when its
-/// version is not higher. A join's reply applies only while its client
-/// holds that registration, and not after the reply of a later join. A push applies only for the
-/// registration the client holds, or while a join runs.
+/// version is not higher. A reply applies only while its client holds the
+/// registration, and only if the newest join's client holds it or no
+/// registration whose reply applied is still held. A push applies only to
+/// the registration whose reply applied, while its client holds it.
 #[derive(Default)]
 pub struct LatestConfig {
     copy: Mutex<Held>,
 }
 
+/// The registration whose reply applied.
+struct Current {
+    epoch: RegistrationEpoch,
+    config: Versioned,
+    /// The client that holds it. It reads the client's registration
+    /// without holding it.
+    client: TypedExtClient<LiveConfigProtocol>,
+}
+
+impl Current {
+    /// Whether its client still holds it.
+    fn held(&self) -> bool {
+        self.client.epoch() == Some(self.epoch)
+    }
+}
+
 #[derive(Default)]
 struct Held {
-    /// The client of the latest join to start or to apply its reply. It
-    /// reads the client's registration without holding it.
-    client: Option<TypedExtClient<LiveConfigProtocol>>,
-    /// The number of the latest join to start.
-    started: u64,
-    /// The number of the latest join whose reply applied.
-    applied: u64,
+    current: Option<Current>,
+    /// The client of the newest join to start. A join that fails leaves it
+    /// holding nothing, so it changes no check.
+    newest: Option<TypedExtClient<LiveConfigProtocol>>,
     /// Joins in progress.
     joins: usize,
-    /// The registration whose reply was applied, and its config.
-    current: Option<(RegistrationEpoch, Versioned)>,
     /// The highest push for each registration whose reply is not applied
-    /// yet: during a join, or for the registration the client holds.
+    /// yet.
     early: HashMap<RegistrationEpoch, Versioned>,
     pushes: u64,
 }
 
 impl Held {
-    /// The registration the copy's client holds now.
-    fn held_epoch(&self) -> Option<RegistrationEpoch> {
-        self.client.as_ref().and_then(TypedExtClient::epoch)
+    /// Whether the newest join's client holds `epoch`.
+    fn newest_holds(&self, epoch: RegistrationEpoch) -> bool {
+        self.newest.as_ref().and_then(TypedExtClient::epoch) == Some(epoch)
+    }
+
+    /// Whether a client the copy follows holds `epoch`.
+    fn follows(&self, epoch: RegistrationEpoch) -> bool {
+        self.newest_holds(epoch)
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|current| current.client.epoch() == Some(epoch))
     }
 }
 
@@ -235,33 +256,30 @@ impl LatestConfig {
         let mut guard = self.copy.lock();
         let copy = &mut *guard;
         copy.pushes += 1;
-        let held = copy.held_epoch() == Some(push.epoch);
+        let follows = copy.follows(push.epoch);
         match &mut copy.current {
-            Some((epoch, config)) if held && *epoch == push.epoch => {
-                take_newer(config, push.config);
+            Some(current) if current.epoch == push.epoch && current.held() => {
+                take_newer(&mut current.config, push.config);
             }
-            // The client holds the registration but its reply is not
+            // A followed client holds the registration but its reply is not
             // applied, or a join runs and its answer has not come yet.
-            _ if held || copy.joins > 0 => {
+            _ if follows || copy.joins > 0 => {
                 let early = copy.early.entry(push.epoch).or_insert(push.config.clone());
                 take_newer(early, push.config);
             }
-            // A registration the client no longer holds.
+            // A registration no followed client holds.
             _ => {}
         }
     }
 
-    /// Start a join on `client`. Once its reply applies, the reply of an
-    /// earlier join no longer does. A join that fails changes nothing.
+    /// Start a join on `client`.
     pub fn begin_join(&self, client: &HubClient) -> Joining<'_> {
         let client = client.ext_typed::<LiveConfigProtocol>();
         let mut copy = self.copy.lock();
-        copy.started += 1;
         copy.joins += 1;
-        copy.client = Some(client.clone());
+        copy.newest = Some(client.clone());
         Joining {
             latest: self,
-            join: copy.started,
             client,
         }
     }
@@ -272,7 +290,7 @@ impl LatestConfig {
             .lock()
             .current
             .as_ref()
-            .map(|(_, config)| config.clone())
+            .map(|current| current.config.clone())
     }
 
     /// How many pushes have arrived.
@@ -284,47 +302,53 @@ impl LatestConfig {
 /// A join in progress, from [`LatestConfig::begin_join`].
 pub struct Joining<'a> {
     latest: &'a LatestConfig,
-    join: u64,
     client: TypedExtClient<LiveConfigProtocol>,
 }
 
 impl Joining<'_> {
-    /// Apply `reply`, the reply of registration `epoch`, if no later join
-    /// has applied its reply and this join's client holds that
-    /// registration. Returns whether
-    /// the copy now holds `reply`: false when the reply does not apply, or
-    /// when the copy holds a newer version of the same registration.
+    /// Apply `reply`, the reply of registration `epoch`, if this join's
+    /// client holds that registration, and either the newest join's client
+    /// holds it or the registration whose reply applied is no longer held.
+    /// Returns whether the copy now holds `reply`: false when the reply
+    /// does not apply, or when the copy holds a newer version of the same
+    /// registration.
     pub fn apply_reply(&self, epoch: RegistrationEpoch, reply: Versioned) -> bool {
         let mut guard = self.latest.copy.lock();
         let copy = &mut *guard;
-        // Both under this lock. A later registration applies its reply
-        // only once the client holds it. A later join that failed took a
-        // number but applied nothing, so it does not block this one.
-        if self.join < copy.applied || self.client.epoch() != Some(epoch) {
+        // All under this lock. A client holds one registration at a time,
+        // so an older registration of this client fails the first check. A
+        // join on an older client that finishes late fails the second,
+        // while the newer client's registration holds.
+        let superseded = copy
+            .current
+            .as_ref()
+            .is_some_and(|current| current.epoch != epoch && current.held());
+        if self.client.epoch() != Some(epoch) || (!copy.newest_holds(epoch) && superseded) {
             return false;
         }
-        copy.applied = self.join;
-        copy.client = Some(self.client.clone());
         match &mut copy.current {
             // The same registration again: keep the highest.
-            Some((current, config)) if *current == epoch => {
-                take_newer(config, reply.clone());
+            Some(current) if current.epoch == epoch => {
+                take_newer(&mut current.config, reply.clone());
             }
             // A new registration: its reply replaces what the copy held,
-            // unless a push for it came first.
+            // unless a push for it came first. Pushes for other
+            // registrations stay: another join may still apply one.
             _ => {
                 let mut config = reply.clone();
                 if let Some(early) = copy.early.remove(&epoch) {
                     take_newer(&mut config, early);
                 }
-                copy.current = Some((epoch, config));
+                copy.current = Some(Current {
+                    epoch,
+                    config,
+                    client: self.client.clone(),
+                });
             }
         }
-        // Pushes for any other registration are from one the client left.
-        copy.early.clear();
         copy.current
             .as_ref()
-            .is_some_and(|(_, config)| *config == reply)
+            .is_some_and(|current| current.config == reply)
     }
 }
 
@@ -334,10 +358,11 @@ impl Drop for Joining<'_> {
         let copy = &mut *guard;
         copy.joins -= 1;
         if copy.joins == 0 {
-            // Keep a push for the registration the client holds: a join
-            // cancelled before it applied its reply must not lose it.
-            let held = copy.held_epoch();
-            copy.early.retain(|epoch, _| Some(*epoch) == held);
+            // Keep a push for a registration a followed client holds: a
+            // join cancelled before it applied its reply must not lose it.
+            let mut early = std::mem::take(&mut copy.early);
+            early.retain(|epoch, _| copy.follows(*epoch));
+            copy.early = early;
         }
     }
 }

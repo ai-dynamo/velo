@@ -381,8 +381,8 @@ async fn the_same_registrations_reply_again_keeps_the_newer_push() {
 /// answers, so the test delays the first join's lookup behind a proxy.
 /// The second join registers again, gets the newer config, and applies it.
 /// Then the first join applies the reply of a registration that is gone.
-/// It must change nothing: only the latest join's reply applies, and only
-/// while its client holds that registration. Pushes for the current
+/// It must change nothing: a reply applies only while its client holds
+/// that registration. Pushes for the current
 /// registration must still apply after it.
 ///
 /// The gate has no fallback: the first lookup resumes only after the
@@ -546,8 +546,8 @@ async fn reading_a_held_reply_after_join_cancellation_keeps_an_earlier_push() {
 /// copy between the two. The old client's join, held in its peer lookup,
 /// finishes after the new client's join applied the new hub's config. Its
 /// check against its own client passes, because the old client still holds
-/// the old registration. Only the latest join's reply may apply, so the
-/// old hub's config must not come back.
+/// the old registration. The new client's registration, whose reply
+/// applied, is still held, so the old hub's config must not come back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_join_finishing_after_hub_replacement_keeps_the_new_config() {
     let (old_hub, _) = live_config_hub().await;
@@ -613,7 +613,7 @@ async fn rereading_an_unchanged_reply_reports_that_the_copy_holds_it() {
 /// A push applies for the registration the client holds, also
 /// when no join runs and that registration's reply is not applied yet. A
 /// join cancelled after the hub answered leaves the client in that state.
-/// The push here comes after the cancel, so only the `held` half of
+/// The push here comes after the cancel, so only the `follows` half of
 /// `apply_push`'s second arm keeps it.
 ///
 /// `reading_a_held_reply_after_join_cancellation_keeps_an_earlier_push`
@@ -717,5 +717,105 @@ fn migration_covers_the_new_exhaustive_client_error_arm() {
     assert!(
         migration.contains("ClientError::Reply"),
         "downstream exhaustive matches must add a ClientError::Reply arm"
+    );
+}
+
+/// Two replies can be pending at once: the old hub's and the new hub's,
+/// from two clients that share one copy. A push for the new registration
+/// arrives before either reply applies. Applying the old hub's reply must
+/// not drop that push: the copy once cleared every pending push when it
+/// applied a reply, so the new hub's reply then set version 0 although
+/// version 1 had arrived, and nothing would push it again until the next
+/// update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn applying_an_old_hubs_reply_keeps_a_push_for_the_replacement() {
+    let (old_hub, _) = live_config_hub().await;
+    let (old_client, velo, latest) = member(&old_hub).await;
+    let extensions = Extensions::new().with::<LiveConfigProtocol>(()).unwrap();
+    let old_join = latest.begin_join(&old_client);
+    let old = old_client
+        .register(&velo, extensions.clone())
+        .await
+        .unwrap();
+    old_hub.shutdown().await.unwrap();
+
+    let (new_hub, _) = live_config_hub().await;
+    let new_client = client_for(&new_hub);
+    let new_join = latest.begin_join(&new_client);
+    let new = new_client.register(&velo, extensions).await.unwrap();
+    assert_eq!(operator_sets(&new_hub, "updated").await.status(), 200);
+    assert!(pushed(&latest, 1).await);
+    old_join.apply_reply(old.epoch, old.reply::<LiveConfigProtocol>().unwrap());
+    new_join.apply_reply(new.epoch, new.reply::<LiveConfigProtocol>().unwrap());
+
+    new_client.unregister().await.unwrap();
+    new_hub.shutdown().await.unwrap();
+    assert_eq!(
+        latest.get().unwrap().config,
+        "updated",
+        "the replacement's delivered push was lost"
+    );
+}
+
+/// A join on a new client that fails, here against a hub without the
+/// extension, must not move the copy off the registration it follows. The
+/// copy once took the client of the latest join to start as the one whose
+/// registration it follows, so after the failed join it dropped every
+/// push from the hub that still held the member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_replacement_client_keeps_the_held_clients_pushes() {
+    let (hub, _) = live_config_hub().await;
+    let (client, velo, latest) = member(&hub).await;
+    join(&client, &velo, &latest).await.unwrap();
+    let held = client.registration().unwrap().epoch;
+
+    // The replacement hub does not have the live-config extension.
+    let other_hub = Hub::builder(config()).serve().await.unwrap();
+    let replacement = client_for(&other_hub);
+    assert!(join(&replacement, &velo, &latest).await.is_err());
+    assert!(replacement.registration().is_none());
+    assert_eq!(client.registration().unwrap().epoch, held);
+
+    assert_eq!(operator_sets(&hub, "current").await.status(), 200);
+    assert!(pushed(&latest, 1).await, "the held hub delivered its push");
+    let config = latest.get().unwrap();
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    other_hub.shutdown().await.unwrap();
+    assert_eq!(
+        config.config, "current",
+        "a failed join diverted later pushes"
+    );
+}
+
+/// On one client, the join that started first can be the one that
+/// registers last, and so holds the client's only registration. Its reply
+/// must apply. The copy once numbered joins by their start and refused a
+/// reply from a join older than the last one applied, so the held
+/// registration never got its reply, and its pushes never reached the
+/// copy. A client holds one registration at a time, so on one client the
+/// registration it holds is the check, not the order the joins started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_registration_can_apply_when_its_join_started_first() {
+    let (hub, _) = live_config_hub().await;
+    let (client, velo, latest) = member(&hub).await;
+    // Pause the first task between numbering its join and calling register.
+    let first = latest.begin_join(&client);
+    join(&client, &velo, &latest).await.unwrap();
+    let previous = client.registration().unwrap().epoch;
+    let extensions = Extensions::new().with::<LiveConfigProtocol>(()).unwrap();
+    let last = client.register(&velo, extensions).await.unwrap();
+    assert_ne!(last.epoch, previous);
+    first.apply_reply(last.epoch, last.reply::<LiveConfigProtocol>().unwrap());
+    drop(first);
+
+    assert_eq!(operator_sets(&hub, "current").await.status(), 200);
+    assert!(pushed(&latest, 1).await);
+    let config = latest.get().unwrap();
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+    assert_eq!(
+        config.config, "current",
+        "the last registration must receive updates"
     );
 }
