@@ -135,7 +135,12 @@ async fn set_config(
         state.config = largest.config;
         state.clone()
     });
-    ext.push(&update.value, &update.push_to).await; // after the lock
+    // After the lock, in a task. hyper drops this handler's future when
+    // the caller closes its socket, and the state has changed by then: a
+    // push sent from the handler would stop at the member it was on.
+    let pushes = ext.clone();
+    let config = update.value.clone();
+    tokio::spawn(async move { pushes.push(&config, &update.push_to).await });
     Ok(Json(update.value))
 }
 
@@ -387,4 +392,60 @@ fn pushes_for_registrations_that_are_gone_are_not_kept() {
     assert!(latest.copy.lock().early.is_empty(), "the last join ended");
     assert_eq!(latest.get(), None);
     assert_eq!(latest.pushes(), 5);
+}
+
+/// An update whose request is dropped after the state changed must still
+/// push to every member.
+///
+/// hyper drops a handler's future when the caller closes its socket: an
+/// operator's client that times out, or a Ctrl-C. The state has changed by
+/// then, so every later registrant gets the new config in its reply, and
+/// the answer the operator never read was a success. A handler that
+/// awaited its pushes, one member at a time, stopped at the member whose
+/// send was in flight; the members after it kept the old config until the
+/// next write. A member whose send waits long (one that died and is not
+/// evicted yet) held back every member after it for as long. So
+/// `set_config` sends its pushes from a task that outlives the request,
+/// as the hub's own registration does (`hub_task` in `registration.rs`).
+///
+/// The test drives the handler as hyper does: it polls the future once
+/// and then drops it. With the pushes in a task, that one poll finishes
+/// the handler. With the pushes awaited in the handler, the poll changes
+/// the state and starts the first send, the drop stops it, and one member
+/// of three gets the push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_whose_request_is_dropped_still_pushes_to_every_member() {
+    use futures::FutureExt;
+
+    let (hub, ext) = super::live_config_hub().await;
+    let mut members = Vec::new();
+    for _ in 0..3 {
+        let (client, velo, latest) = super::member(&hub).await;
+        join(&client, &velo, &latest).await.unwrap();
+        members.push((client, velo, latest));
+    }
+
+    let mut write = Box::pin(set_config(
+        State(ext.clone()),
+        HubJson("current".to_string()),
+    ));
+    let _ = (&mut write).now_or_never();
+    drop(write);
+    assert_eq!(
+        ext.members.read(|state, _| state.version),
+        1,
+        "the dropped write changed the config"
+    );
+
+    let mut held = Vec::new();
+    for (_, _, latest) in &members {
+        super::holds(latest, 1).await;
+        held.push(latest.get().map(|config| config.version));
+    }
+    hub.shutdown().await.unwrap();
+    assert_eq!(
+        held,
+        [Some(1); 3],
+        "a member missed the push of a write that changed the config"
+    );
 }
