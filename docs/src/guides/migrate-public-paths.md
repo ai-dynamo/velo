@@ -11,7 +11,7 @@ velo 0.23.0 and velo-ext 0.6.0 make three breaking changes to the public API:
 - `FrameTransport` is no longer public. Stream transports are in-tree only.
 - The wire messages and the internals of the anchor and rendezvous managers are no longer public. `Velo::anchor_manager()` and `Velo::rendezvous_manager()` are removed.
 
-Two other 0.23.0 changes have their own guides: the `Messenger` front door is removed (see [Move off the Messenger front door](migrate-messenger-front-door.md)), and a `Velo` opens no per-stream listener by default (see [Services and stream transports](migrate-services.md#0230-the-per-stream-listener-is-opt-in)).
+Two other 0.23.0 changes have their own guides: the `Messenger` front door is removed (see [Move off the Messenger front door](migrate-messenger-front-door.md)), and a `Velo` opens no per-stream listener by default (see [Services and stream transports](migrate-services.md#0230-the-per-stream-listener-is-opt-in)). velo-hub's extension changes are in [Move a hub extension to 0.23.0](migrate-hub-extensions.md).
 
 ## The path map
 

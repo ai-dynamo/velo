@@ -25,6 +25,7 @@
 - [Services and stream transports](guides/migrate-services.md)
 - [Move off the Messenger front door (0.22.1, 0.23.0)](guides/migrate-messenger-front-door.md)
 - [Move to the public paths of 0.23.0](guides/migrate-public-paths.md)
+- [Move a hub extension to 0.23.0](guides/migrate-hub-extensions.md)
 - [Write an out-of-tree transport](guides/out-of-tree-transport.md)
 - [Tune batched streaming](guides/tune-batched-streaming.md)
 - [Run rendezvous over RDMA](guides/ucx-rdma.md)
