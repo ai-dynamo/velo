@@ -96,7 +96,7 @@ An extension also has a staged type, the extensions it requires, and these hooks
 | `prepare` | under the lock, before the store write | can fail; can only hide or revoke, and the staged value undoes that when it drops |
 | `commit` | after the write | cannot fail; can return a reply for the registrant |
 | `on_registered` | after the credential is live | runs under `step_timeout_ms` and is dropped at the deadline; spawn work that awaits |
-| `on_removed` | when an incarnation leaves the store | drop the owner's state if it belongs to that incarnation or an older one |
+| `on_removed` | when an incarnation leaves the store of hub `hub_id` | drop the owner's state if it belongs to that incarnation or an older one, and to that hub |
 
 Each extension sees each registration. The payload is `None` when the registrant did not opt in. Then `commit` drops what the owner had before. `commit`, `on_registered`, and `on_removed` all run under one hub-wide registration lock, so no other registration hook changes extension state between `prepare` and `commit`. A route or a task of the extension can change it, because that lock does not cover them. So a check in `prepare` sees the state at one point in time, unless the staged value holds that state still.
 
