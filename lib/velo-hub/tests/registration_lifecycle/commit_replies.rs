@@ -65,3 +65,21 @@ async fn a_wide_integer_reply_keeps_its_value_or_fails_registration() {
         .expect("a successful reply must decode as the protocol's u128");
     assert_eq!(received, revision);
 }
+
+#[tokio::test]
+#[ignore = "F2: the reply passes the depth check but the register answer cannot decode"]
+async fn a_successful_nested_reply_decodes_inside_the_register_answer() {
+    let mut nested = Value::Null;
+    for _ in 0..126 {
+        nested = Value::Array(vec![nested]);
+    }
+    let response = register_with(nested.clone()).await;
+    if !response.status().is_success() {
+        assert_reply_refused(response).await;
+        return;
+    }
+    let body = response.bytes().await.unwrap();
+    let answer = serde_json::from_slice::<RegisterResponse>(&body)
+        .expect("the client must be able to read a successful register answer");
+    assert_eq!(answer.extensions["fixed"], nested);
+}
