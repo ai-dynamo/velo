@@ -1186,3 +1186,29 @@ async fn a_stopping_hubs_last_opt_out_keeps_the_replacement_member() {
         "an old hub's registration that did not opt in must keep the new hub's member"
     );
 }
+
+#[tokio::test]
+#[ignore = "F1: a reserved store record keeps a retired member in the push set"]
+async fn a_reserved_record_is_not_a_member_after_an_unresolved_write() {
+    use velo_hub::store::testing::PutFault;
+
+    let ext = Arc::new(Config::default());
+    let (store, hub) = config_hub(ext.clone()).await;
+    let peer = make_peer();
+    let prior = join(&hub, &peer, None).await;
+    store.fault_next_put(PutFault::IndeterminateNotWritten);
+    store.fail_next_resolve();
+    let response = post_register(
+        &hub,
+        &request_with(&peer, &[(ConfigProtocol::NAME, serde_json::Value::Null)]),
+        Some(&prior.credential),
+    )
+    .await;
+    assert_eq!(error_code(response).await, ErrorCode::Recovered);
+    let recipients = ext.members.update_global(|_| ()).push_to;
+    hub.shutdown().await.unwrap();
+    assert!(
+        recipients.is_empty(),
+        "a failed registration remained in the push set"
+    );
+}
