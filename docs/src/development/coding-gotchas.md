@@ -83,7 +83,9 @@ section, and take each later step from what it recorded.
 - A late commit counts only if `Committed::hub_id` names the running hub, and a
   late removal only if the hub id that `on_removed` gets does. `Members::join`
   once tagged an old registration with "the newest hub": shutdown missed it,
-  and the next push went to the old epoch. Two stores can issue the same
+  and the next push went to the old epoch. A late opt-out ran
+  `Members::leave`, which removed whatever member the owner had, and erased the
+  replacement. Two stores can issue the same
   incarnation. The store cannot tell either: an unresolved re-registration's
   reserved row hides a real removal, and a replacement's row written before its
   member commit lets an old removal through, and an update then sees no
@@ -149,11 +151,14 @@ Test: `transports::tests::unregister_does_not_block_registration_from_an_active_
 **Rule.** At teardown, stop a part only after the parts that need it are done,
 and end work that cannot finish while what it needs exists.
 
-- `CancellationToken::cancel` (tokio-util 0.7) wakes each child token's waiters
-  before the token's own, and a child's children after that child. So a task on
-  a child token wakes before a task on its parent. Wake order is run order only
-  on a current-thread runtime. When one task must act before another stops,
-  give the second its own token, which the first cancels after it acts.
+- `CancellationToken::cancel` (tokio-util 0.7) wakes the waiters of each
+  direct child of the cancelled token before the token's own. It moves a
+  child's own children up and wakes them after that child. Wake order is run
+  order only on a current-thread runtime. When one task must act before
+  another stops, give the second its own token, which the first cancels after
+  it acts. A frame loop waits on a child token per connection for another
+  reason: each poll of a waiting future locks its token's waiter list, and a
+  child's list is not shared by every connection on the node.
 - Stop QUIC stream readers only when this side ends the connection. A peer can
   close once its last frames are acknowledged, which means only that they
   reached this side's buffer, and a read on a closed connection returns the
@@ -210,8 +215,8 @@ overran its one-second budget.
 **Test.** Hold the code between setup and wait with a per-thread test hook until
 the deadline passes: the call must fail at once. Freeze A's reaper clock
 (rule 10), let A send, and move the clock two timeouts with nothing from B: A
-keeps the endpoint. Let B answer: idle time counts from B's frame. Move past the
-setup bound and one timeout more with nothing from B: A closes it.
+keeps the endpoint. Let B answer: idle time counts from B's frame. In a second
+test, where B never sends, move past the setup bound: A closes the endpoint.
 
 Test: `transports::zmq::transport::tests::a_stopping_sender_rechecks_its_budget_after_socket_setup`
 (`lib/velo/src/transports/zmq/transport.rs`).
@@ -391,9 +396,9 @@ Test: `transports::ucx::transport::tests::a_peer_that_keeps_sending_responses_ke
 **Rule.** Do not capture logs with `tracing::subscriber::set_default` in a
 shared test binary. Use `tracing::subscriber::set_global_default` in a child
 process (`logs_in_child` reruns the test with `--exact`) or a binary of its
-own. Require a start-up line before you accept "no warning": a per-thread
-capture in a shared binary can catch nothing at all, not even the transports'
-start-up lines.
+own. Require an expected line from the same capture before you accept "no
+warning": a per-thread capture in a shared binary can catch nothing at all,
+not even the transports' start-up lines.
 
 `tracing` decides once per call site, for the whole process, whether a
 subscriber wants it. A `set_default` subscriber is seen only on its own thread.
