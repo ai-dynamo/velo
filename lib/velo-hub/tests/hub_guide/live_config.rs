@@ -155,7 +155,9 @@ impl LiveConfig {
     async fn push(&self, config: &Versioned, members: &[Member]) {
         let velo = self.velo.lock().as_ref().and_then(WeakVelo::upgrade);
         let Some(velo) = velo else { return };
-        for member in members {
+        // All at once: a send can wait out a handshake, and a member that
+        // went away must not hold back the rest.
+        futures::future::join_all(members.iter().map(|member| async {
             let push = Push {
                 epoch: member.epoch,
                 config: config.clone(),
@@ -171,7 +173,8 @@ impl LiveConfig {
             if let Err(error) = sent {
                 tracing::warn!(member = %member.id, %error, "live-config push failed");
             }
-        }
+        }))
+        .await;
     }
 }
 // ANCHOR_END: update
@@ -517,11 +520,17 @@ async fn a_push_waiting_for_the_copy_lock_survives_the_register_reply() {
     )
     .unwrap();
     assert_eq!(crate::operator_sets(&hub, "delivered").await.status(), 200);
-    before_lock.entered().await;
+    // Bounded, so a member left out of the push set fails the test
+    // instead of hanging it.
+    tokio::time::timeout(std::time::Duration::from_secs(30), before_lock.entered())
+        .await
+        .expect("the push never reached the copy lock");
     registered.release();
     let result = renewal.await;
     before_lock.release();
-    delivered.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), delivered.notified())
+        .await
+        .expect("the push was never applied");
     result.unwrap();
     assert_eq!(client.registration().unwrap().epoch, epoch);
     assert_eq!(latest.pushes(), 1);

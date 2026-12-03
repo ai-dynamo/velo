@@ -534,7 +534,7 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 /// use velo_hub::protocol::ExtensionProtocol;
 /// use velo_hub::protocol::RegistrationEpoch;
 /// use velo_hub::velo::InstanceId;
-/// use velo_hub::{Authorized, HubError, HubJson, Member, MemberExtension, Members};
+/// use velo_hub::{Authorized, HubError, HubJson, Member, MemberExtension, Members, Refusal};
 ///
 /// #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 /// pub struct Versioned {
@@ -579,14 +579,19 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 ///     auth: Authorized,
 ///     HubJson(config): HubJson<String>,
 /// ) -> Result<(), HubError> {
+///     // Each later join replies with this config. A reply over the hub's
+///     // 64 KiB limit would fail every join, so refuse it here.
+///     let largest = Versioned { version: u64::MAX, config };
+///     if serde_json::to_vec(&largest).map_or(true, |json| json.len() > 64 * 1024) {
+///         return Err(Refusal::new("the config is too big").into());
+///     }
 ///     let update = ext.members().update(&auth, |state| {
 ///         state.version += 1;
-///         state.config = config;
+///         state.config = largest.config;
 ///         state.clone()
 ///     })?;
-///     // After the lock, and in a task of its own: axum drops this handler
-///     // when its client disconnects, which would stop a loop here at its
-///     // next await, and the rest of the members would miss the update.
+///     // After the lock, in a task: axum drops this handler when its client
+///     // disconnects, and a loop here would stop at its next await.
 ///     tokio::spawn(async move {
 ///         for member in update.push_to {
 ///             push(member, &update.value).await;
