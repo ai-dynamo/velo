@@ -526,18 +526,19 @@ async fn resolve_and_dispatch(job: ResolveJob) {
                 None,
             )
         }
-        // One round trip to the owner, inside the fetch's bound, and a
-        // failure answers the caller as a failed fetch does.
+        // One round trip to the owner, inside the fetch's bound.
         Some((dispatcher, setting)) => {
             let size = resolve_within(fetch.resolver.size(&fetch.handle), fetch.bound).await;
-            let deferred = size.map(|size| {
-                size.map(|len| {
+            let resolved = match size {
+                Some(Ok(len)) => {
                     let teardown = backend.shutdown_state().teardown_token();
                     let deferred = DeferredPayload::new(len, fetch, setting, teardown);
-                    (Bytes::new(), Some(Arc::new(deferred)))
-                })
-            });
-            (deferred, Some(dispatcher))
+                    Some(Ok((Bytes::new(), Some(Arc::new(deferred)))))
+                }
+                Some(Err(lookup)) => fetch_first(fetch, lookup).await,
+                None => None,
+            };
+            (resolved, Some(dispatcher))
         }
     };
     let Some(resolved) = resolved else {
@@ -601,6 +602,45 @@ async fn resolve_and_dispatch(job: ResolveJob) {
             }
         }
     }
+}
+
+/// Fetch a deferring handler's payload before dispatch, because its length
+/// could not be had. The handler then gets the bytes, as a handler that does
+/// not defer does, and the fetch does not count against its
+/// `max_concurrent_fetches`.
+///
+/// A draining owner refuses `_rv_metadata` as new work, but serves the fetch
+/// (`_rv_acquire`, `_rv_pull`) of a payload it staged before the drain. Any
+/// other failed lookup fails the fetch too, and the caller gets the fetch's
+/// error. The fetch gets only what is left of the bound. With nothing left,
+/// the caller gets the lookup's error, or nothing when the bound was the
+/// caller's own.
+#[cold]
+async fn fetch_first(
+    fetch: Fetch,
+    lookup: anyhow::Error,
+) -> Option<anyhow::Result<(Bytes, Option<Arc<DeferredPayload>>)>> {
+    let bound = fetch
+        .bound
+        .map(|bound| crate::messenger::large_payload::FetchBound {
+            within: bound.within.saturating_sub(fetch.admitted.elapsed()),
+            ..bound
+        });
+    if let Some(bound) = bound
+        && bound.within.is_zero()
+    {
+        return (!bound.callers).then_some(Err(lookup));
+    }
+    tracing::debug!(
+        target: "crate::messenger::server",
+        "The length of a deferred payload could not be had ({lookup}); fetching it first"
+    );
+    let resolve = fetch
+        .resolver
+        .resolve(&fetch.handle, bound.map(|bound| bound.within));
+    resolve_within(resolve, bound)
+        .await
+        .map(|resolved| resolved.map(|payload| (payload, None)))
 }
 
 /// Await `resolve` until `bound` runs out.

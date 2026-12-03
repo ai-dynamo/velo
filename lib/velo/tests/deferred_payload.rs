@@ -607,6 +607,50 @@ async fn an_old_senders_payload_is_fetched_and_released() {
     assert!(released_within(&client, local_id, BOUND).await);
 }
 
+/// A deferred handler still gets a payload whose owner is draining, when
+/// the owner sent no `_rv_len`. The length is asked with `_rv_metadata`,
+/// which a drain refuses as new work. A fetch is not refused: `_rv_acquire`
+/// and `_rv_pull` serve payloads staged before the drain. So when the length
+/// cannot be had, the receiver fetches the payload before dispatch, as it
+/// does for a handler that does not defer. Before that, the call failed with
+/// "peer is shutting down", though a handler that does not defer got the
+/// bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_draining_owners_payload_without_its_length_is_fetched_first() {
+    let (client, server) = connected_pair().await;
+    let taken = Arc::new(Mutex::new(None));
+    let record = Arc::clone(&taken);
+    server
+        .register_handler(
+            Handler::unary_handler_async("takes", move |mut ctx: Context| {
+                let record = Arc::clone(&record);
+                async move {
+                    let len = ctx.payload_len();
+                    *record.lock() = Some((len, ctx.take_payload().await?));
+                    Ok(None)
+                }
+            })
+            .defer_large_payload()
+            .build(),
+        )
+        .unwrap();
+    handshake(&client, &server).await;
+
+    let (local_id, rv) = stage_by_hand(&client, probe(STAGED, 21), None);
+    client.begin_drain();
+    tokio::time::timeout(
+        BOUND,
+        call_with_headers(&client, &server, "takes", &[("_rv", rv)]),
+    )
+    .await
+    .expect("the call ended")
+    .expect("the payload of a draining owner was not fetched");
+
+    // Fetched before dispatch, so the handler saw no deferred length.
+    assert_eq!(taken.lock().clone(), Some((None, probe(STAGED, 21))));
+    assert!(released_within(&client, local_id, BOUND).await);
+}
+
 /// A deferred payload is fetched once. A second take, here on a clone of the
 /// context, fails without asking the owner again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

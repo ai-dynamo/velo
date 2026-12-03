@@ -977,6 +977,30 @@ from the first handler.
 
 Test: `a_handler_registered_while_the_length_is_asked_gets_no_deferred_payload`
 (`lib/velo/tests/deferred_payload.rs`).
+## A drain can refuse one step of work it admitted
+
+**Rule.** When admitted work makes more than one call to a peer, check each
+call against the peer's drain gate. A drain lets through the calls that
+finish work already started, and refuses the ones that start new work. A
+step that uses a refused call fails on a draining peer, though its work was
+admitted before the drain. Give that step a path through calls the drain lets
+through.
+
+**Failure.** A deferring handler's payload came without `_rv_len`, so the
+receiver asked the owner for the length with `_rv_metadata`. The owner had
+begun to drain, and the gate refuses `_rv_metadata` as the start of a new
+consumer. The call failed with "peer is shutting down". A handler that does
+not defer got the bytes, because its fetch uses `_rv_acquire` and `_rv_pull`,
+which the drain lets through. Now a failed length lookup fetches the payload
+before dispatch.
+
+**Test.** Stage a payload by hand, so the message has no `_rv_len`. Call
+`begin_drain` on the owner, then send the call. The handler must get the
+bytes.
+
+Test: `a_draining_owners_payload_without_its_length_is_fetched_first`
+(`lib/velo/tests/deferred_payload.rs`).
+
 ## A watch guard borrowed in a statement lives to the end of that statement
 
 **Rule.** Do not run caller code while you hold a `tokio::sync::watch` read guard. A guard from `borrow()` in `f(rx.borrow().clone())` lives until the end of the statement, so `f` runs under it. Copy the value into a local in one statement, then pass the local on in the next.
