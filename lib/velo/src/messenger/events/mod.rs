@@ -808,7 +808,7 @@ impl VeloEvents {
             subscriber_instance: self.instance_id,
         };
 
-        self.send_system_message(target_instance, "_event_subscribe", message)
+        self.send_system_message(target_instance, "_event_subscribe", message, None)
             .await
     }
 
@@ -826,7 +826,12 @@ impl VeloEvents {
             handle: handle.raw(),
             poisoned,
         };
-        self.send_system_message(target, "_event_trigger", message)
+        // A completion answers a requester, so a requester the table forgot
+        // is looked up as a reply is, within the reply bound. Unbounded, a
+        // discovery that never answers would hold the handler that sends
+        // this, and with it a shutdown that waits for handlers.
+        let bound = Some(self.backend.reply_lookup_timeout());
+        self.send_system_message(target, "_event_trigger", message, bound)
             .await
     }
 
@@ -846,19 +851,30 @@ impl VeloEvents {
             poisoned,
             response_id: response_id.map(|r| r.as_u128()),
         };
-        self.send_system_message(target_instance, "_event_trigger_request", message)
+        self.send_system_message(target_instance, "_event_trigger_request", message, None)
             .await
     }
 
+    /// Fire `payload` at `target`. `reply_bound` is set for a message that
+    /// answers `target`: a lookup for it, if the table forgot it, follows a
+    /// reply's rules and ends at that bound.
     async fn send_system_message<T: Serialize>(
         &self,
         target: InstanceId,
         handler: &str,
         payload: T,
+        reply_bound: Option<std::time::Duration>,
     ) -> Result<()> {
         let bytes = Bytes::from(serde_json::to_vec(&payload)?);
-        let message = self.messenger()?.message_builder_unchecked(handler);
-        message.raw_payload(bytes).instance(target).fire().await
+        let mut message = self
+            .messenger()?
+            .message_builder_unchecked(handler)
+            .raw_payload(bytes)
+            .instance(target);
+        if let Some(bound) = reply_bound {
+            message = message.timeout(bound).answering();
+        }
+        message.fire().await
     }
 
     // ── LRU cache management ────────────────────────────────────────
@@ -904,6 +920,7 @@ impl VeloEvents {
             response_id,
             frame,
             get_event_ack_error_handler,
+            None,
         )
         .await
     }
@@ -925,6 +942,7 @@ impl VeloEvents {
             response_id,
             frame,
             get_event_nack_error_handler,
+            None,
         )
         .await
     }
