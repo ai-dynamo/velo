@@ -1883,7 +1883,10 @@ async fn cancellation_fixture_handles_a_delayed_request() {
 /// [`Front`], whose ports the test holds from start to end.
 #[tokio::test]
 async fn the_reply_restart_fixture_survives_a_competing_port_allocation() {
-    check_reply_watch_across_restart(|addr| std::net::TcpListener::bind(addr).ok()).await;
+    check_reply_watch_across_restart(|addr| {
+        std::net::TcpListener::bind(addr).expect("take the stopped hub's port")
+    })
+    .await;
 }
 
 /// An observer holds a borrow of `recovered()` and opens a typed client,

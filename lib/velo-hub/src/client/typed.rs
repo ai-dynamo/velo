@@ -50,9 +50,11 @@ impl Extensions {
     /// that serializes to JSON but holds a number a `Value` cannot hold.
     /// Without serde_json's `arbitrary_precision` feature, an integer above
     /// `u64::MAX` or below `i64::MIN` fails with serde_json's "number out of
-    /// range" error. With that feature enabled anywhere in the build, a
-    /// `Value` holds any JSON number, and such an integer goes through
-    /// exactly.
+    /// range" error. With that feature enabled anywhere in this build, a
+    /// `Value` holds any JSON number, and `with` keeps such an integer
+    /// exact. The hub reads the payload into its own `Value`, so the
+    /// integer reaches the extension exactly only when the hub's build
+    /// enables the feature too.
     pub fn with<P: ExtensionProtocol>(
         mut self,
         payload: P::Registration,
@@ -234,9 +236,12 @@ impl<P: ExtensionProtocol> ReplyWatch<P> {
     }
 
     /// Wait until the registration changes, then read the reply as
-    /// [`current`](Self::current) does. `None` once every clone of the
-    /// [`HubClient`](super::HubClient) is dropped. Changes that come
-    /// quickly between two calls show as one, the last.
+    /// [`current`](Self::current) does. Changes that come quickly between
+    /// two calls show as one, the last, so a registration can be skipped.
+    /// `None` once every clone of the [`HubClient`](super::HubClient) is
+    /// dropped. A client dropped while registered first drops its
+    /// registration, so a watch that has not seen that yet gets
+    /// [`ClientError::NotRegistered`] once before `None`.
     pub async fn changed(&mut self) -> Option<Result<P::Reply, ClientError>> {
         self.registration.changed().await.ok()?;
         Some(self.current())
