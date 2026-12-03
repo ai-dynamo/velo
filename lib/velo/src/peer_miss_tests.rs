@@ -469,33 +469,50 @@ async fn a_refused_lookup_leaves_the_caller_to_its_timeout() {
     close(&[&callee, &caller]).await;
 }
 
-/// Call `forget_and_answer` on a callee whose discovery is pending, register
-/// the caller with the callee while it waits, then run `after`. The caller
-/// must get the answer.
-async fn reply_after_the_route_came_back(discovery: Arc<SharedDiscovery>, after: impl FnOnce()) {
-    let callee = node_with(Some(discovery.clone()), Some(Duration::from_millis(300))).await;
+/// Call `forget_and_answer` on a callee whose discovery is pending and whose
+/// reply bound is `bound`. Register the caller with the callee while the
+/// lookup is still pending, then run `after`. The caller must get the
+/// answer. Returns how long the call took.
+async fn reply_after_the_route_came_back(
+    discovery: Arc<SharedDiscovery>,
+    bound: Duration,
+    after: impl FnOnce(),
+) -> Duration {
+    let callee = node_with(Some(discovery.clone()), Some(bound)).await;
     let caller = node(None).await;
     forget_then_answer(&callee, &caller);
 
     caller.register_peer(callee.peer_info()).unwrap();
+    let started = std::time::Instant::now();
     let call = caller
         .unary("forget_and_answer")
         .unwrap()
         .instance(callee.instance_id())
-        .timeout(Duration::from_secs(5))
+        .timeout(bound + Duration::from_secs(5))
         .send();
     let call = tokio::spawn(call);
-    eventually("the reply never asked discovery", || discovery.live() == 1).await;
+    // `lookups` only goes up, so a slow runner cannot miss it.
+    eventually("the reply never asked discovery", || {
+        discovery.lookups() == 1
+    })
+    .await;
     callee.register_peer(caller.peer_info()).unwrap();
+    assert_eq!(
+        discovery.live(),
+        1,
+        "the route must come back while the lookup is pending"
+    );
     after();
 
     let reply = call.await.unwrap();
+    let took = started.elapsed();
     assert_eq!(
         reply.expect("the reply was dropped, though the caller's route came back"),
         Bytes::from_static(b"answer")
     );
 
     close(&[&callee, &caller]).await;
+    took
 }
 
 /// A reply whose lookup runs out is still sent when the caller's route came
@@ -507,17 +524,25 @@ async fn reply_after_the_route_came_back(discovery: Arc<SharedDiscovery>, after:
 #[tokio::test]
 async fn a_reply_whose_lookup_ran_out_uses_a_route_that_came_back() {
     let discovery = SharedDiscovery::hung();
-    reply_after_the_route_came_back(discovery, || {}).await;
+    let bound = Duration::from_secs(2);
+    let took = reply_after_the_route_came_back(discovery, bound, || {}).await;
+    assert!(
+        took >= bound,
+        "the lookup ended after {took:?}, not at its bound"
+    );
 }
 
 /// The same for a discovery refusal: the route came back while discovery
-/// was deciding, and discovery then holds no record of the caller.
+/// was deciding, and discovery then holds no record of the caller. The call
+/// ends well before the bound, so the refusal ended the lookup, not the timer.
 #[tokio::test]
 async fn a_refused_reply_lookup_uses_a_route_that_came_back() {
     // Knows no peer: once let go, it refuses.
     let discovery = SharedDiscovery::gated();
     let gate = discovery.clone();
-    reply_after_the_route_came_back(discovery, move || gate.release()).await;
+    let bound = Duration::from_secs(5);
+    let took = reply_after_the_route_came_back(discovery, bound, move || gate.release()).await;
+    assert!(took < bound, "the timer ended the lookup after {took:?}");
 }
 
 #[tokio::test]
