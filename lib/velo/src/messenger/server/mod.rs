@@ -610,9 +610,9 @@ async fn resolve_and_dispatch(job: ResolveJob) {
 /// `max_concurrent_fetches`.
 ///
 /// A draining owner refuses `_rv_metadata` as new work, but serves the fetch
-/// (`_rv_acquire`, `_rv_pull`) of a payload it staged before the drain. Any
-/// other failed lookup fails the fetch too, and the caller gets the fetch's
-/// error. The fetch gets only what is left of the bound. With nothing left,
+/// (`_rv_acquire`, `_rv_pull`) of a payload it staged before the drain.
+/// After any other failed lookup the fetch is tried too, and if it fails,
+/// the caller gets its error. The fetch gets only what is left of the bound. With nothing left,
 /// the caller gets the lookup's error, or nothing when the bound was the
 /// caller's own.
 #[cold]
