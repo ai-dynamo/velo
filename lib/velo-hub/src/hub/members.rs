@@ -482,11 +482,12 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 ///   [`shutdown`](Self::shutdown), the hub's `shutdown` retires every
 ///   member of that hub at once: no push and no lease write sees it from
 ///   then on. A newer hub that already attached keeps its members. After
-///   your `shutdown`, it runs `left` for each, one at a time. If a `left`
-///   panics, or the hub stops waiting for `shutdown`, the rest stay
-///   pending, and the next hub's `attach` runs their `left` before your
-///   [`attach`](Self::attach). `left` can then run twice for an owner whose
-///   first `left` panicked.
+///   your `shutdown`, it runs `left` for each, one at a time. A `left`
+///   that panics does not stop the others: its member stays pending, and
+///   the next hub's `attach` runs its `left` once more, before your
+///   [`attach`](Self::attach). A second panic drops it with an error log.
+///   If the hub stops waiting for `shutdown`, the members whose `left` has
+///   not run stay pending in the same way.
 ///
 /// # Ordering
 ///

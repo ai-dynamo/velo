@@ -31,7 +31,7 @@ A blanket impl makes it an `Extension`, so `HubBuilder::extension` takes it by v
 - A registrant that opts in joins, and `joined` returns its reply. A registrant that does not opt in gets no reply, and leaves if it was a member.
 - A member that registers again leaves and joins in one critical section.
 - A removal runs `left` once. A removal of an older incarnation than the one that joined is ignored.
-- A hub starts and ends with no members. `shutdown` retires every member in one critical section, so no push set or lease includes them, and then runs `left` for each. If a `left` panics, or the hub stops waiting at `shutdown_timeout_ms`, the next hub's `attach` runs the rest (`a_stopped_hub_pushes_to_no_one`).
+- A hub starts and ends with no members. `shutdown` retires every member in one critical section. After that, `update_global` still applies but pushes to no one (`a_stopped_hub_pushes_to_no_one`), and `update` with a saved lease answers 409. Then `left` runs for each member. A `left` that panics does not stop the others, and the next hub's `attach` runs it once more (`a_panic_in_the_first_left_retires_every_owner`). If the hub stops waiting at `shutdown_timeout_ms`, that `attach` runs the `left` calls that did not run.
 
 `joined` and `left` run under the `Members` lock, so they must not block or call into the same `Members`. `check` and `admit` can refuse a registrant, and `joined` cannot.
 
@@ -52,7 +52,7 @@ The live config's only writer is the operator, so it uses `update_global`:
 
 Bump the version in the closure, so the versions follow the order of the changes. Push after the update returns, because the closure runs under the lock. Send the pushes from a spawned task: hyper drops a handler's future when its caller closes the socket, after the state changed. A handler that awaited its pushes would stop at the send in flight, and the later members would keep the old config until the next update (`a_write_whose_request_is_dropped_still_pushes_to_every_member`). Each push carries the epoch of the `Member` that `update_global` returned.
 
-The hub fails a registration whose reply is over 64 KiB serialized. The config is every later member's reply, so one large config would succeed and then fail every later registration with 409 `register_again`. So `set_config` measures the reply at the largest version and refuses one over the limit with `Refusal` (`a_config_too_large_for_the_reply_is_refused_and_members_still_join`).
+The hub fails a registration whose reply is over 64 KiB serialized. The config is every later member's reply, so one large config would succeed and then fail every later registration. The answer is 409 `register_again`, or `recovered` when the hub could not remove a re-registration's entry, and then the client keeps its credential. So `set_config` measures the reply at the largest version and refuses one over the limit with `Refusal` (`a_config_too_large_for_the_reply_is_refused_and_members_still_join`).
 
 ## 4. Make the reply at commit
 
@@ -138,4 +138,4 @@ A client uses the protocol type to opt in, read the reply, and call the routes. 
 
 ## When to use the full `Extension`
 
-Use `Extension` to hide or revoke something in `prepare`, owned by its `Staged` value and undone when that value drops. Use it also for a rule on the state that must hold at the commit. `check` sees the state at one point, and an update can run before the commit. A `Staged` value holds the state from `prepare` to `commit`. velo-hub can have only one blanket impl of `Extension`, so there is no third form. See [Extensions](hub.md#extensions).
+Use `Extension` to hide or revoke something in `prepare`, owned by its `Staged` value and undone when that value drops. Use it also for a rule on the state that must hold at the commit. `check` sees the state at one point, and an update can run before the commit. A `Staged` value can hold the checked state from `prepare` to `commit`, and the extension must make it do so. A `Staged` of `()` or of a copy leaves a route free to change that state. velo-hub can have only one blanket impl of `Extension`, so there is no third form. See [Extensions](hub.md#extensions).
