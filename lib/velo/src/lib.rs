@@ -73,9 +73,9 @@ pub use crate::messenger::client::builders::{
     TypedUnaryBuilder, TypedUnaryResult, UnaryBuilder, UnaryResult,
 };
 pub use crate::messenger::handlers::{
-    AmHandlerBuilder, AsyncExecutor, Context, Handler, HandlerExecutor, OrderedConfig, OrderingKey,
-    OverflowPolicy, SyncExecutor, TypedContext, TypedUnaryHandlerBuilder, UnaryHandlerBuilder,
-    UnifiedResponse,
+    AmHandlerBuilder, AsyncExecutor, Context, FetchLimitReached, Handler, HandlerExecutor,
+    OrderedConfig, OrderingKey, OverflowPolicy, SyncExecutor, TypedContext,
+    TypedUnaryHandlerBuilder, UnaryHandlerBuilder, UnifiedResponse,
 };
 pub use crate::messenger::messenger::Messenger;
 
@@ -531,8 +531,9 @@ impl VeloBuilder {
     ///
     /// A message whose payload is over the staging threshold (256 KiB) does
     /// not carry the payload. The sender stages it, and this instance fetches
-    /// it from the sender before the handler runs. The fetch holds one of this
-    /// instance's response slots and the message's drain guard until it ends.
+    /// it from the sender before the handler runs, unless the handler defers
+    /// it (`defer_large_payload()`). The fetch holds one of this instance's
+    /// response slots and the message's drain guard until it ends.
     ///
     /// A sync or unary call with a `.timeout` already bounds the fetch: the
     /// sender sends what is left of it with the message. This bound covers the
@@ -541,7 +542,9 @@ impl VeloBuilder {
     ///
     /// When it runs out, the fetch is dropped, its response slot is released,
     /// the handler does not run, and a sync or unary caller gets an error
-    /// reply.
+    /// reply. A handler that defers its payload runs before the fetch, so for
+    /// it the bound fails `take_payload()` instead, and the caller gets the
+    /// handler's reply.
     ///
     /// It does not apply to the items of a stream. Dropping one would lose it
     /// with no word to the stream, whose consumer would see its sender as
@@ -2034,6 +2037,24 @@ impl Velo {
             request,
             headers,
         )
+    }
+
+    /// What this instance's `_rv_metadata` handler answers to `request`.
+    ///
+    /// Exposed for tests only, for a test that wraps the handler, for example
+    /// to count the calls.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub fn serve_rv_metadata(
+        &self,
+        request: &crate::test_helpers::RvMetadataRequest,
+    ) -> Result<DataMetadata> {
+        let (_, local_id) = request.handle.to_handle().unpack();
+        self.inner
+            .rendezvous_manager
+            .data_store()
+            .metadata(local_id)
+            .ok_or_else(|| anyhow::anyhow!("rendezvous handle not found"))
     }
 
     /// Arm one fault for this instance's next RDMA transfer. See
@@ -3657,6 +3678,7 @@ mod tests {
                     staged: false,
                     in_flight: None,
                     origin: None,
+                    deferred: None,
                 },
                 &messenger,
             );
@@ -3712,6 +3734,7 @@ mod tests {
                     staged: false,
                     in_flight: None,
                     origin: None,
+                    deferred: None,
                 },
                 &messenger,
             );
@@ -3754,6 +3777,7 @@ mod tests {
         fn threshold(&self) -> usize {
             usize::MAX
         }
+        fn free(&self, _: &str) {}
     }
     impl crate::messenger::large_payload::LargePayloadResolver for NeverResolves {
         fn resolve(
@@ -3762,6 +3786,9 @@ mod tests {
             _: Option<std::time::Duration>,
         ) -> futures::future::BoxFuture<'_, anyhow::Result<bytes::Bytes>> {
             self.called.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        }
+        fn size(&self, _: &str) -> futures::future::BoxFuture<'_, anyhow::Result<u64>> {
             Box::pin(std::future::pending())
         }
     }
@@ -3885,6 +3912,7 @@ mod tests {
                     staged: false,
                     in_flight: None,
                     origin: None,
+                    deferred: None,
                 },
                 &messenger,
             );

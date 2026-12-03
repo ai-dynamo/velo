@@ -31,7 +31,7 @@ let reply: MyResponse = node_a.typed_unary::<MyResponse>("rpc")?.payload(&req)?.
 
 To send over one transport and no other, name it with `.transport(key)`, or with `.route(route)` from `Velo::transport_route`. See [Choose the transport for a send](transports.md#choose-the-transport-for-a-send).
 
-A payload that is larger than the large-payload threshold does not travel in the message. The messenger stages it with [rendezvous](rendezvous.md) and sends a handle. The receiver pulls the bytes before the handler runs.
+A payload that is larger than the large-payload threshold does not travel in the message. The messenger stages it with [rendezvous](rendezvous.md) and sends a handle. The receiver pulls the bytes before the handler runs, unless the handler defers them ([Deferring a large payload](#deferring-a-large-payload)).
 
 ## Timeouts
 
@@ -52,7 +52,7 @@ The clock starts at `send()`. It covers the wait for a response slot, discovery,
 
 At expiry, the call gives back its response slot, also when the caller keeps the result. A reply that arrives later is discarded. The remote can still run the handler. A call without `.timeout` makes no timer.
 
-When the request's payload is staged, the timeout also bounds the receiver's fetch of it. At expiry the receiver gives up the fetch and its response slot, the handler does not run, and the sender frees the payload. See [Transparent staging](rendezvous.md#the-fetch-has-a-deadline).
+When the request's payload is staged, the timeout also bounds the receiver's fetch of it. At expiry the receiver gives up the fetch and its response slot, the handler does not run, and the sender frees the payload. A handler that defers the payload runs before the fetch, so for it `take_payload()` fails at expiry instead ([Deferring a large payload](#deferring-a-large-payload)). See [Transparent staging](rendezvous.md#the-fetch-has-a-deadline).
 
 A remote that forgot the caller still answers when it has a discovery backend. Replies go through the remote's own peer table, over the transport the request came in on but not over the connection of the request. When the reply's peer is not in that table, the remote resolves it with `PeerDiscovery::discover_by_worker_id`, registers it, and sends. Each miss runs its own lookup. A send that names an instance the table does not hold resolves the same way, through `discover_by_instance_id`, unless it also names a transport: such a send fails at once with `PeerNotRegistered`. A send that names a transport and a worker the table does not hold resolves the worker first, then checks the transport.
 
@@ -98,6 +98,36 @@ The handler context holds the payload, the message headers, and the messenger (`
 
 Handler names that start with `_` are reserved for system handlers.
 
+## Deferring a large payload
+
+A handler that refuses a large request on its size or its own load does not need the bytes. Build it with `defer_large_payload()`, and it runs before the receiver pulls them:
+
+```rust,ignore
+let handler = Handler::unary_handler_async("generate", |mut ctx: Context| async move {
+    if ctx.payload_len().is_some_and(|len| len > room()) {
+        anyhow::bail!("busy");
+    }
+    let request = ctx.take_payload().await?;
+    serve(request).await
+})
+.defer_large_payload()
+.build();
+```
+
+For a deferred payload, `ctx.payload` is empty, `ctx.payload_len()` is the size the sender declared, and `ctx.take_payload()` pulls the bytes. For a payload that travelled in the message, or one the receiver fetched before the handler ran (see below), `payload_len()` is `None` and `take_payload()` returns `ctx.payload`. The same handler code serves both.
+
+The rules:
+
+- **Take it before the handler returns.** The sender frees the payload when the reply arrives ([The sender frees on reply](rendezvous.md#the-sender-frees-on-reply)). A take after the handler has returned fails without asking the sender, and so does a second take. A take that is still running when the handler returns, in a task the handler spawned, ends with an error.
+- **The fetch keeps the caller's deadline.** It ends at what is left of the bound the message got when the receiver took it off its queue, as a fetch before the handler does ([The fetch has a deadline](rendezvous.md#the-fetch-has-a-deadline)). Teardown ends it too. A take without a deadline asks the sender to end its lease when no pull renews it for 30 s, so a take that the handler drops does not keep the payload staged.
+- **`max_concurrent_fetches(n)` caps the handler's fetches.** A take while `n` are running fails at once with `FetchLimitReached` and fetches nothing. The handler turns it into a refusal. It counts fetches, not bytes.
+- **Only `am_sync` and unary calls are deferred.** A fire-and-forget message has no reply to free its payload, so the receiver pulls it before the handler runs. A typed handler deserializes its input before it runs, so it cannot defer.
+- **The size is the sender's claim.** The fetch still enforces `VeloBuilder::staged_payload_max`, and a take over it fails with the error that names both sizes.
+
+The size travels in the `_rv_len` header beside the handle. A sender leaves it out when the message's headers have no room for it under their 16 KiB limit, and an older sender does not write it. Such a message costs one `_rv_metadata` call to the sender before the handler runs. When that call fails, the receiver fetches the payload before the handler runs, as for a handler that does not defer, within what is left of the fetch's bound. A draining sender refuses `_rv_metadata` but still serves the fetch, so its payload still arrives. If the fetch fails as well, the caller gets the fetch's error. The handler that was registered when the message arrived gets it, even if its name is registered again during that call.
+
+Before this, a saturated worker pulled each large request in full and then refused it. It could not free a payload it had not pulled, because a free needs the lease that a pull gives. A release message that needs no lease was rejected: it is a wire change, and the reply already tells the sender that the receiver is done.
+
 ## Dispatch modes
 
 | Mode | Behavior |
@@ -123,7 +153,7 @@ let h = Handler::typed_unary_async("bulk", bulk)
 Ordered dispatch has these limits:
 
 - **It keeps order. It does not create order.** If a peer uses more than one transport, or a connection drops and reconnects, the arrival order was already lost before the messenger saw the messages.
-- **Large payloads are not ordered.** A rendezvous-staged message resolves before dispatch. The dispatcher logs a warning once when it sees one.
+- **Large payloads are not ordered.** A rendezvous-staged message resolves before dispatch. The dispatcher logs a warning once when it sees one. A deferred payload keeps its place when its sender declares its size.
 - **Lane queues have no hard bound.** `max_queue_depth` is a soft limit for each lane. It drives `OverflowPolicy`. It does not bound the channel. One slow peer cannot cause the messages of other peers to be shed.
 - **A unary handler serves one request at a time for each sender.** A client that makes 100 concurrent calls gets them one after the other.
 - **Idle lanes stop.** A lane with no messages for `idle_lane_ttl` (30 s by default) stops, so short-lived peers do not leak tasks.

@@ -416,6 +416,7 @@ async fn a_payload_refusal_ends_a_stream_whose_open_is_queued() {
             staged: false,
             in_flight: None,
             origin: None,
+            deferred: None,
         },
         &node.messenger,
     );

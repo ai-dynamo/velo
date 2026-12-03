@@ -912,6 +912,95 @@ before it, the assertion passes.
 Test: `admitted_finishes_while_a_unary_response_is_outstanding`
 (`lib/velo/tests/send_results.rs`).
 
+## Two frees of one slot can come in either order
+
+**Rule.** When two parties each drop their hold on one staged slot, and the
+owner handles their messages on different tasks, the slot must be freed in
+either order, and the second drop must be one the code expects. Do not
+assume that a message sent first is handled first.
+
+**Failure.** A sender frees its staged payload when the call's reply arrives.
+A receiver that pulled the payload before its handler ran sends
+`_rv_release`, then replies. The owner handles `_rv_release` on a handler
+task and the reply on its response task, so the reply can come first. The
+slot is still freed then: the lease's read lock is its last count. But the
+release finds no reference to take, and `take_one` warned whenever a count
+was already 0, so every staged call whose reply came first would warn on a
+run with nothing wrong. It logs that case at debug when the owner has
+released its reference, and warns otherwise.
+
+**Test.** Drive both orders on the store itself: drop the owner's reference,
+then end the lease with a release, and the other way round. Check that the
+slot is gone both ways. An end-to-end test cannot choose the order. No test
+checks the log level.
+
+Test: `rendezvous::store::tests::a_release_after_the_owner_freed_frees_the_slot`
+(`lib/velo/src/rendezvous/store.rs`).
+
+## A task the handler spawned can outlive the reply
+
+**Rule.** When a reply ends a resource, end the work on it before the reply
+goes out. Do not only stop new work. Check the end before the first poll of
+the work, when that poll has an effect of its own.
+
+**Failure.** A handler that defers a staged payload cloned its context into a
+spawned task and returned. The hold on the payload ended, so a new
+`take_payload` failed. But a take that had already started went on, and
+pulled the whole payload after the caller had its reply. A `select!` that
+polled the fetch before the cancellation had the second form of the bug: a
+take that started just after the end still sent its acquire to the owner.
+
+**Test.** Stall the owner's `_rv_acquire`, start a take in a spawned task,
+and return from the handler of a call with no timeout. The take must fail
+while the owner is still stalled. On the payload itself, a take after the end
+must not reach the resolver.
+
+Test: `a_take_still_running_when_the_handler_returns_ends`
+(`lib/velo/tests/deferred_payload.rs`),
+`handlers::deferred::tests::the_end_of_the_hold_or_teardown_ends_a_take`
+(`lib/velo/src/messenger/handlers/deferred.rs`).
+
+## A handler name can change hands between two lookups
+
+**Rule.** When a message is prepared for one handler, deliver it to that
+handler. Look the handler up once and keep it. Do not look the name up again
+at delivery.
+
+**Failure.** The receive loop read a handler's `defer_large_payload` setting
+by name, asked the payload's owner for its length, and then dispatched by
+name. A handler registered under that name during the wait did not defer. It
+got an empty `ctx.payload` and read it as the request.
+
+**Test.** Stall the owner's `_rv_metadata`, register a handler without the
+setting under the same name, and let the answer through. The reply must come
+from the first handler.
+
+Test: `a_handler_registered_while_the_length_is_asked_gets_no_deferred_payload`
+(`lib/velo/tests/deferred_payload.rs`).
+## A drain can refuse one step of work it admitted
+
+**Rule.** When admitted work makes more than one call to a peer, check each
+call against the peer's drain gate. A drain lets through the calls that
+finish work already started, and refuses the ones that start new work. A
+step that uses a refused call fails on a draining peer, though its work was
+admitted before the drain. Give that step a path through calls the drain lets
+through.
+
+**Failure.** A deferring handler's payload came without `_rv_len`, so the
+receiver asked the owner for the length with `_rv_metadata`. The owner had
+begun to drain, and the gate refuses `_rv_metadata` as the start of a new
+consumer. The call failed with "peer is shutting down". A handler that does
+not defer got the bytes, because its fetch uses `_rv_acquire` and `_rv_pull`,
+which the drain lets through. Now a failed length lookup fetches the payload
+before dispatch.
+
+**Test.** Stage a payload by hand, so the message has no `_rv_len`. Call
+`begin_drain` on the owner, then send the call. The handler must get the
+bytes.
+
+Test: `a_draining_owners_payload_without_its_length_is_fetched_first`
+(`lib/velo/tests/deferred_payload.rs`).
+
 ## A watch guard borrowed in a statement lives to the end of that statement
 
 **Rule.** Do not run caller code while you hold a `tokio::sync::watch` read guard. A guard from `borrow()` in `f(rx.borrow().clone())` lives until the end of the statement, so `f` runs under it. Copy the value into a local in one statement, then pass the local on in the next.
