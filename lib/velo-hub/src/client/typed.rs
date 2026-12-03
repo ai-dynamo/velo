@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::{ClientError, ExtClient};
-use crate::protocol::{ExtensionProtocol, RegisterResponse};
+use crate::protocol::{ExtensionProtocol, RegisterResponse, RegistrationEpoch};
 
 /// The extensions a registration opts into: one JSON payload per extension,
 /// keyed by the extension's name. Build it with [`with`](Self::with) from an
@@ -149,6 +149,17 @@ impl<P: ExtensionProtocol> TypedExtClient<P> {
         // that decodes, and a decoder is the caller's code.
         let registration = self.registration.borrow().clone();
         decode_reply::<P>(registration)
+    }
+
+    /// The epoch of the registration the client holds now, `None` while it
+    /// holds none. Like the reply, it reads the client's registration
+    /// without holding it, so a caller can check that a push or a reply
+    /// names the registration that the client still holds.
+    pub fn epoch(&self) -> Option<RegistrationEpoch> {
+        self.registration
+            .borrow()
+            .as_ref()
+            .map(|registration| registration.epoch)
     }
 
     /// Follow `P`'s reply as the registration changes: a new registration
