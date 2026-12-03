@@ -729,6 +729,7 @@ impl MessageBuilder {
     /// Look a target the table missed up as a reply is looked up. For a
     /// message that answers a peer, such as an event completion, under a
     /// bound that is this node's own: the peer may still be waiting.
+    #[cfg(feature = "services")]
     pub(crate) fn answering(mut self) -> Self {
         self.lookup_for = LookupFor::Reply;
         self
