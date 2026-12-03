@@ -12,6 +12,8 @@
 //!            fail: abort -> the prior registration is untouched
 //!          put, under a deadline; Indeterminate -> resolve by op id
 //!          record_write -> velo register_peer -> commit each extension
+//!          and collect its reply -> a reply that cannot be sent, or an
+//!          answer that does not decode, fails
 //!          -> commit the credential -> on_registered each -> unlock
 //!            any failure after put: remove the new entry, on_removed on
 //!            every extension, forget the velo peer, fail the credential
@@ -492,17 +494,49 @@ async fn transact(
         epoch,
         previous,
         extensions: &raw,
+        hub_id: shared.hub_id,
     };
     // Each slot is taken just before its commit, so if a commit panics the
     // values not yet committed are still in the transaction, and its Drop
     // delivers the removal before it drops them. The panicking extension's
     // own value is in its commit frame and drops during the unwind, first;
     // the Extension rules say so.
+    //
+    // Every commit runs before a reply that cannot be sent fails the
+    // registration, so each staged value is committed, not dropped, when
+    // the removal arrives. The credential is not live yet, so the failure
+    // takes the same path as any other after the write.
+    let mut replies = BTreeMap::new();
+    let mut unsendable = None;
     for (index, extension) in shared.extensions.iter().enumerate() {
         let value = txn.staged[index]
             .take()
             .expect("every extension prepared before the write");
-        extension.commit(value, &committed);
+        match extension.commit(value, &committed) {
+            Ok(Some(reply)) => {
+                replies.insert(extension.name().to_string(), reply);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                unsendable.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = unsendable {
+        return Err(txn.fail_after_write(incarnation, error).await);
+    }
+    // The answer is complete before the credential goes live, so a client
+    // that cannot read it never leaves a registration that nobody holds.
+    let answer = RegisterResponse {
+        instance_id: owner,
+        hub_instance_id: shared.velo.as_ref().map(|velo| velo.instance_id()),
+        credential: txn.permit().credential().clone(),
+        epoch,
+        hub_id: shared.hub_id,
+        extensions: replies,
+    };
+    if let Err(error) = check_answer(&answer) {
+        return Err(txn.fail_after_write(incarnation, error).await);
     }
     let lease = match shared
         .authority
@@ -513,7 +547,10 @@ async fn transact(
             return Err(txn.fail_after_write(incarnation, error.into()).await);
         }
     };
-    let credential = txn.permit().credential().clone();
+    debug_assert_eq!(
+        lease.epoch, answer.epoch,
+        "the lease takes the permit's epoch"
+    );
     for extension in &shared.extensions {
         // The contract says on_registered must not block; the deadline
         // keeps one that does from holding the lock.
@@ -538,13 +575,24 @@ async fn transact(
         held_us = locked_at.elapsed().as_micros() as u64,
         "registered"
     );
-    Ok(RegisterResponse {
-        instance_id: owner,
-        hub_instance_id: shared.velo.as_ref().map(|velo| velo.instance_id()),
-        credential,
-        epoch: lease.epoch,
-        hub_id: shared.hub_id,
-    })
+    Ok(answer)
+}
+
+/// Prove that a client can decode `answer`, the way the route writes it.
+/// Each reply has decoded by itself already. A client reads the replies as
+/// raw JSON text, which has no nesting limit, so this holds for any reply
+/// that passed; it is checked here so that no reply can make a successful
+/// registration that its client cannot read.
+fn check_answer(answer: &RegisterResponse) -> Result<(), HubError> {
+    let failed = |error: serde_json::Error| {
+        let replies: Vec<&str> = answer.extensions.keys().map(String::as_str).collect();
+        HubError::internal(format!(
+            "the register answer, with replies from extensions {replies:?}, does not decode: {error}"
+        ))
+    };
+    let bytes = serde_json::to_vec(answer).map_err(failed)?;
+    serde_json::from_slice::<RegisterResponse>(&bytes).map_err(failed)?;
+    Ok(())
 }
 
 /// `DELETE /v1/instances/{id}`. Takes the registration lock and delivers

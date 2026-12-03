@@ -7,7 +7,6 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -42,9 +41,10 @@ async fn hub_instances(hub: &Hub, name: &str) -> Vec<InstanceId> {
 #[derive(Default)]
 struct Slow;
 
+ext_protocol!(SlowProtocol, "slow");
+
 impl velo_hub::Extension for Slow {
-    const NAME: &'static str = "slow";
-    type Registration = ();
+    type Protocol = SlowProtocol;
     type Staged = ();
     async fn prepare(
         &self,
@@ -53,18 +53,20 @@ impl velo_hub::Extension for Slow {
     ) -> Result<(), velo_hub::Rejection> {
         Ok(())
     }
-    fn commit(&self, _: (), _: &velo_hub::Committed<'_>) {}
+    fn commit(&self, _: (), _: &velo_hub::Committed<'_>) -> Option<()> {
+        None
+    }
     async fn on_registered(&self, reg: &velo_hub::Committed<'_>) {
         if reg.extensions.contains_key("slow") {
             tokio::time::sleep(Duration::from_millis(700)).await;
         }
     }
-    fn on_removed(&self, _: velo_hub::store::Removal) {}
+    fn on_removed(&self, _: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
-fn slow_opt_in() -> BTreeMap<String, serde_json::Value> {
-    let mut m = BTreeMap::new();
-    m.insert("slow".to_string(), serde_json::Value::Null);
+fn slow_opt_in() -> velo_hub::client::Extensions {
+    let mut m = velo_hub::client::Extensions::new();
+    m.insert("slow", serde_json::Value::Null);
     m
 }
 

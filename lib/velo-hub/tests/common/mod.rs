@@ -29,9 +29,9 @@ use velo_hub::axum::http::StatusCode;
 use velo_hub::axum::routing::{get, post};
 use velo_hub::axum::{Json, Router};
 use velo_hub::protocol::{
-    CREDENTIAL_HEADER, Credential, ErrorBody, HEARTBEAT_HANDLER, HeartbeatAck, HeartbeatRequest,
-    RegisterRequest, RegisterResponse, RegistrationEpoch, instance_by_id, instance_heartbeat,
-    paths,
+    CREDENTIAL_HEADER, Credential, ErrorBody, ExtensionProtocol, HEARTBEAT_HANDLER, HeartbeatAck,
+    HeartbeatRequest, RegisterRequest, RegisterResponse, RegistrationEpoch, instance_by_id,
+    instance_heartbeat, paths,
 };
 use velo_hub::store::testing::Gate;
 use velo_hub::store::{Incarnation, Removal};
@@ -342,6 +342,33 @@ pub async fn eventually(within: Duration, mut condition: impl FnMut() -> bool) -
     }
 }
 
+/// A test extension's wire contract:
+/// `ext_protocol!(Name, "wire-name")` takes no payload, and
+/// `ext_protocol!(Name, "wire-name", Payload)` takes `Payload`. Neither
+/// replies.
+macro_rules! ext_protocol {
+    ($protocol:ident, $name:expr) => {
+        pub struct $protocol;
+
+        impl velo_hub::protocol::ExtensionProtocol for $protocol {
+            const NAME: &'static str = $name;
+            type Registration = ();
+            type Reply = ();
+        }
+    };
+    ($protocol:ident, $name:expr, $registration:ty) => {
+        pub struct $protocol;
+
+        impl velo_hub::protocol::ExtensionProtocol for $protocol {
+            const NAME: &'static str = $name;
+            type Registration = $registration;
+            type Reply = ();
+        }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use ext_protocol;
+
 // ---- Role: kvbm's ConditionalDisagg semantics -----------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,7 +385,7 @@ pub struct RoleConfig {
 
 pub fn role_payload(kind: RoleKind) -> (&'static str, serde_json::Value) {
     (
-        Role::NAME,
+        RoleProtocol::NAME,
         serde_json::to_value(RoleConfig { role: kind }).unwrap(),
     )
 }
@@ -399,9 +426,10 @@ impl Role {
     }
 }
 
+ext_protocol!(RoleProtocol, "role", RoleConfig);
+
 impl Extension for Role {
-    const NAME: &'static str = "role";
-    type Registration = RoleConfig;
+    type Protocol = RoleProtocol;
     type Staged = Option<RoleKind>;
 
     async fn prepare(
@@ -421,7 +449,7 @@ impl Extension for Role {
         Ok(payload.map(|config| config.role))
     }
 
-    fn commit(&self, staged: Option<RoleKind>, registration: &Committed<'_>) {
+    fn commit(&self, staged: Option<RoleKind>, registration: &Committed<'_>) -> Option<()> {
         let mut members = self.members.lock();
         match staged {
             Some(kind) => {
@@ -431,9 +459,10 @@ impl Extension for Role {
                 members.remove(&registration.owner);
             }
         }
+        None
     }
 
-    fn on_removed(&self, removal: Removal) {
+    fn on_removed(&self, removal: Removal, _hub_id: velo_hub::protocol::HubId) {
         let mut members = self.members.lock();
         if members
             .get(&removal.id)
@@ -539,6 +568,8 @@ pub struct Ledger {
     /// How many undos of a hide took effect, that is, made an owner's
     /// entries visible again.
     revealed: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many commits ran to the end.
+    commits: std::sync::atomic::AtomicUsize,
     faults: Mutex<LedgerFaults>,
     pub attached: AtomicBool,
 }
@@ -648,6 +679,11 @@ impl Ledger {
             .count()
     }
 
+    /// How many commits ran to the end.
+    pub fn commits(&self) -> usize {
+        self.commits.load(Ordering::Acquire)
+    }
+
     pub fn has_owner(&self, owner: InstanceId) -> bool {
         self.state.lock().owners.contains_key(&owner)
     }
@@ -733,9 +769,10 @@ async fn query_route(
         .ok_or_else(|| HubError::not_found("miss"))
 }
 
+ext_protocol!(LedgerProtocol, "ledger");
+
 impl Extension for Ledger {
-    const NAME: &'static str = "ledger";
-    type Registration = ();
+    type Protocol = LedgerProtocol;
     type Staged = LedgerStaged;
 
     async fn attach(&self, _ctx: &velo_hub::AttachContext<'_>) -> anyhow::Result<()> {
@@ -799,7 +836,7 @@ impl Extension for Ledger {
         })
     }
 
-    fn commit(&self, mut staged: LedgerStaged, registration: &Committed<'_>) {
+    fn commit(&self, mut staged: LedgerStaged, registration: &Committed<'_>) -> Option<()> {
         if std::mem::take(&mut self.faults.lock().panic_next_commit) {
             panic!("injected commit panic");
         }
@@ -827,6 +864,8 @@ impl Extension for Ledger {
         } else {
             state.owners.remove(&registration.owner);
         }
+        self.commits.fetch_add(1, Ordering::AcqRel);
+        None
     }
 
     async fn on_registered(&self, _registration: &Committed<'_>) {
@@ -845,7 +884,7 @@ impl Extension for Ledger {
         }
     }
 
-    fn on_removed(&self, removal: Removal) {
+    fn on_removed(&self, removal: Removal, _hub_id: velo_hub::protocol::HubId) {
         let block = self.faults.lock().block_next_removed.take();
         if let Some((entered, release)) = block {
             let _ = entered.send(());
@@ -881,7 +920,7 @@ impl Extension for Ledger {
 }
 
 pub fn ledger_opt_in() -> (&'static str, serde_json::Value) {
-    (Ledger::NAME, serde_json::Value::Null)
+    (LedgerProtocol::NAME, serde_json::Value::Null)
 }
 
 pub async fn publish(
@@ -980,4 +1019,127 @@ pub async fn send_and_abandon(
         .unwrap();
     socket.write_all(request.as_bytes()).await.unwrap();
     socket
+}
+
+// ---- Roster: an extension that replies from commit ------------------------
+
+/// The roster's wire contract. Its reply is the member list at the moment
+/// the registrant joined.
+pub struct RosterProtocol;
+
+impl ExtensionProtocol for RosterProtocol {
+    const NAME: &'static str = "roster";
+    type Registration = ();
+    type Reply = RosterReply;
+}
+
+/// The value of [`RosterReply::padding`] that makes the reply fail to
+/// serialize.
+pub const UNSERIALIZABLE: &str = "\u{0}unserializable";
+
+/// What the roster answers a member: every member, itself included, and
+/// padding that sets the reply's size.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RosterReply {
+    pub members: Vec<InstanceId>,
+    pub padding: String,
+}
+
+impl Serialize for RosterReply {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeStruct};
+        if self.padding == UNSERIALIZABLE {
+            return Err(S::Error::custom("injected reply serialize failure"));
+        }
+        let mut state = serializer.serialize_struct("RosterReply", 2)?;
+        state.serialize_field("members", &self.members)?;
+        state.serialize_field("padding", &self.padding)?;
+        state.end()
+    }
+}
+
+/// How the roster shapes its next reply.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum NextReply {
+    #[default]
+    Plain,
+    /// A reply that fails to serialize.
+    Unserializable,
+    /// A reply that serializes to exactly this many bytes.
+    Bytes(usize),
+}
+
+/// A member list. `commit` adds the registrant and replies with the list,
+/// under the roster's own lock, so the reply always names the registrant.
+/// It replies to every registrant, also to one that did not opt in; the
+/// hub must send the reply only to one that did.
+#[derive(Default)]
+pub struct Roster {
+    members: Mutex<HashMap<InstanceId, Incarnation>>,
+    next: Mutex<NextReply>,
+    /// How many `on_registered` calls ran.
+    pub registered: std::sync::atomic::AtomicUsize,
+}
+
+impl Roster {
+    pub fn next_reply(&self, next: NextReply) {
+        *self.next.lock() = next;
+    }
+
+    pub fn is_member(&self, owner: InstanceId) -> bool {
+        self.members.lock().contains_key(&owner)
+    }
+
+    pub fn registered(&self) -> usize {
+        self.registered.load(Ordering::Acquire)
+    }
+}
+
+impl Extension for Roster {
+    type Protocol = RosterProtocol;
+    type Staged = ();
+
+    async fn prepare(&self, _txn: &Txn<'_>, _payload: Option<()>) -> Result<(), Rejection> {
+        Ok(())
+    }
+
+    fn commit(&self, (): (), registration: &Committed<'_>) -> Option<RosterReply> {
+        let mut members = self.members.lock();
+        if registration.opted_in(RosterProtocol::NAME) {
+            members.insert(registration.owner, registration.incarnation);
+        } else {
+            members.remove(&registration.owner);
+        }
+        let mut reply = RosterReply {
+            members: members.keys().copied().collect(),
+            padding: String::new(),
+        };
+        match std::mem::take(&mut *self.next.lock()) {
+            NextReply::Plain => {}
+            NextReply::Unserializable => reply.padding = UNSERIALIZABLE.to_string(),
+            NextReply::Bytes(total) => {
+                let bare = serde_json::to_vec(&reply).unwrap().len();
+                reply.padding = "a".repeat(total - bare);
+            }
+        }
+        Some(reply)
+    }
+
+    async fn on_registered(&self, _registration: &Committed<'_>) {
+        self.registered.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn on_removed(&self, removal: Removal, _hub_id: velo_hub::protocol::HubId) {
+        let mut members = self.members.lock();
+        if members
+            .get(&removal.id)
+            .is_some_and(|held| *held <= removal.incarnation)
+        {
+            members.remove(&removal.id);
+        }
+    }
+}
+
+pub fn roster_opt_in() -> (&'static str, serde_json::Value) {
+    (RosterProtocol::NAME, serde_json::Value::Null)
 }

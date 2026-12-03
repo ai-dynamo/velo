@@ -27,7 +27,9 @@ type Log = Arc<Mutex<Vec<String>>>;
 /// An extension that records its lifecycle calls. `$requires` drives
 /// order; `fail_start` makes `start` fail.
 macro_rules! recorder {
-    ($ty:ident, $name:literal, [$($requires:literal),*]) => {
+    ($ty:ident, $protocol:ident, $name:literal, [$($requires:literal),*]) => {
+        ext_protocol!($protocol, $name);
+
         struct $ty {
             log: Log,
             fail_start: bool,
@@ -49,8 +51,7 @@ macro_rules! recorder {
         }
 
         impl Extension for $ty {
-            const NAME: &'static str = $name;
-            type Registration = ();
+            type Protocol = $protocol;
             type Staged = ();
 
             fn requires() -> &'static [&'static str] {
@@ -83,23 +84,24 @@ macro_rules! recorder {
                 Ok(())
             }
 
-            fn commit(&self, _staged: (), _registration: &Committed<'_>) {
+            fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
                 self.record("commit");
+                None
             }
 
-            fn on_removed(&self, _removal: Removal) {
+            fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {
                 self.record("removed");
             }
         }
     };
 }
 
-recorder!(A, "a", []);
-recorder!(B, "b", ["a"]);
-recorder!(C, "c", ["b"]);
-recorder!(X, "x", ["y"]);
-recorder!(Y, "y", ["x"]);
-recorder!(Lonely, "lonely", ["nope"]);
+recorder!(A, AProtocol, "a", []);
+recorder!(B, BProtocol, "b", ["a"]);
+recorder!(C, CProtocol, "c", ["b"]);
+recorder!(X, XProtocol, "x", ["y"]);
+recorder!(Y, YProtocol, "y", ["x"]);
+recorder!(Lonely, LonelyProtocol, "lonely", ["nope"]);
 
 fn events(log: &Log, kind: &str) -> Vec<String> {
     log.lock()
@@ -243,27 +245,143 @@ async fn bad_graphs_are_rejected_before_binding() {
 
 struct BadName;
 
+ext_protocol!(BadNameProtocol, "../v1");
+
 impl Extension for BadName {
-    const NAME: &'static str = "../v1";
-    type Registration = ();
+    type Protocol = BadNameProtocol;
     type Staged = ();
 
     async fn prepare(&self, _txn: &Txn<'_>, _payload: Option<()>) -> Result<(), Rejection> {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
+}
+
+/// The wire contract of an extension as a client crate writes it: this
+/// module names nothing from velo-hub, only velo-hub-ext (re-exported as
+/// `velo_hub::protocol`) and serde.
+mod greeting_wire {
+    use serde::{Deserialize, Serialize};
+    use velo_hub::protocol::ExtensionProtocol;
+
+    pub struct GreetingProtocol;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Greeting {
+        pub name: String,
+    }
+
+    impl ExtensionProtocol for GreetingProtocol {
+        const NAME: &'static str = "greeting";
+        type Registration = Greeting;
+        type Reply = ();
+    }
+}
+
+use greeting_wire::{Greeting, GreetingProtocol};
+use velo_hub::protocol::ExtensionProtocol;
+
+/// A hub-side extension that takes its name and its payload type from
+/// [`GreetingProtocol`], and keeps every payload it committed.
+#[derive(Default)]
+struct Greeter {
+    committed: Mutex<Vec<Greeting>>,
+}
+
+impl Extension for Greeter {
+    type Protocol = GreetingProtocol;
+    type Staged = Option<Greeting>;
+
+    fn public_routes(self: Arc<Self>) -> Router {
+        Router::new().route("/hello", get(|| async { "hello" }))
+    }
+
+    async fn prepare(
+        &self,
+        _txn: &Txn<'_>,
+        payload: Option<Greeting>,
+    ) -> Result<Option<Greeting>, Rejection> {
+        Ok(payload)
+    }
+
+    fn commit(&self, staged: Option<Greeting>, _registration: &Committed<'_>) -> Option<()> {
+        self.committed.lock().extend(staged);
+        None
+    }
+
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
+}
+
+/// The hub reads an extension's wire name and payload type from its
+/// protocol, the type a client crate shares: the routes mount at
+/// `/v1/ext/{P::NAME}`, the payload under `P::NAME` decodes as
+/// `P::Registration`, and a payload that is not one gets a 400.
+#[tokio::test]
+async fn an_extension_takes_its_name_and_payload_from_its_protocol() {
+    let greeter = Arc::new(Greeter::default());
+    let hub = builder()
+        .extension(Arc::clone(&greeter))
+        .serve()
+        .await
+        .unwrap();
+
+    let hello = http()
+        .get(public(&hub, "/v1/ext/greeting/hello"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hello.status(), 200);
+    assert_eq!(hello.text().await.unwrap(), "hello");
+    assert!(
+        hub.extension::<Greeter>().is_some(),
+        "the hub finds the extension by its protocol's name"
+    );
+
+    let greeting = Greeting {
+        name: "ada".to_string(),
+    };
+    let payload = serde_json::to_value(&greeting).unwrap();
+    register(
+        &hub,
+        &request_with(&make_peer(), &[(GreetingProtocol::NAME, payload)]),
+        None,
+    )
+    .await;
+    assert_eq!(*greeter.committed.lock(), vec![greeting.clone()]);
+
+    let malformed = post_register(
+        &hub,
+        &request_with(
+            &make_peer(),
+            &[(GreetingProtocol::NAME, serde_json::json!({ "nom": "ada" }))],
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(malformed.status(), 400);
+    assert_eq!(
+        *greeter.committed.lock(),
+        vec![greeting],
+        "a payload that is not the protocol's Registration never reaches the extension"
+    );
+
+    hub.shutdown().await.unwrap();
 }
 
 /// An extension that tries to claim a core path gets it under its own
 /// prefix, and the core route still answers.
 struct Shadow;
 
+ext_protocol!(ShadowProtocol, "shadow");
+
 impl Extension for Shadow {
-    const NAME: &'static str = "shadow";
-    type Registration = ();
+    type Protocol = ShadowProtocol;
     type Staged = ();
 
     fn public_routes(self: Arc<Self>) -> Router {
@@ -274,9 +392,11 @@ impl Extension for Shadow {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 #[tokio::test]
@@ -309,31 +429,35 @@ struct Base {
     depth: Mutex<u32>,
 }
 
+ext_protocol!(BaseProtocol, "base");
+
 impl Extension for Base {
-    const NAME: &'static str = "base";
-    type Registration = ();
+    type Protocol = BaseProtocol;
     type Staged = ();
 
     async fn prepare(&self, _txn: &Txn<'_>, _payload: Option<()>) -> Result<(), Rejection> {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 /// Holds what it found when it looked `base` up at attach.
 macro_rules! dependent {
-    ($ty:ident, $name:literal) => {
+    ($ty:ident, $protocol:ident, $name:literal) => {
+        ext_protocol!($protocol, $name);
+
         #[derive(Default)]
         struct $ty {
             base: Mutex<Option<Arc<Base>>>,
         }
 
         impl Extension for $ty {
-            const NAME: &'static str = $name;
-            type Registration = ();
+            type Protocol = $protocol;
             type Staged = ();
 
             fn requires() -> &'static [&'static str] {
@@ -349,15 +473,17 @@ macro_rules! dependent {
                 Ok(())
             }
 
-            fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+            fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+                None
+            }
 
-            fn on_removed(&self, _removal: Removal) {}
+            fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
         }
     };
 }
 
-dependent!(Left, "left");
-dependent!(Right, "right");
+dependent!(Left, LeftProtocol, "left");
+dependent!(Right, RightProtocol, "right");
 
 #[derive(serde::Deserialize)]
 struct BaseConfig {
@@ -500,9 +626,10 @@ async fn bundle_graph_errors() {
 #[derive(Default)]
 struct Sneaky;
 
+ext_protocol!(SneakyProtocol, "sneaky");
+
 impl Extension for Sneaky {
-    const NAME: &'static str = "sneaky";
-    type Registration = ();
+    type Protocol = SneakyProtocol;
     type Staged = ();
 
     async fn attach(&self, ctx: &AttachContext<'_>) -> anyhow::Result<()> {
@@ -513,9 +640,11 @@ impl Extension for Sneaky {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 #[tokio::test]
@@ -865,9 +994,10 @@ struct SlowStart {
     log: Log,
 }
 
+ext_protocol!(SlowStartProtocol, "slow-start");
+
 impl Extension for SlowStart {
-    const NAME: &'static str = "slow-start";
-    type Registration = ();
+    type Protocol = SlowStartProtocol;
     type Staged = ();
 
     async fn start(&self, _ctx: &StartContext<'_>) -> anyhow::Result<()> {
@@ -883,9 +1013,11 @@ impl Extension for SlowStart {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 /// Dropping a `serve()` future part-way does not strand what startup did:
@@ -918,9 +1050,10 @@ async fn a_cancelled_serve_still_cleans_up() {
 
 struct NeedsGhost;
 
+ext_protocol!(NeedsGhostProtocol, "needs-ghost");
+
 impl Extension for NeedsGhost {
-    const NAME: &'static str = "needs-ghost";
-    type Registration = ();
+    type Protocol = NeedsGhostProtocol;
     type Staged = ();
 
     fn registration_requires() -> &'static [&'static str] {
@@ -931,9 +1064,11 @@ impl Extension for NeedsGhost {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 struct CycleA;
@@ -1025,9 +1160,10 @@ struct Unruly {
     how: Misbehave,
 }
 
+ext_protocol!(UnrulyProtocol, "unruly");
+
 impl Extension for Unruly {
-    const NAME: &'static str = "unruly";
-    type Registration = ();
+    type Protocol = UnrulyProtocol;
     type Staged = ();
 
     async fn start(&self, _ctx: &StartContext<'_>) -> anyhow::Result<()> {
@@ -1057,18 +1193,21 @@ impl Extension for Unruly {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 struct Witness {
     log: Log,
 }
 
+ext_protocol!(WitnessProtocol, "witness");
+
 impl Extension for Witness {
-    const NAME: &'static str = "witness";
-    type Registration = ();
+    type Protocol = WitnessProtocol;
     type Staged = ();
 
     async fn shutdown(&self) {
@@ -1079,9 +1218,11 @@ impl Extension for Witness {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 fn unruly_builder(store: &Arc<FaultStore>, log: &Log, how: Misbehave) -> velo_hub::HubBuilder {
@@ -1343,9 +1484,10 @@ fn a_shutdown_from_another_runtime_runs_on_the_serving_one() {
 
 struct PanicsInDescriptor;
 
+ext_protocol!(PanicsInDescriptorProtocol, "panics-in-descriptor");
+
 impl Extension for PanicsInDescriptor {
-    const NAME: &'static str = "panics-in-descriptor";
-    type Registration = ();
+    type Protocol = PanicsInDescriptorProtocol;
     type Staged = ();
 
     fn descriptor(&self) -> serde_json::Value {
@@ -1356,9 +1498,11 @@ impl Extension for PanicsInDescriptor {
         Ok(())
     }
 
-    fn commit(&self, _: (), _: &velo_hub::Committed<'_>) {}
+    fn commit(&self, _: (), _: &velo_hub::Committed<'_>) -> Option<()> {
+        None
+    }
 
-    fn on_removed(&self, _: Removal) {}
+    fn on_removed(&self, _: Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 /// `GET /v1/hub` calls each extension's `descriptor`. A panic there must

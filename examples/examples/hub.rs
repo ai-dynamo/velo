@@ -29,7 +29,7 @@ use velo_hub::axum::extract::State;
 use velo_hub::axum::routing::{get, post};
 use velo_hub::axum::{Json, Router};
 use velo_hub::client::HubClient;
-use velo_hub::protocol::RegistrationEpoch;
+use velo_hub::protocol::{ExtensionProtocol, RegistrationEpoch};
 use velo_hub::store::{Incarnation, Removal};
 use velo_hub::velo::discovery::ServiceDiscovery;
 use velo_hub::velo::{InstanceId, Velo, VeloBuilder};
@@ -47,6 +47,30 @@ struct Args {
     /// Serve on free ports, run a client against the hub, check, and stop.
     #[arg(long)]
     demo: bool,
+}
+
+// ---- wire contracts --------------------------------------------------------
+
+// What a client crate shares with the hub: each extension's name, payload and
+// reply. These types need only `velo_hub::protocol` (the velo-hub-ext crate),
+// not the velo runtime.
+
+/// The `counter` extension's wire contract. Opting in takes no payload.
+struct CounterProtocol;
+
+impl ExtensionProtocol for CounterProtocol {
+    const NAME: &'static str = "counter";
+    type Registration = ();
+    type Reply = ();
+}
+
+/// The `greeter` extension's wire contract. Opting in takes no payload.
+struct GreeterProtocol;
+
+impl ExtensionProtocol for GreeterProtocol {
+    const NAME: &'static str = "greeter";
+    type Registration = ();
+    type Reply = ();
 }
 
 // ---- counter ---------------------------------------------------------------
@@ -130,20 +154,19 @@ async fn read(
 }
 
 impl Extension for Counter {
-    const NAME: &'static str = "counter";
-    type Registration = ();
+    type Protocol = CounterProtocol;
     type Staged = ();
 
     async fn prepare(&self, _txn: &Txn<'_>, _payload: Option<()>) -> Result<(), Rejection> {
         Ok(())
     }
 
-    fn commit(&self, (): (), registration: &Committed<'_>) {
+    fn commit(&self, (): (), registration: &Committed<'_>) -> Option<()> {
         let mut counts = self.counts.lock().unwrap();
         // A registrant that opts in keeps its count under the new
         // registration; one that does not drops what it had (the extension
         // rule: without a payload, `commit` drops the owner's state).
-        if registration.opted_in(Self::NAME) {
+        if registration.opted_in(CounterProtocol::NAME) {
             let count = counts
                 .get(&registration.owner)
                 .map_or(self.start, |owned| owned.count);
@@ -158,9 +181,10 @@ impl Extension for Counter {
         } else {
             counts.remove(&registration.owner);
         }
+        None
     }
 
-    fn on_removed(&self, removal: Removal) {
+    fn on_removed(&self, removal: Removal, _hub_id: velo_hub::protocol::HubId) {
         // A removal may arrive twice, or name an older incarnation than the
         // one committed since: only a removal of the current one or a later
         // one drops the count.
@@ -240,12 +264,11 @@ async fn greet(
 }
 
 impl Extension for Greeter {
-    const NAME: &'static str = "greeter";
-    type Registration = ();
+    type Protocol = GreeterProtocol;
     type Staged = ();
 
     fn requires() -> &'static [&'static str] {
-        &[Counter::NAME]
+        &[CounterProtocol::NAME]
     }
 
     async fn attach(&self, ctx: &AttachContext<'_>) -> Result<()> {
@@ -259,9 +282,11 @@ impl Extension for Greeter {
         Ok(())
     }
 
-    fn commit(&self, (): (), _registration: &Committed<'_>) {}
+    fn commit(&self, (): (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 
     fn public_routes(self: Arc<Self>) -> Router {
         Router::new()
@@ -303,8 +328,7 @@ async fn demo(hub: &Hub) -> Result<()> {
             .build()?,
     ));
     let velo = velo.build().await?;
-    let mut extensions = velo_hub::client::Extensions::new();
-    extensions.insert(Counter::NAME.to_string(), serde_json::Value::Null);
+    let extensions = velo_hub::client::Extensions::new().with::<CounterProtocol>(())?;
     let registration = client.register(&velo, extensions).await?;
     let me = registration.instance_id;
     println!("registered {me}, epoch {:?}", registration.epoch);
@@ -314,7 +338,7 @@ async fn demo(hub: &Hub) -> Result<()> {
     ensure!(workers == [me], "service lookup returned {workers:?}");
     println!("serving demo-workers: {workers:?}");
 
-    let counter = client.ext(Counter::NAME);
+    let counter = client.ext_typed::<CounterProtocol>();
     for _ in 0..3 {
         let Count { count } = counter
             .control_post(&format!("/instances/{me}/increment"), &())
@@ -323,7 +347,7 @@ async fn demo(hub: &Hub) -> Result<()> {
     }
     let Count { count } = counter.get(&format!("/instances/{me}")).await?;
     let Greeting { text } = client
-        .ext(Greeter::NAME)
+        .ext(GreeterProtocol::NAME)
         .get(&format!("/hello/{me}"))
         .await?;
     println!("{text}");

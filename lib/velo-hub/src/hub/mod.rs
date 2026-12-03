@@ -38,6 +38,7 @@ mod extension;
 mod graph;
 mod heartbeat;
 mod lifecycle;
+mod members;
 mod registration;
 mod routes;
 mod services;
@@ -62,9 +63,10 @@ pub use config::{
     DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_STEP_TIMEOUT, HubConfig, ServerConfig,
 };
 pub use context::{AttachContext, StartContext};
-pub use error::HubError;
+pub use error::{HubError, Refusal};
 pub use extension::{Committed, Extension, IntoExtension, RegistrationView, Rejection, Txn};
 pub use graph::{Bundle, BundleInstaller, GraphError};
+pub use members::{Member, MemberExtension, MemberSet, Members, Update};
 pub use routes::{Authorized, HubJson, HubPath, credential_from_headers};
 
 use context::{Attached, Services};
@@ -72,7 +74,7 @@ use extension::DynExtension;
 use graph::{HUB_OWNER, PendingBundle, PendingExtension};
 use lifecycle::Job;
 
-use crate::protocol::HubId;
+use crate::protocol::{ExtensionProtocol, HubId};
 use crate::store::{
     Continuity, HubStore, InMemoryStore, Incarnation, RegistrationRecord, StoreError,
 };
@@ -872,7 +874,7 @@ impl Hub {
 
     /// A hosted extension, by type.
     pub fn extension<T: Extension>(&self) -> Option<Arc<T>> {
-        let any = self.inner.shared.by_name.get(T::NAME)?;
+        let any = self.inner.shared.by_name.get(T::Protocol::NAME)?;
         Arc::clone(any).downcast::<T>().ok()
     }
 

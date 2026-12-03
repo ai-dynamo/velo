@@ -3,8 +3,9 @@
 
 //! Extensions: what a hub hosts besides discovery.
 //!
-//! An extension has a wire name, routes under `/v1/ext/{NAME}`, and hooks
-//! into every registration. The hub stores each one type-erased behind
+//! An extension has a wire contract (its [`ExtensionProtocol`]: name,
+//! payload, reply), routes under `/v1/ext/{NAME}`, and hooks into every
+//! registration. The hub stores each one type-erased behind
 //! [`DynExtension`]; the blanket impl decodes payloads into the
 //! extension's own types once per registration.
 //!
@@ -17,16 +18,18 @@
 //! -- registration lock --
 //! prepare(txn, payload)     may hide or revoke; owned by Staged; may fail
 //! -- store write --
-//! commit(staged, reg)       infallible; makes the new registration visible
+//! commit(staged, reg)       infallible; makes the new registration visible;
+//!                           may return a reply for the register answer
 //! on_registered(reg)        must not block; spawn long work
 //! -- unlock --
-//! on_removed(removal)       later, under the lock, for each removed incarnation
+//! on_removed(removal, hub)  later, under the lock, for each removed incarnation
 //!                           (can arrive twice; see the trait rules)
 //! ```
 //!
 //! Every extension sees every registration; `payload` is `None` when the
 //! registrant did not opt in, and `commit` with no payload drops what the
-//! owner had before.
+//! owner had before. The hub sends a reply from `commit` only to a
+//! registrant that opted in.
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -35,13 +38,13 @@ use std::sync::Arc;
 
 use axum::Router;
 use futures::future::BoxFuture;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
 use velo::{InstanceId, PeerInfo};
 
 use super::authority::Lease;
 use super::context::{AttachContext, StartContext};
-use crate::protocol::{ErrorCode, RegistrationEpoch};
+use super::error::HubError;
+use crate::protocol::{ErrorCode, ExtensionProtocol, HubId, RegistrationEpoch};
 use crate::store::{Incarnation, Removal};
 
 /// A hub extension. See the module docs for the hook order.
@@ -58,13 +61,37 @@ use crate::store::{Incarnation, Removal};
 ///   that removed the owner (`on_removed` ran first), it must do nothing.
 ///   It must not panic: the hub can drop `Staged` while it unwinds from
 ///   another hook's panic, and a second panic aborts the process.
-/// - `commit` cannot fail; check everything in `prepare`. Nothing else
-///   changes extension state between them, because `commit`,
-///   `on_registered` and `on_removed` all run under the hub-wide
-///   registration lock. A `commit` that panics anyway drops its own
+/// - `commit` cannot fail; check everything in `prepare`. No other
+///   registration hook changes extension state between them, because
+///   `commit`, `on_registered` and `on_removed` all run under the hub-wide
+///   registration lock. A route or a task of the extension can change it:
+///   that lock does not cover them. A check of such state in `prepare`
+///   sees one point in time, unless `Staged` holds the state still. A `commit` that panics anyway drops its own
 ///   `Staged` during the unwind, before the hub delivers `on_removed`, so
 ///   that one undo can briefly show the state it hid. (The hub delivers the
 ///   removal before it drops every other extension's `Staged`.)
+/// - `commit` may return a reply, which the hub sends in the register
+///   answer under the extension's name, and only to a registrant that
+///   opted in. Read the reply under the extension's own lock, in the
+///   critical section where the member becomes visible to the extension's
+///   own fan-out, or after it. An update that changes the state and picks
+///   the members to push to under that same lock then either lands in the
+///   reply or reaches the new member as a push; neither can miss it. A
+///   reply made in `prepare` is stale, and one made in `on_registered` can
+///   be dropped at its deadline.
+/// - The hub sends the reply as the JSON text it serializes to. A reply
+///   that fails to serialize, that is over 64 KiB serialized, or whose
+///   text does not decode back into the `Reply` type fails the
+///   registration. The nesting limit is the depth that the `Reply`'s
+///   `Deserialize` walks: `serde_json` refuses a walk past its limit, and
+///   a `Box<RawValue>` field is not walked. The hub checks the concrete
+///   `Reply`, so a reply that is sent decodes. It fails
+///   after the write, by the same path as any failure there: the hub
+///   removes the entry (or keeps it reserved when the remove fails),
+///   delivers `on_removed`, and answers 409 `register_again`, or
+///   `recovered` when the reserved entry belongs to the credential that a
+///   re-registration presented. A lost reply would lose the state it carries,
+///   so the hub never drops one quietly.
 /// - `on_removed` may be delivered twice for one removal, and may name an
 ///   incarnation older than the one committed; ignore those.
 /// - An owner-scoped mutation outside the hooks (a route, a velo handler)
@@ -76,13 +103,11 @@ use crate::store::{Incarnation, Removal};
 ///   [`WeakVelo`](velo::WeakVelo) and upgrade per call. A strong clone in a
 ///   handler registered on that same instance keeps it alive forever.
 pub trait Extension: Send + Sync + 'static {
-    /// Wire name: `[a-z0-9_-]{1,64}`. Routes mount at `/v1/ext/{NAME}`;
-    /// registration payloads key on it.
-    const NAME: &'static str;
-
-    /// What a registrant sends when it opts in. Use `()` for "nothing"
-    /// (sent as `null`).
-    type Registration: DeserializeOwned + Serialize + Send + 'static;
+    /// The wire contract that the extension's clients share. Routes mount
+    /// at `/v1/ext/{NAME}`, and registration payloads are keyed on
+    /// [`ExtensionProtocol::NAME`], which must be `[a-z0-9_-]{1,64}`. The
+    /// hooks get [`ExtensionProtocol::Registration`] as the payload.
+    type Protocol: ExtensionProtocol;
 
     /// A prepared, not yet visible registration. Dropping it aborts.
     type Staged: Send + 'static;
@@ -136,7 +161,7 @@ pub trait Extension: Send + Sync + 'static {
     fn admit(
         &self,
         _view: &RegistrationView<'_>,
-        _payload: Option<&Self::Registration>,
+        _payload: Option<&<Self::Protocol as ExtensionProtocol>::Registration>,
     ) -> Result<(), Rejection> {
         Ok(())
     }
@@ -145,11 +170,17 @@ pub trait Extension: Send + Sync + 'static {
     fn prepare(
         &self,
         txn: &Txn<'_>,
-        payload: Option<Self::Registration>,
+        payload: Option<<Self::Protocol as ExtensionProtocol>::Registration>,
     ) -> impl Future<Output = Result<Self::Staged, Rejection>> + Send;
 
-    /// Make the staged registration visible. Cannot fail.
-    fn commit(&self, staged: Self::Staged, registration: &Committed<'_>);
+    /// Make the staged registration visible, and return what the
+    /// registrant learns in the register answer, if anything. Cannot fail.
+    /// See the trait rules for when to read the reply.
+    fn commit(
+        &self,
+        staged: Self::Staged,
+        registration: &Committed<'_>,
+    ) -> Option<<Self::Protocol as ExtensionProtocol>::Reply>;
 
     /// After every extension committed and the credential is live. Runs
     /// under the lock and under `step_timeout_ms`: at the deadline the hub
@@ -159,9 +190,14 @@ pub trait Extension: Send + Sync + 'static {
         async {}
     }
 
-    /// The owner's incarnation left the store. Drop the owner's state if it
-    /// belongs to `removal.incarnation` or an older one.
-    fn on_removed(&self, removal: Removal);
+    /// The owner's incarnation left the store of hub `hub_id`. Drop the
+    /// owner's state if it belongs to `removal.incarnation` or an older one.
+    ///
+    /// An extension instance that serves a new hub can still get a removal
+    /// from the hub before it, and each hub can have its own store that
+    /// issues the same incarnations. So state that a later hub owns does not
+    /// belong to the removal, whatever its incarnation.
+    fn on_removed(&self, removal: Removal, hub_id: HubId);
 }
 
 /// An extension, or an `Arc` of one, as [`HubBuilder::extension`](crate::HubBuilder::extension)
@@ -315,6 +351,10 @@ pub struct Committed<'a> {
     pub previous: Option<Lease>,
     /// Every payload, keyed by extension name.
     pub extensions: &'a BTreeMap<String, serde_json::Value>,
+    /// The hub that holds it, as [`AttachContext::hub_id`] names it. After
+    /// a new hub attached, an extension can still get a late commit from
+    /// the hub before it.
+    pub hub_id: HubId,
 }
 
 impl Committed<'_> {
@@ -326,6 +366,48 @@ impl Committed<'_> {
 
 pub(crate) type AnyPayload = Box<dyn Any + Send>;
 pub(crate) type AnyStaged = Box<dyn Any + Send>;
+
+/// The payload type of extension `E`.
+type Registration<E> = <<E as Extension>::Protocol as ExtensionProtocol>::Registration;
+
+/// The most bytes one extension's reply may take in the register answer,
+/// serialized.
+pub(crate) const MAX_REPLY_BYTES: usize = 64 * 1024;
+
+/// Encode extension `name`'s reply for the register answer, as the exact
+/// JSON text that the client reads. A `serde_json::Value` in between would
+/// change it: a `u128` above `u64::MAX` becomes a float, and a float can
+/// grow past the size that was checked. The error names the extension, and
+/// the size when it is over the limit.
+fn encode_reply<R: serde::Serialize + serde::de::DeserializeOwned>(
+    name: &str,
+    reply: &R,
+) -> Result<Box<RawValue>, HubError> {
+    let json = serde_json::to_string(reply).map_err(|error| {
+        HubError::internal(format!(
+            "extension {name:?}: its reply does not serialize: {error}"
+        ))
+    })?;
+    if json.len() > MAX_REPLY_BYTES {
+        return Err(HubError::internal(format!(
+            "extension {name:?}: its reply is {} bytes, over the limit of {MAX_REPLY_BYTES}",
+            json.len()
+        )));
+    }
+    // The client decodes these exact bytes into the protocol's `Reply`.
+    // Prove that it can: a reply nested too deep, or one whose `Serialize`
+    // and `Deserialize` disagree, fails here and not in the client.
+    serde_json::from_str::<R>(&json).map_err(|error| {
+        HubError::internal(format!(
+            "extension {name:?}: its reply does not decode as its Reply type: {error}"
+        ))
+    })?;
+    RawValue::from_string(json).map_err(|error| {
+        HubError::internal(format!(
+            "extension {name:?}: its reply is not one JSON value: {error}"
+        ))
+    })
+}
 
 /// An extension with its types erased, as the hub stores it.
 pub(crate) trait DynExtension: Send + Sync {
@@ -351,16 +433,22 @@ pub(crate) trait DynExtension: Send + Sync {
         txn: &'a Txn<'a>,
         payload: Option<AnyPayload>,
     ) -> BoxFuture<'a, Result<AnyStaged, Rejection>>;
-    fn commit(&self, staged: AnyStaged, registration: &Committed<'_>);
+    /// Commit, then encode the reply when the registrant opted in. `Err`
+    /// is a reply that cannot be sent; the registration must fail.
+    fn commit(
+        &self,
+        staged: AnyStaged,
+        registration: &Committed<'_>,
+    ) -> Result<Option<Box<RawValue>>, HubError>;
     fn on_registered<'a>(&'a self, registration: &'a Committed<'a>) -> BoxFuture<'a, ()>;
-    fn on_removed(&self, removal: Removal);
+    fn on_removed(&self, removal: Removal, hub_id: HubId);
 }
 
 pub(crate) struct Erased<E>(pub(crate) Arc<E>);
 
 impl<E: Extension> DynExtension for Erased<E> {
     fn name(&self) -> &'static str {
-        E::NAME
+        E::Protocol::NAME
     }
 
     fn requires(&self) -> &'static [&'static str] {
@@ -400,7 +488,7 @@ impl<E: Extension> DynExtension for Erased<E> {
     }
 
     fn decode(&self, value: serde_json::Value) -> Result<AnyPayload, serde_json::Error> {
-        serde_json::from_value::<E::Registration>(value)
+        serde_json::from_value::<Registration<E>>(value)
             .map(|payload| Box::new(payload) as AnyPayload)
     }
 
@@ -413,7 +501,7 @@ impl<E: Extension> DynExtension for Erased<E> {
         // a hub bug, not "not opted in", as in `prepare` and `commit`.
         let typed = payload.map(|payload| {
             payload
-                .downcast_ref::<E::Registration>()
+                .downcast_ref::<Registration<E>>()
                 .expect("decode produced this extension's payload type")
         });
         self.0.admit(view, typed)
@@ -426,7 +514,7 @@ impl<E: Extension> DynExtension for Erased<E> {
     ) -> BoxFuture<'a, Result<AnyStaged, Rejection>> {
         let typed = payload.map(|payload| {
             *payload
-                .downcast::<E::Registration>()
+                .downcast::<Registration<E>>()
                 .expect("the hub decodes each payload with its own extension")
         });
         Box::pin(async move {
@@ -437,18 +525,29 @@ impl<E: Extension> DynExtension for Erased<E> {
         })
     }
 
-    fn commit(&self, staged: AnyStaged, registration: &Committed<'_>) {
+    fn commit(
+        &self,
+        staged: AnyStaged,
+        registration: &Committed<'_>,
+    ) -> Result<Option<Box<RawValue>>, HubError> {
         let staged = *staged
             .downcast::<E::Staged>()
             .expect("the hub commits each staged value with its own extension");
-        self.0.commit(staged, registration);
+        match self.0.commit(staged, registration) {
+            // A registrant that did not opt in gets no reply, even if the
+            // extension made one.
+            Some(reply) if registration.opted_in(self.name()) => {
+                encode_reply(self.name(), &reply).map(Some)
+            }
+            _ => Ok(None),
+        }
     }
 
     fn on_registered<'a>(&'a self, registration: &'a Committed<'a>) -> BoxFuture<'a, ()> {
         Box::pin(self.0.on_registered(registration))
     }
 
-    fn on_removed(&self, removal: Removal) {
-        self.0.on_removed(removal);
+    fn on_removed(&self, removal: Removal, hub_id: HubId) {
+        self.0.on_removed(removal, hub_id);
     }
 }

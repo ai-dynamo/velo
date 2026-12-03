@@ -13,7 +13,7 @@
 //! JSON, except the `ok` text of [`paths::HEALTH`] and the empty 204 of a
 //! successful unregister. Every error body is an [`ErrorBody`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use velo_ext::{InstanceId, PeerInfo, WorkerId};
@@ -83,6 +83,18 @@ pub fn service_instance(name: &str, id: InstanceId) -> String {
 /// serves; the hub sets the owner's services to exactly that set.
 pub const SERVICES_EXTENSION: &str = "services";
 
+/// The wire contract of the hub's built-in service directory. The hub's
+/// directory and `velo_hub::client::HubClient` both name it.
+pub struct ServicesProtocol;
+
+impl ExtensionProtocol for ServicesProtocol {
+    const NAME: &'static str = SERVICES_EXTENSION;
+    /// The names the registrant serves, sent as a JSON array. The hub sets
+    /// the owner's services to exactly these.
+    type Registration = BTreeSet<String>;
+    type Reply = ();
+}
+
 /// The rule for service names, as error messages state it.
 pub const SERVICE_NAME_RULE: &str = "1 to 128 of A-Z a-z 0-9 . _ -, not . or ..";
 
@@ -141,6 +153,51 @@ pub fn instance_probe(id: InstanceId) -> String {
 /// `/v1/ext/{name}`, the root of one extension's routes.
 pub fn extension_root(name: &str) -> String {
     format!("{}/{name}", paths::EXT)
+}
+
+/// The wire contract of one hub extension: its name, what a registrant
+/// sends when it opts in, and what the extension answers.
+///
+/// The hub-side extension (`velo_hub::Extension::Protocol`) and every
+/// client of it name the same type, so the two cannot drift apart. The
+/// type is serde only, so a client crate needs this crate and not the velo
+/// runtime. It is usually a unit struct:
+///
+/// ```
+/// use serde::{Deserialize, Serialize};
+/// use velo_hub_ext::ExtensionProtocol;
+///
+/// pub struct Counter;
+///
+/// #[derive(Serialize, Deserialize)]
+/// pub struct CounterRegistration {
+///     pub start: u64,
+/// }
+///
+/// impl ExtensionProtocol for Counter {
+///     const NAME: &'static str = "counter";
+///     type Registration = CounterRegistration;
+///     type Reply = ();
+/// }
+///
+/// assert_eq!(velo_hub_ext::extension_root(Counter::NAME), "/v1/ext/counter");
+/// ```
+pub trait ExtensionProtocol {
+    /// Wire name: 1 to 64 of `a-z 0-9 _ -`, so it is one URL path segment.
+    /// The extension's routes mount at [`extension_root`]`(NAME)`, and a
+    /// registrant's payload is keyed on it in [`RegisterRequest::extensions`].
+    const NAME: &'static str;
+
+    /// What a registrant sends when it opts in. Use `()` for "nothing"
+    /// (sent as `null`).
+    type Registration: Serialize + serde::de::DeserializeOwned + Send + 'static;
+
+    /// What the extension answers a registrant that opted in, in
+    /// [`RegisterResponse::extensions`] under [`NAME`](Self::NAME); read it
+    /// with [`RegisterResponse::reply`]. It is
+    /// the extension's state at the moment the registrant became a member.
+    /// Use `()` for no answer.
+    type Reply: Serialize + serde::de::DeserializeOwned + Send + 'static;
 }
 
 /// Bearer secret that authorizes the mutations one registration owns:
@@ -309,6 +366,76 @@ pub struct RegisterResponse {
     pub epoch: RegistrationEpoch,
     /// The hub that answered. Its heartbeat probes carry the same id.
     pub hub_id: HubId,
+    /// One reply per extension the registrant opted into that answered,
+    /// keyed by extension name. Each is the JSON text that the extension's
+    /// [`ExtensionProtocol::Reply`] serialized to, unchanged: decode it with
+    /// `serde_json::from_str(reply.get())`. A `serde_json::Value` would
+    /// change it: a `u128` above `u64::MAX` becomes a float, and a float
+    /// can grow. The hub leaves the field out when it is empty, and an
+    /// answer without it decodes as empty, so a client and a hub from
+    /// before replies still work with each other.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, Box<serde_json::value::RawValue>>,
+}
+
+impl RegisterResponse {
+    /// The reply of extension `P`, decoded as [`ExtensionProtocol::Reply`]
+    /// from the JSON text the hub sent.
+    pub fn reply<P: ExtensionProtocol>(&self) -> Result<P::Reply, ReplyError> {
+        let text = self
+            .extensions
+            .get(P::NAME)
+            .ok_or(ReplyError::Missing { extension: P::NAME })?;
+        serde_json::from_str(text.get()).map_err(|source| ReplyError::Decode {
+            extension: P::NAME,
+            source,
+        })
+    }
+}
+
+/// Why [`RegisterResponse::reply`] has no reply.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ReplyError {
+    /// The answer has no reply from the extension: the hub is from before
+    /// replies, the extension replied nothing, or the registrant did not
+    /// opt in.
+    Missing {
+        /// The extension's name.
+        extension: &'static str,
+    },
+    /// The reply is not the protocol's `Reply`: the client and the hub
+    /// disagree on the extension's protocol.
+    Decode {
+        /// The extension's name.
+        extension: &'static str,
+        /// Why it did not decode.
+        source: serde_json::Error,
+    },
+}
+
+impl std::fmt::Display for ReplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing { extension } => write!(
+                f,
+                "the register answer has no reply from extension {extension:?}"
+            ),
+            Self::Decode { extension, source } => write!(
+                f,
+                "the reply of extension {extension:?} does not decode: {source}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReplyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Missing { .. } => None,
+            Self::Decode { source, .. } => Some(source),
+        }
+    }
 }
 
 /// Body of a successful peer lookup.
@@ -539,6 +666,63 @@ mod tests {
         assert!(request.extensions.is_empty());
     }
 
+    const RESPONSE_UUID: &str = "67e55044-10b1-426f-9247-bb680e5fe0c8";
+
+    fn response_json(extensions: &str) -> String {
+        let peer = peer();
+        format!(
+            r#"{{"instance_id":"{id}","hub_instance_id":null,"credential":"{RESPONSE_UUID}","epoch":"{RESPONSE_UUID}","hub_id":"{RESPONSE_UUID}"{extensions}}}"#,
+            id = peer.instance_id(),
+        )
+    }
+
+    /// A hub from before extension replies sends no `extensions` field. A
+    /// new client must still read its answer, with no replies in it. And a
+    /// new hub that has no reply to send leaves the field out, so its
+    /// answer is byte for byte what an old hub sent.
+    #[test]
+    fn a_register_response_from_a_hub_without_replies_decodes() {
+        let response: RegisterResponse = serde_json::from_str(&response_json("")).unwrap();
+        assert!(response.extensions.is_empty());
+        let encoded = serde_json::to_string(&response).unwrap();
+        assert!(
+            !encoded.contains("extensions"),
+            "an empty reply map is left out: {encoded}"
+        );
+    }
+
+    /// A client from before extension replies decodes the answer into a
+    /// struct with no `extensions` field. Serde ignores a field it does
+    /// not know unless the struct says `deny_unknown_fields`, so an old
+    /// client still registers with a new hub, and the copy below is the
+    /// old struct, attribute for attribute.
+    #[test]
+    fn a_client_without_replies_decodes_a_response_that_has_them() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldRegisterResponse {
+            instance_id: InstanceId,
+            #[serde(default)]
+            hub_instance_id: Option<InstanceId>,
+            credential: Credential,
+            epoch: RegistrationEpoch,
+            hub_id: HubId,
+        }
+
+        let mut response: RegisterResponse = serde_json::from_str(&response_json("")).unwrap();
+        response.extensions.insert(
+            "tally".to_string(),
+            serde_json::value::RawValue::from_string(r#"{"at":7}"#.to_string()).unwrap(),
+        );
+        let encoded = serde_json::to_string(&response).unwrap();
+        assert!(encoded.contains(r#""extensions":{"tally":{"at":7}}"#));
+        let old: OldRegisterResponse = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(old.instance_id, response.instance_id);
+        assert_eq!(old.credential, response.credential);
+        let new: RegisterResponse = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(new.extensions["tally"].get(), r#"{"at":7}"#);
+    }
+
     #[test]
     fn handler_name_and_header_are_stable() {
         assert_eq!(HEARTBEAT_HANDLER, "velo_hub_heartbeat");
@@ -629,5 +813,148 @@ mod tests {
             paths::INSTANCE_HEARTBEAT.replace("{instance_id}", &id.to_string())
         );
         assert_eq!(extension_root("probe"), "/v1/ext/probe");
+    }
+
+    /// A client crate defines an extension's wire contract with this crate
+    /// alone, and puts its payload in a [`RegisterRequest`] by the
+    /// protocol's name.
+    #[test]
+    fn a_protocol_keys_its_payload_by_name() {
+        struct Tally;
+
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Start {
+            at: u64,
+        }
+
+        impl ExtensionProtocol for Tally {
+            const NAME: &'static str = "tally";
+            type Registration = Start;
+            type Reply = ();
+        }
+
+        let mut extensions = BTreeMap::new();
+        extensions.insert(
+            Tally::NAME.to_string(),
+            serde_json::to_value(Start { at: 7 }).unwrap(),
+        );
+        let request = RegisterRequest {
+            peer: peer(),
+            extensions,
+        };
+        let decoded: RegisterRequest =
+            serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
+        let payload: <Tally as ExtensionProtocol>::Registration =
+            serde_json::from_value(decoded.extensions[Tally::NAME].clone()).unwrap();
+        assert_eq!(payload, Start { at: 7 });
+        assert_eq!(extension_root(Tally::NAME), "/v1/ext/tally");
+    }
+
+    /// What the hub answers a member that opted into the "tally" extension.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Tallied {
+        count: u64,
+    }
+
+    struct TallyReplies;
+
+    impl ExtensionProtocol for TallyReplies {
+        const NAME: &'static str = "tally";
+        type Registration = ();
+        type Reply = Tallied;
+    }
+
+    fn response_with(extensions: &str) -> RegisterResponse {
+        serde_json::from_str(&response_json(extensions)).unwrap()
+    }
+
+    /// A client reads its reply as the protocol's `Reply`, by the
+    /// protocol's name, and never names the extension by hand.
+    #[test]
+    fn a_reply_decodes_to_the_protocols_reply_type() {
+        let response = response_with(r#","extensions":{"tally":{"count":3},"other":7}"#);
+        assert_eq!(
+            response.reply::<TallyReplies>().unwrap(),
+            Tallied { count: 3 }
+        );
+    }
+
+    /// No entry is not the same failure as an entry that does not decode.
+    /// No entry means a hub from before replies, or an extension that
+    /// replied nothing; the error names the extension so the caller can
+    /// tell which one.
+    #[test]
+    fn a_missing_reply_names_the_extension() {
+        let error = response_with("").reply::<TallyReplies>().unwrap_err();
+        assert!(
+            matches!(error, ReplyError::Missing { extension: "tally" }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("\"tally\""), "{error}");
+    }
+
+    /// An entry of the wrong shape (a client and a hub on two versions of
+    /// the protocol) is a decode error, with serde's reason as its source.
+    #[test]
+    fn a_reply_that_does_not_decode_is_a_distinct_error() {
+        let response = response_with(r#","extensions":{"tally":"three"}"#);
+        let error = response.reply::<TallyReplies>().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ReplyError::Decode {
+                    extension: "tally",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(std::error::Error::source(&error).is_some());
+        assert!(error.to_string().contains("\"tally\""), "{error}");
+    }
+
+    /// What a hub answers with text that a `serde_json::Value` would change:
+    /// an integer above `u64::MAX`, and raw JSON kept as written.
+    #[derive(Debug, Serialize, Deserialize)]
+    struct Exact {
+        wide: u128,
+        raw: Box<serde_json::value::RawValue>,
+    }
+
+    struct ExactReplies;
+
+    impl ExtensionProtocol for ExactReplies {
+        const NAME: &'static str = "exact";
+        type Registration = ();
+        type Reply = Exact;
+    }
+
+    /// `reply::<P>()` decodes the reply's own text. A trip through
+    /// `serde_json::Value` would turn the `u128` into a float that does not
+    /// decode, sort the raw object's keys, and rewrite `2.50` and `1e+13`.
+    #[test]
+    fn a_reply_decodes_from_its_exact_text() {
+        let raw = r#"{"b":1e+13,"a":[1,2.50]}"#;
+        let response = response_with(&format!(
+            r#","extensions":{{"exact":{{"wide":18446744073709551617,"raw":{raw}}}}}"#
+        ));
+        let reply = response.reply::<ExactReplies>().unwrap();
+        assert_eq!(reply.wide, u128::from(u64::MAX) + 2);
+        assert_eq!(reply.raw.get(), raw);
+    }
+
+    /// The service directory's client and the hub both name
+    /// [`ServicesProtocol`], and its payload stays a JSON array of names:
+    /// clients that predate the protocol type send exactly these bytes.
+    #[test]
+    fn the_services_payload_is_a_list_of_names() {
+        assert_eq!(ServicesProtocol::NAME, SERVICES_EXTENSION);
+        let names: <ServicesProtocol as ExtensionProtocol>::Registration =
+            ["workers".to_string(), "api".to_string()].into();
+        let json = serde_json::to_string(&names).unwrap();
+        assert_eq!(json, r#"["api","workers"]"#);
+        let decoded: <ServicesProtocol as ExtensionProtocol>::Registration =
+            serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, names);
     }
 }

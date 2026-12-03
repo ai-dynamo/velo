@@ -116,9 +116,10 @@ async fn malformed_payload_is_a_bad_request() {
 
 struct NeedsLedger;
 
+ext_protocol!(NeedsLedgerProtocol, "needs-ledger");
+
 impl Extension for NeedsLedger {
-    const NAME: &'static str = "needs-ledger";
-    type Registration = ();
+    type Protocol = NeedsLedgerProtocol;
     type Staged = ();
 
     fn registration_requires() -> &'static [&'static str] {
@@ -144,9 +145,11 @@ impl Extension for NeedsLedger {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &velo_hub::Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &velo_hub::Committed<'_>) -> Option<()> {
+        None
+    }
 
-    fn on_removed(&self, _removal: velo_hub::store::Removal) {}
+    fn on_removed(&self, _removal: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 #[tokio::test]
@@ -593,6 +596,170 @@ async fn panicking_commit_fails_closed() {
     );
 }
 
+/// A hub with the roster first, so the ledger still commits after the
+/// roster's reply has failed.
+async fn roster_hub() -> (Arc<FaultStore>, Hub, Arc<Roster>, Arc<Ledger>) {
+    let store = Arc::new(FaultStore::default());
+    let hub = builder()
+        .store(store.clone())
+        .extension(Roster::default())
+        .extension(Ledger::default())
+        .serve()
+        .await
+        .unwrap();
+    let roster = hub.extension::<Roster>().unwrap();
+    let ledger = hub.extension::<Ledger>().unwrap();
+    (store, hub, roster, ledger)
+}
+
+/// A reply that does not reach the registrant brings back the race that
+/// replies close, so a reply that fails to serialize fails the
+/// registration, after the write, through the one fail-closed path: no
+/// entry, `on_removed` delivered to every extension, no `on_registered`,
+/// and the prior credential is dead. The error names the extension.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_that_fails_to_serialize_fails_the_registration_closed() {
+    let (store, hub, roster, ledger) = roster_hub().await;
+    let peer = make_peer();
+    let owner = peer.instance_id();
+    let body = request_with(&peer, &[roster_opt_in(), ledger_opt_in()]);
+    let prior = register(&hub, &body, None).await;
+    assert_eq!(roster.registered(), 1);
+
+    let commits = ledger.commits();
+    roster.next_reply(NextReply::Unserializable);
+    let response = post_register(&hub, &body, Some(&prior.credential)).await;
+    assert_eq!(response.status(), 409);
+    let error: velo_hub::protocol::ErrorBody = response.json().await.unwrap();
+    assert_eq!(error.code, ErrorCode::RegisterAgain);
+    assert!(
+        error.message.contains(r#"extension "roster""#) && error.message.contains("serialize"),
+        "the error names the extension: {}",
+        error.message
+    );
+    assert!(!store.contains(owner), "no entry");
+    assert!(!roster.is_member(owner), "on_removed reached the roster");
+    assert_eq!(
+        ledger.commits(),
+        commits + 1,
+        "the ledger, after the roster, committed before the cleanup"
+    );
+    assert!(!ledger.has_owner(owner), "on_removed reached the ledger");
+    assert_eq!(roster.registered(), 1, "on_registered did not run");
+    assert_eq!(
+        heartbeat_status(&hub, owner, Some(&prior.credential)).await,
+        404,
+        "the prior credential is dead"
+    );
+    assert_eq!(post_register(&hub, &body, None).await.status(), 200);
+}
+
+/// A reply over 64 KiB, once serialized, fails the registration as a
+/// serialize failure does, and the error names the extension and the
+/// size. A reply of exactly 64 KiB is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_over_64_kib_fails_the_registration_closed() {
+    const LIMIT: usize = 64 * 1024;
+    let (store, hub, roster, ledger) = roster_hub().await;
+    let peer = make_peer();
+    let owner = peer.instance_id();
+    let body = request_with(&peer, &[roster_opt_in(), ledger_opt_in()]);
+
+    let commits = ledger.commits();
+    roster.next_reply(NextReply::Bytes(LIMIT + 1));
+    let response = post_register(&hub, &body, None).await;
+    assert_eq!(response.status(), 409);
+    let error: velo_hub::protocol::ErrorBody = response.json().await.unwrap();
+    assert_eq!(error.code, ErrorCode::RegisterAgain);
+    assert!(
+        error.message.contains(r#"extension "roster""#)
+            && error.message.contains(&(LIMIT + 1).to_string()),
+        "the error names the extension and the size: {}",
+        error.message
+    );
+    assert!(!store.contains(owner), "no entry");
+    assert!(!roster.is_member(owner), "on_removed reached the roster");
+    assert_eq!(
+        ledger.commits(),
+        commits + 1,
+        "the ledger, after the roster, committed before the cleanup"
+    );
+    assert!(!ledger.has_owner(owner), "on_removed reached the ledger");
+    assert_eq!(roster.registered(), 0, "on_registered did not run");
+    assert!(
+        eventually(Duration::from_secs(1), || matches!(
+            hub.authority().authorize(owner, None),
+            Err(AuthorityError::NotFound { .. })
+        ))
+        .await,
+        "the credential never went live"
+    );
+
+    roster.next_reply(NextReply::Bytes(LIMIT));
+    let response = register(&hub, &body, None).await;
+    assert_eq!(response.extensions["roster"].get().len(), LIMIT);
+}
+
+/// The same failure on a first registration, with no credential, answers
+/// `register_again`, but the entry the hub could not remove stays
+/// reserved: a register without a credential gets 401 until the entry
+/// leaves the store, and then succeeds. So `register_again` does not mean
+/// the entry is gone; a client retries until its register succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_first_reply_whose_entry_cannot_be_removed_holds_out_a_bare_retry() {
+    let (store, hub, roster, _) = roster_hub().await;
+    let peer = make_peer();
+    let body = request_with(&peer, &[roster_opt_in()]);
+
+    roster.next_reply(NextReply::Unserializable);
+    store.fail_next_remove();
+    let refused = post_register(&hub, &body, None).await;
+    assert_eq!(refused.status(), 409);
+    assert_eq!(error_code(refused).await, ErrorCode::RegisterAgain);
+    assert!(
+        store.contains(peer.instance_id()),
+        "the entry stays reserved"
+    );
+    assert_eq!(post_register(&hub, &body, None).await.status(), 401);
+    store.expire(peer.instance_id());
+    let mut retry = post_register(&hub, &body, None).await;
+    for _ in 0..50 {
+        if retry.status() == 200 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        retry = post_register(&hub, &body, None).await;
+    }
+    assert_eq!(retry.status(), 200, "the entry left the store");
+}
+
+/// A reply that cannot be sent on a re-registration with a credential,
+/// when the hub also cannot remove the new entry, answers `recovered`, not
+/// `register_again`. The entry stays reserved for the credential the
+/// client presented: a register without it gets 401, and a register with
+/// it succeeds. A client that dropped its credential on this answer could
+/// not get back in until the entry expired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_reply_whose_entry_cannot_be_removed_answers_recovered() {
+    let (store, hub, roster, _) = roster_hub().await;
+    let peer = make_peer();
+    let body = request_with(&peer, &[roster_opt_in()]);
+    let prior = register(&hub, &body, None).await;
+
+    roster.next_reply(NextReply::Unserializable);
+    store.fail_next_remove();
+    let refused = post_register(&hub, &body, Some(&prior.credential)).await;
+    assert_eq!(refused.status(), 409);
+    assert_eq!(error_code(refused).await, ErrorCode::Recovered);
+    assert_eq!(post_register(&hub, &body, None).await.status(), 401);
+    assert_eq!(
+        post_register(&hub, &body, Some(&prior.credential))
+            .await
+            .status(),
+        200
+    );
+}
+
 /// DELETE delivers its own removal; the copy the hook queued arrives after
 /// the owner registered again. That late copy must not forget the
 /// replacement's velo peer, and the ledger must ignore it.
@@ -749,9 +916,10 @@ struct PanicsInCommit {
     armed: std::sync::atomic::AtomicBool,
 }
 
+ext_protocol!(PanicsInCommitProtocol, "panics-in-commit");
+
 impl Extension for PanicsInCommit {
-    const NAME: &'static str = "panics-in-commit";
-    type Registration = ();
+    type Protocol = PanicsInCommitProtocol;
     type Staged = ();
 
     async fn prepare(
@@ -762,13 +930,14 @@ impl Extension for PanicsInCommit {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &velo_hub::Committed<'_>) {
+    fn commit(&self, _staged: (), _registration: &velo_hub::Committed<'_>) -> Option<()> {
         if self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             panic!("injected commit panic");
         }
+        None
     }
 
-    fn on_removed(&self, _removal: velo_hub::store::Removal) {}
+    fn on_removed(&self, _removal: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 /// A commit panics while the ledger's staged value (which hid the prior
@@ -868,9 +1037,10 @@ struct ExpiresThenPanics {
     armed: std::sync::atomic::AtomicBool,
 }
 
+ext_protocol!(ExpiresThenPanicsProtocol, "expires-then-panics");
+
 impl Extension for ExpiresThenPanics {
-    const NAME: &'static str = "expires-then-panics";
-    type Registration = ();
+    type Protocol = ExpiresThenPanicsProtocol;
     type Staged = ();
 
     async fn prepare(
@@ -881,14 +1051,15 @@ impl Extension for ExpiresThenPanics {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), registration: &velo_hub::Committed<'_>) {
+    fn commit(&self, _staged: (), registration: &velo_hub::Committed<'_>) -> Option<()> {
         if self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             self.store.expire(registration.owner);
             panic!("injected commit panic after a removal");
         }
+        None
     }
 
-    fn on_removed(&self, _removal: velo_hub::store::Removal) {}
+    fn on_removed(&self, _removal: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 /// The settling of a dead transaction must not reserve an entry that is
@@ -1002,9 +1173,10 @@ async fn panicking_on_registered_retires_the_registration() {
 /// first.
 struct PanicsOnRemoved;
 
+ext_protocol!(PanicsOnRemovedProtocol, "panics-on-removed");
+
 impl Extension for PanicsOnRemoved {
-    const NAME: &'static str = "panics-on-removed";
-    type Registration = ();
+    type Protocol = PanicsOnRemovedProtocol;
     type Staged = ();
 
     async fn prepare(
@@ -1015,9 +1187,11 @@ impl Extension for PanicsOnRemoved {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &velo_hub::Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &velo_hub::Committed<'_>) -> Option<()> {
+        None
+    }
 
-    fn on_removed(&self, _removal: velo_hub::store::Removal) {
+    fn on_removed(&self, _removal: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {
         panic!("injected on_removed panic");
     }
 }
@@ -1259,9 +1433,10 @@ struct PanicsInPrepare {
     gate: parking_lot::Mutex<Option<Arc<velo_hub::store::testing::Gate>>>,
 }
 
+ext_protocol!(PanicsInPrepareProtocol, "panics-in-prepare");
+
 impl Extension for PanicsInPrepare {
-    const NAME: &'static str = "panics-in-prepare";
-    type Registration = ();
+    type Protocol = PanicsInPrepareProtocol;
     type Staged = ();
 
     fn requires() -> &'static [&'static str] {
@@ -1281,9 +1456,11 @@ impl Extension for PanicsInPrepare {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &velo_hub::Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &velo_hub::Committed<'_>) -> Option<()> {
+        None
+    }
 
-    fn on_removed(&self, _removal: velo_hub::store::Removal) {}
+    fn on_removed(&self, _removal: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 /// A panic before the write, after the store removed the prior

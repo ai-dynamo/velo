@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::time::Duration;
 
 use common::*;
@@ -30,8 +30,8 @@ fn client_for(hub: &Hub) -> HubClient {
         .unwrap()
 }
 
-fn none() -> BTreeMap<String, serde_json::Value> {
-    BTreeMap::new()
+fn none() -> velo_hub::client::Extensions {
+    velo_hub::client::Extensions::new()
 }
 
 async fn registered(hub: &Hub) -> (HubClient, InstanceId) {
@@ -415,7 +415,7 @@ async fn dot_segments_are_not_service_names() {
         &hub,
         &velo_hub::protocol::RegisterRequest {
             peer: make_peer(),
-            extensions,
+            extensions: extensions.into_inner(),
         },
         None,
     )
