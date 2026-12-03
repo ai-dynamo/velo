@@ -7,7 +7,6 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -65,9 +64,9 @@ impl velo_hub::Extension for Slow {
     fn on_removed(&self, _: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
-fn slow_opt_in() -> BTreeMap<String, serde_json::Value> {
-    let mut m = BTreeMap::new();
-    m.insert("slow".to_string(), serde_json::Value::Null);
+fn slow_opt_in() -> velo_hub::client::Extensions {
+    let mut m = velo_hub::client::Extensions::new();
+    m.insert("slow", serde_json::Value::Null);
     m
 }
 

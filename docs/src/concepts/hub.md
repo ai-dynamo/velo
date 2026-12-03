@@ -106,6 +106,8 @@ A bundle (`Bundle`) adds a set of extensions and can require other bundles. A bu
 
 The hub checks the graph before it binds a socket. These are errors: two bundles or two extensions with one name, a required bundle or extension that is not added, a cycle, a name that is not one URL segment, and a config section that no bundle owns.
 
+An extension route that refuses a request returns `Refusal`. The hub then answers 409 with an `ErrorBody`: its code is `conflict` and its message is the reason. An extension's own refusal must not be 401 or 404. When a call that presents the credential gets 401 (`unauthorized`), the client drops its registration, because it cannot tell an extension's 401 from the hub's. A 404 on an extension route does not drop the registration, but a client reads it as "no such item". So keep 404 for a real miss, such as a lookup of a key that is not there. `HubError` can answer any code, so it can send a 401 by mistake. `Refusal` answers only 409. The rejected alternative was to state the rule in the docs alone, which every extension author then had to find and follow.
+
 ### Replies
 
 `commit` can return a reply. The hub puts it in the register answer, in `extensions`, under the extension's name. The value is the JSON text that the reply serialized to, unchanged. A client decodes that text to the protocol's `Reply`. The answer carries a reply only for an extension that the registrant opted into and that returned `Some`.
@@ -250,7 +252,27 @@ The client is a cheap handle; its clones share the one registration. Dropping th
 
 velo keeps its discovery for as long as it lives, so the discovery that `velo_builder()` installs is a separate handle, `HubDiscovery`, that holds no registration. If velo held the client itself, the registration would live as long as velo does, and dropping the client would not unregister. The heartbeat handler and `ExtClient` hold the registration weakly for the same reason.
 
-`client.ext(name)` makes JSON calls under `/v1/ext/{name}`. `get` and `post` use the public listener. `control_get`, `control_post`, and `control_delete` use the control listener and send the registration's credential; once every `HubClient` clone is dropped, they answer `NotRegistered`. A bundle crate builds its typed client on it. Every error that the hub answers is a `ClientError::Hub` with the hub's `ErrorCode`, so a caller acts on the code.
+`client.ext(name)` makes JSON calls under `/v1/ext/{name}`. `get` and `post` use the public listener. `control_get`, `control_post`, and `control_delete` use the control listener and send the registration's credential; once every `HubClient` clone is dropped, they answer `NotRegistered`. Every error that the hub answers is a `ClientError::Hub` with the hub's `ErrorCode`, so a caller acts on the code.
+
+### Typed client
+
+A client that has an extension's `ExtensionProtocol` type uses it for the opt-in, the reply, and the calls. It does not write the extension's name or a `serde_json::Value`:
+
+```rust,ignore
+use velo_hub::client::Extensions;
+
+let extensions = Extensions::new().with::<Badge>(Label { label: "a".into() })?;
+let response = hub.register(&velo, extensions).await?;
+let reply: BadgeReply = response.reply::<Badge>()?;
+
+let badges = hub.ext_typed::<Badge>();
+let read: BadgeReply = badges.get(&format!("/badges/{}", response.instance_id)).await?;
+let now = badges.reply()?; // the reply in the registration the client holds now
+```
+
+`Extensions::with::<P>` puts the payload under `P::NAME`. A registration payload goes on the wire as a `serde_json::Value`, unlike a reply. So `with` refuses a payload with a number that a `Value` cannot hold. Without serde_json's `arbitrary_precision` feature, an integer above `u64::MAX` or below `i64::MIN` fails with serde_json's "number out of range" error. With that feature enabled anywhere in the client's build, a `Value` holds any JSON number, and `with` keeps such an integer exact. The hub reads the payload into its own `Value`, so the integer reaches the extension exactly only when the hub's build enables the feature too. `Extensions::insert` takes a name and a JSON value, for a caller without the protocol type. `RegisterResponse::reply::<P>()` is in `velo-hub-ext`, so a client without the velo runtime reads replies too. It fails with `ReplyError::Missing` when the answer has no reply from that extension. Then the registrant did not opt in, the extension replied nothing, or the hub is from before replies. It fails with `ReplyError::Decode` when the reply is not `P::Reply`. Both errors name the extension.
+
+`ext_typed::<P>()` returns a `TypedExtClient<P>`. It has the calls of `ext(P::NAME)`, and `reply()`, which answers `NotRegistered` while the client holds no registration. A reply belongs to one registration. After a hub restart, the client registers again and gets a new reply. `watch_reply()` follows it. Its first `changed()` returns at once with the current reply, so a caller that read `reply()` before cannot miss a registration in between. After that, `changed()` returns when the registration changes, with the reply of the registration the client holds then, or `NotRegistered` once the client drops its registration. Changes that come close together show as one, the last, so the watch can skip a registration. The client drops its registration on a rejected credential, on a re-registration that got no answer, and on `unregister`. The client changes the watch and `registration()` under one lock, so a reply that the watch reads belongs to the registration that the client held at that moment. It is a snapshot: by the time the caller looks at it, the client can hold another registration or none. The watch ends (`changed()` gives `None`) when the last `HubClient` is dropped, also while an extension call is still running. A client dropped while registered first drops its registration, so a watch that has not seen that yet gets `NotRegistered` once before `None`.
 
 The default HTTP client has a 5 s connect timeout and a 60 s request timeout. A registration on a hub with default settings and up to two extensions of its own takes at most 50 s: 5 s to wait for the lock, and 5 s for each step under it (the built-in service directory counts as an extension). A caller that passes its own `reqwest::Client` sets its own timeouts.
 

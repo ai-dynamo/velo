@@ -328,8 +328,7 @@ async fn demo(hub: &Hub) -> Result<()> {
             .build()?,
     ));
     let velo = velo.build().await?;
-    let mut extensions = velo_hub::client::Extensions::new();
-    extensions.insert(CounterProtocol::NAME.to_string(), serde_json::Value::Null);
+    let extensions = velo_hub::client::Extensions::new().with::<CounterProtocol>(())?;
     let registration = client.register(&velo, extensions).await?;
     let me = registration.instance_id;
     println!("registered {me}, epoch {:?}", registration.epoch);
@@ -339,7 +338,7 @@ async fn demo(hub: &Hub) -> Result<()> {
     ensure!(workers == [me], "service lookup returned {workers:?}");
     println!("serving demo-workers: {workers:?}");
 
-    let counter = client.ext(CounterProtocol::NAME);
+    let counter = client.ext_typed::<CounterProtocol>();
     for _ in 0..3 {
         let Count { count } = counter
             .control_post(&format!("/instances/{me}/increment"), &())

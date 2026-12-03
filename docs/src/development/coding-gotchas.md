@@ -846,6 +846,28 @@ Test: `a_default_node_learns_peers_without_a_per_stream_transport`
 Test: `streaming::grpc_transport::tests::a_call_the_server_ended_first_still_reads_as_an_error`
 (`lib/velo/src/streaming/grpc_transport.rs`).
 
+## A watch guard borrowed in a statement lives to the end of that statement
+
+**Rule.** Do not run caller code while you hold a `tokio::sync::watch` read guard. A guard from `borrow()` in `f(rx.borrow().clone())` lives until the end of the statement, so `f` runs under it. Copy the value into a local in one statement, then pass the local on in the next.
+
+**Failure.** `TypedExtClient::reply()` decoded the reply with the caller's `Deserialize` in the same statement that borrowed the watch. The client writes the watch under its state lock. A decoder that waited for the last `HubClient` to drop on another thread then deadlocked: the drop held the state lock and waited for the watch's write lock, and the decoder held the read lock and waited for the drop.
+
+**Test.** Give the reply a `Deserialize` that drops the last client on another thread and waits for that drop with a 1 s limit. With the guard held, the wait times out every time.
+
+Test: `a_reply_decoder_can_wait_for_the_last_client_to_drop`
+(`lib/velo-hub/tests/client.rs`).
+
+## Send on a public watch only after you release your own locks
+
+**Rule.** Do not call `send_replace` on a watch that callers can borrow while you hold a lock that a public method takes. `send_replace` waits for every borrow to end. Decide the value under the lock, release the lock, then send. If the order of the values matters, number each decision under the lock and skip a send that is older than the last one sent.
+
+**Failure.** A successful registration cleared `HubClient::recovered()` while it held the client's state lock. An observer held a borrow of `recovered()` and called `ext_typed()`, which takes that lock. The registration waited for the borrow, and the observer waited for the lock. The heartbeat handler set the flag the same way.
+
+**Test.** Hold a borrow of `recovered()` on a blocking thread, finish a registration, then open a typed client from that thread with a 2 s limit. With the send under the lock, the limit expires every time.
+
+Test: `a_recovery_observer_can_open_a_typed_client_while_registration_finishes`
+(`lib/velo-hub/tests/client.rs`).
+
 ## Write the reply and the member it describes in one critical section
 
 **Rule.** When a hub extension answers a registration with its state and pushes later changes to its members, add the member and read the reply in one critical section. Change the state and take the members to push to under that same lock. `Members<T>` does both: `join` runs `joined` under the lock that adds the member, and `update` and `update_global` take the push set under the lock that changes the state. An update route does not take the hub's registration lock, so that lock does not order the two.
