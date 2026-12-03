@@ -557,13 +557,16 @@ impl VeloBuilder {
     ///
     /// A reply goes back through this node's peer table. When the table has
     /// forgotten the peer, the reply resolves it through [`PeerDiscovery`]
-    /// and registers it before sending. This bounds that lookup. When the
-    /// bound passes before discovery answers, the reply is dropped and the
+    /// and registers it before sending. This bounds that lookup: it ends a
+    /// lookup that is still waiting on discovery. When the lookup ends this
+    /// way, or discovery cannot find the peer, the node reads its table
+    /// again. If a `_hello` or a `register_peer` brought the peer back
+    /// meanwhile, the reply is sent. Otherwise the reply is dropped and the
     /// caller waits for its own timeout.
     ///
     /// Default 5 s. A bound too large to add to the clock, such as
-    /// `Duration::MAX`, leaves the lookup the 30 s limit every lookup has. It
-    /// applies only on a miss: a reply to a peer still in the table sets no
+    /// `Duration::MAX`, gives the lookup a 30 s bound instead. Any other bound
+    /// is used as given. It applies only on a miss: a reply to a peer still in the table sets no
     /// timer. Without discovery a miss fails at once.
     ///
     /// The handler that sends the reply does not wait for the lookup. The

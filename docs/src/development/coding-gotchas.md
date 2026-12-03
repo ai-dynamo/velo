@@ -857,9 +857,11 @@ on the answer. Give each boundary its own test.
 **Failure.** A send with a 20 ms timeout waited on a discovery lookup that
 took 120 ms on a busy thread. The answer was there at the next poll, so the
 send went and the remote ran a handler for a caller that had given up. The
-check sits in the lookup of a send, before it registers the peer. A reply's
-lookup skips it: its bound is the node's own, and its caller may still be
-waiting.
+check sits in the lookup of a send, before it takes a place in the lookup
+queue and before it registers the peer. Without the first check, an expired
+send that met a full queue failed as an overload, not as `RequestTimeout`. A
+reply's lookup skips these checks: its bound is the node's own, and its
+caller may still be waiting.
 
 **Test.** Use a discovery that blocks the one runtime thread past the call's
 timeout: the call times out and the handler never runs. A second test stalls
@@ -867,4 +869,24 @@ the callee, on its own thread, during the handshake: that send is still made.
 
 Test: `peer_miss_tests::a_lookup_answer_after_the_deadline_never_sends`,
 `peer_miss_tests::a_slow_handshake_still_sends_after_the_deadline`
+(`lib/velo/src/peer_miss_tests.rs`).
+
+## A table read before a slow wait is stale when the wait fails
+
+**Rule.** When code reads shared state, waits, and then fails, read the state
+again before it acts on the failure. Another task can change the state during
+the wait.
+
+**Failure.** A reply missed the peer table and asked discovery for its
+caller. The lookup read the table once, before discovery started. While
+discovery hung, the caller's `_hello` registered it again. The lookup then
+ran out, and the reply was dropped, though it had a route. The caller waited
+for its own timeout. A discovery refusal had the same result.
+
+**Test.** Use a discovery that hangs, or one that refuses when the test lets
+it go. Wait until the lookup is running, register the caller with the
+callee, and then let the lookup fail. The caller must get the answer.
+
+Test: `peer_miss_tests::a_reply_whose_lookup_ran_out_uses_a_route_that_came_back`,
+`peer_miss_tests::a_refused_reply_lookup_uses_a_route_that_came_back`
 (`lib/velo/src/peer_miss_tests.rs`).

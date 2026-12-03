@@ -469,6 +469,57 @@ async fn a_refused_lookup_leaves_the_caller_to_its_timeout() {
     close(&[&callee, &caller]).await;
 }
 
+/// Call `forget_and_answer` on a callee whose discovery is pending, register
+/// the caller with the callee while it waits, then run `after`. The caller
+/// must get the answer.
+async fn reply_after_the_route_came_back(discovery: Arc<SharedDiscovery>, after: impl FnOnce()) {
+    let callee = node_with(Some(discovery.clone()), Some(Duration::from_millis(300))).await;
+    let caller = node(None).await;
+    forget_then_answer(&callee, &caller);
+
+    caller.register_peer(callee.peer_info()).unwrap();
+    let call = caller
+        .unary("forget_and_answer")
+        .unwrap()
+        .instance(callee.instance_id())
+        .timeout(Duration::from_secs(5))
+        .send();
+    let call = tokio::spawn(call);
+    eventually("the reply never asked discovery", || discovery.live() == 1).await;
+    callee.register_peer(caller.peer_info()).unwrap();
+    after();
+
+    let reply = call.await.unwrap();
+    assert_eq!(
+        reply.expect("the reply was dropped, though the caller's route came back"),
+        Bytes::from_static(b"answer")
+    );
+
+    close(&[&callee, &caller]).await;
+}
+
+/// A reply whose lookup runs out is still sent when the caller's route came
+/// back while discovery was pending: a `_hello` or a `register_peer` can
+/// restore it. The table check before discovery ran too early to see it, so
+/// the table is read again when the lookup fails. Without that, the reply is
+/// dropped and the caller waits for its own timeout, though the reply could
+/// reach it.
+#[tokio::test]
+async fn a_reply_whose_lookup_ran_out_uses_a_route_that_came_back() {
+    let discovery = SharedDiscovery::hung();
+    reply_after_the_route_came_back(discovery, || {}).await;
+}
+
+/// The same for a discovery refusal: the route came back while discovery
+/// was deciding, and discovery then holds no record of the caller.
+#[tokio::test]
+async fn a_refused_reply_lookup_uses_a_route_that_came_back() {
+    // Knows no peer: once let go, it refuses.
+    let discovery = SharedDiscovery::gated();
+    let gate = discovery.clone();
+    reply_after_the_route_came_back(discovery, move || gate.release()).await;
+}
+
 #[tokio::test]
 async fn instance_send_to_an_unregistered_peer_resolves_through_discovery() {
     let discovery = SharedDiscovery::new();
@@ -1392,6 +1443,17 @@ async fn a_miss_past_the_pending_limit_is_refused() {
         .await
         .expect_err("the queue is full");
     assert!(format!("{error:#}").contains("pending"), "{error:#}");
+    // A send whose deadline has passed reads as a timeout, full queue or
+    // not: its caller reads `RequestTimeout` only for a lookup that ran out.
+    let error = backend
+        .resolve_peer(
+            PeerKey::Worker(WorkerId::from_u64(u64::MAX)),
+            Some(tokio::time::Instant::now()),
+            LookupFor::Send,
+        )
+        .await
+        .expect_err("the deadline has passed");
+    assert!(error.is::<crate::transports::LookupTimedOut>(), "{error:#}");
     assert_eq!(
         discovery.lookups(),
         MAX_CONCURRENT_LOOKUPS,

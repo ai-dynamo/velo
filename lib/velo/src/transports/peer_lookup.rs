@@ -86,7 +86,8 @@ pub(crate) enum LookupFor {
     Send,
     /// A reply. The deadline is this node's own bound, and the caller may
     /// still be waiting. An answer in hand is used even when it is read after
-    /// the bound, so the reply is sent whenever its peer gets registered.
+    /// the bound, so the reply is sent whenever its peer gets registered. A
+    /// failed lookup reads the table again, as the peer may be back by then.
     Reply,
 }
 
@@ -115,7 +116,7 @@ impl VeloBackend {
     ) -> anyhow::Result<InstanceId> {
         let deadline =
             deadline.unwrap_or_else(|| tokio::time::Instant::now() + UNTIMED_LOOKUP_TIMEOUT);
-        let result = tokio::select! {
+        let mut result = tokio::select! {
             biased;
             () = self.lookup_cancel.cancelled() => Err(anyhow::anyhow!(
                 "the node is shutting down; discovery for {key} was cancelled"
@@ -124,6 +125,16 @@ impl VeloBackend {
                 found.unwrap_or_else(|_| Err(LookupTimedOut(key).into()))
             }
         };
+        // A `_hello` or a `register_peer` can bring the peer back while
+        // discovery is pending or refusing, after `discover` read the table.
+        // A reply then still has a route, so it reads the table again.
+        if lookup_for == LookupFor::Reply
+            && result.is_err()
+            && !self.lookup_cancel.is_cancelled()
+            && let Some(instance) = key.registered_in(self)
+        {
+            result = Ok(instance);
+        }
         if let Some(metrics) = self.observability.as_ref() {
             metrics.record_client_resolution(match result {
                 Ok(_) => ClientResolution::DiscoverySuccess,
@@ -155,6 +166,11 @@ impl VeloBackend {
         };
         let timed_out = || lookup_for == LookupFor::Send && tokio::time::Instant::now() >= deadline;
         let teardown = &self.lookup_cancel;
+        // Before the queue is read: an expired send reads as a timeout
+        // whether or not the queue is full.
+        if timed_out() {
+            return Err(LookupTimedOut(key).into());
+        }
         let Ok(_place) = self.lookup_places.try_acquire() else {
             anyhow::bail!(
                 "{} discovery lookups are running or pending; not starting one for {key}",
