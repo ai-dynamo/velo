@@ -111,7 +111,7 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + Sync + 'static> Extension 
         Some(self.0.clone())
     }
 
-    fn on_removed(&self, _: velo_hub::store::Removal) {}
+    fn on_removed(&self, _: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 /// Register one fresh peer, opted in, with a hub whose one extension
@@ -396,7 +396,7 @@ impl Extension for FailingAttach {
         None
     }
 
-    fn on_removed(&self, _removal: velo_hub::store::Removal) {}
+    fn on_removed(&self, _removal: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 #[tokio::test]

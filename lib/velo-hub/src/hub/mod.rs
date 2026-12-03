@@ -38,6 +38,7 @@ mod extension;
 mod graph;
 mod heartbeat;
 mod lifecycle;
+mod members;
 mod registration;
 mod routes;
 mod services;
@@ -65,6 +66,7 @@ pub use context::{AttachContext, StartContext};
 pub use error::{HubError, Refusal};
 pub use extension::{Committed, Extension, IntoExtension, RegistrationView, Rejection, Txn};
 pub use graph::{Bundle, BundleInstaller, GraphError};
+pub use members::{Member, MemberExtension, MemberSet, Members, Update};
 pub use routes::{Authorized, HubJson, HubPath, credential_from_headers};
 
 use context::{Attached, Services};

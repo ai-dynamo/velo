@@ -462,7 +462,7 @@ impl Extension for Role {
         None
     }
 
-    fn on_removed(&self, removal: Removal) {
+    fn on_removed(&self, removal: Removal, _hub_id: velo_hub::protocol::HubId) {
         let mut members = self.members.lock();
         if members
             .get(&removal.id)
@@ -884,7 +884,7 @@ impl Extension for Ledger {
         }
     }
 
-    fn on_removed(&self, removal: Removal) {
+    fn on_removed(&self, removal: Removal, _hub_id: velo_hub::protocol::HubId) {
         let block = self.faults.lock().block_next_removed.take();
         if let Some((entered, release)) = block {
             let _ = entered.send(());
@@ -1129,7 +1129,7 @@ impl Extension for Roster {
         self.registered.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn on_removed(&self, removal: Removal) {
+    fn on_removed(&self, removal: Removal, _hub_id: velo_hub::protocol::HubId) {
         let mut members = self.members.lock();
         if members
             .get(&removal.id)

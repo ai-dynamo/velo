@@ -31,8 +31,8 @@ use velo::InstanceId;
 use super::extension::{Committed, Extension, RegistrationView, Rejection, Txn};
 use super::{Authorized, HubError, Lease};
 use crate::protocol::{
-    self, ExtensionProtocol, RegistrationEpoch, ServicesProtocol, WATCH_ADDED, WATCH_DISCONNECTED,
-    WATCH_INITIAL, WATCH_REMOVED,
+    self, ExtensionProtocol, HubId, RegistrationEpoch, ServicesProtocol, WATCH_ADDED,
+    WATCH_DISCONNECTED, WATCH_INITIAL, WATCH_REMOVED,
 };
 use crate::store::{Incarnation, Removal};
 
@@ -345,7 +345,7 @@ impl Extension for ServiceDirectory {
         None
     }
 
-    fn on_removed(&self, removal: Removal) {
+    fn on_removed(&self, removal: Removal, _hub_id: HubId) {
         let mut state = self.state.lock();
         // A removal of an older incarnation is stale: a later registration
         // of the owner committed since.
@@ -416,6 +416,7 @@ mod tests {
                 epoch,
                 previous,
                 extensions: &extensions,
+                hub_id: HubId::new(),
             },
         );
         Lease { incarnation, epoch }
@@ -466,15 +467,21 @@ mod tests {
         commit(&directory, owner, 1, true);
         let lease = commit(&directory, owner, 2, false);
         directory.put("svc", &auth(owner, lease)).unwrap();
-        directory.on_removed(Removal {
-            id: owner,
-            incarnation: Incarnation::from_u64(1),
-        });
+        directory.on_removed(
+            Removal {
+                id: owner,
+                incarnation: Incarnation::from_u64(1),
+            },
+            HubId::new(),
+        );
         assert_eq!(directory.instances("svc"), [owner]);
-        directory.on_removed(Removal {
-            id: owner,
-            incarnation: Incarnation::from_u64(2),
-        });
+        directory.on_removed(
+            Removal {
+                id: owner,
+                incarnation: Incarnation::from_u64(2),
+            },
+            HubId::new(),
+        );
         assert!(directory.instances("svc").is_empty());
         assert!(directory.list().is_empty());
     }

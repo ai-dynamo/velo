@@ -1096,7 +1096,7 @@ impl velo_hub::Extension for Slow {
             tokio::time::sleep(Duration::from_millis(700)).await;
         }
     }
-    fn on_removed(&self, _: velo_hub::store::Removal) {}
+    fn on_removed(&self, _: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 async fn slow_hub() -> Hub {
@@ -1340,7 +1340,7 @@ impl velo_hub::Extension for Badges {
         Some(badge)
     }
 
-    fn on_removed(&self, removal: velo_hub::store::Removal) {
+    fn on_removed(&self, removal: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {
         self.held.lock().remove(&removal.id);
     }
 
@@ -1989,7 +1989,7 @@ impl velo_hub::Extension for Exact {
         })
     }
 
-    fn on_removed(&self, _: velo_hub::store::Removal) {}
+    fn on_removed(&self, _: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 /// The typed client reads a reply from the hub's text exactly, in all
@@ -2176,7 +2176,7 @@ impl velo_hub::Extension for Gate {
     fn commit(&self, _: (), _: &velo_hub::Committed<'_>) -> Option<()> {
         None
     }
-    fn on_removed(&self, _: velo_hub::store::Removal) {}
+    fn on_removed(&self, _: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {}
     fn control_routes(self: std::sync::Arc<Self>) -> velo_hub::axum::Router {
         velo_hub::axum::Router::new().route(
             "/instances/{instance_id}/act",

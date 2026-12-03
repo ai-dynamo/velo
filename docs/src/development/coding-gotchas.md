@@ -867,3 +867,45 @@ Test: `a_reply_decoder_can_wait_for_the_last_client_to_drop`
 
 Test: `a_recovery_observer_can_open_a_typed_client_while_registration_finishes`
 (`lib/velo-hub/tests/client.rs`).
+
+## Write the reply and the member it describes in one critical section
+
+**Rule.** When a hub extension answers a registration with its state and pushes later changes to its members, add the member and read the reply in one critical section. Change the state and take the members to push to under that same lock. `Members<T>` does both: `join` runs `joined` under the lock that adds the member, and `update` and `update_global` take the push set under the lock that changes the state. An update route does not take the hub's registration lock, so that lock does not order the two.
+
+**Failure.** A worker that reads the state and then registers loses a change made between the two: the change pushes to the members it knows, which do not include the worker yet, and the worker's copy is already old. A `Members` that ran `joined` in one critical section and added the member in a second one has the same gap. An update that took the lock between the two pushed to everyone but the new member, whose reply held the old value. The ordering test failed 11 runs of 50 against that `Members`.
+
+**Test.** Force each order with a barrier. Have `joined` release the update from inside its critical section, so the update runs into the held lock and must push to the new member. Then stop the registration before its store write, and release it from inside the update's critical section, so the commit runs into the held lock and its reply must carry the new value. Record each step under the lock, and check the order, so that neither direction passes because the other order ran. No test can hold a commit between the state change and the push set of one `update`. Only the shape of `update`, with its closure inside the lock, rules out that gap.
+
+Test: `an_update_beside_a_registration_reaches_the_new_member`
+(`lib/velo-hub/tests/members.rs`).
+
+## Retire a member in the critical section that removes it, not when its `left` runs
+
+**Rule.** When a member leaves, take it out of every push set and every lease fence in the same critical section that removes it. Deliver its `left` afterwards, from a pending list, and drop it from that list only after `left` returns. Never let the member stay eligible until its `left` is delivered: delivery can stop at a timeout, and eligibility must not depend on it. Catch a panic in one `left` and go on to the next, and retry a panicked `left` once, not forever: a delivery that stops at a `left` that always panics leaves every member behind it pending, and since the next hub's `attach` delivers the pending list first, no later hub starts.
+
+**Failure.** A `Members` cleared its owners at hub shutdown by removing one owner and running its `left`, then the next. With two owners, a `left` that panicked left the second owner a member. An extension `shutdown` that outlasted `shutdown_timeout_ms` was dropped before any `left` ran, so both stayed members. In both cases a global update still pushed to the stopped hub's owners, and a lease saved from that hub overwrote the global change: the next hub's first reply carried 7, not 1.
+
+**Test.** Hold two owners and stop the hub twice: once with an extension `shutdown` that never returns and a short `shutdown_timeout_ms`, once with a first `left` that panics. After each, check that a global update's push set is empty, that each saved lease is refused with 409, and that the next hub delivers every pending `left`. Then check that a saved lease cannot overwrite a global change. Last, make one owner's `left` panic every time, and check that the other owner's `left` runs, that the next hub starts, and that the hub after it does not run that `left` again.
+
+Tests: `two_owners_are_retired_when_shutdown_times_out`,
+`a_panic_in_the_first_left_retires_every_owner`,
+`a_left_that_always_panics_does_not_block_the_next_hub`, and
+`a_saved_lease_cannot_overwrite_a_global_change`
+(`lib/velo-hub/tests/members.rs`).
+
+## Tie a registration and a removal to the hub that made them
+
+**Rule.** When one extension instance outlives a hub, check every late commit and every late removal against the hub that runs now. A commit joins only if `Committed::hub_id` names the running hub. A removal counts only if the hub id that `on_removed` gets names the running hub. Do not read "the newest hub" at the commit. Do not trust an incarnation alone, because each hub can have its own store, and two stores can issue the same incarnation. Do not ask the store either: its contents do not show which hub a removal came from.
+
+**Failure.** The first hub's store write was held while the hub began to stop. A new hub attached and registered the same peer. Then the old write went through. `Members::join` tagged the old registration with the newest hub, so it replaced the new member, and the first hub's shutdown did not retire it. The next push went to the old epoch. A registration that did not opt in removed the new member the same way. A held unregistration on the first hub named the same incarnation as the new member, and its removal erased it.
+
+A fence that asked the running hub's store failed both ways. A re-registration whose write could not be resolved kept its prior row reserved, so the fence ignored the real removal, and the member stayed in every push set. A replacement wrote its new row before its member commit, so the fence let an old hub's removal through, and an update in that gap saw no members.
+
+**Test.** Hold the first hub's store write (`gate_next_put`) or remove (`gate_next_remove`). Start its shutdown and poll it once. Attach a second hub with the same extension and register the same peer, then release the gate. Check that the member's epoch is the second hub's registration. For the store cases, fail a re-registration's write and its resolve, and hold the replacement hub before its member commit.
+
+Tests: `a_stopping_hubs_last_commit_keeps_the_replacement_member`,
+`a_stopping_hubs_last_opt_out_keeps_the_replacement_member`,
+`a_stopping_hubs_last_removal_keeps_the_replacement_member`,
+`a_reserved_record_is_not_a_member_after_an_unresolved_write`, and
+`an_old_removal_cannot_split_the_new_hubs_replacement_commit`
+(`lib/velo-hub/tests/members.rs`).

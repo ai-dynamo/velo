@@ -149,7 +149,7 @@ impl Extension for NeedsLedger {
         None
     }
 
-    fn on_removed(&self, _removal: velo_hub::store::Removal) {}
+    fn on_removed(&self, _removal: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 #[tokio::test]
@@ -937,7 +937,7 @@ impl Extension for PanicsInCommit {
         None
     }
 
-    fn on_removed(&self, _removal: velo_hub::store::Removal) {}
+    fn on_removed(&self, _removal: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 /// A commit panics while the ledger's staged value (which hid the prior
@@ -1059,7 +1059,7 @@ impl Extension for ExpiresThenPanics {
         None
     }
 
-    fn on_removed(&self, _removal: velo_hub::store::Removal) {}
+    fn on_removed(&self, _removal: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 /// The settling of a dead transaction must not reserve an entry that is
@@ -1191,7 +1191,7 @@ impl Extension for PanicsOnRemoved {
         None
     }
 
-    fn on_removed(&self, _removal: velo_hub::store::Removal) {
+    fn on_removed(&self, _removal: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {
         panic!("injected on_removed panic");
     }
 }
@@ -1460,7 +1460,7 @@ impl Extension for PanicsInPrepare {
         None
     }
 
-    fn on_removed(&self, _removal: velo_hub::store::Removal) {}
+    fn on_removed(&self, _removal: velo_hub::store::Removal, _hub_id: velo_hub::protocol::HubId) {}
 }
 
 /// A panic before the write, after the store removed the prior
