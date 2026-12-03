@@ -100,10 +100,11 @@ Test: `an_update_beside_a_registration_reaches_the_new_member`
 **Rule.** Release every lock, `DashMap` entry, and watch guard before a call
 that can block or run another party's code.
 
-- A transport runs a send's `TransportErrorHandler` inline, in the send and in
-  `Transport::unregister`. `VeloBackend` holds the route's `primary_transport`
-  shard during a send, and a handler can call back into the backend. So add no
-  backend lock around route writes, and hold nothing across
+- A transport runs a send's `TransportErrorHandler` inline: in a send that
+  fails at once, and in `Transport::unregister` for queued sends.
+  `VeloBackend` holds the route's `primary_transport` shard during a send,
+  and a handler can call back into the backend. So add no backend lock
+  around route writes, and hold nothing across
   `Transport::register`, `Transport::unregister`, or a send.
 - `DashMap::entry` write-locks the shard for a vacant entry too.
   `if let Entry::Occupied(entry) = entry { entry.remove(); }` keeps a vacant
@@ -115,8 +116,9 @@ that can block or run another party's code.
   state lock.
 - `send_replace` waits for every borrow to end. Decide under your lock,
   release it, then send. To keep order, number each decision and skip a stale
-  send. Setting `HubClient::recovered()` under the state lock deadlocked an
-  observer that held a borrow and called `ext_typed()`.
+  send. Registration and the heartbeat handler set `HubClient::recovered()`
+  under the state lock, and deadlocked an observer that held a borrow and
+  called `ext_typed()`.
 
 **Failure.** A peer-table mutex around route writes deadlocked. An unregister
 held it and waited for the shard that a failing send held, and the send's error
@@ -179,9 +181,9 @@ Test: `transports::quic::transport::tests::teardown_closes_the_connection_before
   before each call that blocks. Setup between the reading and the wait is spent
   twice.
 - An idle timer starts at the peer's first message, not at the end of our
-  setup, and a setup bound closes a peer that never answers. Otherwise the UCX
-  idle reaper closes A's endpoint while B's first frame waits for B's
-  `ucp_ep_create`, and B's next Messages to A are lost.
+  setup, and a setup bound closes a peer that never answers or died.
+  Otherwise the UCX idle reaper closes A's endpoint while B's first frame
+  waits for B's `ucp_ep_create`, and B's next Messages to A are lost.
 - A test that waits for an operation and then its counters starts one deadline
   before the operation, and reports which wait expired. A deadline on the
   counters alone never starts when a reply is missing.
@@ -229,7 +231,8 @@ delayed tick failed the test.
 one alone still stops the reply. To show
 that the mux watchdog fired, wait for the anchor to go, the sender's channel to
 close, and no live slot. To show that it did not, wait for it to judge more
-windows than a firing needs (`watchdog_windows`).
+windows than a firing needs (`watchdog_windows`). Run one tick by hand where a
+late tick lands.
 
 Test: `streaming::messenger_mux::peer_batcher::tests::egress::a_delayed_payload_refusal_reply_spares_a_reused_slot`
 (`lib/velo/src/streaming/messenger_mux/peer_batcher/tests/egress.rs`).
@@ -238,14 +241,14 @@ Test: `streaming::messenger_mux::peer_batcher::tests::egress::a_delayed_payload_
 
 **Rule.** The test's own steps must not change what it checks, or fail because
 the event has already happened. A read can give credit back, and a send can
-find the call ended. When the server can end a call, do not `unwrap` a send on
-the channel that feeds it. Read the verdict from the response.
+find the call ended. The mux watchdog ends a stream whose sender holds credit
+and sends nothing for three heartbeat windows, so a watchdog test failed on its
+own send. When the server can end a call, do not `unwrap` a send on the channel
+that feeds it. Read the verdict from the response.
 
 **Failure.** A gRPC test sent an oversized frame and then the terminal. The
 server ended the call, which dropped the request body, and the terminal send
-failed with `SendError`. The mux watchdog ends a stream whose sender holds
-credit and sends nothing for three heartbeat windows. A watchdog test then
-failed on its own send.
+failed with `SendError`.
 
 **Test.** Wait for `Sender::closed`, then send: the send fails every time. Wait
 300 ms before the sends, or four windows after the first read. Hold credit back
@@ -262,6 +265,8 @@ work, a short timeout, or a wake.
 
 - `tokio::time::timeout` polls the inner future before its timer, so an
   operation that finished while the test was descheduled returns its result.
+  A GET-cancel test with a 1 ms timeout now holds the owner's progress thread,
+  aborts the GET task, and asserts that the GET is still in flight.
 - Another wake (a heartbeat, a credit reply, a timer) can reach a task while
   its poll runs. tokio then marks it notified, and it runs on another worker.
   So no test can force a stall behind the LIFO slot. Assert the workaround, and
@@ -278,8 +283,7 @@ work, a short timeout, or a wake.
 **Failure.** The UCX reaper test sent 64 MiB over the tcp lane to keep GETs in
 flight through a 10 ms idle window, and under load the transfer finished first.
 A GET on the tcp lane needs the owner's progress thread, so the test now holds
-it with the `progress_hold` seam. A GET-cancel test with a 1 ms timeout does
-too, and asserts that the GET is still in flight.
+it with the `progress_hold` seam.
 
 **Test.** If the code has no gate, add a `#[cfg(test)]` seam. Hold it, check the
 state, run the check, release it, under load. Force the other interleaving under
@@ -352,7 +356,8 @@ frame from B had reached A for the 500 ms timeout.
 each move. The count `eps_reaped_while_active` must stay 0, and rise when the
 inbound stamp is removed. Before a move, wait for `inflight_ops` to reach 0,
 then two passes (`sends_completed`): otherwise a send completion, made late by
-a 300 ms sleep in `send_trampoline`, stamps the moved time.
+a 300 ms sleep in `send_trampoline`, stamps the moved time, and the endpoint
+is idle for exactly the timeout, which a reap needs to exceed.
 
 Test: `transports::ucx::transport::tests::a_peer_that_keeps_sending_responses_keeps_its_endpoint`
 (`lib/velo/src/transports/ucx/tests.rs`).
@@ -367,11 +372,12 @@ own. Assert a line that must appear before one that must not.
 `tracing` decides once per call site, for the whole process, whether a
 subscriber wants it. A `set_default` subscriber is seen only on its own thread.
 A site first reached on a thread with no subscriber is unwanted everywhere, so
-the test's line is dropped and an absence check passes for nothing.
+the test's line is dropped and an absence check passes for nothing. One
+capture caught nothing, not even start-up lines, so its "no warning" check
+meant nothing.
 
 **Failure.** A QUIC test failed with "nothing warned" although its writer
-reached the `warn!`, because another test reached it first. Another capture
-caught nothing, not even start-up lines, so its "no warning" check meant nothing.
+reached the `warn!`, because another test reached it first.
 
 **Test.** Hold the `set_default` subscriber, and reach the call site first from
 a thread with no subscriber: the old test fails every time. Change the
@@ -392,13 +398,13 @@ port bound and closed for a "dead" address is free, and another test in a full
 - For a connect that fails, keep a socket bound that never listens
   (`tokio::net::TcpSocket::bind`, no `listen`), without `SO_REUSEADDR` or
   `SO_REUSEPORT`, in a named variable. The kernel refuses the connect.
+  Otherwise a TCP writer's connect to a freed port succeeds, and its test hangs.
 - To check that a socket closed, read `/proc/self/fd` (skip where missing). Do
-  not connect to the freed port.
+  not connect to the freed port: `closed_releases_running_listener` found
+  another test's listener there.
 
 **Failure.** Another test's ZMQ ROUTER took the ZMQ drain test's freed port,
-and the "dead" peer got every frame. A TCP writer's connect to a freed port
-succeeded, and its test hung. `closed_releases_running_listener` connected to
-its freed port and found another test's listener.
+and the "dead" peer got every frame.
 
 **Test.** Bind a listener to the freed port first: the old test fails every
 time. With the port held, that bind fails with `EADDRINUSE`.
@@ -422,11 +428,12 @@ signal before you guess its cause.
   tokio workers), and stack probes make a large frame, such as 256 KiB, touch
   it. This holds in debug and `-C instrument-coverage` (Coverage job) builds,
   unless SIGSEGV had a handler or was ignored when Rust started. Look at native
-  code, `unsafe`, and the host. A memory limit gives SIGKILL (exit 137).
+  code, `unsafe`, and the host. A memory limit gives SIGKILL (exit 137). A
+  bare SIGSEGV in CI looked like an overflow, but `RUST_MIN_STACK` at 64 KiB
+  or 128 KiB gave SIGABRT every time.
 
 **Failure.** With software RMA off, UCX tests of a GET in flight passed because
-the GET was refused. A bare SIGSEGV in CI looked like an overflow, but
-`RUST_MIN_STACK` at 64 KiB or 128 KiB gave SIGABRT every time.
+the GET was refused.
 
 **Test.** Rerun the binary from a test, overflow a 64 KiB stack in the child,
 and check for SIGABRT and the message. With `trap '' SEGV`, it must fail with a
