@@ -182,7 +182,7 @@ async fn set(State(ext): State<Arc<EngineConfig>>, auth: Authorized, HubJson(con
 }
 ```
 
-The doc comment of `MemberExtension` has this example in full, and `cargo test --doc` compiles it. The full `Extension` stays for an extension that hides or revokes in `prepare`. velo-hub can have only one blanket impl of `Extension`.
+The doc comment of `MemberExtension` has this example in full, and `cargo test --all-features --doc -p velo-hub` compiles it. The full `Extension` stays for an extension that hides or revokes in `prepare`. velo-hub can have only one blanket impl of `Extension`.
 
 ## Registration
 

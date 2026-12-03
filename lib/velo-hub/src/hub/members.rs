@@ -10,17 +10,20 @@
 //! [`Members::update_global`]) changes the state and takes the members to
 //! push to in one critical section. So an update that runs
 //! beside a registration either runs before the commit, and the reply
-//! carries the new state, or it sees the new member and pushes to it. The
-//! only way to change the state returns who to push to, so no extension can
-//! forget that half.
+//! carries the new state, or it sees the new member and pushes to it. That
+//! guarantee covers `update` and `update_global` only. The membership hooks
+//! (`join`, `leave`, `remove`, `attach`, `clear`) also get the state
+//! mutably, but return no push set: a hook that changes state other members
+//! read must push that change itself.
 //!
 //! [`MemberExtension`] is the short form of [`Extension`] for an extension
 //! that only keeps members. A blanket impl makes every `MemberExtension` an
 //! `Extension`, and does the fencing that each extension must otherwise
 //! write by hand.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use axum::Router;
@@ -103,11 +106,19 @@ struct Table<T> {
     members: HashMap<InstanceId, Member>,
     /// Retired members whose `left` has not returned yet, sorted by id.
     /// No push set or lease fence sees them.
-    retired: Vec<Member>,
+    retired: VecDeque<Pending>,
     /// The hub that attached last, until `retire` sees it stop.
     running: Option<Running>,
     /// Whether any hub attached.
     attached: bool,
+}
+
+/// A retired member whose `left` is still to run.
+#[derive(Clone, Copy)]
+struct Pending {
+    member: Member,
+    /// Whether its `left` panicked once already.
+    panicked: bool,
 }
 
 /// The hub whose members the table holds.
@@ -130,7 +141,7 @@ impl<T> Members<T> {
             table: parking_lot::Mutex::new(Table {
                 state,
                 members: HashMap::new(),
-                retired: Vec::new(),
+                retired: VecDeque::new(),
                 running: None,
                 attached: false,
             }),
@@ -258,19 +269,25 @@ impl<T> Members<T> {
         let Table {
             members, retired, ..
         } = table;
-        retired.extend(members.drain().map(|(_, member)| member));
-        retired.sort_by_key(|member| member.id.as_u128());
+        retired.extend(members.drain().map(|(_, member)| Pending {
+            member,
+            panicked: false,
+        }));
+        retired
+            .make_contiguous()
+            .sort_by_key(|pending| pending.member.id.as_u128());
     }
 
     /// [`Retire`](Self::retire) the members of every hub that stops, then
     /// run `leave` for each pending member, one at a time, in one critical
     /// section.
     ///
-    /// A member leaves the pending list only after its `leave` returns. So
-    /// if a `leave` panics, that member and the rest stay pending, still
-    /// retired, and the next `clear` or `attach` runs `leave` for them,
-    /// again for the one that panicked. Delivery is best-effort; retiring
-    /// is not.
+    /// A `leave` that panics does not stop the others. The member it
+    /// panicked for stays pending, still retired, and the next `clear` or
+    /// `attach` runs `leave` for it once more. If that panics too, the
+    /// member is dropped with an error log, so a `leave` that always
+    /// panics cannot fail every later hub's `attach`. Delivery is
+    /// best-effort; retiring is not.
     pub fn clear(&self, leave: impl FnMut(&mut T, Member)) {
         self.retire();
         self.deliver(leave);
@@ -279,10 +296,32 @@ impl<T> Members<T> {
     fn deliver(&self, mut leave: impl FnMut(&mut T, Member)) {
         let mut table = self.table.lock();
         let Table { state, retired, .. } = &mut *table;
-        while let Some(&member) = retired.first() {
-            leave(state, member);
-            retired.remove(0);
+        let mut again = VecDeque::new();
+        while let Some(&pending) = retired.front() {
+            // No lock poisons: the table's mutex is a parking_lot one.
+            let outcome = catch_unwind(AssertUnwindSafe(|| leave(state, pending.member)));
+            retired.pop_front();
+            if outcome.is_ok() {
+                continue;
+            }
+            if pending.panicked {
+                tracing::error!(
+                    member = %pending.member.id,
+                    "a member extension's left panicked twice; dropping the member's cleanup"
+                );
+            } else {
+                tracing::warn!(
+                    member = %pending.member.id,
+                    "a member extension's left panicked; the next clear or attach runs it again"
+                );
+                again.push_back(Pending {
+                    panicked: true,
+                    ..pending
+                });
+            }
         }
+        // `again` is a subsequence of a sorted list, so still sorted.
+        *retired = again;
     }
 
     /// An owner-scoped write: change the state with `update`, and take the

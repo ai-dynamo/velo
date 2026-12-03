@@ -54,19 +54,31 @@ struct ConfigState {
     log: Vec<String>,
 }
 
+/// Two one-shot signals, each waited on with a deadline, so a join that
+/// never comes fails the test instead of hanging it.
+struct JoinPause {
+    entered: std::sync::mpsc::Sender<()>,
+    proceed: std::sync::mpsc::Receiver<()>,
+}
+
+const JOIN_PAUSE_DEADLINE: Duration = Duration::from_secs(10);
+
 #[derive(Default)]
 struct Config {
     members: Members<ConfigState>,
     pause_next_attach: Mutex<Option<Arc<Gate>>>,
     panic_after_next_left: Mutex<bool>,
+    /// Every `left` for this owner panics.
+    panic_in_every_left_for: Mutex<Option<InstanceId>>,
     panic_before_start_future: bool,
     stall_next_shutdown: Mutex<bool>,
     /// The next `shutdown` of the extension waits here, after the blanket
     /// impl retired the members and before it runs their `left`.
     pause_next_shutdown: Mutex<Option<Arc<Gate>>>,
-    /// The next `joined` waits here, inside the critical section that
-    /// adds the member, so a test can start an update while it is held.
-    pause_next_join: Mutex<Option<Arc<std::sync::Barrier>>>,
+    /// The next `joined` signals here, inside the critical section that
+    /// adds the member, and waits for the test to start an update while it
+    /// is held.
+    pause_next_join: Mutex<Option<JoinPause>>,
 }
 
 impl Config {
@@ -126,10 +138,16 @@ impl MemberExtension for Config {
     fn joined(&self, state: &mut ConfigState, owner: InstanceId, _payload: ()) -> Option<u64> {
         state.joins += 1;
         state.log.push(format!("join {owner}"));
-        if let Some(barrier) = self.pause_next_join.lock().take() {
+        if let Some(pause) = self.pause_next_join.lock().take() {
             // A worker thread blocked in a plain wait can strand a task in
             // its LIFO slot; see the coding gotchas.
-            tokio::task::block_in_place(|| barrier.wait());
+            tokio::task::block_in_place(|| {
+                pause.entered.send(()).unwrap();
+                pause
+                    .proceed
+                    .recv_timeout(JOIN_PAUSE_DEADLINE)
+                    .expect("the update never started");
+            });
         }
         Some(state.value)
     }
@@ -139,6 +157,9 @@ impl MemberExtension for Config {
         state.log.push(format!("leave {owner}"));
         if std::mem::take(&mut *self.panic_after_next_left.lock()) {
             panic!("injected failure after cleaning up one member");
+        }
+        if *self.panic_in_every_left_for.lock() == Some(owner) {
+            panic!("injected failure in every left for {owner}");
         }
     }
 
@@ -269,12 +290,19 @@ async fn an_update_beside_a_registration_reaches_the_new_member() {
     let auth = authorized(&hub, writer.instance_id(), &response);
 
     // 1. The update meets the join's critical section.
-    let barrier = Arc::new(std::sync::Barrier::new(2));
-    *config.pause_next_join.lock() = Some(barrier.clone());
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (proceed, proceed_rx) = std::sync::mpsc::channel();
+    *config.pause_next_join.lock() = Some(JoinPause {
+        entered: entered_tx,
+        proceed: proceed_rx,
+    });
     let updater = tokio::task::spawn_blocking({
         let config = config.clone();
         move || {
-            barrier.wait();
+            entered
+                .recv_timeout(JOIN_PAUSE_DEADLINE)
+                .expect("joined never ran");
+            proceed.send(()).unwrap();
             config.set(&auth, 1).unwrap()
         }
     });
@@ -656,6 +684,12 @@ async fn a_check_sees_one_point_in_time_and_joined_cannot_refuse() {
         gate.release();
     };
     let (response, ()) = tokio::join!(post_register(&hub, &request, None), close_registration);
+    // Registration is closed now, so `check` refuses the next registrant.
+    let late = request_with(
+        &make_peer(),
+        &[(ConfigProtocol::NAME, serde_json::Value::Null)],
+    );
+    let late_status = post_register(&hub, &late, None).await.status();
     let recipients = ext.members.update_global(|_| ()).push_to.len();
     hub.shutdown().await.unwrap();
     assert_eq!(response.status(), 200, "joined cannot refuse");
@@ -664,7 +698,14 @@ async fn a_check_sees_one_point_in_time_and_joined_cannot_refuse() {
         1,
         "joined must see the state that changed after check"
     );
-    assert_eq!(recipients, 1, "a registrant that passed check is a member");
+    assert_eq!(
+        late_status, 409,
+        "check refuses once registration is closed"
+    );
+    assert_eq!(
+        recipients, 1,
+        "a registrant that passed check is a member, and the refused one is not"
+    );
 }
 
 /// The members of an earlier hub must be gone before any code of the new
@@ -865,9 +906,9 @@ async fn two_owners_are_retired_when_shutdown_times_out() {
 /// The first `left` panics while the stopping hub delivers it. The hub
 /// catches the panic. Both owners must already be retired, not only the one
 /// whose `left` ran: a global update pushes to neither, and neither lease
-/// writes. Delivery is best-effort: an owner leaves the pending list only
-/// after its `left` returns, so the next hub's `attach` runs `left` again
-/// for the owner whose `left` panicked, then for the other: three calls.
+/// writes. The panic does not stop delivery: the other owner's `left`
+/// runs too, and the next hub's `attach` runs `left` once more for the
+/// owner whose `left` panicked: three calls.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_panic_in_the_first_left_retires_every_owner() {
     let ext = Arc::new(Config::default());
@@ -876,7 +917,11 @@ async fn a_panic_in_the_first_left_retires_every_owner() {
     first.shutdown().await.unwrap();
     drop(first);
 
-    assert_eq!(ext.counts(), (2, 1), "the first left ran, then panicked");
+    assert_eq!(
+        ext.counts(),
+        (2, 2),
+        "the first left panicked, and the second still ran"
+    );
     let recipients = ext.members.update_global(|state| state.value = 1).push_to;
     assert!(
         recipients.is_empty(),
@@ -888,8 +933,60 @@ async fn a_panic_in_the_first_left_retires_every_owner() {
     }
 
     let (_, second) = config_hub(ext.clone()).await;
-    assert_eq!(ext.counts(), (2, 3), "attach delivers every pending left");
+    assert_eq!(ext.counts(), (2, 3), "attach retries the panicked left");
     second.shutdown().await.unwrap();
+}
+
+/// A `left` that panics every time for one owner must not stop the other
+/// owners' `left`, nor every later hub's startup. The pending list holds
+/// the first owner by id, so a delivery that stopped at the panic would
+/// leave the other pending behind it, and the next hub's `attach` would
+/// panic at the same owner and fail to start, and so would every hub
+/// after it. Delivery goes past a panic, and retries an owner once: its
+/// `left` runs at hub shutdown and once more at the next `attach`, then
+/// the owner is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_left_that_always_panics_does_not_block_the_next_hub() {
+    let ext = Arc::new(Config::default());
+    let (first, leases) = two_member_hub(&ext, DEFAULT_SHUTDOWN_TIMEOUT).await;
+    let poisoned = leases
+        .iter()
+        .map(|lease| lease.owner)
+        .min_by_key(|owner| owner.as_u128())
+        .unwrap();
+    *ext.panic_in_every_left_for.lock() = Some(poisoned);
+    first.shutdown().await.unwrap();
+    drop(first);
+    assert_eq!(
+        ext.counts(),
+        (2, 2),
+        "the other owner's left ran past the panic"
+    );
+
+    let second = Hub::builder(config())
+        .extension(ext.clone())
+        .serve()
+        .await
+        .expect("a panicking left must not fail the next hub's attach");
+    assert_eq!(
+        ext.counts(),
+        (2, 3),
+        "attach retried the panicked left once"
+    );
+    second.shutdown().await.unwrap();
+    drop(second);
+
+    let third = Hub::builder(config())
+        .extension(ext.clone())
+        .serve()
+        .await
+        .unwrap();
+    assert_eq!(
+        ext.counts(),
+        (2, 3),
+        "a left that panicked twice is dropped"
+    );
+    third.shutdown().await.unwrap();
 }
 
 /// A lease saved from a hub whose shutdown did not finish must not

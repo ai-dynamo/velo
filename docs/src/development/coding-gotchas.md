@@ -881,14 +881,15 @@ Test: `an_update_beside_a_registration_reaches_the_new_member`
 
 ## Retire a member in the critical section that removes it, not when its `left` runs
 
-**Rule.** When a member leaves, take it out of every push set and every lease fence in the same critical section that removes it. Deliver its `left` afterwards, from a pending list, and drop it from that list only after `left` returns. Never let the member stay eligible until its `left` is delivered: delivery can stop at a panic or a timeout, and eligibility must not depend on it.
+**Rule.** When a member leaves, take it out of every push set and every lease fence in the same critical section that removes it. Deliver its `left` afterwards, from a pending list, and drop it from that list only after `left` returns. Never let the member stay eligible until its `left` is delivered: delivery can stop at a timeout, and eligibility must not depend on it. Catch a panic in one `left` and go on to the next, and retry a panicked `left` once, not forever: a delivery that stops at a `left` that always panics leaves every member behind it pending, and since the next hub's `attach` delivers the pending list first, no later hub starts.
 
 **Failure.** A `Members` cleared its owners at hub shutdown by removing one owner and running its `left`, then the next. With two owners, a `left` that panicked left the second owner a member. An extension `shutdown` that outlasted `shutdown_timeout_ms` was dropped before any `left` ran, so both stayed members. In both cases a global update still pushed to the stopped hub's owners, and a lease saved from that hub overwrote the global change: the next hub's first reply carried 7, not 1.
 
-**Test.** Hold two owners and stop the hub twice: once with an extension `shutdown` that never returns and a short `shutdown_timeout_ms`, once with a first `left` that panics. After each, check that a global update's push set is empty, that each saved lease is refused with 409, and that the next hub delivers every pending `left`. Then check that a saved lease cannot overwrite a global change.
+**Test.** Hold two owners and stop the hub twice: once with an extension `shutdown` that never returns and a short `shutdown_timeout_ms`, once with a first `left` that panics. After each, check that a global update's push set is empty, that each saved lease is refused with 409, and that the next hub delivers every pending `left`. Then check that a saved lease cannot overwrite a global change. Last, make one owner's `left` panic every time, and check that the other owner's `left` runs, that the next hub starts, and that the hub after it does not run that `left` again.
 
 Tests: `two_owners_are_retired_when_shutdown_times_out`,
-`a_panic_in_the_first_left_retires_every_owner`, and
+`a_panic_in_the_first_left_retires_every_owner`,
+`a_left_that_always_panics_does_not_block_the_next_hub`, and
 `a_saved_lease_cannot_overwrite_a_global_change`
 (`lib/velo-hub/tests/members.rs`).
 
