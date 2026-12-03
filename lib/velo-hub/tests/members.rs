@@ -1361,3 +1361,56 @@ async fn an_old_removal_cannot_split_the_new_hubs_replacement_commit() {
         "foreign removal split a replacement into a leave and a later join"
     );
 }
+
+/// The `MemberExtension` example must send each push with the member's
+/// registration epoch. Two registrations of one instance can both see the
+/// same version, so a push that carries only the instance and the config
+/// cannot tell the member which registration it is for, and the trait's
+/// rule says a push for any other registration changes nothing.
+#[test]
+fn the_member_extension_example_keeps_the_recipient_epoch() {
+    let source = include_str!("../src/hub/members.rs");
+    let (_, example) = source.split_once("/// # Example").unwrap();
+    let (example, _) = example.split_once("pub trait MemberExtension").unwrap();
+    // These arguments are identical for two registrations of the same peer.
+    assert!(
+        !example.contains("push(member.id, &update.value)"),
+        "the example hands the sender an instance id and a config with no registration epoch"
+    );
+}
+
+/// The callback reports that the registration ended. A recovery can still
+/// own the same store row, so the migration must mention that exception.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removal_migration_covers_a_callback_for_a_reserved_row() {
+    use velo_hub::store::HubStore;
+    use velo_hub::store::testing::PutFault;
+
+    let ext = Arc::new(Config::default());
+    let (store, hub) = config_hub(ext.clone()).await;
+    let peer = make_peer();
+    let prior = join(&hub, &peer, None).await;
+    let incarnation = store.current_incarnation(peer.instance_id()).unwrap();
+    store.fault_next_put(PutFault::IndeterminateNotWritten);
+    store.fail_next_resolve();
+    let request = request_with(&peer, &[(ConfigProtocol::NAME, serde_json::Value::Null)]);
+    let response = post_register(&hub, &request, Some(&prior.credential)).await;
+    assert_eq!(error_code(response).await, ErrorCode::Recovered);
+    assert_eq!(ext.counts(), (1, 1), "the removal callback ran");
+    assert_eq!(
+        store.current_incarnation(peer.instance_id()),
+        Some(incarnation)
+    );
+    assert_eq!(post_register(&hub, &request, None).await.status(), 401);
+    hub.shutdown().await.unwrap();
+
+    let migration = include_str!("../../../docs/src/guides/migrate-hub-extensions.md");
+    let section = migration
+        .split("\n## ")
+        .find(|section| section.contains("fn on_removed"))
+        .unwrap();
+    assert!(
+        section.contains("reserv"),
+        "on_removed ran while the same row was still reserved"
+    );
+}
