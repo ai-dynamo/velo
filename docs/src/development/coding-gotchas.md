@@ -891,6 +891,27 @@ Test: `peer_miss_tests::a_reply_whose_lookup_ran_out_uses_a_route_that_came_back
 `peer_miss_tests::a_refused_reply_lookup_uses_a_route_that_came_back`
 (`lib/velo/src/peer_miss_tests.rs`).
 
+## Start a lower-bound clock before the call that starts the work
+
+**Rule.** A test that asserts work took at least some time must start its
+clock before the call that starts the work. A send is eager: the remote
+handler can run before `send` returns. Between the call and the clock read,
+the test's thread can be preempted.
+
+**Failure.** A unary handler slept 500 ms. The test called `send` and then
+started its clock, and it asserted that the answer took at least 500 ms. On
+a loaded CI runner the thread lost the CPU after `send`, so the handler's
+sleep was partly over before the clock started. By the test's clock the
+answer took less than 500 ms, and the test failed, though nothing was
+wrong.
+
+**Test.** Put a 100 ms `std::thread::sleep` between the call and the clock
+read. With the clock after the call, the assertion fails. With the clock
+before it, the assertion passes.
+
+Test: `admitted_finishes_while_a_unary_response_is_outstanding`
+(`lib/velo/tests/send_results.rs`).
+
 ## A watch guard borrowed in a statement lives to the end of that statement
 
 **Rule.** Do not run caller code while you hold a `tokio::sync::watch` read guard. A guard from `borrow()` in `f(rx.borrow().clone())` lives until the end of the statement, so `f` runs under it. Copy the value into a local in one statement, then pass the local on in the next.
