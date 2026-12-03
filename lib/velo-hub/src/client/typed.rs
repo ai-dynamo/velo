@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::{ClientError, ExtClient};
-use crate::protocol::{ExtensionProtocol, RegisterResponse};
+use crate::protocol::{ExtensionProtocol, RegisterResponse, RegistrationEpoch};
 
 /// The extensions a registration opts into: one JSON payload per extension,
 /// keyed by the extension's name. Build it with [`with`](Self::with) from an
@@ -45,16 +45,12 @@ impl Extensions {
     ///
     /// # Errors
     ///
-    /// The payload goes on the wire as a `serde_json::Value`, so this fails
-    /// when the payload does not serialize to one. That includes a payload
-    /// that serializes to JSON but holds a number a `Value` cannot hold.
-    /// Without serde_json's `arbitrary_precision` feature, an integer above
-    /// `u64::MAX` or below `i64::MIN` fails with serde_json's "number out of
-    /// range" error. With that feature enabled anywhere in this build, a
-    /// `Value` holds any JSON number, and `with` keeps such an integer
-    /// exact. The hub reads the payload into its own `Value`, so the
-    /// integer reaches the extension exactly only when the hub's build
-    /// enables the feature too.
+    /// Fails when the payload does not serialize to a `serde_json::Value`,
+    /// the form it travels in. Without serde_json's `arbitrary_precision`
+    /// feature, that includes an integer above `u64::MAX` or below
+    /// `i64::MIN` ("number out of range"). This checks only the client's
+    /// build: a hub built without the feature fails to decode such an
+    /// integer. Send a wide integer as a string to work with both.
     pub fn with<P: ExtensionProtocol>(
         mut self,
         payload: P::Registration,
@@ -149,6 +145,18 @@ impl<P: ExtensionProtocol> TypedExtClient<P> {
         // that decodes, and a decoder is the caller's code.
         let registration = self.registration.borrow().clone();
         decode_reply::<P>(registration)
+    }
+
+    /// The epoch of the registration the client holds now, `None` while it
+    /// holds none. Use it to check an epoch you already have, such as a
+    /// push's. It does not tell which registration a reply from another
+    /// call belongs to, because the registration can change in between.
+    /// Take a reply and its epoch from one `RegisterResponse` instead.
+    pub fn epoch(&self) -> Option<RegistrationEpoch> {
+        self.registration
+            .borrow()
+            .as_ref()
+            .map(|registration| registration.epoch)
     }
 
     /// Follow `P`'s reply as the registration changes: a new registration

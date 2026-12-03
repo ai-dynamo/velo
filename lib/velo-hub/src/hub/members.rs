@@ -68,9 +68,12 @@ pub struct Update<R> {
 ///
 /// - Call [`join`](Self::join) from `commit` and make the reply inside its
 ///   closure. A reply made outside it can miss an update.
-/// - Change the state only through [`update`](Self::update) or
-///   [`update_global`](Self::update_global), and push the new state to the
-///   members it returns, after it returns.
+/// - Outside the membership hooks, change the state only through
+///   [`update`](Self::update) or [`update_global`](Self::update_global),
+///   and push the new state to the members it returns, after it returns.
+///   The closures of `join`, `leave`, `remove`, `attach` and `clear` get
+///   the state too, but no push set: a change there that other members
+///   read is the hook's own to push.
 /// - Call [`attach`](Self::attach) first in `attach`, the first hook a hub
 ///   runs, with the hub's [`AttachContext`]. Call [`retire`](Self::retire)
 ///   first in `shutdown`, and [`clear`](Self::clear) last in it. A hub that
@@ -482,11 +485,12 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 ///   [`shutdown`](Self::shutdown), the hub's `shutdown` retires every
 ///   member of that hub at once: no push and no lease write sees it from
 ///   then on. A newer hub that already attached keeps its members. After
-///   your `shutdown`, it runs `left` for each, one at a time. If a `left`
-///   panics, or the hub stops waiting for `shutdown`, the rest stay
-///   pending, and the next hub's `attach` runs their `left` before your
-///   [`attach`](Self::attach). `left` can then run twice for an owner whose
-///   first `left` panicked.
+///   your `shutdown`, it runs `left` for each, one at a time. A `left`
+///   that panics does not stop the others: its member stays pending, and
+///   the next hub's `attach` runs its `left` once more, before your
+///   [`attach`](Self::attach). A second panic drops it with an error log.
+///   If the hub stops waiting for `shutdown`, the members whose `left` has
+///   not run stay pending in the same way.
 ///
 /// # Ordering
 ///
@@ -515,8 +519,11 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 ///
 /// Members share a versioned config. A registrant gets the current config
 /// in its reply. A member's `POST` changes it, and the route pushes the new
-/// config to the members that `update` returns. The pushes run in a spawned
-/// task, so a client that disconnects does not cut them off.
+/// config to the members that `update` returns. Each push carries the
+/// epoch of the member's registration: two registrations of one instance
+/// can both see version 9, and only the epoch tells the member which one a
+/// push is for. The pushes run in a spawned task, so a client that
+/// disconnects does not cut them off.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -525,8 +532,9 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 /// use velo_hub::axum::routing::post;
 /// use velo_hub::axum::Router;
 /// use velo_hub::protocol::ExtensionProtocol;
+/// use velo_hub::protocol::RegistrationEpoch;
 /// use velo_hub::velo::InstanceId;
-/// use velo_hub::{Authorized, HubError, HubJson, MemberExtension, Members};
+/// use velo_hub::{Authorized, HubError, HubJson, Member, MemberExtension, Members, Refusal};
 ///
 /// #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 /// pub struct Versioned {
@@ -571,26 +579,40 @@ type Reply<E> = <<E as MemberExtension>::Protocol as ExtensionProtocol>::Reply;
 ///     auth: Authorized,
 ///     HubJson(config): HubJson<String>,
 /// ) -> Result<(), HubError> {
+///     // Each later join replies with this config. A reply over the hub's
+///     // 64 KiB limit would fail every join, so refuse it here.
+///     let largest = Versioned { version: u64::MAX, config };
+///     if serde_json::to_vec(&largest).map_or(true, |json| json.len() > 64 * 1024) {
+///         return Err(Refusal::new("the config is too big").into());
+///     }
 ///     let update = ext.members().update(&auth, |state| {
 ///         state.version += 1;
-///         state.config = config;
+///         state.config = largest.config;
 ///         state.clone()
 ///     })?;
-///     // After the lock, and in a task of its own: axum drops this handler
-///     // when its client disconnects, which would stop a loop here at its
-///     // next await, and the rest of the members would miss the update.
+///     // After the lock, in a task: axum drops this handler when its client
+///     // disconnects, and a loop here would stop at its next await.
 ///     tokio::spawn(async move {
 ///         for member in update.push_to {
-///             push(member.id, &update.value).await;
+///             push(member, &update.value).await;
 ///         }
 ///     });
 ///     Ok(())
 /// }
 ///
-/// /// Sends `config` to `member`, over velo or a watch route. A member
-/// /// keeps the highest version it has seen, from a reply or a push.
-/// async fn push(member: InstanceId, config: &Versioned) {
-///     let _ = (member, config);
+/// /// What a push carries: the config, and the registration it is for.
+/// #[derive(serde::Serialize)]
+/// pub struct Push<'a> {
+///     pub epoch: RegistrationEpoch,
+///     pub config: &'a Versioned,
+/// }
+///
+/// /// Sends `config` to `member.id`, over velo or a watch route. The member
+/// /// applies a push only for the registration it holds, and keeps the
+/// /// highest version within it.
+/// async fn push(member: Member, config: &Versioned) {
+///     let push = Push { epoch: member.epoch, config };
+///     let _ = (member.id, push);
 /// }
 ///
 /// // The hub takes it like any extension.
