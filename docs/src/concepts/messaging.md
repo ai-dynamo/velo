@@ -52,7 +52,7 @@ The clock starts at `send()`. It covers the wait for a response slot, discovery,
 
 At expiry, the call gives back its response slot, also when the caller keeps the result. A reply that arrives later is discarded. The remote can still run the handler. A call without `.timeout` makes no timer.
 
-When the request's payload is staged, the timeout also bounds the receiver's fetch of it. At expiry the receiver gives up the fetch and its response slot, the handler does not run, and the sender frees the payload. See [Transparent staging](rendezvous.md#the-fetch-has-a-deadline).
+When the request's payload is staged, the timeout also bounds the receiver's fetch of it. At expiry the receiver gives up the fetch and its response slot, the handler does not run, and the sender frees the payload. A handler that defers the payload runs before the fetch, so for it `take_payload()` fails at expiry instead ([Deferring a large payload](#deferring-a-large-payload)). See [Transparent staging](rendezvous.md#the-fetch-has-a-deadline).
 
 A remote that forgot the caller still answers when it has a discovery backend. Replies go through the remote's own peer table, over the transport the request came in on but not over the connection of the request. When the reply's peer is not in that table, the remote resolves it with `PeerDiscovery::discover_by_worker_id`, registers it, and sends. Each miss runs its own lookup. A send that names an instance the table does not hold resolves the same way, through `discover_by_instance_id`, unless it also names a transport: such a send fails at once with `PeerNotRegistered`. A send that names a transport and a worker the table does not hold resolves the worker first, then checks the transport.
 

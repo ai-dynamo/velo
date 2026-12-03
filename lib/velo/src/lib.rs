@@ -531,8 +531,9 @@ impl VeloBuilder {
     ///
     /// A message whose payload is over the staging threshold (256 KiB) does
     /// not carry the payload. The sender stages it, and this instance fetches
-    /// it from the sender before the handler runs. The fetch holds one of this
-    /// instance's response slots and the message's drain guard until it ends.
+    /// it from the sender before the handler runs, unless the handler defers
+    /// it (`defer_large_payload()`). The fetch holds one of this instance's
+    /// response slots and the message's drain guard until it ends.
     ///
     /// A sync or unary call with a `.timeout` already bounds the fetch: the
     /// sender sends what is left of it with the message. This bound covers the
@@ -541,7 +542,9 @@ impl VeloBuilder {
     ///
     /// When it runs out, the fetch is dropped, its response slot is released,
     /// the handler does not run, and a sync or unary caller gets an error
-    /// reply.
+    /// reply. A handler that defers its payload runs before the fetch, so for
+    /// it the bound fails `take_payload()` instead, and the caller gets the
+    /// handler's reply.
     ///
     /// It does not apply to the items of a stream. Dropping one would lose it
     /// with no word to the stream, whose consumer would see its sender as
