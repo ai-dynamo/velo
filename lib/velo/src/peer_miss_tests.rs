@@ -1249,6 +1249,50 @@ async fn an_event_completion_to_a_forgotten_requester_is_bounded() {
     close(&[&node_a]).await;
 }
 
+/// A completion uses a discovery answer read after the reply bound, as a
+/// reply does. The bound is the owner's own, and the requester may still be
+/// waiting for the completion, so dropping it once the requester is in hand
+/// saves nothing. The lookup blocks the one runtime thread past the bound, so
+/// `timeout_at` reads the answer before its timer. A completion looked up as
+/// a send refuses that answer and fails with "ran out of time".
+#[cfg(feature = "services")]
+#[tokio::test]
+async fn an_event_completion_answer_after_the_bound_is_still_sent() {
+    use crate::messenger::events::messages::EventTriggerRequestMessage;
+
+    let discovery = SharedDiscovery::blocking(Duration::from_millis(110));
+    let owner = node_with(Some(discovery.clone()), Some(Duration::from_millis(15))).await;
+    let requester = node(None).await;
+    discovery.learn(requester.peer_info());
+    // The requester answers the owner's `_hello` through its own table.
+    requester.register_peer(owner.peer_info()).unwrap();
+    let event = owner.events().new_event().unwrap();
+    let handle = event.handle();
+    event.trigger().unwrap();
+
+    let message = EventTriggerRequestMessage {
+        handle: handle.raw(),
+        requester_worker: requester.instance_id().worker_id().as_u64(),
+        requester_instance: requester.instance_id(),
+        poisoned: None,
+        // Slot and generation zero: a response id of the requester's worker.
+        response_id: Some(u128::from(requester.instance_id().worker_id().as_u64())),
+    };
+    let payload = Bytes::from(serde_json::to_vec(&message).unwrap());
+
+    let handled = tokio::time::timeout(
+        Duration::from_secs(5),
+        owner.events().handle_trigger_request(payload, None),
+    )
+    .await
+    .expect("the completion hung");
+    handled.expect("the completion was dropped after the owner's bound");
+    assert_eq!(discovery.lookups(), 1);
+    assert!(backend(&owner).is_registered(requester.instance_id()));
+
+    close(&[&owner, &requester]).await;
+}
+
 /// A miss whose peer came back before its lookup asked is answered from the
 /// table. An earlier miss of the same burst, a `_hello` or a `register_peer`
 /// can land while the miss waits for its turn, and discovery may hold no

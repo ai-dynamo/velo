@@ -64,7 +64,7 @@ A send that misses, by worker or by instance, is bounded by the call's own timeo
 
 Discovery is trusted. A request carries only its sender's worker id, a 64-bit hash of the instance id, so a reply that misses can only ask discovery for that worker id. The node checks that the answer has the worker id it asked for, registers that instance, and sends; an answer with another worker id is refused and nothing is sent. It checks nothing else. If discovery holds a different instance with the same worker id, that instance gets the reply and its payload, and the real caller waits for its timeout. Discovery is where this is mostly stopped: the filesystem backend and the hub's stores refuse to register an instance whose worker id another instance holds, when they can already see that earlier registration. Two registrations that race, such as two filesystem handles that register at the same moment, can both succeed. The NATS backend has no such check; there, two instances with one worker id both answer a lookup, and the first answer wins. The node itself does not defend against a collision; to do so, the request would have to carry the sender's instance id.
 
-An event completion sent to a requester the table forgot is looked up within the same reply bound.
+An event completion sent to a requester the table forgot is looked up as a reply is, within the same reply bound. The requester may still be waiting, so an answer read after the bound is used, and when the lookup fails the table is read again.
 
 A send with no timeout still has a bound on its lookup: 30 seconds, the same as its handshake. And every lookup ends when its node tears down: the send fails then, its place comes free, and a discovery answer that comes afterwards registers no peer.
 

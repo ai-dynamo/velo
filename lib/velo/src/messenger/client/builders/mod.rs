@@ -508,6 +508,9 @@ pub struct MessageBuilder {
     // with it. Boxed and apart from `route`, so that a send that names
     // nothing moves a null pointer and drops nothing.
     refused: Option<Box<TransportChoiceError>>,
+    // What a discovery lookup for a target the table missed is for. A send
+    // unless the message answers a peer; see `LookupFor`.
+    lookup_for: LookupFor,
 }
 
 /// Translate a synchronous fast-path `send_message` result into a
@@ -590,6 +593,7 @@ struct SlowPath {
     /// When the discovery lookup gives up: the call's deadline, or for a
     /// fire send the builder's timeout, which bounds nothing else.
     lookup_by: Option<tokio::time::Instant>,
+    lookup_for: LookupFor,
 }
 
 impl SlowPath {
@@ -612,7 +616,7 @@ impl SlowPath {
             return Ok(target);
         }
         backend
-            .resolve_peer(self.target, self.lookup_by, LookupFor::Send)
+            .resolve_peer(self.target, self.lookup_by, self.lookup_for)
             .await
             .map_err(|e| {
                 tracing::error!(
@@ -718,7 +722,16 @@ impl MessageBuilder {
             timeout: None,
             route: Route::Primary,
             refused: None,
+            lookup_for: LookupFor::Send,
         }
+    }
+
+    /// Look a target the table missed up as a reply is looked up. For a
+    /// message that answers a peer, such as an event completion, under a
+    /// bound that is this node's own: the peer may still be waiting.
+    pub(crate) fn answering(mut self) -> Self {
+        self.lookup_for = LookupFor::Reply;
+        self
     }
 
     pub fn payload<T: Serialize>(mut self, data: T) -> Result<Self> {
@@ -889,6 +902,7 @@ impl MessageBuilder {
             route,
             fetch_by,
             lookup_by: fetch_by.or_else(|| self.deadline().as_ref().map(Deadline::at)),
+            lookup_for: self.lookup_for,
         };
 
         tokio::spawn(async move {
@@ -1081,7 +1095,7 @@ impl MessageBuilder {
             let lookup = self.client.backend.resolve_peer(
                 PeerKey::Worker(worker),
                 lookup_by,
-                LookupFor::Send,
+                self.lookup_for,
             );
             let target = match lookup.await {
                 Ok(target) => target,

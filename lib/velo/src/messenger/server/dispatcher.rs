@@ -192,7 +192,9 @@ async fn fail_fast(
 }
 
 /// Send an error response to the caller and log a failure to do so. Admission
-/// refusals are expected during shutdown, so they are not logged.
+/// refusals are expected during shutdown, so they are not logged. A caller
+/// the table missed is looked up on a task when the node has discovery, and
+/// that task logs a failure at `debug!`; this function never sees it.
 pub(crate) async fn send_error_reply(
     backend: &Arc<VeloBackend>,
     handler: &str,
@@ -704,8 +706,9 @@ impl DispatcherHub {
                     .get_or_init(|| Arc::new(DispatcherErrorHandler))
                     .clone()
             },
-            // Not a handler's reply: the caller logs a failure, and no
-            // counter takes it.
+            // Not a handler's reply: no counter takes a failure. The caller
+            // logs one returned here; a miss finished on a task is logged
+            // there, at `debug!`, and returns `Ok`.
             None,
         )
         .await

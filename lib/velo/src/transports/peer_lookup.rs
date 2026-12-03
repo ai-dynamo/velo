@@ -84,7 +84,8 @@ pub(crate) enum LookupFor {
     /// A send. The deadline is the caller's: at it the caller has given up,
     /// so an answer read after it is refused and the handler never runs.
     Send,
-    /// A reply. The deadline is this node's own bound, and the caller may
+    /// A reply, or another message that answers a peer, such as an event
+    /// completion. The deadline is this node's own bound, and the peer may
     /// still be waiting. An answer in hand is used even when it is read after
     /// the bound, so the reply is sent whenever its peer gets registered. A
     /// failed lookup reads the table again, as the peer may be back by then.
@@ -105,9 +106,10 @@ impl VeloBackend {
     /// future ends the lookup, and nothing is shared or left behind. The
     /// backend's teardown ends it too, so a detached send does not hold a
     /// lookup past its node. Replies and sends both resolve here, so this is
-    /// the one place a miss is counted. The caller logs it: a send at
-    /// `error!`, a reply at `debug!`, as the reply has no caller to tell, and
-    /// a burst of replies to a forgotten peer would log one error each.
+    /// the one place a miss is counted. The caller logs it: the send paths at
+    /// `error!`, a handler's reply at `debug!`, as the reply has no caller to
+    /// tell, and a burst of replies to a forgotten peer would log one error
+    /// each.
     pub(crate) async fn resolve_peer(
         &self,
         key: PeerKey,

@@ -827,9 +827,9 @@ impl VeloEvents {
             poisoned,
         };
         // A completion answers a requester, so a requester the table forgot
-        // is looked up within the reply bound. Unbounded, a discovery that
-        // never answers would hold the handler that sends this, and with it
-        // a shutdown that waits for handlers.
+        // is looked up as a reply is, within the reply bound. Unbounded, a
+        // discovery that never answers would hold the handler that sends
+        // this, and with it a shutdown that waits for handlers.
         let bound = Some(self.backend.reply_lookup_timeout());
         self.send_system_message(target, "_event_trigger", message, bound)
             .await
@@ -855,12 +855,15 @@ impl VeloEvents {
             .await
     }
 
+    /// Fire `payload` at `target`. `reply_bound` is set for a message that
+    /// answers `target`: a lookup for it, if the table forgot it, follows a
+    /// reply's rules and ends at that bound.
     async fn send_system_message<T: Serialize>(
         &self,
         target: InstanceId,
         handler: &str,
         payload: T,
-        lookup_bound: Option<std::time::Duration>,
+        reply_bound: Option<std::time::Duration>,
     ) -> Result<()> {
         let bytes = Bytes::from(serde_json::to_vec(&payload)?);
         let mut message = self
@@ -868,8 +871,8 @@ impl VeloEvents {
             .message_builder_unchecked(handler)
             .raw_payload(bytes)
             .instance(target);
-        if let Some(bound) = lookup_bound {
-            message = message.timeout(bound);
+        if let Some(bound) = reply_bound {
+            message = message.timeout(bound).answering();
         }
         message.fire().await
     }
