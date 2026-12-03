@@ -68,9 +68,12 @@ pub struct Update<R> {
 ///
 /// - Call [`join`](Self::join) from `commit` and make the reply inside its
 ///   closure. A reply made outside it can miss an update.
-/// - Change the state only through [`update`](Self::update) or
-///   [`update_global`](Self::update_global), and push the new state to the
-///   members it returns, after it returns.
+/// - Outside the membership hooks, change the state only through
+///   [`update`](Self::update) or [`update_global`](Self::update_global),
+///   and push the new state to the members it returns, after it returns.
+///   The closures of `join`, `leave`, `remove`, `attach` and `clear` get
+///   the state too, but no push set: a change there that other members
+///   read is the hook's own to push.
 /// - Call [`attach`](Self::attach) first in `attach`, the first hook a hub
 ///   runs, with the hub's [`AttachContext`]. Call [`retire`](Self::retire)
 ///   first in `shutdown`, and [`clear`](Self::clear) last in it. A hub that
