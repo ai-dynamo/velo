@@ -216,7 +216,9 @@ overran its one-second budget.
 the deadline passes: the call must fail at once. Freeze A's reaper clock
 (rule 10), let A send, and move the clock two timeouts with nothing from B: A
 keeps the endpoint. Let B answer: idle time counts from B's frame. In a second
-test, where B never sends, move past the setup bound: A closes the endpoint.
+test, where B never sends, move the clock to the setup bound: A keeps the
+endpoint. Advance one idle timeout beyond the bound so another scan runs: A
+closes it.
 
 Test: `transports::zmq::transport::tests::a_stopping_sender_rechecks_its_budget_after_socket_setup`
 (`lib/velo/src/transports/zmq/transport.rs`).
