@@ -71,12 +71,14 @@ pub mod quic;
 
 /// Choosing the transport for one send.
 pub(crate) mod choice;
+mod peer_lookup;
 pub(crate) mod teardown;
 mod transport;
 
 use std::sync::OnceLock;
 use std::{collections::HashMap, sync::Arc};
 
+use crate::messenger::PeerDiscovery;
 use crate::observability::{Direction, TransportRejection, VeloMetrics};
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -106,6 +108,10 @@ pub use transport::{
 };
 // Their public path is the crate root (`velo::Transport`, ...).
 pub(crate) use transport::{AdmissionState, ShutdownPolicy, Transport};
+
+pub(crate) use peer_lookup::{
+    LookupFor, LookupTimedOut, MAX_CONCURRENT_LOOKUPS, MAX_PENDING_LOOKUPS, PeerKey,
+};
 
 /// Errors from the transport backend that routes a messenger's sends. A send
 /// that fails for one of these reasons carries it in its `anyhow::Error`.
@@ -163,6 +169,48 @@ pub(crate) struct VeloBackend {
     peers: DashMap<InstanceId, PeerInfo>,
     peer_observer: OnceLock<Arc<dyn PeerTableObserver>>,
     advertised: OnceLock<PeerInfo>,
+    /// Discovery for a peer the table missed. Unset without a discovery
+    /// backend, and then a miss fails as it always has.
+    peer_discovery: OnceLock<Arc<dyn PeerDiscovery>>,
+    /// One permit per discovery lookup in flight. See
+    /// [`MAX_CONCURRENT_LOOKUPS`].
+    lookup_permits: tokio::sync::Semaphore,
+    /// One place per miss that runs or waits for a lookup. See
+    /// [`MAX_PENDING_LOOKUPS`].
+    lookup_places: tokio::sync::Semaphore,
+    /// Ends every lookup. A child of the teardown token, cancelled by
+    /// `request_teardown` itself: the teardown token is cancelled by the
+    /// teardown worker, after the transports' `begin_drain` hooks, and a hook
+    /// that takes its time would leave lookups registering peers meanwhile.
+    lookup_cancel: tokio_util::sync::CancellationToken,
+    /// See [`VeloBuilder::reply_lookup_timeout`](crate::VeloBuilder::reply_lookup_timeout).
+    reply_lookup_timeout: OnceLock<std::time::Duration>,
+    /// The messenger's task tracker. A handler's reply that misses the table
+    /// finishes on a task here, so the handler returns at once.
+    reply_tasks: OnceLock<tokio_util::task::TaskTracker>,
+}
+
+/// A frame [`VeloBackend::try_send_routed`] found no route for, handed back
+/// unsent.
+struct Unsent {
+    frame: OutboundFrame,
+    on_error: Arc<dyn TransportErrorHandler>,
+}
+
+/// A reply that [`VeloBackend::try_send_reply_to_worker`] found no route for,
+/// while discovery may find its worker. Nothing was sent.
+pub(crate) struct ReplyMiss {
+    worker_id: WorkerId,
+    route: Route,
+    unsent: Unsent,
+}
+
+/// Wait until the frame is on its send channel.
+pub(crate) async fn admitted(outcome: SendOutcome) -> anyhow::Result<()> {
+    if let SendOutcome::Pending(admission) = outcome {
+        admission.await?;
+    }
+    Ok(())
 }
 
 /// Told when the backend's peer table changes.
@@ -357,6 +405,7 @@ impl VeloBackend {
                 primary_transport: DashMap::new(),
                 alternative_transports: DashMap::new(),
                 workers: DashMap::new(),
+                lookup_cancel: shutdown_state.teardown_token().child_token(),
                 shutdown_state,
                 teardown: OnceLock::new(),
                 teardown_outcome: Default::default(),
@@ -366,6 +415,13 @@ impl VeloBackend {
                 peers: DashMap::new(),
                 peer_observer: OnceLock::new(),
                 advertised: OnceLock::new(),
+                peer_discovery: OnceLock::new(),
+                lookup_permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_LOOKUPS),
+                lookup_places: tokio::sync::Semaphore::new(
+                    MAX_CONCURRENT_LOOKUPS + MAX_PENDING_LOOKUPS,
+                ),
+                reply_lookup_timeout: OnceLock::new(),
+                reply_tasks: OnceLock::new(),
             },
             data_streams,
         ))
@@ -620,7 +676,7 @@ impl VeloBackend {
     /// [`send_message`](Self::send_message) for everything else, which is the
     /// same.
     #[cfg(test)]
-    fn send_message_on_lane(
+    pub(crate) fn send_message_on_lane(
         &self,
         target: InstanceId,
         lane: u16,
@@ -665,33 +721,51 @@ impl VeloBackend {
         frame: OutboundFrame,
         on_error: Arc<dyn TransportErrorHandler>,
     ) -> anyhow::Result<SendOutcome> {
+        self.try_send_routed(target, route, lane, frame, on_error)
+            .unwrap_or_else(|_unsent| {
+                // A named send whose peer was forgotten after `check_served`
+                // passed, for example during its `_hello`, still gets the
+                // typed error.
+                Err(match route {
+                    Route::Named(_) => {
+                        anyhow::Error::new(TransportChoiceError::PeerNotRegistered { peer: target })
+                    }
+                    _ => VeloBackendError::InstanceNotRegistered(target).into(),
+                })
+            })
+    }
+
+    /// [`send_routed`](Self::send_routed), handing the frame back when
+    /// `target` has no route. Nothing was sent then, so a caller that can
+    /// find the peer again may send it once more. Every other failure is the
+    /// inner error.
+    fn try_send_routed(
+        &self,
+        target: InstanceId,
+        route: Route,
+        lane: u16,
+        frame: OutboundFrame,
+        on_error: Arc<dyn TransportErrorHandler>,
+    ) -> Result<anyhow::Result<SendOutcome>, Unsent> {
+        let Some(entry) = self.primary_transport.get(&target) else {
+            return Err(Unsent { frame, on_error });
+        };
         let OutboundFrame {
             header,
             payload,
             message_type,
         } = frame;
-        // A named send whose peer was forgotten after `check_served` passed,
-        // for example during its `_hello`, still gets the typed error.
-        let entry = self
-            .primary_transport
-            .get(&target)
-            .ok_or_else(|| match route {
-                Route::Named(_) => {
-                    anyhow::Error::new(TransportChoiceError::PeerNotRegistered { peer: target })
-                }
-                _ => VeloBackendError::InstanceNotRegistered(target).into(),
-            })?;
         let peer = entry.value();
         let mut rerouted = None;
         let transport: &Arc<dyn Transport> = match route {
             Route::Primary => &peer.primary,
             Route::Named(origin) if peer.serves(origin) => &self.by_index[origin_slot(origin)],
             Route::Named(origin) => {
-                return Err(TransportChoiceError::NotServedByPeer {
+                return Ok(Err(TransportChoiceError::NotServedByPeer {
                     peer: target,
                     transport: self.key_of(origin),
                 }
-                .into());
+                .into()));
             }
             Route::Reply(Some(origin)) if peer.serves(origin) => {
                 &self.by_index[origin_slot(origin)]
@@ -707,12 +781,12 @@ impl VeloBackend {
             if let Some(capacity) = transport.max_message_size(target)
                 && len > capacity
             {
-                return Err(ReplyTooLarge {
+                return Ok(Err(ReplyTooLarge {
                     transport: transport.key(),
                     len,
                     capacity,
                 }
-                .into());
+                .into()));
             }
             // Counted once the reply will be sent, so that a reply refused
             // above counts only its error reply.
@@ -765,25 +839,84 @@ impl VeloBackend {
             error_handler,
         );
 
-        Ok(finalize_send_outcome(outcome, report))
+        Ok(Ok(finalize_send_outcome(outcome, report)))
     }
 
-    /// Send a reply to a worker, over the transport its request came in on.
+    /// Send a reply to a worker, over the transport its request came in on,
+    /// and wait for its admission.
     ///
     /// `origin` is the request's [`InboundMessage::origin`]. When the worker
     /// is not registered on that transport, the reply goes over this node's
     /// primary for the worker and `velo_transport_reply_reroutes_total`
     /// counts it. `None` (a request
     /// from an adapter nobody numbered) uses the primary.
-    pub(crate) fn send_reply_to_worker(
+    ///
+    /// [`try_send_reply_to_worker`](Self::try_send_reply_to_worker), then
+    /// [`send_reply_miss`](Self::send_reply_miss) on a miss, in this future.
+    /// A handler's reply finishes a miss on a task instead; see
+    /// `messenger::handlers::send_reply`.
+    pub(crate) async fn send_reply_to_worker(
         &self,
         worker_id: WorkerId,
         origin: Option<TransportOrigin>,
         frame: OutboundFrame,
         on_error: Arc<dyn TransportErrorHandler>,
-    ) -> anyhow::Result<SendOutcome> {
-        let instance_id = self.try_translate_worker_id(worker_id)?;
-        self.send_routed(instance_id, Route::Reply(origin), 0, frame, on_error)
+    ) -> anyhow::Result<()> {
+        match self.try_send_reply_to_worker(worker_id, origin, frame, on_error) {
+            Ok(sent) => admitted(sent?).await,
+            // Boxed, so a hit's future does not carry the lookup's state.
+            Err(miss) => Box::pin(self.send_reply_miss(miss)).await,
+        }
+    }
+
+    /// Send a reply to a worker the table holds a route for.
+    ///
+    /// A table hit sends at once, as a send to a known instance does: no
+    /// timer, no task. On a miss, with discovery, the reply comes back unsent
+    /// as a [`ReplyMiss`] for [`send_reply_miss`](Self::send_reply_miss). A
+    /// route that `unregister_peer` removed after the worker lookup is a miss
+    /// too: nothing was sent, so the reply is sent at most once. Without
+    /// discovery a miss is the table's error, as it always was.
+    pub(crate) fn try_send_reply_to_worker(
+        &self,
+        worker_id: WorkerId,
+        origin: Option<TransportOrigin>,
+        frame: OutboundFrame,
+        on_error: Arc<dyn TransportErrorHandler>,
+    ) -> Result<anyhow::Result<SendOutcome>, ReplyMiss> {
+        let route = Route::Reply(origin);
+        let (unsent, miss) = match self.try_translate_worker_id(worker_id) {
+            Ok(target) => match self.try_send_routed(target, route, 0, frame, on_error) {
+                Ok(sent) => return Ok(sent),
+                Err(unsent) => (unsent, VeloBackendError::InstanceNotRegistered(target)),
+            },
+            Err(miss) => (Unsent { frame, on_error }, miss),
+        };
+        // Without discovery a miss fails as it always has: the caller that
+        // owes the reply counts and logs it, and nothing else does.
+        if !self.has_peer_discovery() {
+            return Ok(Err(miss.into()));
+        }
+        Err(ReplyMiss {
+            worker_id,
+            route,
+            unsent,
+        })
+    }
+
+    /// Resolve a reply's worker through discovery, bounded by
+    /// [`reply_lookup_timeout`](crate::VeloBuilder::reply_lookup_timeout),
+    /// then send the reply and wait for its admission.
+    pub(crate) async fn send_reply_miss(&self, miss: ReplyMiss) -> anyhow::Result<()> {
+        let bound = self.reply_lookup_timeout();
+        // A bound too large to add to the clock leaves the lookup its
+        // fallback bound.
+        let deadline = tokio::time::Instant::now().checked_add(bound);
+        let key = PeerKey::Worker(miss.worker_id);
+        let target = self.resolve_peer(key, deadline, LookupFor::Reply).await?;
+        let Unsent { frame, on_error } = miss.unsent;
+        let outcome = self.send_routed(target, miss.route, 0, frame, on_error)?;
+        admitted(outcome).await
     }
 
     /// The route for this node's transport `key`, to name on sends.
@@ -1055,6 +1188,13 @@ impl VeloBackend {
         tracing::debug!(peer = %instance_id, "Unregistered peer");
     }
 
+    /// `unregister_peer` stopped after its first step: the route is gone and
+    /// the worker entry is not.
+    #[cfg(test)]
+    pub(crate) fn drop_route(&self, instance_id: InstanceId) {
+        self.primary_transport.remove(&instance_id);
+    }
+
     /// Get the available transports.
     #[cfg(test)]
     pub fn available_transports(&self) -> Vec<TransportKey> {
@@ -1123,6 +1263,12 @@ impl VeloBackend {
 
     pub(crate) fn request_teardown(&self) -> teardown::Completion {
         self.shutdown_state.begin_drain();
+        // Here, not on the teardown worker: no lookup starts to register a
+        // peer once this has returned, whatever the transports' hooks then
+        // do. One already inside `register_peer` finishes it, then takes the
+        // peer out again and fails: the route and the observer's
+        // `registered` can be seen until then.
+        self.lookup_cancel.cancel();
         self.teardown
             .get_or_init(|| {
                 teardown::start(

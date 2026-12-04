@@ -46,6 +46,8 @@ mod crash_report_tests;
 #[cfg(test)]
 mod learned_peer_tests;
 #[cfg(test)]
+mod peer_miss_tests;
+#[cfg(test)]
 pub(crate) mod test_alloc;
 #[cfg(test)]
 mod velo_methods_tests;
@@ -548,6 +550,34 @@ impl VeloBuilder {
     /// Unset by default: the fetch then has only the sender's bound, if any.
     pub fn staged_fetch_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.staged_fetch_timeout = Some(timeout);
+        self
+    }
+
+    /// Bound how long a reply waits for discovery to find the peer it answers.
+    ///
+    /// A reply goes back through this node's peer table. When the table has
+    /// forgotten the peer, the reply resolves it through [`PeerDiscovery`]
+    /// and registers it before sending. This bounds that lookup: it ends a
+    /// lookup that is still waiting on discovery. When the lookup ends this
+    /// way, or discovery cannot find the peer, the node reads its table
+    /// again. If a `_hello` or a `register_peer` brought the peer back
+    /// meanwhile, the reply is sent. Otherwise the reply is dropped and the
+    /// caller waits for its own timeout.
+    ///
+    /// Default 5 s. A bound too large to add to the clock, such as
+    /// `Duration::MAX`, gives the lookup a 30 s bound instead. Any other bound
+    /// is used as given. It applies only on a miss: a reply to a peer still in the table sets no
+    /// timer. Without discovery a miss fails at once.
+    ///
+    /// The handler that sends the reply does not wait for the lookup. The
+    /// reply finishes on a task of [`Velo::tracker`], so an ordered handler's
+    /// lane goes on to its next message, and a graceful shutdown waits for
+    /// the task. Each transport registers the found peer synchronously, and
+    /// the bound does not interrupt that. The bound is this node's own, not the caller's,
+    /// so a reply whose peer is registered is sent, also when the answer is
+    /// read or the registration ends after the bound.
+    pub fn reply_lookup_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.inner = self.inner.reply_lookup_timeout(timeout);
         self
     }
 

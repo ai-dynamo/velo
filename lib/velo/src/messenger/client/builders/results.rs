@@ -57,6 +57,9 @@ pub(super) enum ReportError {
     /// The send named a transport it could not use. Kept typed, so the caller
     /// can downcast to it.
     Choice(TransportChoiceError),
+    /// The call's deadline ended its discovery lookup. The result reads this
+    /// as the call's `RequestTimeout`; every other failure keeps its message.
+    LookupTimedOut(String),
 }
 
 impl From<String> for ReportError {
@@ -142,6 +145,8 @@ enum AdmissionStage {
     Admitted,
     /// Terminal: the frame will never get there.
     Failed(String),
+    /// Terminal, as `Failed`: the call's deadline ended its discovery lookup.
+    LookupTimedOut(String),
     /// Terminal: the send named a transport it could not use. Not sent.
     /// Boxed, so the stage every send moves stays as small as before.
     Refused(Box<TransportChoiceError>),
@@ -159,7 +164,7 @@ impl AdmissionStage {
     fn state(&self) -> AdmissionState {
         match self {
             Self::Admitted => AdmissionState::Admitted,
-            Self::Failed(_) | Self::Refused(_) => AdmissionState::Failed,
+            Self::Failed(_) | Self::LookupTimedOut(_) | Self::Refused(_) => AdmissionState::Failed,
             // The gate resolves tickets whether or not anyone polls, so its own
             // view of the ticket is fresher than any we could cache.
             Self::Gated(admission) => admission.state(),
@@ -174,7 +179,9 @@ impl AdmissionStage {
         loop {
             match self {
                 Self::Admitted => return Poll::Ready(Ok(())),
-                Self::Failed(reason) => return Poll::Ready(Err(anyhow!("{reason}"))),
+                Self::Failed(reason) | Self::LookupTimedOut(reason) => {
+                    return Poll::Ready(Err(anyhow!("{reason}")));
+                }
                 // `Error::new`, not `anyhow!`, so callers can downcast to it.
                 Self::Refused(error) => {
                     return Poll::Ready(Err(anyhow::Error::new(TransportChoiceError::clone(
@@ -193,6 +200,9 @@ impl AdmissionStage {
                         *self = match report {
                             Ok(()) => Self::Admitted,
                             Err(ReportError::Message(reason)) => Self::Failed(reason),
+                            Err(ReportError::LookupTimedOut(reason)) => {
+                                Self::LookupTimedOut(reason)
+                            }
                             Err(ReportError::Choice(error)) => Self::Refused(Box::new(error)),
                         }
                     }
@@ -252,6 +262,15 @@ impl Dispatched {
     pub(super) fn failed(error: impl std::fmt::Display) -> Self {
         Self {
             admission: AdmissionStage::Failed(error.to_string()),
+            awaiter: None,
+        }
+    }
+
+    /// A send whose discovery lookup the call's deadline ended. Read as the
+    /// call's `RequestTimeout`. Holds no response slot.
+    pub(super) fn lookup_timed_out(error: impl std::fmt::Display) -> Self {
+        Self {
+            admission: AdmissionStage::LookupTimedOut(error.to_string()),
             awaiter: None,
         }
     }
@@ -459,7 +478,8 @@ impl SendStage {
     /// [`poll_response`](Self::poll_response), bounded by `deadline`.
     ///
     /// The send is polled before the timer, so an answer that is ready when the
-    /// timer fires still wins. The deadline is cleared once the call resolves,
+    /// timer fires still wins. A discovery lookup that the deadline ended is
+    /// the timeout itself. The deadline is cleared once the call resolves,
     /// either way, so a finished result holds no timer. With no deadline this
     /// is `poll_response` and one branch.
     fn poll_response_within(
@@ -468,7 +488,17 @@ impl SendStage {
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Bytes>>> {
         if let Poll::Ready(result) = self.poll_response(cx) {
-            *deadline = None;
+            // A lookup the call's deadline ended is the call's timeout. The
+            // lookup's task can report it before this timer is polled, and a
+            // caller parked in `admitted()` reads it first.
+            if let Some(deadline) = deadline.take()
+                && let SendStage::Dispatched(dispatched) = self
+                && matches!(dispatched.admission, AdmissionStage::LookupTimedOut(_))
+            {
+                return Poll::Ready(Err(anyhow::Error::new(RequestTimeout {
+                    timeout: deadline.timeout,
+                })));
+            }
             return Poll::Ready(result);
         }
         let Some(pending) = deadline.as_mut() else {

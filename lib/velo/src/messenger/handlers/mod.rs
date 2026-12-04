@@ -48,19 +48,8 @@ use crate::messenger::server::dispatcher::{
     SpawnedDispatcher,
 };
 use crate::transports::choice::ReplyTooLarge;
-use crate::transports::{MessageType, OutboundFrame, SendOutcome, VeloBackend};
+use crate::transports::{MessageType, OutboundFrame, ReplyMiss, VeloBackend, admitted};
 use derive_getters::Dissolve;
-
-/// Wait for a queued frame to reach the send channel.
-///
-/// Admission failures must reach the caller even when no transport callback runs.
-#[inline]
-async fn await_admission(outcome: SendOutcome) -> Result<()> {
-    if let SendOutcome::Pending(admission) = outcome {
-        admission.await?;
-    }
-    Ok(())
-}
 
 // ============================================================================
 // Opaque Handles
@@ -533,18 +522,19 @@ where
                     }
                 }
                 ResponseType::AckNack => {
+                    let failure = DispatchFailure::ResponseSendAckNack;
                     let send_result = match result {
-                        Ok(()) => send_ack(backend, origin, response_id).await,
+                        Ok(()) => send_ack(backend, origin, response_id, failure).await,
                         Err(err) => {
                             error!("AM handler '{}' failed: {}", name, err);
                             response_bytes = err.to_string().len();
                             outcome = HandlerOutcome::Error;
-                            send_nack(backend, origin, response_id, err.to_string()).await
+                            send_nack(backend, origin, response_id, err.to_string(), failure).await
                         }
                     };
                     if let Err(e) = send_result {
                         if let Some(metrics) = observability.as_ref() {
-                            metrics.record_dispatch_failure(DispatchFailure::ResponseSendAckNack);
+                            metrics.record_dispatch_failure(failure);
                         }
                         debug!("Failed to send ACK/NACK response: {}", e);
                     }
@@ -564,13 +554,19 @@ where
                     error!("{}", error_message);
                     outcome = HandlerOutcome::Error;
                     response_bytes = error_message.len();
-                    let send_result =
-                        send_response_error(backend, origin, response_id, headers, error_message)
-                            .await;
+                    let failure = DispatchFailure::ResponseSendUnaryError;
+                    let send_result = send_response_error(
+                        backend,
+                        origin,
+                        response_id,
+                        headers,
+                        error_message,
+                        failure,
+                    )
+                    .await;
                     if let Err(e) = send_result {
                         if let Some(metrics) = observability.as_ref() {
-                            metrics
-                                .record_dispatch_failure(DispatchFailure::ResponseSendUnaryError);
+                            metrics.record_dispatch_failure(failure);
                         }
                         debug!("Failed to send unary error response: {}", e);
                     }
@@ -673,31 +669,49 @@ where
             let mut outcome = HandlerOutcome::Success;
             let mut response_bytes = 0usize;
 
+            let failure = DispatchFailure::ResponseSendUnary;
             let send_result = match (response_type, result) {
-                (ResponseType::AckNack, Ok(None)) => send_ack(backend, origin, response_id).await,
+                (ResponseType::AckNack, Ok(None)) => {
+                    send_ack(backend, origin, response_id, failure).await
+                }
                 (ResponseType::AckNack, Ok(Some(_))) => {
                     // AckNack response carries no payload on wire.
-                    send_ack(backend, origin, response_id).await
+                    send_ack(backend, origin, response_id, failure).await
                 }
                 (ResponseType::AckNack, Err(err)) => {
                     let error_msg = err.to_string();
                     outcome = HandlerOutcome::Error;
                     response_bytes = error_msg.len();
-                    send_nack(backend, origin, response_id, error_msg).await
+                    send_nack(backend, origin, response_id, error_msg, failure).await
                 }
                 (ResponseType::Unary, Ok(None)) => {
-                    send_response_ok(backend, origin, response_id, headers.clone()).await
+                    send_response_ok(backend, origin, response_id, headers.clone(), failure).await
                 }
                 (ResponseType::Unary, Ok(Some(bytes))) => {
                     response_bytes = bytes.len();
-                    send_response(backend, origin, response_id, headers.clone(), bytes).await
+                    send_response(
+                        backend,
+                        origin,
+                        response_id,
+                        headers.clone(),
+                        bytes,
+                        failure,
+                    )
+                    .await
                 }
                 (ResponseType::Unary, Err(err)) => {
                     let error_msg = err.to_string();
                     outcome = HandlerOutcome::Error;
                     response_bytes = error_msg.len();
-                    send_response_error(backend, origin, response_id, headers.clone(), error_msg)
-                        .await
+                    send_response_error(
+                        backend,
+                        origin,
+                        response_id,
+                        headers.clone(),
+                        error_msg,
+                        failure,
+                    )
+                    .await
                 }
                 (ResponseType::FireAndForget, _) => {
                     outcome = HandlerOutcome::Error;
@@ -708,7 +722,7 @@ where
 
             if let Err(e) = send_result {
                 if let Some(metrics) = observability.as_ref() {
-                    metrics.record_dispatch_failure(DispatchFailure::ResponseSendUnary);
+                    metrics.record_dispatch_failure(failure);
                 }
                 debug!("Failed to send response: {}", e);
             }
@@ -827,9 +841,10 @@ where
                     if let Some(metrics) = observability.as_ref() {
                         metrics.record_dispatch_failure(DispatchFailure::DeserializeTypedInput);
                     }
+                    let failure = DispatchFailure::ResponseSendTypedDeserialize;
                     let send_result = match response_type {
                         ResponseType::AckNack => {
-                            send_nack(backend, origin, response_id, error_msg).await
+                            send_nack(backend, origin, response_id, error_msg, failure).await
                         }
                         ResponseType::Unary => {
                             send_response_error(
@@ -838,6 +853,7 @@ where
                                 response_id,
                                 headers.clone(),
                                 error_msg,
+                                failure,
                             )
                             .await
                         }
@@ -845,9 +861,7 @@ where
                     };
                     if let Err(send_err) = send_result {
                         if let Some(metrics) = observability.as_ref() {
-                            metrics.record_dispatch_failure(
-                                DispatchFailure::ResponseSendTypedDeserialize,
-                            );
+                            metrics.record_dispatch_failure(failure);
                         }
                         debug!("Failed to send deserialization error: {}", send_err);
                     }
@@ -884,21 +898,30 @@ where
             let mut outcome = HandlerOutcome::Success;
             let mut response_bytes = 0usize;
 
+            let failure = DispatchFailure::ResponseSendTypedUnary;
             let send_result = match (response_type, result) {
                 (ResponseType::AckNack, Ok(_output)) => {
-                    send_ack(backend, origin, response_id).await
+                    send_ack(backend, origin, response_id, failure).await
                 }
                 (ResponseType::AckNack, Err(err)) => {
                     let error_msg = err.to_string();
                     outcome = HandlerOutcome::Error;
                     response_bytes = error_msg.len();
-                    send_nack(backend, origin, response_id, error_msg).await
+                    send_nack(backend, origin, response_id, error_msg, failure).await
                 }
                 (ResponseType::Unary, Ok(output)) => match serde_json::to_vec(&output) {
                     Ok(serialized) => {
                         let bytes = Bytes::from(serialized);
                         response_bytes = bytes.len();
-                        send_response(backend, origin, response_id, headers.clone(), bytes).await
+                        send_response(
+                            backend,
+                            origin,
+                            response_id,
+                            headers.clone(),
+                            bytes,
+                            failure,
+                        )
+                        .await
                     }
                     Err(e) => {
                         let error_msg = format!("Failed to serialize output: {}", e);
@@ -913,6 +936,7 @@ where
                             response_id,
                             headers.clone(),
                             error_msg,
+                            failure,
                         )
                         .await
                     }
@@ -921,8 +945,15 @@ where
                     let error_msg = err.to_string();
                     outcome = HandlerOutcome::Error;
                     response_bytes = error_msg.len();
-                    send_response_error(backend, origin, response_id, headers.clone(), error_msg)
-                        .await
+                    send_response_error(
+                        backend,
+                        origin,
+                        response_id,
+                        headers.clone(),
+                        error_msg,
+                        failure,
+                    )
+                    .await
                 }
                 (ResponseType::FireAndForget, _) => {
                     outcome = HandlerOutcome::Error;
@@ -933,7 +964,7 @@ where
 
             if let Err(e) = send_result {
                 if let Some(metrics) = observability.as_ref() {
-                    metrics.record_dispatch_failure(DispatchFailure::ResponseSendTypedUnary);
+                    metrics.record_dispatch_failure(failure);
                 }
                 debug!("Failed to send response: {}", e);
             }
@@ -1033,22 +1064,115 @@ fn get_response_error_handler() -> Arc<dyn crate::transports::TransportErrorHand
 /// reply that the transport dropped at this node. The first error is still
 /// returned, so the handler counts the reply as not sent.
 ///
+/// A worker this node's peer table forgot is found through discovery, on a
+/// task of the messenger's tracker, and this returns at once. Otherwise an
+/// ordered handler's lane would wait for the lookup, up to
+/// [`reply_lookup_timeout`](crate::VeloBuilder::reply_lookup_timeout) for
+/// each such reply. The task holds an in-flight guard, so a graceful drain
+/// waits for it. When that reply fails, the task counts `on_failure`, as the
+/// handler counts a failed reply, and logs it at `debug!`.
+///
 /// `on_error` makes the transport error handler, and is called again only
 /// for the error reply.
 #[inline]
 pub(crate) async fn send_reply(
-    backend: &VeloBackend,
+    backend: &Arc<VeloBackend>,
     origin: Option<TransportOrigin>,
     response_id: ResponseId,
     frame: OutboundFrame,
     on_error: impl Fn() -> Arc<dyn crate::transports::TransportErrorHandler>,
+    on_failure: Option<DispatchFailure>,
 ) -> Result<()> {
     let worker = WorkerId::from_u64(response_id.worker_id());
     let message_type = frame.message_type;
-    let error = match backend.send_reply_to_worker(worker, origin, frame, on_error()) {
-        Ok(outcome) => return await_admission(outcome).await,
-        Err(error) => error,
+    let error = match backend.try_send_reply_to_worker(worker, origin, frame, on_error()) {
+        Ok(Ok(outcome)) => match admitted(outcome).await {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        },
+        Ok(Err(error)) => error,
+        Err(miss) => {
+            let reply = ReplyTo {
+                origin,
+                response_id,
+                message_type,
+                on_error: on_error(),
+            };
+            // Boxed, so a hit's future does not carry the miss's state.
+            Box::pin(finish_reply_miss(backend, miss, reply, on_failure)).await;
+            return Ok(());
+        }
     };
+    Err(replace_too_large(
+        backend,
+        error,
+        origin,
+        response_id,
+        message_type,
+        on_error(),
+    )
+    .await)
+}
+
+/// What a reply that is finished elsewhere needs to replace itself with an
+/// error reply.
+struct ReplyTo {
+    origin: Option<TransportOrigin>,
+    response_id: ResponseId,
+    message_type: MessageType,
+    on_error: Arc<dyn crate::transports::TransportErrorHandler>,
+}
+
+/// Finish a reply that missed the table, on the messenger's tracker. A
+/// backend built without a messenger has none, and finishes it here.
+#[cold]
+async fn finish_reply_miss(
+    backend: &Arc<VeloBackend>,
+    miss: ReplyMiss,
+    reply: ReplyTo,
+    on_failure: Option<DispatchFailure>,
+) {
+    // The handler still holds its own guard here, so a drain cannot see
+    // zero in between.
+    let in_flight = backend.shutdown_state().acquire();
+    let task_backend = Arc::clone(backend);
+    let task = async move {
+        let _in_flight = in_flight;
+        let backend = task_backend;
+        let Err(error) = backend.send_reply_miss(miss).await else {
+            return;
+        };
+        let ReplyTo {
+            origin,
+            response_id,
+            message_type,
+            on_error,
+        } = reply;
+        let error =
+            replace_too_large(&backend, error, origin, response_id, message_type, on_error).await;
+        if let Some(failure) = on_failure
+            && let Some(metrics) = backend.observability()
+        {
+            metrics.record_dispatch_failure(failure);
+        }
+        debug!("Failed to send reply: {error}");
+    };
+    match backend.reply_tasks() {
+        Some(tracker) => drop(tracker.spawn(task)),
+        None => task.await,
+    }
+}
+
+/// Return `error`, first sending the short error reply in place of a reply
+/// it refused as too large.
+async fn replace_too_large(
+    backend: &VeloBackend,
+    error: anyhow::Error,
+    origin: Option<TransportOrigin>,
+    response_id: ResponseId,
+    message_type: MessageType,
+    on_error: Arc<dyn crate::transports::TransportErrorHandler>,
+) -> anyhow::Error {
     if let Some(too_large) = error.downcast_ref::<ReplyTooLarge>()
         && let Err(second) = send_too_large_reply(
             backend,
@@ -1056,13 +1180,13 @@ pub(crate) async fn send_reply(
             response_id,
             message_type,
             too_large,
-            on_error(),
+            on_error,
         )
         .await
     {
         error!("Failed to tell the caller that its reply was not sent: {second}");
     }
-    Err(error)
+    error
 }
 
 /// The short error reply that takes the place of a reply its transport cannot
@@ -1087,30 +1211,40 @@ async fn send_too_large_reply(
     let mut text = format!("Reply not sent: {too_large}");
     let room = too_large.capacity.saturating_sub(header.len());
     text.truncate(text.floor_char_boundary(room));
-    let outcome = backend.send_reply_to_worker(
-        WorkerId::from_u64(response_id.worker_id()),
-        origin,
-        OutboundFrame {
-            header,
-            payload: Bytes::from(text),
-            message_type,
-        },
-        on_error,
-    )?;
-    await_admission(outcome).await
+    backend
+        .send_reply_to_worker(
+            WorkerId::from_u64(response_id.worker_id()),
+            origin,
+            OutboundFrame {
+                header,
+                payload: Bytes::from(text),
+                message_type,
+            },
+            on_error,
+        )
+        .await
 }
 
 async fn send_ack(
     backend: Arc<VeloBackend>,
     origin: Option<TransportOrigin>,
     response_id: ResponseId,
+    on_failure: DispatchFailure,
 ) -> Result<()> {
     let frame = OutboundFrame {
         header: encode_event_header(EventType::Ack(response_id, Outcome::Ok)),
         payload: Bytes::new(),
         message_type: MessageType::Ack,
     };
-    send_reply(&backend, origin, response_id, frame, get_ack_error_handler).await
+    send_reply(
+        &backend,
+        origin,
+        response_id,
+        frame,
+        get_ack_error_handler,
+        Some(on_failure),
+    )
+    .await
 }
 
 #[cfg(feature = "distributed-tracing")]
@@ -1135,13 +1269,22 @@ async fn send_nack(
     origin: Option<TransportOrigin>,
     response_id: ResponseId,
     error_message: String,
+    on_failure: DispatchFailure,
 ) -> Result<()> {
     let frame = OutboundFrame {
         header: encode_event_header(EventType::Ack(response_id, Outcome::Error)),
         payload: Bytes::from(error_message.into_bytes()),
         message_type: MessageType::Ack,
     };
-    send_reply(&backend, origin, response_id, frame, get_nack_error_handler).await
+    send_reply(
+        &backend,
+        origin,
+        response_id,
+        frame,
+        get_nack_error_handler,
+        Some(on_failure),
+    )
+    .await
 }
 
 async fn send_response_ok(
@@ -1149,6 +1292,7 @@ async fn send_response_ok(
     origin: Option<TransportOrigin>,
     response_id: ResponseId,
     headers: Option<std::collections::HashMap<String, String>>,
+    on_failure: DispatchFailure,
 ) -> Result<()> {
     let header = encode_response_header(response_id, Outcome::Ok, headers)
         .map_err(|e| anyhow::anyhow!("Failed to encode response header: {}", e))?;
@@ -1163,6 +1307,7 @@ async fn send_response_ok(
         response_id,
         frame,
         get_response_error_handler,
+        Some(on_failure),
     )
     .await
 }
@@ -1173,6 +1318,7 @@ async fn send_response(
     response_id: ResponseId,
     headers: Option<std::collections::HashMap<String, String>>,
     payload: Bytes,
+    on_failure: DispatchFailure,
 ) -> Result<()> {
     let header = encode_response_header(response_id, Outcome::Ok, headers)
         .map_err(|e| anyhow::anyhow!("Failed to encode response header: {}", e))?;
@@ -1187,6 +1333,7 @@ async fn send_response(
         response_id,
         frame,
         get_response_error_handler,
+        Some(on_failure),
     )
     .await
 }
@@ -1197,6 +1344,7 @@ async fn send_response_error(
     response_id: ResponseId,
     headers: Option<std::collections::HashMap<String, String>>,
     error_message: String,
+    on_failure: DispatchFailure,
 ) -> Result<()> {
     let header = encode_response_header(response_id, Outcome::Error, headers)
         .map_err(|e| anyhow::anyhow!("Failed to encode response header: {}", e))?;
@@ -1211,6 +1359,7 @@ async fn send_response_error(
         response_id,
         frame,
         get_response_error_handler,
+        Some(on_failure),
     )
     .await
 }
