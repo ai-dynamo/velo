@@ -116,6 +116,7 @@ async fn a_slot_with_a_reader_survives_the_owner_call_until_the_reader_detaches(
 /// threads; one of them must free the slot. The owner side takes the same
 /// rule as `end_lease`: a call that takes its count to 0 always goes to
 /// `try_free`, which compares both counts under the shard's write lock. See
+/// "Decide from a state in the same step that changes it" in
 /// `docs/src/development/coding-gotchas.md`.
 #[test]
 fn the_owner_call_and_the_last_reader_leaving_together_free_the_slot() {

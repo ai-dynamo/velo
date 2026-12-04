@@ -132,8 +132,8 @@ pub(super) async fn harness(config: MuxConfig) -> Harness {
 ///
 /// For a test that checks what happens before a window ends. On the real
 /// clock a host that stalls the test for longer than the window ends it in
-/// the middle of the check (see "A test of a timeout must control the clock
-/// the timeout reads" in the coding gotchas).
+/// the middle of the check (see "Put every timed decision on a clock the
+/// test controls" in the coding gotchas).
 pub(super) async fn harness_with_clock(
     config: MuxConfig,
 ) -> (Harness, Arc<super::super::test_hooks::ManualClock>) {
