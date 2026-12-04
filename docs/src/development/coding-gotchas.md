@@ -37,6 +37,11 @@ again after the call that can change it.
   remove of its entry on a fenced store and reports Ok. When the remove itself
   finds the fence, the stop reads the fence again and reports Ok, not "the etcd
   store is fenced". A remove that fails unfenced is an error.
+- A read before a slow wait is stale when the wait fails. A reply's lookup read
+  the peer table once, then asked discovery for its caller. While discovery
+  hung, the caller's `_hello` registered it again. The lookup ran out and
+  dropped a reply that had a route, and a discovery refusal did the same. Read
+  the table again before acting on the failure.
 
 **Failure.** A rendezvous slot is freed when its reference count and its
 read-lock count are both 0. Its owner and its last reader each decremented
@@ -50,7 +55,11 @@ and run the test 50 times. Read a gauge while every thread waits at the next
 barrier, and compare it with the true count. For a check, change the state
 before the use: unregister before `ensure_peer_ready`, then downcast the error
 and check its peer ID. Or fence inside the remove with
-`FaultStore::fence_next_remove`.
+`FaultStore::fence_next_remove`. For a reply lookup, hold discovery until the
+lookup is running, register the caller with the callee, then let it fail: the
+caller must get the answer
+(`peer_miss_tests::a_reply_whose_lookup_ran_out_uses_a_route_that_came_back`,
+`peer_miss_tests::a_refused_reply_lookup_uses_a_route_that_came_back`).
 
 Test: `rendezvous::reclaim_tests::an_owner_and_its_last_reader_leaving_together_free_the_slot`
 (`lib/velo/src/rendezvous/reclaim_tests.rs`).
@@ -207,6 +216,15 @@ Test: `transports::quic::transport::tests::teardown_closes_the_connection_before
 - A test that waits for an operation, then its counters, starts one deadline
   before the operation and reports which wait expired: a deadline on the
   counters alone never starts if a reply is missing.
+- `tokio::time::timeout_at` polls its future before its timer, so a future that
+  finishes at its first poll after the deadline returns as if it were in time,
+  when the thread was held or the answer came from another task. Check the
+  clock again before acting on the answer. In a send's peer miss, that check
+  keeps an expired send from registering its peer and having the remote run a
+  handler for a caller that gave up. Without it, an expired send that met a
+  full lookup queue failed as an overload, not as `RequestTimeout`. A reply's
+  lookup skips the checks: its bound is the node's own, and its caller may
+  still wait.
 
 **Failure.** A stopping ZMQ sender took a send's timeout from its drain budget,
 then created the socket. The send still waited the whole timeout, and the drain
@@ -218,7 +236,11 @@ the deadline passes: the call must fail at once. Freeze A's reaper clock
 keeps the endpoint. Let B answer: idle time counts from B's frame. In a second
 test, where B never sends, move the clock to the setup bound: A keeps the
 endpoint. Advance one idle timeout beyond the bound so another scan runs: A
-closes it.
+closes it. For the late poll, block the one runtime thread in discovery past
+the call's timeout: the call times out and the handler never runs. In a second
+test, stall the callee's handshake on its own thread: the send is still made
+(`peer_miss_tests::a_lookup_answer_after_the_deadline_never_sends`,
+`peer_miss_tests::a_slow_handshake_still_sends_after_the_deadline`).
 
 Test: `transports::zmq::transport::tests::a_stopping_sender_rechecks_its_budget_after_socket_setup`
 (`lib/velo/src/transports/zmq/transport.rs`).
@@ -324,11 +346,12 @@ Test: `transports::ucx::transport::tests::an_endpoint_with_an_inflight_get_is_no
 
 ## 9. Count the event, not the time it costs
 
-**Rule.** A unit test must not check speed: that belongs in a benchmark. When
-a defect costs time, count the event: lost packets, retries, timer fires. A
-test timeout only catches a hang, and is long. Set the code's own timeouts long
-in the test, through a seam if needed, and wait for the event, not a fixed time
-or a quiet spell. These fired on stalled hosts:
+**Rule.** A unit test must not check speed, except a lower bound that proves a
+wait: speed belongs in a benchmark. When a defect costs time, count the event:
+lost packets, retries, timer fires. A test timeout only catches a hang, and is
+long. Set the code's own timeouts long in the test, through a seam if needed,
+and wait for the event, not a fixed time or a quiet spell. These fired on
+stalled hosts:
 
 - A QUIC peer's 1.5 s idle timeout, while its node stalled between a frame
   and its close.
@@ -349,6 +372,12 @@ never overdue, so a long wait still catches a reply stuck behind a flush. Do
 not assert which wake wrote the batch: after a stall, the staging wake can find
 the window over.
 
+A lower bound starts its clock before the call that starts the work. A send is
+eager: the remote handler can run before `send` returns, and a preemption
+between the call and the clock read steals time from the bound. A unary
+handler slept 500 ms, and a test that started its clock after `send` saw less
+than 500 ms on a loaded runner, though nothing was wrong.
+
 **Failure.** QUIC large-frame tests timed 200 round trips of 64 KiB against
 2 s, because a send batch over the UDP datagram limit is lost on every flight.
 Under load they failed with no packet lost. They now read quinn's
@@ -357,7 +386,11 @@ Under load they failed with no packet lost. They now read quinn's
 **Test.** When `clamp_to_gso_batch` returns its input, the test counts about
 2,500 lost packets. When `stage_reply` does not start the reply window, the
 reply tests fail. To force a stall, have a thread run `kill -STOP` on the
-process 10 ms after the send, and a child send `SIGCONT` 2.5 s later.
+process 10 ms after the send, and a child send `SIGCONT` 2.5 s later. For a
+lower bound, put a 100 ms `std::thread::sleep` between the call and the clock
+read: with the clock after the call the assertion fails, with it before it
+passes (`admitted_finishes_while_a_unary_response_is_outstanding`,
+`lib/velo/tests/send_results.rs`).
 
 Test: `transports::quic::transport::tests::large_frames_round_trip_at_a_jumbo_mtu`
 (`lib/velo/src/transports/quic/tests.rs`).

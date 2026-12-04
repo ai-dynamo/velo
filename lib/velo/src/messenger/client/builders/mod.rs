@@ -19,6 +19,7 @@ use crate::messenger::common::{ActiveMessage, MessageMetadata};
 use crate::observability::ClientResolution;
 use crate::transports::SendOutcome;
 use crate::transports::choice::{Route, TransportChoiceError, TransportRoute};
+use crate::transports::{LookupFor, LookupTimedOut, PeerKey};
 use velo_ext::{InstanceId, TransportKey, WorkerId};
 
 mod results;
@@ -316,8 +317,9 @@ impl UnaryBuilder {
     ///
     /// Without this, the call waits until the remote answers or the send
     /// fails; velo sets no deadline of its own. That wait has no end when the
-    /// remote never replies, and a remote that has forgotten this instance
-    /// never does, because a reply goes through the remote's peer table.
+    /// remote never replies. A remote that has forgotten this instance and
+    /// cannot find it through discovery never does, because a reply goes
+    /// through the remote's peer table.
     ///
     /// The clock starts at `send()` and covers everything after it: the wait
     /// for a response slot under [`await_capacity`](Self::await_capacity),
@@ -326,9 +328,13 @@ impl UnaryBuilder {
     /// kept, and a reply that comes later is discarded. The remote may still
     /// have run the handler. Only awaiting the result is bounded;
     /// `admitted()` is not. If the time runs out while the call still waits
-    /// for a free response slot, the send is never issued: `admission_state()`
-    /// then reads `Failed` and `admitted()` returns an error that is not a
-    /// `RequestTimeout`.
+    /// for a free response slot, or for discovery, the send is never issued:
+    /// the result resolves to `RequestTimeout`, and `admitted()` returns an
+    /// error that is not a `RequestTimeout`. `admission_state()` does not
+    /// drive the send, so after a discovery wait it can still read `Pending`:
+    /// a send that a task finishes reports `Failed` on a channel that only
+    /// polling `admitted()` or the result reads. A send still waiting for a
+    /// slot, or for discovery before it takes one, reads `Failed` at once.
     ///
     /// Costs nothing when not set: no timer and no allocation.
     pub fn timeout(mut self, timeout: Duration) -> Self {
@@ -452,8 +458,8 @@ where
 /// Error type for target resolution in message builders.
 #[derive(Debug)]
 enum ResolveError {
-    /// Peer not found in cache - discovery needed
-    UnresolvedPeer,
+    /// The worker is not in the peer table - discovery needed
+    UnresolvedPeer(WorkerId),
     /// Other validation or configuration errors
     Other(anyhow::Error),
 }
@@ -467,20 +473,10 @@ enum MsgType {
     Unary,
 }
 
-/// Which slow-path preamble a spawned task runs before sending.
-#[derive(Debug, Clone, Copy)]
-enum SlowPathKind {
-    /// Peer is resolved but we still need to handshake.
-    Handshake(InstanceId),
-    /// Worker ID needs to be translated to an instance via discovery,
-    /// followed by a handshake.
-    Discovery(WorkerId),
-}
-
 impl From<ResolveError> for anyhow::Error {
     fn from(err: ResolveError) -> Self {
         match err {
-            ResolveError::UnresolvedPeer => anyhow!("Peer not found"),
+            ResolveError::UnresolvedPeer(_) => anyhow!("Peer not found"),
             ResolveError::Other(e) => e,
         }
     }
@@ -512,6 +508,9 @@ pub struct MessageBuilder {
     // with it. Boxed and apart from `route`, so that a send that names
     // nothing moves a null pointer and drops nothing.
     refused: Option<Box<TransportChoiceError>>,
+    // What a discovery lookup for a target the table missed is for. A send
+    // unless the message answers a peer; see `LookupFor`.
+    lookup_for: LookupFor,
 }
 
 /// Translate a synchronous fast-path `send_message` result into a
@@ -581,7 +580,8 @@ enum Acquisition {
 /// handshake, and the send itself survive the caller dropping its result.
 struct SlowPath {
     client: Arc<ActiveMessageClient>,
-    kind: SlowPathKind,
+    /// An instance to handshake with, or a worker the table missed.
+    target: PeerKey,
     handler: String,
     payload: Option<Bytes>,
     headers: Option<HashMap<String, String>>,
@@ -590,6 +590,10 @@ struct SlowPath {
     lane: u16,
     route: Route,
     fetch_by: Option<tokio::time::Instant>,
+    /// When the discovery lookup gives up: the call's deadline, or for a
+    /// fire send the builder's timeout, which bounds nothing else.
+    lookup_by: Option<tokio::time::Instant>,
+    lookup_for: LookupFor,
 }
 
 impl SlowPath {
@@ -600,25 +604,33 @@ impl SlowPath {
         self.send(target).await
     }
 
-    /// Stage 1 — translate a worker id via discovery if that is all we have.
-    async fn resolve(&self) -> std::result::Result<InstanceId, String> {
-        let worker_id = match self.kind {
-            SlowPathKind::Handshake(target) => return Ok(target),
-            SlowPathKind::Discovery(worker_id) => worker_id,
-        };
-        match self.client.resolve_peer_via_discovery(worker_id).await {
-            Ok(instance_id) => Ok(instance_id),
-            Err(e) => {
-                self.record(ClientResolution::DiscoveryError);
+    /// Stage 1 — find the instance. A worker the table missed, or an instance
+    /// it does not hold, asks discovery, within the call's deadline. Without
+    /// discovery an unknown instance goes on to fail in the handshake, as it
+    /// always has.
+    async fn resolve(&self) -> std::result::Result<InstanceId, ReportError> {
+        let backend = &self.client.backend;
+        if let PeerKey::Instance(target) = self.target
+            && (!backend.has_peer_discovery() || backend.is_registered(target))
+        {
+            return Ok(target);
+        }
+        backend
+            .resolve_peer(self.target, self.lookup_by, self.lookup_for)
+            .await
+            .map_err(|e| {
                 tracing::error!(
                     target: "crate::messenger::client",
                     error = %e,
-                    worker_id = %worker_id,
+                    peer = %self.target,
                     "Discovery failed"
                 );
-                Err(self.fail(format!("Discovery failed: {}", e)))
-            }
-        }
+                let reason = self.fail(format!("Discovery failed: {}", e));
+                match e.is::<LookupTimedOut>() {
+                    true => ReportError::LookupTimedOut(reason),
+                    false => ReportError::Message(reason),
+                }
+            })
     }
 
     /// Stage 2 — exchange handler lists if we have not already.
@@ -710,7 +722,17 @@ impl MessageBuilder {
             timeout: None,
             route: Route::Primary,
             refused: None,
+            lookup_for: LookupFor::Send,
         }
+    }
+
+    /// Look a target the table missed up as a reply is looked up. For a
+    /// message that answers a peer, such as an event completion, under a
+    /// bound that is this node's own: the peer may still be waiting.
+    #[cfg(feature = "services")]
+    pub(crate) fn answering(mut self) -> Self {
+        self.lookup_for = LookupFor::Reply;
+        self
     }
 
     pub fn payload<T: Serialize>(mut self, data: T) -> Result<Self> {
@@ -813,7 +835,7 @@ impl MessageBuilder {
                 .client
                 .backend
                 .try_translate_worker_id(worker)
-                .map_err(|_| ResolveError::UnresolvedPeer),
+                .map_err(|_| ResolveError::UnresolvedPeer(worker)),
             (Some(_), Some(_)) => Err(ResolveError::Other(anyhow!(
                 "Cannot set both .instance() and .worker() - they are mutually exclusive"
             ))),
@@ -862,7 +884,7 @@ impl MessageBuilder {
     /// not withdraw a frame that is already on its way.
     fn spawn_slow_path(
         &self,
-        kind: SlowPathKind,
+        target: PeerKey,
         response_id: ResponseId,
         message_type: MsgType,
         route: Route,
@@ -871,7 +893,7 @@ impl MessageBuilder {
         let (report_tx, report_rx) = oneshot::channel();
         let slow_path = SlowPath {
             client: self.client.clone(),
-            kind,
+            target,
             handler: self.handler.clone(),
             payload: self.payload.clone(),
             headers: self.headers.clone(),
@@ -880,6 +902,8 @@ impl MessageBuilder {
             lane: self.lane,
             route,
             fetch_by,
+            lookup_by: fetch_by.or_else(|| self.deadline().as_ref().map(Deadline::at)),
+            lookup_for: self.lookup_for,
         };
 
         tokio::spawn(async move {
@@ -906,7 +930,6 @@ impl MessageBuilder {
         route: Route,
         fetch_by: Option<tokio::time::Instant>,
     ) -> Dispatched {
-        let worker_id = self.target_worker;
         let response_id = awaiter.response_id();
 
         match target_result {
@@ -927,7 +950,7 @@ impl MessageBuilder {
             }
             Ok(target) => Dispatched::detached(
                 self.spawn_slow_path(
-                    SlowPathKind::Handshake(target),
+                    PeerKey::Instance(target),
                     response_id,
                     message_type,
                     route,
@@ -935,25 +958,16 @@ impl MessageBuilder {
                 ),
                 awaiter,
             ),
-            Err(ResolveError::UnresolvedPeer) => {
-                // `resolve_target` only returns UnresolvedPeer when
-                // target_worker is Some, so this else-branch is a defensive
-                // guard — unreachable in practice.
-                let Some(worker_id) = worker_id else {
-                    tracing::error!(target: "crate::messenger::client", "UnresolvedPeer but no worker_id set");
-                    return Dispatched::failed("UnresolvedPeer but no worker_id set");
-                };
-                Dispatched::detached(
-                    self.spawn_slow_path(
-                        SlowPathKind::Discovery(worker_id),
-                        response_id,
-                        message_type,
-                        route,
-                        fetch_by,
-                    ),
-                    awaiter,
-                )
-            }
+            Err(ResolveError::UnresolvedPeer(worker)) => Dispatched::detached(
+                self.spawn_slow_path(
+                    PeerKey::Worker(worker),
+                    response_id,
+                    message_type,
+                    route,
+                    fetch_by,
+                ),
+                awaiter,
+            ),
             Err(ResolveError::Other(_)) => {
                 unreachable!("ResolveError::Other is short-circuited in make_stage")
             }
@@ -1030,8 +1044,9 @@ impl MessageBuilder {
                 }
                 // A worker discovery must find first: the route is checked
                 // against what it finds, before a slot is taken.
-                Err(ResolveError::UnresolvedPeer) => {
-                    return self.discover_then_send(message_type, route, fetch_by);
+                Err(ResolveError::UnresolvedPeer(worker)) => {
+                    let worker = *worker;
+                    return self.discover_then_send(worker, message_type, route, fetch_by);
                 }
                 Err(ResolveError::Other(_)) => unreachable!("returned above"),
             }
@@ -1068,23 +1083,36 @@ impl MessageBuilder {
     /// it ends when the result is dropped or reaches its deadline.
     fn discover_then_send(
         self,
+        worker: WorkerId,
         message_type: MsgType,
         route: Route,
         fetch_by: Option<tokio::time::Instant>,
     ) -> SendStage {
-        let Some(worker) = self.target_worker else {
-            unreachable!("UnresolvedPeer is only returned for a worker target");
-        };
+        // The lookup ends at the call's deadline, as the slow path's does.
+        let lookup_by = fetch_by.or_else(|| self.deadline().as_ref().map(Deadline::at));
         let gate = Arc::new(results::SendGate::default());
         let task_gate = Arc::clone(&gate);
         let task = tokio::spawn(async move {
-            let target = match self.client.resolve_peer_via_discovery(worker).await {
+            let lookup = self.client.backend.resolve_peer(
+                PeerKey::Worker(worker),
+                lookup_by,
+                self.lookup_for,
+            );
+            let target = match lookup.await {
                 Ok(target) => target,
                 Err(e) => {
-                    if let Some(metrics) = self.client.observability.as_ref() {
-                        metrics.record_client_resolution(ClientResolution::DiscoveryError);
-                    }
-                    return Discovered::Done(Dispatched::failed(format!("Discovery failed: {e}")));
+                    // `resolve_peer` counted the miss.
+                    tracing::error!(
+                        target: "crate::messenger::client",
+                        error = %e,
+                        worker_id = %worker,
+                        "Discovery failed"
+                    );
+                    let reason = format!("Discovery failed: {e}");
+                    return Discovered::Done(match e.is::<LookupTimedOut>() {
+                        true => Dispatched::lookup_timed_out(reason),
+                        false => Dispatched::failed(reason),
+                    });
                 }
             };
             if let Err(choice) = self.client.backend.check_served(target, route) {
@@ -1133,7 +1161,9 @@ impl MessageBuilder {
     ///
     /// Synchronous: by the time this returns the frame belongs to the transport
     /// (or to a detached task). The [`FireResult`] observes admission, it does
-    /// not drive it.
+    /// not drive it. A fire send has no response to time out; a timeout set
+    /// on this builder bounds only the discovery lookup for a target the
+    /// table missed. It never reaches a send that has a route.
     pub fn fire(self) -> FireResult {
         FireResult {
             stage: self.make_stage(MsgType::Fire, None),

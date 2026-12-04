@@ -139,14 +139,16 @@ async fn admitted_finishes_while_a_unary_response_is_outstanding() {
     .build();
     let (client, server) = connected_pair(handler).await;
 
+    // Before `send`: the send is eager, so the handler's delay can start
+    // before `send` returns. A clock started after it can read less than
+    // the delay when this thread is preempted between the two.
+    let started = std::time::Instant::now();
     let mut result = client
         .unary("slow_echo")
         .unwrap()
         .raw_payload(Bytes::from_static(b"ping"))
         .instance(server.instance_id())
         .send();
-
-    let started = std::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(5), result.admitted())
         .await
         .expect("the admission resolves")
