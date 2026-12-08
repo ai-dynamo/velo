@@ -1448,3 +1448,94 @@ async fn a_node_with_a_transport_keyed_like_the_marker_neither_advertises_nor_mi
     );
     shutdown([&x, &y]).await;
 }
+
+/// Invariant I8: a transport keyed `_velo_routed_fetch` whose address is empty
+/// still occupies that key, so the node must build and must not advertise the
+/// routed-fetch marker under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transport_keyed_like_the_marker_with_an_empty_address_does_not_advertise_it() {
+    struct EmptyMarkerTransport;
+
+    impl Transport for EmptyMarkerTransport {
+        fn key(&self) -> TransportKey {
+            TransportKey::from("_velo_routed_fetch")
+        }
+
+        fn address(&self) -> WorkerAddress {
+            WorkerAddress::empty()
+        }
+
+        fn register(&self, _peer: PeerInfo) -> Result<(), TransportError> {
+            Err(TransportError::NoEndpoint)
+        }
+
+        fn send_message(
+            &self,
+            _target: InstanceId,
+            header: Bytes,
+            payload: Bytes,
+            _message_type: MessageType,
+            on_error: Arc<dyn TransportErrorHandler>,
+        ) -> SendOutcome {
+            on_error.on_error(header, payload, "empty marker transport".to_string());
+            SendOutcome::Admitted
+        }
+
+        fn start(
+            &self,
+            _instance_id: InstanceId,
+            _channels: TransportAdapter,
+            _rt: tokio::runtime::Handle,
+        ) -> BoxFuture<'_, anyhow::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn shutdown(&self) {}
+
+        fn check_health(
+            &self,
+            _instance_id: InstanceId,
+            _timeout: Duration,
+        ) -> BoxFuture<'_, Result<(), HealthCheckError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let x = node_with_transports(vec![
+        Arc::new(EmptyMarkerTransport),
+        transport(Kind::Uds, &dir),
+    ])
+    .await;
+    assert_eq!(
+        x.velo
+            .peer_info()
+            .worker_address()
+            .get_entry("_velo_routed_fetch")
+            .unwrap(),
+        None,
+        "node advertised routed-fetch marker under an installed transport's key"
+    );
+
+    let y = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
+    y.velo.register_peer(x.velo.peer_info()).unwrap();
+    let err = y
+        .velo
+        .unary("echo_len")
+        .unwrap()
+        .transport("uds")
+        .raw_payload(Bytes::from(vec![1; 300 * 1024]))
+        .instance(x.velo.instance_id())
+        .timeout(DEADLINE)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<velo::TransportChoiceError>(),
+            Some(velo::TransportChoiceError::WouldStage { transport, .. }) if transport.as_str() == "uds"
+        ),
+        "expected WouldStage when marker was suppressed, got {err:#}"
+    );
+    shutdown([&x, &y]).await;
+}

@@ -359,7 +359,9 @@ impl VeloBackend {
                 builder.merge(&transport.address())?;
                 priorities.push(key.clone());
             }
-            if builder.has_entry(choice::ROUTED_FETCH_ENTRY) {
+            if started.transports.contains_key(choice::ROUTED_FETCH_ENTRY)
+                || builder.has_entry(choice::ROUTED_FETCH_ENTRY)
+            {
                 tracing::warn!(
                     key = choice::ROUTED_FETCH_ENTRY,
                     "a transport uses the routed-fetch marker's key; this node does not advertise routed fetch"
