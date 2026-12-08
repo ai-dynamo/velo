@@ -71,12 +71,14 @@ pub enum TransportChoiceError {
         /// The staging threshold.
         threshold: usize,
     },
-    /// The send's headers carry staging metadata (`_rv`), which asks the
-    /// receiver to fetch a staged payload. A send that names its transport
-    /// is never staged, whatever the size of its payload.
+    /// The send's headers carry staging metadata (`_rv`), which only velo
+    /// writes. A named send refuses a caller's `_rv` header whatever the size
+    /// of its payload, because it would skip the route check. A payload over
+    /// the threshold on a named send is still staged by velo, when the
+    /// receiver supports it.
     #[error(
-        "the headers carry staging metadata (`_rv`); \
-         a send named on transport {transport} is not staged"
+        "the headers carry staging metadata (`_rv`), \
+         which a send named on transport {transport} does not accept from the caller"
     )]
     StagingHeader {
         /// The transport the send named.

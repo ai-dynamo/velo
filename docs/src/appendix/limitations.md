@@ -185,6 +185,16 @@ that time.
 
 **Lifted by.** Not scheduled. Closing it fully requires changing the `Transport` contract so every transport closes live connections when a peer's endpoint changes.
 
+## An older app cannot read a peer record with capabilities in compact MessagePack
+
+**What happens.** An application built on `velo-ext` before 0.6.0 fails to decode a `PeerInfo` that carries capabilities when it arrives in compact MessagePack array form (`rmp_serde::to_vec`), reporting `LengthMismatch(2)` or `array had incorrect length, expected 2`.
+
+**When.** An application sends a `PeerInfo` with non-empty `capabilities` as a typed item over a queue or stream (both use compact MessagePack) to a consumer built on an older `velo-ext`. Velo's own discovery paths (`NatsPeerDiscovery`, `_hello`, filesystem discovery, and `velo-hub`) write JSON or MessagePack map form (`rmp_serde::to_vec_named`), which older readers accept.
+
+**Why.** Compact MessagePack encodes struct fields positionally; adding `capabilities` turns a non-empty record into a 3-element array while the older schema expects 2. This break is accepted in `velo-ext` 0.6.0 / `velo` 0.23.0.
+
+**Workaround.** Upgrade both ends together, or encode `PeerInfo` in JSON or MessagePack map form (`rmp_serde::to_vec_named`).
+
 ## No RDMA rendezvous over a TCP-only lane
 
 **What happens.** A rendezvous transfer to a peer that UCX reaches only over

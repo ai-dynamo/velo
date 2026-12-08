@@ -244,7 +244,11 @@ impl<S: Into<String>> FromIterator<S> for PeerCapabilities {
 /// capabilities.
 ///
 /// This is the primary type returned by discovery lookups. It contains everything
-/// needed to connect to and identify a peer.
+/// needed to connect to and identify a peer. In compact MessagePack
+/// (`rmp_serde::to_vec`), a record with non-empty `capabilities` encodes as a
+/// 3-element array that readers built on `velo-ext` before 0.6.0 reject; use
+/// JSON or MessagePack map form (`rmp_serde::to_vec_named`) for mixed-version
+/// wire compatibility.
 ///
 /// # Example
 ///
@@ -489,8 +493,9 @@ mod tests {
     /// Wire compatibility of `PeerInfo.capabilities` across JSON, MessagePack
     /// map form (`to_vec_named`), and compact MessagePack array form (`to_vec`).
     /// Compact `rmp_serde::to_vec` of a record with capabilities encodes a
-    /// 3-element array that `OldPeerInfo` rejects; this is why NATS discovery
-    /// writes the map form (`to_vec_named`).
+    /// 3-element array that `OldPeerInfo` rejects; this break is accepted and
+    /// documented for `velo-ext` 0.6.0, and NATS discovery writes the map form
+    /// (`to_vec_named`) so discovery stays compatible.
     #[test]
     fn peer_capabilities_wire_compat() {
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
