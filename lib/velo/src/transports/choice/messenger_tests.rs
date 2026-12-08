@@ -2396,3 +2396,63 @@ async fn send_message_refuses_a_named_hello_before_staging() {
     );
     assert_eq!(n.narrow.sent_count(), 0);
 }
+
+/// Invariant I10: a typed unary handler with no reply-failure hook keeps no
+/// extra copy of its output across the reply's `await`.
+///
+/// Measured with `cargo test --all-features -p velo --lib a_typed_reply_future_holds_no_extra_copy_of_its_output -- --nocapture`:
+/// - base `d8721e6`: 8 KiB = 33,512 bytes, 16 KiB = 66,280 bytes (4 copies)
+/// - unboxed hook (`1f440c1`): 8 KiB = 42,592 bytes, 16 KiB = 83,552 bytes (5 copies)
+/// - boxed hook: 8 KiB = 33,528 bytes, 16 KiB = 66,296 bytes (4 copies)
+#[tokio::test]
+async fn a_typed_reply_future_holds_no_extra_copy_of_its_output() {
+    use crate::messenger::handlers::{FUTURE_SIZE_PROBE, future_size};
+
+    struct Inline<const N: usize>([u8; N]);
+    impl<const N: usize> serde::Serialize for Inline<N> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_u8(self.0[0])
+        }
+    }
+
+    let name_8k = format!("{FUTURE_SIZE_PROBE}8k");
+    let name_16k = format!("{FUTURE_SIZE_PROBE}16k");
+
+    let n = node(&["wide"]).await;
+    n.messenger
+        .register_handler(
+            crate::Handler::typed_unary(name_8k.clone(), |_: crate::TypedContext<u32>| {
+                Ok(Inline([3; 8192]))
+            })
+            .build(),
+        )
+        .unwrap();
+    n.messenger
+        .register_handler(
+            crate::Handler::typed_unary(name_16k.clone(), |_: crate::TypedContext<u32>| {
+                Ok(Inline([3; 16384]))
+            })
+            .build(),
+        )
+        .unwrap();
+
+    n.wide
+        .deliver(typed_request_from(n.peer, &name_8k, b"1", true));
+    n.wide
+        .deliver(typed_request_from(n.peer, &name_16k, b"1", true));
+    reaches(|| n.wide.sent_count(), 2).await;
+
+    let size_8k = future_size(&name_8k).expect("8k future size recorded");
+    let size_16k = future_size(&name_16k).expect("16k future size recorded");
+    eprintln!(
+        "future_size_probe: 8k={size_8k} bytes, 16k={size_16k} bytes, delta={}",
+        size_16k - size_8k
+    );
+    assert!(
+        size_16k - size_8k <= 4 * 8192,
+        "typed unary handler future holds an extra copy of its output: \
+         8k={size_8k}, 16k={size_16k}, delta={} (expected <= {})",
+        size_16k - size_8k,
+        4 * 8192
+    );
+}

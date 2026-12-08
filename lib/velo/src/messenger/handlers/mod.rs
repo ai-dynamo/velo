@@ -986,7 +986,8 @@ where
                     Ok(serialized) => {
                         let bytes = Bytes::from(serialized);
                         response_bytes = bytes.len();
-                        let on_undelivered = on_reply_failed.map(|hook| move || hook(&output));
+                        let on_undelivered: Option<UndeliveredHook> = on_reply_failed
+                            .map(|hook| Box::new(move || hook(&output)) as UndeliveredHook);
                         send_response_with_hook(
                             backend,
                             origin,
@@ -1067,6 +1068,11 @@ where
                 );
             }
         };
+
+        #[cfg(test)]
+        if self.name.as_ref().starts_with(FUTURE_SIZE_PROBE) {
+            record_future_size(self.name.as_ref(), std::mem::size_of_val(&future));
+        }
 
         #[cfg(feature = "distributed-tracing")]
         {
@@ -1162,9 +1168,28 @@ fn get_response_error_handler() -> Arc<dyn crate::transports::TransportErrorHand
 ///
 /// `on_error` makes the transport error handler, and is called again only
 /// for the error reply.
-struct ReplyDelivery<H> {
+/// Prefix for test-only typed-unary future size probes.
+#[cfg(test)]
+pub(crate) const FUTURE_SIZE_PROBE: &str = "future_size_probe_";
+
+#[cfg(test)]
+static FUTURE_SIZES: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn record_future_size(name: &str, size: usize) {
+    FUTURE_SIZES.lock().insert(name.to_string(), size);
+}
+
+#[cfg(test)]
+pub(crate) fn future_size(name: &str) -> Option<usize> {
+    FUTURE_SIZES.lock().get(name).copied()
+}
+
+struct ReplyDelivery {
     on_failure: Option<DispatchFailure>,
-    on_undelivered: Option<H>,
+    on_undelivered: Option<UndeliveredHook>,
 }
 
 #[inline]
@@ -1184,7 +1209,7 @@ pub(crate) async fn send_reply(
         response_id,
         frame,
         on_error,
-        ReplyDelivery::<fn()> {
+        ReplyDelivery {
             on_failure,
             on_undelivered: None,
         },
@@ -1193,14 +1218,14 @@ pub(crate) async fn send_reply(
 }
 
 #[inline]
-async fn send_reply_inner<H: FnOnce() + Send + 'static>(
+async fn send_reply_inner(
     backend: &Arc<VeloBackend>,
     origin: Option<TransportOrigin>,
     strict: bool,
     response_id: ResponseId,
     frame: OutboundFrame,
     on_error: impl Fn() -> Arc<dyn crate::transports::TransportErrorHandler>,
-    delivery: ReplyDelivery<H>,
+    delivery: ReplyDelivery,
 ) -> Result<()> {
     let ReplyDelivery {
         on_failure,
@@ -1220,7 +1245,7 @@ async fn send_reply_inner<H: FnOnce() + Send + 'static>(
                 response_id,
                 message_type,
                 on_error: on_error(),
-                undelivered: on_undelivered.map(|h| Box::new(h) as UndeliveredHook),
+                undelivered: on_undelivered,
             };
             // Boxed, so a hit's future does not carry the miss's state.
             Box::pin(finish_reply_miss(backend, miss, reply, on_failure)).await;
@@ -1509,7 +1534,7 @@ async fn send_response(
         response_id,
         headers,
         payload,
-        ReplyDelivery::<fn()> {
+        ReplyDelivery {
             on_failure: Some(on_failure),
             on_undelivered: None,
         },
@@ -1517,14 +1542,14 @@ async fn send_response(
     .await
 }
 
-async fn send_response_with_hook<H: FnOnce() + Send + 'static>(
+async fn send_response_with_hook(
     backend: Arc<VeloBackend>,
     origin: Option<TransportOrigin>,
     strict: bool,
     response_id: ResponseId,
     headers: Option<std::collections::HashMap<String, String>>,
     payload: Bytes,
-    delivery: ReplyDelivery<H>,
+    delivery: ReplyDelivery,
 ) -> Result<()> {
     let header = match encode_response_header(response_id, Outcome::Ok, headers) {
         Ok(header) => header,
