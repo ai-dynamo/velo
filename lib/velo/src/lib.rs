@@ -2047,6 +2047,22 @@ impl Velo {
         self.inner.rendezvous_manager.arm_rdma_hook(hook);
     }
 
+    /// Fetch a handle over a named transport, for tests without a staged send.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub async fn get_named(
+        &self,
+        handle: DataHandle,
+        transport: &str,
+    ) -> anyhow::Result<(bytes::Bytes, u64)> {
+        let (data, lease, _) = self
+            .inner
+            .rendezvous_manager
+            .get_within(handle, u64::MAX, None, Some(transport))
+            .await?;
+        Ok((data, lease))
+    }
+
     // -----------------------------------------------------------------------
     // RDMA registration API (ucx only)
     // -----------------------------------------------------------------------

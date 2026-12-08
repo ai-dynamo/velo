@@ -88,6 +88,31 @@ pub(crate) fn lease_timeout_headers(timeout: Duration) -> HashMap<String, String
     HashMap::from([(RV_LEASE_HEADER_KEY.to_string(), ms.to_string())])
 }
 
+/// Header key marking `_rv_acquire` and `_rv_pull` requests of a named
+/// transfer so the owner replies strictly on the arrival transport.
+pub(crate) const RV_STRICT_HEADER_KEY: &str = "_rv_strict";
+
+/// Whether the request headers ask for a strict reply.
+pub(crate) fn is_strict(headers: Option<&HashMap<String, String>>) -> bool {
+    headers
+        .and_then(|h| h.get(RV_STRICT_HEADER_KEY))
+        .is_some_and(|v| v == "1")
+}
+
+/// Build the headers for a rendezvous transfer request (`_rv_acquire` or
+/// `_rv_pull`): merges `lease_timeout_headers` with the strict marker when
+/// `named` is true, and returns `None` when empty.
+pub(crate) fn transfer_headers(
+    named: bool,
+    lease_timeout: Option<Duration>,
+) -> Option<HashMap<String, String>> {
+    let mut headers = lease_timeout.map(lease_timeout_headers).unwrap_or_default();
+    if named {
+        headers.insert(RV_STRICT_HEADER_KEY.to_string(), "1".to_string());
+    }
+    (!headers.is_empty()).then_some(headers)
+}
+
 // ---------------------------------------------------------------------------
 // Metadata
 // ---------------------------------------------------------------------------
@@ -366,6 +391,33 @@ mod tests {
         assert_eq!(requested_lease_timeout(Some(&HashMap::new())), None);
         let malformed = HashMap::from([(RV_LEASE_HEADER_KEY.to_string(), "soon".to_string())]);
         assert_eq!(requested_lease_timeout(Some(&malformed)), None);
+    }
+
+    #[test]
+    fn transfer_headers_combine_strict_marker_and_lease_deadline() {
+        assert_eq!(transfer_headers(false, None), None);
+        assert!(!is_strict(None));
+
+        let named_only = transfer_headers(true, None).unwrap();
+        assert_eq!(named_only.len(), 1);
+        assert!(is_strict(Some(&named_only)));
+        assert_eq!(requested_lease_timeout(Some(&named_only)), None);
+
+        let lease_only = transfer_headers(false, Some(Duration::from_millis(250))).unwrap();
+        assert_eq!(lease_only.len(), 1);
+        assert!(!is_strict(Some(&lease_only)));
+        assert_eq!(
+            requested_lease_timeout(Some(&lease_only)),
+            Some(Duration::from_millis(250))
+        );
+
+        let both = transfer_headers(true, Some(Duration::from_millis(250))).unwrap();
+        assert_eq!(both.len(), 2);
+        assert!(is_strict(Some(&both)));
+        assert_eq!(
+            requested_lease_timeout(Some(&both)),
+            Some(Duration::from_millis(250))
+        );
     }
 
     /// An explicit `null` is the same as absent: a consumer with the RDMA path

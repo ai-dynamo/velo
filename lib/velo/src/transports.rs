@@ -1044,14 +1044,15 @@ impl VeloBackend {
         Ok(transport.max_message_size(target))
     }
 
-    /// The transport a strict reply to `worker` takes, given the transport its
-    /// request came in on, and that transport's capacity to the worker. Fails
-    /// with [`TransportChoiceError::NotServedByPeer`] when `origin` is `Some`
-    /// and the worker is not registered on it.
+    /// The transport a reply to `worker` takes, given the transport its
+    /// request came in on, and that transport's capacity to the worker. When
+    /// `strict` is true and `origin` is `Some`, fails if the worker is not
+    /// registered on `origin`; otherwise falls back to the primary.
     pub(crate) fn reply_capacity(
         &self,
         worker: WorkerId,
         origin: Option<TransportOrigin>,
+        strict: bool,
     ) -> anyhow::Result<(TransportKey, Option<usize>)> {
         let target = self.try_translate_worker_id(worker)?;
         let transport = {
@@ -1063,10 +1064,10 @@ impl VeloBackend {
                 Some(origin) if peer.serves(origin) => {
                     Arc::clone(&self.by_index[origin_slot(origin)])
                 }
-                Some(origin) => {
+                Some(origin) if strict => {
                     return Err(self.unserved_strict_origin(target, origin).into());
                 }
-                None => Arc::clone(&peer.primary),
+                _ => Arc::clone(&peer.primary),
             }
         };
         Ok((transport.key(), transport.max_message_size(target)))

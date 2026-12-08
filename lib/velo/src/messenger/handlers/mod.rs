@@ -651,7 +651,8 @@ where
         let backend = ctx.system.backend().clone();
         let response_id = ctx.message_id;
         let origin = ctx.origin;
-        let strict_reply = self.strict_reply;
+        let strict_reply =
+            self.strict_reply && crate::rendezvous::protocol::is_strict(ctx.headers.as_ref());
         let response_type = ctx.response_type;
         let headers = ctx.headers.clone();
         #[cfg(feature = "distributed-tracing")]
@@ -849,7 +850,8 @@ where
         let origin = ctx.origin;
         let request_origin = ctx.origin;
         let reads_origin = self.reads_origin;
-        let strict_reply = self.strict_reply;
+        let strict_reply =
+            self.strict_reply && crate::rendezvous::protocol::is_strict(ctx.headers.as_ref());
         let on_reply_failed = self.on_reply_failed.clone();
         let response_type = ctx.response_type;
         let executor = self.executor.clone();
@@ -1713,9 +1715,9 @@ where
         }
     }
 
-    /// Require replies to stay on the request's arrival transport instead of
-    /// falling back to the primary.
-    pub(crate) fn strict_reply(mut self) -> Self {
+    /// Require replies to stay on the request's arrival transport when the
+    /// request carries `_rv_strict`.
+    pub(crate) fn strict_reply_when_marked(mut self) -> Self {
         self.strict_reply = true;
         self
     }
@@ -1764,9 +1766,9 @@ where
         self
     }
 
-    /// Require replies to stay on the request's arrival transport instead of
-    /// falling back to the primary.
-    pub(crate) fn strict_reply(mut self) -> Self {
+    /// Require replies to stay on the request's arrival transport when the
+    /// request carries `_rv_strict`.
+    pub(crate) fn strict_reply_when_marked(mut self) -> Self {
         self.strict_reply = true;
         self
     }

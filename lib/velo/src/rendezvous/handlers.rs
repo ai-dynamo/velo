@@ -77,13 +77,14 @@ pub fn create_rv_acquire_handler(store: Arc<DataStore>) -> crate::Handler {
                 backend,
                 ctx.sender_worker_id(),
                 crate::transports::choice::request_origin(),
+                crate::rendezvous::protocol::is_strict(ctx.headers.as_ref()),
                 ctx.headers.as_ref(),
             )?;
             serve_acquire(&store, &ctx.input, lease_timeout, draining, max_chunk)
         },
     )
     .reads_origin()
-    .strict_reply()
+    .strict_reply_when_marked()
     .on_reply_failed(move |response: &AcquireResponse| {
         let lease_id = match response {
             AcquireResponse::Ready { lease_id, .. } | AcquireResponse::Rdma { lease_id, .. } => {
@@ -137,9 +138,10 @@ pub(crate) fn pull_chunk_limit(
     backend: &crate::transports::VeloBackend,
     worker: crate::WorkerId,
     origin: Option<velo_ext::TransportOrigin>,
+    strict: bool,
     headers: Option<&std::collections::HashMap<String, String>>,
 ) -> anyhow::Result<u32> {
-    let (transport, capacity) = backend.reply_capacity(worker, origin)?;
+    let (transport, capacity) = backend.reply_capacity(worker, origin, strict)?;
     let Some(capacity) = capacity else {
         return Ok(DEFAULT_CHUNK_SIZE);
     };
@@ -344,7 +346,7 @@ pub fn create_rv_pull_handler(store: Arc<DataStore>) -> crate::Handler {
             }
         },
     )
-    .strict_reply()
+    .strict_reply_when_marked()
     .build()
 }
 

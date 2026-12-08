@@ -66,23 +66,17 @@ use crate::rendezvous::protocol::RvLeaseRenewRequest;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TransferRoute {
     pub(crate) route: TransportRoute,
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub(crate) named: bool,
 }
 
 impl TransferRoute {
     pub(crate) fn named(route: TransportRoute) -> Self {
-        Self {
-            route,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
-            named: true,
-        }
+        Self { route, named: true }
     }
 
     pub(crate) fn primary(route: TransportRoute) -> Self {
         Self {
             route,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
             named: false,
         }
     }
@@ -591,8 +585,9 @@ async fn acquire(
             })?
             .worker(handle.worker_id())
             .route(route.route);
-    if let Some(timeout) = lease_timeout {
-        call = call.headers(crate::rendezvous::protocol::lease_timeout_headers(timeout));
+    if let Some(headers) = crate::rendezvous::protocol::transfer_headers(route.named, lease_timeout)
+    {
+        call = call.headers(headers);
     }
     let response: AcquireResponse = call.send().await?;
     Ok(response)
@@ -1307,12 +1302,17 @@ async fn pull_chunks(
         };
         let payload = serde_json::to_vec(&req)?;
 
-        let chunk_bytes: Bytes = UnaryBuilder::new_unchecked(Arc::clone(client), "_rv_pull")
+        let mut call = UnaryBuilder::new_unchecked(Arc::clone(client), "_rv_pull")
             .raw_payload(Bytes::from(payload))
             .worker(target_worker)
-            .route(route.route)
-            .send()
-            .await?;
+            .route(route.route);
+        if route.named {
+            call = call.headers(
+                crate::rendezvous::protocol::transfer_headers(true, None)
+                    .expect("named transfer headers are non-empty"),
+            );
+        }
+        let chunk_bytes: Bytes = call.send().await?;
 
         let offset = chunk_index as usize * chunk_size as usize;
         check_chunk(total_len, chunk_size, chunk_index, chunk_bytes.len())?;
@@ -1344,12 +1344,17 @@ async fn pull_chunks_into(
         };
         let payload = serde_json::to_vec(&req)?;
 
-        let chunk_bytes: Bytes = UnaryBuilder::new_unchecked(Arc::clone(client), "_rv_pull")
+        let mut call = UnaryBuilder::new_unchecked(Arc::clone(client), "_rv_pull")
             .raw_payload(Bytes::from(payload))
             .worker(target_worker)
-            .route(route.route)
-            .send()
-            .await?;
+            .route(route.route);
+        if route.named {
+            call = call.headers(
+                crate::rendezvous::protocol::transfer_headers(true, None)
+                    .expect("named transfer headers are non-empty"),
+            );
+        }
+        let chunk_bytes: Bytes = call.send().await?;
 
         let offset = chunk_index as usize * chunk_size as usize;
         check_chunk(total_len, chunk_size, chunk_index, chunk_bytes.len())?;

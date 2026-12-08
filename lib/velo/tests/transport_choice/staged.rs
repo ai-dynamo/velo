@@ -519,11 +519,11 @@ async fn staged_bytes_do_not_reroute_after_the_owner_loses_the_named_route() {
     shutdown([&owner, &consumer]).await;
 }
 
-/// If `_rv_acquire` grants a deadline-free lease for a public `get`, and the
-/// owner then loses the arrival transport before sending the strict reply, the
-/// owner must release that lease so `unregister_data` frees the slot.
+/// If `_rv_acquire` grants a lease for a named `get`, and the owner then loses
+/// the arrival transport before sending the strict reply, the owner must
+/// release that lease so `unregister_data` frees the slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_orphaned_acquire_lease_is_released_when_strict_reply_fails() {
+async fn a_named_get_whose_strict_reply_is_refused_fails_and_ends_its_lease() {
     let dir = tempfile::tempdir().unwrap();
     let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
     let owner = node_with_transports(vec![transport(Kind::Tcp, &dir), uds.clone()]).await;
@@ -553,7 +553,7 @@ async fn an_orphaned_acquire_lease_is_released_when_strict_reply_fails() {
 
     let len = 300 * 1024;
     let handle = owner.velo.register_data(Bytes::from(vec![0xab; len]));
-    let error = tokio::time::timeout(DEADLINE, consumer.velo.get(handle))
+    let error = tokio::time::timeout(DEADLINE, consumer.velo.get_named(handle, "uds"))
         .await
         .expect("get timed out")
         .expect_err("get must fail when strict acquire reply is refused");
@@ -960,5 +960,49 @@ async fn a_lost_route_after_acquire_still_ends_the_public_lease() {
         owner.velo.metadata(handle).await.is_err(),
         "undeliverable detach left a live slot after unregister_data"
     );
+    shutdown([&owner, &consumer]).await;
+}
+
+/// Invariant I4: an unnamed `get` is not strict, so when the owner loses the
+/// arrival transport during `_rv_acquire`, the reply falls back to the owner's
+/// primary transport and the transfer succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unnamed_get_whose_owner_loses_the_arrival_transport_is_answered_over_the_primary() {
+    let dir = tempfile::tempdir().unwrap();
+    let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
+    let owner = node_with_transports(vec![transport(Kind::Tcp, &dir), uds.clone()]).await;
+    let consumer = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
+    let consumer_id = consumer.velo.instance_id();
+    owner.velo.register_peer(consumer.velo.peer_info()).unwrap();
+    consumer.velo.register_peer(owner.velo.peer_info()).unwrap();
+
+    let info = consumer.velo.peer_info();
+    let tcp = info.worker_address().get_entry("tcp").unwrap().unwrap();
+    let filtered = rmp_serde::to_vec(&BTreeMap::from([("tcp", tcp)])).unwrap();
+    let tcp_only_consumer = PeerInfo::new(
+        consumer_id,
+        WorkerAddress::from_encoded(Bytes::from(filtered)),
+    );
+    let owner_velo = owner.velo.clone();
+    *uds.on_max_message_size.lock().unwrap() = Some(Box::new(move || {
+        owner_velo.register_peer(tcp_only_consumer).unwrap();
+        assert_eq!(
+            owner_velo.peer_transports(consumer_id),
+            Some(vec!["tcp".into()])
+        );
+    }));
+
+    let data = Bytes::from(vec![0xab; 300 * 1024]);
+    let handle = owner.velo.register_data(data.clone());
+    let (fetched, lease) = tokio::time::timeout(DEADLINE, consumer.velo.get(handle))
+        .await
+        .expect("get timed out")
+        .expect("unnamed get must succeed via primary fallback");
+    assert_eq!(fetched, data);
+    assert!(
+        reply_reroutes(&owner.reg) >= 1,
+        "expected at least one reply reroute on owner"
+    );
+    consumer.velo.detach(handle, lease).await.unwrap();
     shutdown([&owner, &consumer]).await;
 }

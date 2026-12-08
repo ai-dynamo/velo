@@ -1402,6 +1402,7 @@ async fn an_acquire_needs_room_for_its_answer_on_the_reply_transport() {
         short.messenger.backend(),
         short.peer.worker_id(),
         narrow,
+        false,
         None,
     )
     .unwrap_err();
@@ -1413,6 +1414,7 @@ async fn an_acquire_needs_room_for_its_answer_on_the_reply_transport() {
             enough.messenger.backend(),
             enough.peer.worker_id(),
             narrow,
+            false,
             None,
         )
         .unwrap(),
@@ -1535,7 +1537,7 @@ async fn a_strict_reply_with_an_unknown_origin_fails_without_panicking() {
     let bad_origin = velo_ext::TransportOrigin::new(7);
 
     let cap_err = backend
-        .reply_capacity(node.peer.worker_id(), Some(bad_origin))
+        .reply_capacity(node.peer.worker_id(), Some(bad_origin), true)
         .unwrap_err();
     assert!(
         matches!(
