@@ -489,3 +489,54 @@ async fn staged_bytes_do_not_reroute_after_the_owner_loses_the_named_route() {
     );
     shutdown([&owner, &consumer]).await;
 }
+
+/// If `_rv_acquire` grants a deadline-free lease for a public `get`, and the
+/// owner then loses the arrival transport before sending the strict reply, the
+/// owner must release that lease so `unregister_data` frees the slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_orphaned_acquire_lease_is_released_when_strict_reply_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
+    let owner = node_with_transports(vec![transport(Kind::Tcp, &dir), uds.clone()]).await;
+    let consumer = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
+    let consumer_id = consumer.velo.instance_id();
+    owner.velo.register_peer(consumer.velo.peer_info()).unwrap();
+    consumer.velo.register_peer(owner.velo.peer_info()).unwrap();
+
+    let info = consumer.velo.peer_info();
+    let tcp = info.worker_address().get_entry("tcp").unwrap().unwrap();
+    let filtered = rmp_serde::to_vec(&BTreeMap::from([("tcp", tcp)])).unwrap();
+    let tcp_only_consumer = PeerInfo::new(
+        consumer_id,
+        WorkerAddress::from_encoded(Bytes::from(filtered)),
+    );
+    let owner_velo = owner.velo.clone();
+    // `reply_capacity` drops its DashMap read guard before calling
+    // `max_message_size`. Dropping UDS here lets `serve_acquire` grant the
+    // lease and then makes the strict reply fail with `NotServedByPeer`.
+    *uds.on_max_message_size.lock().unwrap() = Some(Box::new(move || {
+        owner_velo.register_peer(tcp_only_consumer).unwrap();
+        assert_eq!(
+            owner_velo.peer_transports(consumer_id),
+            Some(vec!["tcp".into()])
+        );
+    }));
+
+    let len = 300 * 1024;
+    let handle = owner.velo.register_data(Bytes::from(vec![0xab; len]));
+    let error = tokio::time::timeout(DEADLINE, consumer.velo.get(handle))
+        .await
+        .expect("get timed out")
+        .expect_err("get must fail when strict acquire reply is refused");
+    assert!(
+        error.to_string().contains("Reply not sent") && error.to_string().contains("uds"),
+        "expected strict reply refusal error, got: {error:#}"
+    );
+
+    assert!(owner.velo.unregister_data(handle));
+    assert!(
+        owner.velo.metadata(handle).await.is_err(),
+        "slot stayed alive after unregister_data: acquire lease was orphaned"
+    );
+    shutdown([&owner, &consumer]).await;
+}

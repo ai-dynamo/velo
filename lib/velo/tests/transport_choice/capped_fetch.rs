@@ -20,6 +20,7 @@ pub(super) struct CappedUds {
     pub(super) rejected_bytes: AtomicUsize,
     pub(super) rejected: Notify,
     pub(super) before_response: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(super) on_max_message_size: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl CappedUds {
@@ -30,6 +31,7 @@ impl CappedUds {
             rejected_bytes: AtomicUsize::new(0),
             rejected: Notify::new(),
             before_response: Mutex::new(None),
+            on_max_message_size: Mutex::new(None),
         })
     }
 }
@@ -60,6 +62,10 @@ impl Transport for CappedUds {
     }
 
     fn max_message_size(&self, _: InstanceId) -> Option<usize> {
+        let action = self.on_max_message_size.lock().unwrap().take();
+        if let Some(action) = action {
+            action();
+        }
         Some(self.capacity.load(Ordering::Relaxed))
     }
 

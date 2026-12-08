@@ -49,6 +49,7 @@ pub fn create_rv_metadata_handler(store: Arc<DataStore>) -> crate::Handler {
 /// consumer gets never changes what it must do afterwards: both carry a lease,
 /// and both end in a detach or a release.
 pub fn create_rv_acquire_handler(store: Arc<DataStore>) -> crate::Handler {
+    let cleanup_store = Arc::clone(&store);
     crate::Handler::typed_unary(
         "_rv_acquire",
         move |ctx: crate::TypedContext<RvAcquireRequest>| {
@@ -69,6 +70,16 @@ pub fn create_rv_acquire_handler(store: Arc<DataStore>) -> crate::Handler {
     )
     .reads_origin()
     .strict_reply()
+    .on_reply_failed(move |response: &AcquireResponse| {
+        let lease_id = match response {
+            AcquireResponse::Ready { lease_id, .. } | AcquireResponse::Rdma { lease_id, .. } => {
+                *lease_id
+            }
+        };
+        if let Some(local_id) = cleanup_store.lease_slot(lease_id) {
+            cleanup_store.end_lease(lease_id, local_id, LeaseEnd::Detach);
+        }
+    })
     .build()
 }
 
