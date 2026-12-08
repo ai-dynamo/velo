@@ -26,6 +26,7 @@ pub(super) struct CappedUds {
     pub(super) before_response: Mutex<Option<Hook>>,
     pub(super) on_max_message_size: Mutex<Option<Hook>>,
     pub(super) before_message: Mutex<Option<(usize, Hook)>>,
+    pub(super) after_register: Mutex<Option<Hook>>,
     outbound_messages: AtomicUsize,
 }
 
@@ -41,6 +42,7 @@ impl CappedUds {
             before_response: Mutex::new(None),
             on_max_message_size: Mutex::new(None),
             before_message: Mutex::new(None),
+            after_register: Mutex::new(None),
             outbound_messages: AtomicUsize::new(0),
         })
     }
@@ -56,7 +58,11 @@ impl Transport for CappedUds {
     }
 
     fn register(&self, peer: PeerInfo) -> Result<(), TransportError> {
-        self.inner.register(peer)
+        self.inner.register(peer)?;
+        if let Some(hook) = self.after_register.lock().unwrap().take() {
+            hook();
+        }
+        Ok(())
     }
 
     fn unregister(&self, instance_id: InstanceId) {

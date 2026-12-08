@@ -39,6 +39,7 @@ struct Recording {
     refused: AtomicUsize,
     probes: AtomicUsize,
     adapter: OnceLock<TransportAdapter>,
+    on_register: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Recording {
@@ -50,6 +51,7 @@ impl Recording {
             refused: AtomicUsize::new(0),
             probes: AtomicUsize::new(0),
             adapter: OnceLock::new(),
+            on_register: Mutex::new(None),
         })
     }
 
@@ -91,6 +93,10 @@ impl Transport for Recording {
 
     /// A peer is served when its address has this transport's key.
     fn register(&self, peer: PeerInfo) -> Result<(), TransportError> {
+        let hook = self.on_register.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         match peer.worker_address().get_entry(self.key.as_str()) {
             Ok(Some(_)) => Ok(()),
             _ => Err(TransportError::NoEndpoint),
@@ -2166,5 +2172,108 @@ async fn an_endpoint_named_like_a_capability_is_not_support() {
             Err(TransportChoiceError::WouldStage { .. })
         ),
         "the endpoint bytes alone authorized staging"
+    );
+}
+
+/// Invariant I9: a supported registration completing while a downgrade runs
+/// keeps `fetches_on_route` false, and a failed downgrade leaves no count.
+#[tokio::test]
+async fn a_supported_registration_does_not_raise_the_flag_while_a_downgrade_runs() {
+    let n = node(&["wide", "narrow"]).await;
+    n.messenger
+        .register_peer(routed(PeerInfo::new(n.peer, address(&["wide", "narrow"]))))
+        .unwrap();
+    let backend = n.messenger.backend();
+    let narrow_origin = backend.transport_route(&"narrow".into()).unwrap().origin;
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *n.narrow.on_register.lock().unwrap() = Some(Box::new(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }));
+
+    let messenger = Arc::clone(&n.messenger);
+    let peer = n.peer;
+    let downgrade = tokio::task::spawn_blocking(move || {
+        messenger.register_peer(PeerInfo::new(peer, address(&["wide", "narrow"])))
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    assert!(matches!(
+        backend.check_named_stage(peer, narrow_origin, 17, 16),
+        Err(TransportChoiceError::WouldStage { .. })
+    ));
+
+    // A supported registration completes while the downgrade is still running.
+    n.messenger
+        .register_peer(routed(PeerInfo::new(peer, address(&["wide", "narrow"]))))
+        .unwrap();
+    assert!(
+        matches!(
+            backend.check_named_stage(peer, narrow_origin, 17, 16),
+            Err(TransportChoiceError::WouldStage { .. })
+        ),
+        "supported registration must not raise flag while downgrade runs"
+    );
+
+    release_tx.send(()).unwrap();
+    downgrade.await.unwrap().unwrap();
+    assert!(matches!(
+        backend.check_named_stage(peer, narrow_origin, 17, 16),
+        Err(TransportChoiceError::WouldStage { .. })
+    ));
+
+    // Once the downgrade finishes, a supported registration raises the flag.
+    n.messenger
+        .register_peer(routed(PeerInfo::new(peer, address(&["wide", "narrow"]))))
+        .unwrap();
+    assert!(
+        backend
+            .check_named_stage(peer, narrow_origin, 17, 16)
+            .is_ok()
+    );
+
+    // A failed downgrade leaves no count behind.
+    let err = n
+        .messenger
+        .register_peer(PeerInfo::new(peer, address(&["none"])));
+    assert!(err.is_err());
+    assert_eq!(backend.routed_fetch_downgrades_len(), 0);
+}
+
+/// Invariant I9: an upgrade raises `fetches_on_route` only when the route is
+/// published, after every transport has installed its endpoint.
+#[tokio::test]
+async fn an_upgrade_raises_the_flag_only_when_the_route_is_published() {
+    let n = node(&["wide", "narrow"]).await;
+    let backend = n.messenger.backend();
+    let narrow_origin = backend.transport_route(&"narrow".into()).unwrap().origin;
+    let peer = n.peer;
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *n.narrow.on_register.lock().unwrap() = Some(Box::new(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }));
+
+    let messenger = Arc::clone(&n.messenger);
+    let upgrade = tokio::task::spawn_blocking(move || {
+        messenger.register_peer(routed(PeerInfo::new(peer, address(&["wide", "narrow"]))))
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    assert!(matches!(
+        backend.check_named_stage(peer, narrow_origin, 17, 16),
+        Err(TransportChoiceError::WouldStage { .. })
+    ));
+
+    release_tx.send(()).unwrap();
+    upgrade.await.unwrap().unwrap();
+    assert!(
+        backend
+            .check_named_stage(peer, narrow_origin, 17, 16)
+            .is_ok()
     );
 }

@@ -1559,3 +1559,174 @@ async fn a_peer_learned_by_hello_keeps_its_routed_fetch_support() {
     assert_eq!(seen.transports(), vec!["uds".to_string()]);
     shutdown([&a, &b]).await;
 }
+
+/// Invariant I9: a registration without routed-fetch support lowers the peer's
+/// flag before any transport installs the new endpoint, so a staged named send
+/// racing with the downgrade is refused with `WouldStage` and never reaches the
+/// replacement endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_downgrade_in_progress_refuses_a_staged_named_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
+    let a = node_with_transports(vec![transport(Kind::Tcp, &dir), uds.clone()]).await;
+    let old_address = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
+    let replacement = node(&dir, &[Kind::Uds]).await;
+    let peer = old_address.velo.instance_id();
+    a.velo.register_peer(old_address.velo.peer_info()).unwrap();
+    old_address.velo.register_peer(a.velo.peer_info()).unwrap();
+    a.velo.available_handlers(peer).await.unwrap();
+    let endpoint = replacement
+        .velo
+        .peer_info()
+        .worker_address()
+        .get_entry("uds")
+        .unwrap()
+        .unwrap();
+    let new_peer = PeerInfo::new(
+        peer,
+        WorkerAddress::from_encoded(Bytes::from(
+            rmp_serde::to_vec(&BTreeMap::from([("uds", endpoint)])).unwrap(),
+        )),
+    );
+    let (reached, started) = tokio::sync::oneshot::channel();
+    let (resume, pause) = std::sync::mpsc::channel();
+    *uds.after_register.lock().unwrap() = Some(Box::new(move || {
+        reached.send(()).unwrap();
+        pause.recv_timeout(Duration::from_secs(8)).unwrap();
+    }));
+    let client = a.velo.clone();
+    let change = tokio::task::spawn_blocking(move || client.register_peer(new_peer));
+    tokio::time::timeout(DEADLINE, started)
+        .await
+        .unwrap()
+        .unwrap();
+    let sending = a.velo.clone();
+    let sending = tokio::spawn(async move {
+        sending
+            .am_send("note")
+            .unwrap()
+            .transport("uds")
+            .raw_payload(Bytes::from(vec![9; 300 * 1024]))
+            .instance(peer)
+            .send()
+            .await
+    });
+    let reached_unmarked_endpoint = tokio::time::timeout(Duration::from_secs(1), async {
+        while !super::frames(&replacement.reg)
+            .iter()
+            .any(|((t, d, m), n)| t == "uds" && d == "inbound" && m == "message" && *n > 0)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    resume.send(()).unwrap();
+    change.await.unwrap().unwrap();
+    let result = sending.await.unwrap();
+    shutdown([&a, &old_address]).await;
+    replacement
+        .velo
+        .shutdown(super::ShutdownPolicy::Timeout(Duration::from_secs(2)))
+        .await;
+    assert!(
+        !reached_unmarked_endpoint,
+        "staged frame reached the replacement UDS endpoint before its missing capability was published: {result:?}"
+    );
+    assert!(
+        result.as_ref().is_err_and(|e| matches!(
+            e.downcast_ref::<velo::TransportChoiceError>(),
+            Some(velo::TransportChoiceError::WouldStage { transport, .. })
+                if transport.as_str() == "uds"
+        )),
+        "expected WouldStage on uds, got {result:?}"
+    );
+}
+
+/// Pins today's transport behaviour (limit of invariant I9), not a goal:
+/// in-tree transports keep an already-open connection on its original endpoint
+/// across a re-registration of the same `InstanceId`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_connection_outlasts_a_reregistration() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
+    let old_address = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
+    let replacement = node(&dir, &[Kind::Uds]).await;
+    let peer = old_address.velo.instance_id();
+
+    a.velo.register_peer(old_address.velo.peer_info()).unwrap();
+    old_address.velo.register_peer(a.velo.peer_info()).unwrap();
+
+    // Open A's UDS connection to Old with one small named message.
+    let reply = a
+        .velo
+        .unary("echo_len")
+        .unwrap()
+        .transport("uds")
+        .raw_payload(Bytes::from_static(b"open"))
+        .instance(peer)
+        .timeout(DEADLINE)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(&reply[..], &4usize.to_le_bytes());
+
+    let before_old = *super::frames(&old_address.reg)
+        .get(&("uds".into(), "inbound".into(), "message".into()))
+        .unwrap_or(&0);
+
+    // Re-register the same instance id with Replacement's UDS endpoint and
+    // routed-fetch support.
+    let endpoint = replacement
+        .velo
+        .peer_info()
+        .worker_address()
+        .get_entry("uds")
+        .unwrap()
+        .unwrap();
+    let caps = ["velo.routed-fetch/1"].into_iter().collect();
+    let replacement_record = PeerInfo::new(
+        peer,
+        WorkerAddress::from_encoded(Bytes::from(
+            rmp_serde::to_vec(&BTreeMap::from([("uds", endpoint)])).unwrap(),
+        )),
+    )
+    .with_capabilities(caps);
+    a.velo.register_peer(replacement_record).unwrap();
+
+    let len = 300 * 1024;
+    a.velo
+        .am_send("note")
+        .unwrap()
+        .transport("uds")
+        .raw_payload(Bytes::from(vec![7; len]))
+        .instance(peer)
+        .send()
+        .await
+        .unwrap();
+
+    let reached_old = tokio::time::timeout(DEADLINE, async {
+        loop {
+            let now = *super::frames(&old_address.reg)
+                .get(&("uds".into(), "inbound".into(), "message".into()))
+                .unwrap_or(&0);
+            if now >= before_old + 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let replacement_inbound = *super::frames(&replacement.reg)
+        .get(&("uds".into(), "inbound".into(), "message".into()))
+        .unwrap_or(&0);
+
+    shutdown([&a, &old_address]).await;
+    replacement
+        .velo
+        .shutdown(super::ShutdownPolicy::Timeout(Duration::from_secs(2)))
+        .await;
+    assert!(reached_old, "expected live UDS connection to keep Old");
+    assert_eq!(replacement_inbound, 0);
+}
