@@ -1310,7 +1310,8 @@ async fn replace_refused(
             Some(too_large.capacity),
         ))
     } else if let Some(
-        choice @ crate::transports::choice::TransportChoiceError::NotServedByPeer { .. },
+        choice @ (crate::transports::choice::TransportChoiceError::NotServedByPeer { .. }
+        | crate::transports::choice::TransportChoiceError::NotInstalled { .. }),
     ) = error.downcast_ref::<crate::transports::choice::TransportChoiceError>()
     {
         Some((format!("Reply not sent: {choice}"), None))

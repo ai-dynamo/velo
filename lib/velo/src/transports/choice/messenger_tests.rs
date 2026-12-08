@@ -1506,3 +1506,67 @@ async fn a_named_send_to_a_peer_that_fetches_on_its_route_is_staged() {
         Some("narrow")
     );
 }
+
+/// An out-of-bounds `TransportOrigin` on a strict reply or `reply_capacity`
+/// must return a typed `TransportChoiceError::NotInstalled` refusal rather
+/// than panicking on `by_index[origin]`.
+#[tokio::test]
+async fn a_strict_reply_with_an_unknown_origin_fails_without_panicking() {
+    use crate::transports::OutboundFrame;
+
+    let node = node(&["wide", "narrow"]).await;
+    let backend = node.messenger.backend();
+    let bad_origin = velo_ext::TransportOrigin::new(7);
+
+    let cap_err = backend
+        .reply_capacity(node.peer.worker_id(), Some(bad_origin))
+        .unwrap_err();
+    assert!(
+        matches!(
+            cap_err.downcast_ref::<TransportChoiceError>(),
+            Some(TransportChoiceError::NotInstalled { .. })
+        ),
+        "expected NotInstalled from reply_capacity, got: {cap_err:#}"
+    );
+
+    let response_id = ResponseId::from_u128(u128::from(node.peer.worker_id().as_u64()));
+    let frame = OutboundFrame {
+        header: crate::messenger::common::responses::encode_response_header(
+            response_id,
+            crate::messenger::common::events::Outcome::Ok,
+            None,
+        )
+        .unwrap(),
+        payload: Bytes::from_static(b"ok"),
+        message_type: MessageType::Response,
+    };
+    struct Noop;
+    impl TransportErrorHandler for Noop {
+        fn on_error(&self, _: Bytes, _: Bytes, _: String) {}
+    }
+
+    let send_err = crate::messenger::handlers::send_reply(
+        backend,
+        Some(bad_origin),
+        true,
+        response_id,
+        frame,
+        || Arc::new(Noop),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            send_err.downcast_ref::<TransportChoiceError>(),
+            Some(TransportChoiceError::NotInstalled { .. })
+        ),
+        "expected NotInstalled from strict send_reply, got: {send_err:#}"
+    );
+    assert_eq!(
+        node.wide.sent_count(),
+        1,
+        "replace_refused should send the short error reply over the primary"
+    );
+    assert_eq!(node.narrow.sent_count(), 0);
+}

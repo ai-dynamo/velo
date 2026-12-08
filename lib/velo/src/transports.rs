@@ -780,11 +780,7 @@ impl VeloBackend {
                 &self.by_index[origin_slot(origin)]
             }
             Route::StrictReply(origin) => {
-                return Ok(Err(TransportChoiceError::NotServedByPeer {
-                    peer: target,
-                    transport: self.key_of(origin),
-                }
-                .into()));
+                return Ok(Err(self.unserved_strict_origin(target, origin).into()));
             }
         };
         if matches!(route, Route::Reply(_) | Route::StrictReply(_)) {
@@ -1073,11 +1069,7 @@ impl VeloBackend {
                     Arc::clone(&self.by_index[origin_slot(origin)])
                 }
                 Some(origin) => {
-                    return Err(TransportChoiceError::NotServedByPeer {
-                        peer: target,
-                        transport: self.key_of(origin),
-                    }
-                    .into());
+                    return Err(self.unserved_strict_origin(target, origin).into());
                 }
                 None => Arc::clone(&peer.primary),
             }
@@ -1115,6 +1107,24 @@ impl VeloBackend {
 
     fn key_of(&self, origin: TransportOrigin) -> TransportKey {
         self.by_index[origin_slot(origin)].key()
+    }
+
+    /// Typed refusal for a strict reply whose arrival `origin` is either not
+    /// installed on this node or not served by `peer`.
+    fn unserved_strict_origin(
+        &self,
+        peer: InstanceId,
+        origin: TransportOrigin,
+    ) -> TransportChoiceError {
+        match self.by_index.get(origin_slot(origin)) {
+            Some(transport) => TransportChoiceError::NotServedByPeer {
+                peer,
+                transport: transport.key(),
+            },
+            None => TransportChoiceError::NotInstalled {
+                transport: TransportKey::from(format!("origin:{}", origin.index())),
+            },
+        }
     }
 
     /// Count and log a reply that could not go back over its request's
