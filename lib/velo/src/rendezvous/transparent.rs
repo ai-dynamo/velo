@@ -99,7 +99,12 @@ impl LargePayloadStager for RendezvousStager {
             let removed = self
                 .manager
                 .unregister_data(crate::DataHandle::from_u128(raw));
-            debug_assert!(removed, "staged handle {handle} vanished before discard");
+            if !removed {
+                tracing::trace!(
+                    handle,
+                    "staged handle was already gone before discard (reaped or expired)"
+                );
+            }
         }
     }
 }

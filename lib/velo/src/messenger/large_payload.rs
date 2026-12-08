@@ -54,7 +54,7 @@ pub trait LargePayloadStager: Send + Sync {
     fn threshold(&self) -> usize;
 
     /// Discard a payload staged for a send that was refused before reaching a
-    /// transport.
+    /// transport. Best effort; a slot that is already gone is not an error.
     fn discard(&self, handle: &str);
 }
 

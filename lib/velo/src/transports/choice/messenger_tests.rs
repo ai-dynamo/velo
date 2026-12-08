@@ -2456,3 +2456,20 @@ async fn a_typed_reply_future_holds_no_extra_copy_of_its_output() {
         4 * 8192
     );
 }
+
+/// Invariant I6: `LargePayloadStager::discard` is best effort and does not
+/// panic when the staging TTL reaper has already removed the slot.
+#[tokio::test]
+async fn a_discard_after_the_reaper_removed_the_slot_is_quiet() {
+    use crate::messenger::large_payload::LargePayloadStager;
+    let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
+        velo_ext::WorkerId::from_u64(9),
+    ));
+    let stager = crate::rendezvous::RendezvousStager::new(manager.clone());
+    let handle = stager.stage(Bytes::from_static(b"data"), Some(Duration::ZERO));
+    let (_, removed) = manager
+        .data_store()
+        .sweep_expired(std::time::Instant::now() + Duration::from_secs(1));
+    assert_eq!(removed, 1);
+    stager.discard(&handle);
+}
