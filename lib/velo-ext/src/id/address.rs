@@ -5,7 +5,8 @@
 //!
 //! This module provides types for representing worker addresses and peer information:
 //! - [`WorkerAddress`]: Opaque byte representation of a peer's network address
-//! - [`PeerInfo`]: Combined instance ID and worker address for a discovered peer
+//! - [`PeerCapabilities`]: Set of runtime capability names advertised by a peer
+//! - [`PeerInfo`]: Combined instance ID, worker address, and capabilities for a discovered peer
 //!
 //! These types are intentionally transport-agnostic, storing addresses as opaque bytes.
 //! The interpretation of these bytes is left to the active message runtime.
@@ -196,7 +197,51 @@ fn decode_to_map(bytes: &[u8]) -> Result<HashMap<Arc<str>, Bytes>, WorkerAddress
         .collect())
 }
 
-/// Peer information combining instance ID and worker address.
+/// What a peer's runtime supports, as a set of names. A name is owned by
+/// the runtime that reads it; velo's names start with `velo.`.
+///
+/// A record from a writer that does not know this field reads as the empty
+/// set. So a capability may only enable behaviour, never be needed to
+/// keep it safe.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PeerCapabilities(std::collections::BTreeSet<String>);
+
+impl PeerCapabilities {
+    /// Create an empty capability set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add a capability name. Returns `true` if the set did not already hold it.
+    pub fn insert(&mut self, name: impl Into<String>) -> bool {
+        self.0.insert(name.into())
+    }
+
+    /// Whether the set contains `name`.
+    pub fn contains(&self, name: &str) -> bool {
+        self.0.contains(name)
+    }
+
+    /// Whether the set has no capabilities.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Iterate over capability names in sorted order.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+}
+
+impl<S: Into<String>> FromIterator<S> for PeerCapabilities {
+    fn from_iter<T: IntoIterator<Item = S>>(iter: T) -> Self {
+        Self(iter.into_iter().map(Into::into).collect())
+    }
+}
+
+/// Peer information combining instance ID, worker address, and runtime
+/// capabilities.
 ///
 /// This is the primary type returned by discovery lookups. It contains everything
 /// needed to connect to and identify a peer.
@@ -216,11 +261,16 @@ fn decode_to_map(bytes: &[u8]) -> Result<HashMap<Arc<str>, Bytes>, WorkerAddress
 /// assert_eq!(peer_info.worker_id(), instance_id.worker_id());
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PeerInfo {
     /// The instance ID of the peer
     pub instance_id: InstanceId,
     /// The worker address for connecting to the peer
     pub worker_address: WorkerAddress,
+    /// What the peer's runtime supports. Empty for a record written by a
+    /// runtime that does not know this field.
+    #[serde(default, skip_serializing_if = "PeerCapabilities::is_empty")]
+    pub capabilities: PeerCapabilities,
 }
 
 impl PeerInfo {
@@ -229,6 +279,7 @@ impl PeerInfo {
         Self {
             instance_id,
             worker_address,
+            capabilities: PeerCapabilities::default(),
         }
     }
 
@@ -247,6 +298,23 @@ impl PeerInfo {
         &self.worker_address
     }
 
+    /// Get a reference to the peer's runtime capabilities.
+    pub fn capabilities(&self) -> &PeerCapabilities {
+        &self.capabilities
+    }
+
+    /// Return this record with `capabilities` replacing its capability set.
+    pub fn with_capabilities(mut self, capabilities: PeerCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    /// Return this record with `worker_address` replaced and every other field kept.
+    pub fn with_worker_address(mut self, worker_address: WorkerAddress) -> Self {
+        self.worker_address = worker_address;
+        self
+    }
+
     /// Get the worker address checksum for validation.
     pub fn address_checksum(&self) -> u64 {
         self.worker_address.checksum()
@@ -257,7 +325,7 @@ impl PeerInfo {
         self.worker_address
     }
 
-    /// Decompose into instance ID and worker address.
+    /// Decompose into instance ID and worker address. Capabilities are dropped.
     pub fn into_parts(self) -> (InstanceId, WorkerAddress) {
         (self.instance_id, self.worker_address)
     }
@@ -416,6 +484,73 @@ mod tests {
 
         assert_eq!(extracted_id, instance_id);
         assert_eq!(extracted_address, address);
+    }
+
+    /// Wire compatibility of `PeerInfo.capabilities` across JSON, MessagePack
+    /// map form (`to_vec_named`), and compact MessagePack array form (`to_vec`).
+    /// Compact `rmp_serde::to_vec` of a record with capabilities encodes a
+    /// 3-element array that `OldPeerInfo` rejects; this is why NATS discovery
+    /// writes the map form (`to_vec_named`).
+    #[test]
+    fn peer_capabilities_wire_compat() {
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct OldPeerInfo {
+            instance_id: InstanceId,
+            worker_address: WorkerAddress,
+        }
+
+        let id = InstanceId::new_v4();
+        let addr = make_test_address(&[("tcp", b"127.0.0.1:5555")]);
+        let old = OldPeerInfo {
+            instance_id: id,
+            worker_address: addr.clone(),
+        };
+        let caps: PeerCapabilities = ["velo.routed-fetch/1"].into_iter().collect();
+        let new = PeerInfo::new(id, addr.clone()).with_capabilities(caps.clone());
+        let empty = PeerInfo::new(id, addr.clone());
+
+        // JSON: old reads new, new reads old (empty set), round-trip keeps set.
+        let new_json = serde_json::to_vec(&new).unwrap();
+        let old_from_new: OldPeerInfo = serde_json::from_slice(&new_json).unwrap();
+        assert_eq!(old_from_new, old);
+        let new_from_json: PeerInfo = serde_json::from_slice(&new_json).unwrap();
+        assert_eq!(new_from_json, new);
+        let old_json = serde_json::to_vec(&old).unwrap();
+        let new_from_old: PeerInfo = serde_json::from_slice(&old_json).unwrap();
+        assert_eq!(new_from_old, empty);
+        assert!(new_from_old.capabilities().is_empty());
+
+        // MessagePack map form (`to_vec_named`): old reads new, round-trip keeps set.
+        let new_named = rmp_serde::to_vec_named(&new).unwrap();
+        let old_from_named: OldPeerInfo = rmp_serde::from_slice(&new_named).unwrap();
+        assert_eq!(old_from_named, old);
+        let new_from_named: PeerInfo = rmp_serde::from_slice(&new_named).unwrap();
+        assert_eq!(new_from_named, new);
+
+        // Compact MessagePack array form (`to_vec`):
+        // - new reads old with empty set
+        let old_compact = rmp_serde::to_vec(&old).unwrap();
+        let new_from_old_compact: PeerInfo = rmp_serde::from_slice(&old_compact).unwrap();
+        assert_eq!(new_from_old_compact, empty);
+        // - empty capabilities encodes byte-equal to old
+        let empty_compact = rmp_serde::to_vec(&empty).unwrap();
+        assert_eq!(empty_compact, old_compact);
+        // - non-empty capabilities round-trips in new, but fails in OldPeerInfo
+        let new_compact = rmp_serde::to_vec(&new).unwrap();
+        let new_from_compact: PeerInfo = rmp_serde::from_slice(&new_compact).unwrap();
+        assert_eq!(new_from_compact, new);
+        assert!(rmp_serde::from_slice::<OldPeerInfo>(&new_compact).is_err());
+
+        // with_worker_address keeps capabilities.
+        let addr2 = make_test_address(&[("uds", b"/tmp/a.sock")]);
+        let updated = new.with_worker_address(addr2.clone());
+        assert_eq!(updated.worker_address(), &addr2);
+        assert_eq!(updated.capabilities(), &caps);
+        assert!(updated.capabilities().contains("velo.routed-fetch/1"));
+        assert_eq!(
+            updated.capabilities().iter().collect::<Vec<_>>(),
+            vec!["velo.routed-fetch/1"]
+        );
     }
 
     #[test]

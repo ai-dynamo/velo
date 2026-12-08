@@ -57,8 +57,8 @@ mod velo_methods_tests;
 // Identity / address types live in velo-ext but are re-exported here so the
 // vast majority of consumers depend only on `velo`.
 pub use velo_ext::{
-    AdmissionState, InstanceId, PeerInfo, ShutdownPolicy, Transport, TransportKey, WorkerAddress,
-    WorkerId,
+    AdmissionState, InstanceId, PeerCapabilities, PeerInfo, ShutdownPolicy, Transport,
+    TransportKey, WorkerAddress, WorkerId,
 };
 
 // Choosing the transport for one send.
