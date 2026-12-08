@@ -301,6 +301,11 @@ pub trait Transport: Send + Sync {
     /// The [`WorkerAddress`] fragment advertised by this transport.
     fn address(&self) -> WorkerAddress;
     /// Register a remote peer, extracting its endpoint from [`PeerInfo`].
+    ///
+    /// Returning `Err` must leave any previously registered state for this peer
+    /// untouched. Implementations must not register or unregister peers through
+    /// the runtime from inside `register`, because registrations of one peer
+    /// run one at a time.
     fn register(&self, peer_info: PeerInfo) -> Result<(), TransportError>;
 
     /// Forget a peer that [`register`](Transport::register) added.

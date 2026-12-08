@@ -1547,6 +1547,151 @@ async fn unregister_allows_send_error_handlers_to_register_another_peer() {
     );
 }
 
+/// A send error handler can register another peer whose registration is already
+/// running (holding its per-peer registration lock) without deadlocking.
+#[tokio::test]
+async fn a_send_error_handler_can_register_a_peer_whose_registration_runs() {
+    struct PausingFailTransport {
+        key: TransportKey,
+        on_register: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Transport for PausingFailTransport {
+        fn key(&self) -> TransportKey {
+            self.key.clone()
+        }
+
+        fn address(&self) -> WorkerAddress {
+            let mut b = WorkerAddressBuilder::new();
+            b.add_entry(self.key.as_str(), Bytes::from_static(b"fail://local"))
+                .unwrap();
+            b.build().unwrap()
+        }
+
+        fn register(&self, _peer: PeerInfo) -> Result<(), TransportError> {
+            let hook = self.on_register.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            Ok(())
+        }
+
+        fn send_message(
+            &self,
+            _target: InstanceId,
+            header: Bytes,
+            payload: Bytes,
+            _message_type: MessageType,
+            on_error: Arc<dyn TransportErrorHandler>,
+        ) -> SendOutcome {
+            on_error.on_error(header, payload, "inline failure".to_string());
+            SendOutcome::Admitted
+        }
+
+        fn start(
+            &self,
+            _instance_id: InstanceId,
+            _channels: TransportAdapter,
+            _rt: tokio::runtime::Handle,
+        ) -> BoxFuture<'_, anyhow::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn shutdown(&self) {}
+
+        fn check_health(
+            &self,
+            _instance_id: InstanceId,
+            _timeout: Duration,
+        ) -> BoxFuture<'_, Result<(), HealthCheckError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct RegisterQOnError {
+        backend: Arc<VeloBackend>,
+        peer_q: PeerInfo,
+    }
+
+    impl TransportErrorHandler for RegisterQOnError {
+        fn on_error(&self, _: Bytes, _: Bytes, _: String) {
+            self.backend.register_peer(self.peer_q.clone()).unwrap();
+        }
+    }
+
+    let transport = Arc::new(PausingFailTransport {
+        key: TransportKey::from("fail"),
+        on_register: parking_lot::Mutex::new(None),
+    });
+    let (backend, _streams) = VeloBackend::new(vec![transport.clone()], None)
+        .await
+        .unwrap();
+    let backend = Arc::new(backend);
+
+    let peer_p = PeerInfo::new(InstanceId::new_v4(), transport.address());
+    let id_p = peer_p.instance_id();
+    backend.register_peer(peer_p).unwrap();
+
+    // Pick Q on a different primary_transport shard from P.
+    let peer_q = {
+        let _held = backend.primary_transport.get(&id_p).unwrap();
+        loop {
+            let candidate = InstanceId::new_v4();
+            if matches!(
+                backend.primary_transport.try_get_mut(&candidate),
+                dashmap::try_result::TryResult::Absent
+            ) {
+                break PeerInfo::new(candidate, transport.address());
+            }
+        }
+    };
+
+    let (entered_tx, entered_rx) = flume::bounded(1);
+    let (release_tx, release_rx) = flume::bounded(1);
+    *transport.on_register.lock() = Some(Box::new(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }));
+
+    let reg_backend = Arc::clone(&backend);
+    let reg_q = peer_q.clone();
+    let reg_thread = std::thread::spawn(move || reg_backend.register_peer(reg_q).unwrap());
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let send_backend = Arc::clone(&backend);
+    let handler = Arc::new(RegisterQOnError {
+        backend: Arc::clone(&backend),
+        peer_q: peer_q.clone(),
+    });
+    let send_thread = std::thread::spawn(move || {
+        let _ = send_backend.send_message(
+            id_p,
+            Bytes::from_static(b"h"),
+            Bytes::from_static(b"p"),
+            MessageType::Message,
+            handler,
+        );
+    });
+
+    // Wait briefly so the send's error handler is queued on Q's registration lock.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release_tx.send(()).unwrap();
+
+    let done = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || {
+            reg_thread.join().unwrap();
+            send_thread.join().unwrap();
+        }),
+    )
+    .await;
+    assert!(
+        done.is_ok(),
+        "send error handler deadlocked on Q's registration lock"
+    );
+    assert_eq!(backend.registration_locks_len(), 0);
+}
+
 /// A send error handler can register another peer while unregister waits for that send's route.
 #[tokio::test]
 async fn unregister_does_not_block_registration_from_an_active_send_error_handler() {

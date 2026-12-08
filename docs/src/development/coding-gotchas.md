@@ -50,6 +50,13 @@ process. Now in `DataStore::end_lease` the call that takes a count
 to 0 calls `try_free`. Counts change under a read guard on the slot's `DashMap`
 shard, and `try_free` compares both under its write lock.
 
+Another failure: an earlier supported registration, paused after one transport
+took its endpoint, published after a later downgrade had finished. It read a
+downgrade count of zero and raised the flag, and a staged frame reached the
+downgraded endpoint (`a_completed_downgrade_is_not_undone_by_an_earlier_registration`).
+Now `VeloBackend` serializes `register_peer` per peer so registrations of one
+peer run one at a time.
+
 **Test.** Start both sides on a `std::sync::Barrier`, for a few thousand rounds,
 and run the test 50 times. Read a gauge while every thread waits at the next
 barrier, and compare it with the true count. For a check, change the state
@@ -120,8 +127,10 @@ Test: `an_update_beside_a_registration_reaches_the_new_member`
 
 **Rule.** Release every lock, `DashMap` entry, and watch guard of your own
 before a call that can block or run another party's code. The exceptions: the
-`primary_transport` entry a send runs under, and a callee that must not block
-or call back (rule 2).
+`primary_transport` entry a send runs under, the per-peer `registration_locks`
+mutex held across `Transport::register` (safe because `Transport::register`
+must not call back to register or unregister peers, and `unregister_peer` does
+not take it), and a callee that must not block or call back (rule 2).
 
 - A transport runs a send's `TransportErrorHandler` inline: in a send that
   fails at once, and in `Transport::unregister` for queued sends.
@@ -153,6 +162,7 @@ last client. For a vacant entry, find a peer on the same shard with
 `try_get_mut`, and unregister the first peer twice.
 
 Test: `transports::tests::unregister_does_not_block_registration_from_an_active_send_error_handler`
+and `transports::tests::a_send_error_handler_can_register_a_peer_whose_registration_runs`
 (`lib/velo/src/transports/tests.rs`).
 
 ## 4. Tear down in the order of what depends on what

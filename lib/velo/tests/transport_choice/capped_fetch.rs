@@ -63,7 +63,8 @@ impl Transport for CappedUds {
 
     fn register(&self, peer: PeerInfo) -> Result<(), TransportError> {
         self.inner.register(peer)?;
-        if let Some(hook) = self.after_register.lock().unwrap().take() {
+        let hook = self.after_register.lock().unwrap().take();
+        if let Some(hook) = hook {
             hook();
         }
         Ok(())

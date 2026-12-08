@@ -139,39 +139,6 @@ pub enum VeloBackendError {
 ///
 /// Crate-private: a [`Messenger`](crate::Messenger) owns one, and applications
 /// reach it through `Velo`.
-/// A registration of `peer` without routed-fetch support is running. While
-/// one is, the peer's flag stays down: a transport may already hold the new
-/// endpoint, and the published route may still be the old one.
-struct Downgrade<'a> {
-    backend: &'a VeloBackend,
-    peer: InstanceId,
-}
-
-impl<'a> Downgrade<'a> {
-    fn begin(backend: &'a VeloBackend, peer: InstanceId) -> Self {
-        // Count first, then lower. A registration that publishes between the
-        // two sees the count and keeps the flag down.
-        *backend.routed_fetch_downgrades.entry(peer).or_insert(0) += 1;
-        if let Some(mut route) = backend.primary_transport.get_mut(&peer) {
-            route.fetches_on_route = false;
-        }
-        Self { backend, peer }
-    }
-}
-
-impl Drop for Downgrade<'_> {
-    fn drop(&mut self) {
-        if let dashmap::Entry::Occupied(mut count) =
-            self.backend.routed_fetch_downgrades.entry(self.peer)
-        {
-            *count.get_mut() -= 1;
-            if *count.get() == 0 {
-                count.remove();
-            }
-        }
-    }
-}
-
 pub(crate) struct VeloBackend {
     instance_id: InstanceId,
     address: WorkerAddress,
@@ -187,9 +154,9 @@ pub(crate) struct VeloBackend {
     index_of: HashMap<TransportKey, TransportOrigin>,
     transport_metrics: HashMap<TransportKey, Arc<crate::observability::TransportMetricsHandle>>,
     primary_transport: DashMap<InstanceId, PeerRoute>,
-    /// Registrations of a peer without routed-fetch support that are currently
-    /// running. While an entry exists, `fetches_on_route` stays `false`.
-    routed_fetch_downgrades: DashMap<InstanceId, usize>,
+    /// Per-peer mutex serializing `register_peer` calls so registrations of one
+    /// peer run one at a time (invariant I9).
+    registration_locks: DashMap<InstanceId, Arc<parking_lot::Mutex<()>>>,
     alternative_transports: DashMap<InstanceId, Vec<TransportKey>>,
     workers: DashMap<WorkerId, InstanceId>,
     shutdown_state: ShutdownState,
@@ -440,7 +407,7 @@ impl VeloBackend {
                 transport_metrics,
                 priorities: Mutex::new(priorities),
                 primary_transport: DashMap::new(),
-                routed_fetch_downgrades: DashMap::new(),
+                registration_locks: DashMap::new(),
                 alternative_transports: DashMap::new(),
                 workers: DashMap::new(),
                 lookup_cancel: shutdown_state.teardown_token().child_token(),
@@ -1221,16 +1188,48 @@ impl VeloBackend {
     /// The highest-priority compatible transport becomes the peer's *primary*.
     /// Returns [`VeloBackendError::NoCompatibleTransports`] if no transport
     /// can accept the peer's address.
-    /// Number of peers currently running a routed-fetch downgrade registration.
+    /// Number of peers currently holding a registration lock entry.
     #[cfg(test)]
-    pub(crate) fn routed_fetch_downgrades_len(&self) -> usize {
-        self.routed_fetch_downgrades.len()
+    pub(crate) fn registration_locks_len(&self) -> usize {
+        self.registration_locks.len()
+    }
+
+    /// Strong count of `peer`'s registration lock entry, or `0` if absent.
+    /// A count of `3` means one registration holds the lock and one waiter is
+    /// queued behind it (plus the map's own `Arc`).
+    #[cfg(test)]
+    pub(crate) fn registration_lock_strong_count(&self, peer: InstanceId) -> usize {
+        self.registration_locks
+            .get(&peer)
+            .map_or(0, |entry| Arc::strong_count(entry.value()))
     }
 
     pub fn register_peer(&self, peer: PeerInfo) -> Result<(), VeloBackendError> {
         let instance_id = peer.instance_id();
+        // Registrations of one peer run one at a time, so the flag a send
+        // reads is the one the last registration published (I9). The map's
+        // shard guard ends with this statement: never wait for the lock
+        // while holding it.
+        let lock = Arc::clone(&self.registration_locks.entry(instance_id).or_default());
+        let turn = lock.lock();
+        let result = self.register_peer_locked(peer);
+        drop(turn);
+        drop(lock);
+        // The last registration of this peer removes the entry. A caller that
+        // cloned the Arc holds a second count, so it is never removed under it.
+        self.registration_locks
+            .remove_if(&instance_id, |_, lock| Arc::strong_count(lock) == 1);
+        result
+    }
+
+    fn register_peer_locked(&self, peer: PeerInfo) -> Result<(), VeloBackendError> {
+        let instance_id = peer.instance_id();
         let supports = peer.capabilities().contains(choice::ROUTED_FETCH);
-        let _downgrade = (!supports).then(|| Downgrade::begin(self, instance_id));
+        let found = (!supports).then(|| {
+            self.primary_transport
+                .get_mut(&instance_id)
+                .map(|mut route| std::mem::replace(&mut route.fetches_on_route, false))
+        });
         let mut compatible_transports = Vec::new();
         let mut failures = Vec::new();
         for (key, transport) in self.transports.iter() {
@@ -1240,6 +1239,13 @@ impl VeloBackend {
             }
         }
         if compatible_transports.is_empty() {
+            if found == Some(Some(true))
+                && let Some(mut route) = self.primary_transport.get_mut(&instance_id)
+            {
+                // Every transport refused the record and kept what it held, so the
+                // route found here still sends where it did.
+                route.fetches_on_route = true;
+            }
             tracing::warn!(peer = %instance_id, ?failures, "No transport could register peer");
             return Err(VeloBackendError::NoCompatibleTransports);
         }
@@ -1271,15 +1277,11 @@ impl VeloBackend {
         // The route's entry orders this against an unregister of the same
         // peer, so the observer's table ends as the route does. No lock of
         // the backend's own: a send's error handler can register a peer.
-        let entry = self.primary_transport.entry(instance_id);
-        // Read under the entry: a downgrade that begins after this waits for
-        // the entry, and lowers the flag after the insert.
-        let fetches_on_route = supports && !self.routed_fetch_downgrades.contains_key(&instance_id);
-        let route = entry.insert(PeerRoute {
+        let route = self.primary_transport.entry(instance_id).insert(PeerRoute {
             primary: primary_transport.clone(),
             primary_origin: self.index_of[&primary_transport_key],
             served,
-            fetches_on_route,
+            fetches_on_route: supports,
         });
         self.peers.insert(instance_id, peer.clone());
         if let Some(observer) = self.peer_observer.get() {

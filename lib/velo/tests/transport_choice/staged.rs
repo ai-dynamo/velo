@@ -1916,3 +1916,100 @@ async fn a_get_cancelled_before_its_acquire_answer_keeps_the_lease() {
     );
     shutdown([&owner, &reader]).await;
 }
+
+/// Invariant I9: registrations of one peer run one at a time, so an earlier
+/// supported registration paused after UDS took its endpoint cannot publish
+/// after a later downgrade and re-enable staging to the replacement endpoint.
+///
+/// Schedule: pause a supported registration of `peer` inside UDS `register`;
+/// spawn a downgrade registration of `peer` (no capabilities) and verify it
+/// waits for the first registration; resume and join both; send a 300 KiB
+/// named `uds` message and assert `WouldStage` with nothing reaching the
+/// replacement endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_completed_downgrade_is_not_undone_by_an_earlier_registration() {
+    let dir = tempfile::tempdir().unwrap();
+    let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
+    let a = node_with_transports(vec![transport(Kind::Tcp, &dir), uds.clone()]).await;
+    let old_address = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
+    let replacement = node(&dir, &[Kind::Uds]).await;
+    let peer = old_address.velo.instance_id();
+    a.velo.register_peer(old_address.velo.peer_info()).unwrap();
+    old_address.velo.register_peer(a.velo.peer_info()).unwrap();
+    a.velo.available_handlers(peer).await.unwrap();
+    let endpoint = replacement
+        .velo
+        .peer_info()
+        .worker_address()
+        .get_entry("uds")
+        .unwrap()
+        .unwrap();
+    let new_peer = PeerInfo::new(
+        peer,
+        WorkerAddress::from_encoded(Bytes::from(
+            rmp_serde::to_vec(&BTreeMap::from([("uds", endpoint)])).unwrap(),
+        )),
+    );
+    let (reached, started) = tokio::sync::oneshot::channel();
+    let (resume, pause) = std::sync::mpsc::channel();
+    *uds.after_register.lock().unwrap() = Some(Box::new(move || {
+        reached.send(()).unwrap();
+        pause.recv_timeout(Duration::from_secs(8)).unwrap();
+    }));
+    let client = a.velo.clone();
+    let supported = old_address.velo.peer_info();
+    let change = tokio::task::spawn_blocking(move || client.register_peer(supported));
+    tokio::time::timeout(DEADLINE, started)
+        .await
+        .unwrap()
+        .unwrap();
+    let client2 = a.velo.clone();
+    let downgrade = tokio::task::spawn_blocking(move || client2.register_peer(new_peer));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !downgrade.is_finished(),
+        "second registration of the same peer must wait for the running one"
+    );
+    resume.send(()).unwrap();
+    change.await.unwrap().unwrap();
+    downgrade.await.unwrap().unwrap();
+    let sending = a.velo.clone();
+    let sending = tokio::spawn(async move {
+        sending
+            .am_send("note")
+            .unwrap()
+            .transport("uds")
+            .raw_payload(Bytes::from(vec![9; 300 * 1024]))
+            .instance(peer)
+            .send()
+            .await
+    });
+    let reached_unmarked_endpoint = tokio::time::timeout(Duration::from_secs(1), async {
+        while !super::frames(&replacement.reg)
+            .iter()
+            .any(|((t, d, m), n)| t == "uds" && d == "inbound" && m == "message" && *n > 0)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let result = sending.await.unwrap();
+    shutdown([&a, &old_address]).await;
+    replacement
+        .velo
+        .shutdown(super::ShutdownPolicy::Timeout(Duration::from_secs(2)))
+        .await;
+    assert!(
+        !reached_unmarked_endpoint,
+        "staged frame reached the replacement UDS endpoint after its downgrade completed: {result:?}"
+    );
+    assert!(
+        result.as_ref().is_err_and(|e| matches!(
+            e.downcast_ref::<velo::TransportChoiceError>(),
+            Some(velo::TransportChoiceError::WouldStage { transport, .. })
+                if transport.as_str() == "uds"
+        )),
+        "expected WouldStage on uds, got {result:?}"
+    );
+}
