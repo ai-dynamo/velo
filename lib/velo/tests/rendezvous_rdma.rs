@@ -159,6 +159,10 @@ impl Node {
     /// rule was written for, and the only way to reach the
     /// `alternative_transport_keys` branch of it.
     async fn start_split() -> Self {
+        Self::start_split_with(None).await
+    }
+
+    async fn start_split_with(rdma_config: Option<RdmaConfig>) -> Self {
         let tcp = Arc::new(
             velo::transports::tcp::TcpTransportBuilder::new()
                 .from_listener(std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
@@ -173,13 +177,14 @@ impl Node {
         );
         let registry = Registry::new();
         let metrics = Arc::new(VeloMetrics::register(&registry).expect("register metrics"));
-        let velo = Velo::builder()
+        let mut builder = Velo::builder()
             .metrics(metrics)
             .add_transport(tcp)
-            .add_ucx_transport(ucx)
-            .build()
-            .await
-            .expect("build velo");
+            .add_ucx_transport(ucx);
+        if let Some(config) = rdma_config {
+            builder = builder.rdma_config(config);
+        }
+        let velo = builder.build().await.expect("build velo");
         Self { velo, registry }
     }
 
@@ -2127,5 +2132,89 @@ async fn an_rdma_answer_to_an_acquire_without_an_offer_is_not_fetched_by_rdma() 
         || format!("active_slots={}", active_slots()),
     )
     .await;
+    shutdown(pair).await;
+}
+
+/// Invariant I4: `_rv_lease_renew` keepalives during a slow RDMA GET on a
+/// named UCX route stay on UCX and never go over the TCP primary.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_fetch_renews_its_lease_on_the_named_transport() {
+    let owner_cfg = RdmaConfig {
+        rendezvous: RdmaRendezvousConfig {
+            lease_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let owner = Node::start_split_with(Some(owner_cfg)).await;
+    let consumer = Node::start_split().await;
+    connect(&owner, &consumer).await;
+    let pair = Pair { owner, consumer };
+    let receiver = pair.consumer.velo.instance_id();
+    pair.consumer
+        .velo
+        .register_handler(
+            Handler::unary_handler("len", |ctx| {
+                Ok(Some(Bytes::from(ctx.payload.len().to_le_bytes().to_vec())))
+            })
+            .build(),
+        )
+        .unwrap();
+    tokio::time::timeout(T, pair.owner.velo.wait_for_handler(receiver, "len"))
+        .await
+        .unwrap()
+        .unwrap();
+    let warm = pair.owner.velo.register_data_pinned(&pattern(4096)).await;
+    assert!(pair.owner.velo.metadata(warm).await.unwrap().pinned);
+
+    let tcp_outbound_messages = || -> u64 {
+        pair.consumer
+            .registry
+            .gather()
+            .into_iter()
+            .filter(|f| f.name() == "velo_transport_frames_total")
+            .flat_map(|f| f.get_metric().to_vec())
+            .filter(|m| {
+                [
+                    ("transport", "tcp"),
+                    ("direction", "outbound"),
+                    ("message_type", "message"),
+                ]
+                .into_iter()
+                .all(|(name, value)| {
+                    m.get_label()
+                        .iter()
+                        .any(|label| label.name() == name && label.value() == value)
+                })
+            })
+            .map(|m| m.get_counter().value() as u64)
+            .sum()
+    };
+
+    pair.consumer
+        .velo
+        .arm_rdma_hook(RdmaTestHook::SlowGet(Duration::from_secs(5)));
+    let before_tcp = tcp_outbound_messages();
+    let before_ok = pair.consumer.path_count("ok");
+    let len = 600 * 1024;
+    let reply = pair
+        .owner
+        .velo
+        .unary("len")
+        .unwrap()
+        .raw_payload(Bytes::from(pattern(len)))
+        .transport("ucx")
+        .instance(receiver)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(&reply[..], &len.to_le_bytes());
+    assert_eq!(
+        tcp_outbound_messages() - before_tcp,
+        0,
+        "lease renewals left the named UCX route onto TCP"
+    );
+    assert_eq!(pair.consumer.path_count("ok") - before_ok, 1);
     shutdown(pair).await;
 }

@@ -132,7 +132,8 @@ and the slowest peer's read rate, and give the drain its own time through
 down when nobody fetches and releases it, and nothing gives it a deadline.
 
 **When.** The message of a send without a `.timeout` never reaches a
-receiver, or the receiver stops before it releases the payload. Also a fetch
+receiver (including a send whose `SendOutcome::Pending` admission later
+fails), or the receiver stops before it releases the payload. Also a fetch
 that gives up against a sender from before the `_rv_lease_ms` header, an
 `_rv_acquire` reply that the transport reports as failed after it took the
 frame, or a consumer that abandons a public chunked `get` after the

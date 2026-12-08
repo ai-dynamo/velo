@@ -106,16 +106,16 @@ The consumer builds its offer from three local facts. It asks the owner nothing.
 
 The GET uses this consumer's own UCX endpoint to the owner. Comparing against the transport that owns the RDMA registry rather than the literal `"ucx"` backend key keeps a plain messaging UCX transport separate from an `add_ucx_transport` instance under a custom key. For unnamed fetches, that transport does not have to be the primary transport. The expected deployment is a TCP control plane with UCX beside it.
 
-The rule has a cold-start effect. A peer that is not registered yet translates to nothing. The first `get` to an unknown owner therefore offers nothing and pulls chunks. Later gets take the RDMA path.
+An unnamed fetch looks up an owner it does not know through discovery before it builds its offer, so the first `get` can take the RDMA path. Without discovery, a `get` to an unknown owner fails, as any send to it does.
 
 One more fact can stop the offer: a GET to the owner was refused because UCX has no native GET to it, as over a TCP-only lane (`no_native_get`). See [No RDMA rendezvous over a TCP-only lane](../appendix/limitations.md#no-rdma-rendezvous-over-a-tcp-only-lane).
 
 ### Which transport carries the chunks
 
-Every remote transfer pins its transport route once before `_rv_acquire` and keeps that route for every frame: acquire, each pull, lease renewals, detach, and release. Replies to `_rv_acquire` and `_rv_pull` are strict. They go back over the transport the request arrived on, and they never fall back to the owner's primary transport. If the owner does not have the requester registered on that transport, it refuses the reply and sends a short error reply over the ordinary reply route so the fetch fails at once.
+Every remote transfer pins its transport route once before `_rv_acquire` and keeps that route for every payload frame: acquire, each pull, RDMA GET, and lease renewals. Replies to `_rv_acquire` and `_rv_pull` are strict only for named transfers, marked with `_rv_strict=1`: they go back on the arrival transport or fail with a short error reply cut to fit the fallback transport. Replies for unnamed transfers follow `Route::Reply` and may fall back to the owner's primary. A lease-ending frame (`_rv_detach` or `_rv_release`) tries the pinned route first; if that route is refused locally because the peer lost it, the consumer retries once unrouted over its primary so a deadline-free lease is not stranded.
 
 - **Unnamed fetch.** The consumer pins its current primary transport for the owner (discovering the worker first when discovery is configured). A registration change during the transfer does not move later pulls onto another transport. A node with QUIC alone fetches, and is fetched from, over QUIC, and no RDMA offer is made to or by it. Two nodes beside it that each add TCP before QUIC use TCP between them, and RDMA if both have UCX. Each node uses its own order, so both must add TCP first. The test `a_quic_only_node_stages_over_quic_while_its_peers_use_rdma_between_them` in `lib/velo/tests/rendezvous_long_haul.rs` pins this.
-- **Named staged fetch.** When a named send stages its payload, the sender writes the transport key into the `_rv_route` header. The receiver resolves that key on its own node and sends every transfer frame on it. If the receiver lacks that transport, or does not have the owner registered on it, the fetch fails without falling back to the primary. A receiver advertises support with the `_velo_routed_fetch` address entry. A sender talking to a peer without it refuses with `WouldStage` before taking a slot. See [Transports](transports.md).
+- **Named staged fetch.** When a named send stages its payload, the sender encodes the transport key in `_rv` as `<handle>@<key>`. The receiver parses that key, resolves it locally, and sends every payload frame on it. If the receiver lacks that transport, or does not have the owner registered on it, the fetch fails without falling back to the primary. A receiver advertises support with `_velo_routed_fetch` set to the exact token `velo-routed-fetch/1` in its `WorkerAddress`. A sender talking to a peer without that exact marker refuses with `WouldStage` before taking a slot, and re-checks the marker at final dispatch. See [Transports](transports.md).
 
 ## Fallback is a routing decision
 
@@ -177,9 +177,9 @@ The bound is a duration and not an instant, because the two nodes do not share a
 
 #### The staging headers belong to the send that staged
 
-The receiver takes `_rv`, `_rv_budget_ms`, and `_rv_route` out of a staged message before its handler runs, so a handler never sees them. A handler that passes its headers on in a send of its own therefore passes none of them. A forwarded handle made the next receiver fetch a payload that was not its message's, a forwarded budget made it give up at another call's deadline, and a forwarded route would pin a later fetch to another call's transport.
+The receiver takes `_rv` and `_rv_budget_ms` out of a staged message before its handler runs, so a handler never sees them. A handler that passes its headers on in a send of its own therefore passes neither. A forwarded handle made the next receiver fetch a payload that was not its message's, and a forwarded budget made it give up at another call's deadline. For a named staged send, the fetch route rides inside `_rv` as `<handle>@<key>` instead of a separate header, because a separate header name could collide with an application header.
 
-A staged send writes its own staging headers after the tracing propagator and removes any stale `_rv_budget_ms` or `_rv_route`, so the ones on the wire are its own. A budget or route without a handle means nothing to a receiver, so an eager send needs no such care. An encoder that owned the budget key was rejected: it compared every header key of every send with `_rv_budget_ms`, and it left a forwarded `_rv` in place.
+A staged send writes both headers itself after the tracing propagator and removes any stale `_rv_budget_ms`, so the ones on the wire are its own. A budget without a handle means nothing to a receiver, so an eager send needs no such care. An encoder that owned the budget key was rejected: it compared every header key of every send with `_rv_budget_ms`, and it left a forwarded `_rv` in place.
 
 #### What a fetch that gives up leaves behind
 
