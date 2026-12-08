@@ -1037,14 +1037,16 @@ impl RendezvousManager {
                 }
             }
         } else {
-            // Built in its own statement so the Messenger is dropped before the wait.
-            let send = consumer::Consumer::release_request(
-                self.messenger()?.client(),
+            // Taken in its own statement so the Messenger is dropped before the wait.
+            let client = Arc::clone(self.messenger()?.client());
+            consumer::end_lease_remote(
+                &client,
                 handle,
                 lease_id,
                 route,
-            )?;
-            send.send().await
+                consumer::LeaseEndKind::Release,
+            )
+            .await
         };
         if let Some(m) = &self.metrics {
             let outcome = if result.is_ok() {
@@ -1282,24 +1284,25 @@ impl Drop for LeaseGuard {
             lease = lease_id,
             "rendezvous: releasing a lease whose get did not complete"
         );
-        // Built from the client alone: the detach can wait on admission to an
+        // Sent from the client alone: the detach can wait on admission to an
         // owner that stopped answering, the likely reason this guard is armed,
         // and a task holding the Messenger there would keep its final drop, and
         // so its transport teardown, from ever happening.
-        let send = match consumer::Consumer::detach_request(&client, handle, lease_id, route) {
-            Ok(send) => send,
-            Err(e) => {
-                tracing::warn!(%handle, lease = lease_id, error = %e,
-                    "rendezvous: could not detach a lease after a failed get");
-                return;
-            }
-        };
+        //
         // `AssertUnwindSafe` because the only thing this closure touches is a
-        // runtime handle and the send it moves, and a panic from `spawn` leaves
+        // runtime handle and the values it moves, and a panic from `spawn` leaves
         // neither observably half-updated.
         let spawned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.runtime.spawn(async move {
-                if let Err(e) = send.send().await {
+                if let Err(e) = consumer::end_lease_remote(
+                    &client,
+                    handle,
+                    lease_id,
+                    route,
+                    consumer::LeaseEndKind::Detach,
+                )
+                .await
+                {
                     tracing::warn!(
                         %handle,
                         lease = lease_id,

@@ -1676,3 +1676,71 @@ async fn a_typed_reply_failure_hook_runs_once_per_definite_refusal() {
     reaches(|| n.wide.sent_count(), 1).await;
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }
+
+/// Invariant I3: `end_lease_remote` retries once unrouted over the primary
+/// when its pinned route is refused locally with `NotServedByPeer`, and does
+/// not retry when the pinned route is served.
+#[tokio::test]
+async fn a_lease_end_whose_pinned_route_is_gone_goes_over_the_primary() {
+    use crate::messenger::common::messages::decode_active_message;
+    use crate::rendezvous::DataHandle;
+    use crate::rendezvous::consumer::{LeaseEndKind, TransferRoute, end_lease_remote};
+
+    let n = node(&["wide"]).await;
+    let handle = DataHandle::pack(n.peer.worker_id(), 1);
+    let narrow = TransferRoute::named(
+        n.messenger
+            .backend()
+            .transport_route(&"narrow".into())
+            .unwrap(),
+    );
+    let wide = TransferRoute::named(
+        n.messenger
+            .backend()
+            .transport_route(&"wide".into())
+            .unwrap(),
+    );
+
+    end_lease_remote(
+        n.messenger.client(),
+        handle,
+        7,
+        Some(narrow),
+        LeaseEndKind::Detach,
+    )
+    .await
+    .unwrap();
+    reaches(|| n.wide.sent_count(), 1).await;
+    assert_eq!(n.narrow.sent_count(), 0);
+    let (_, header, payload) = n.wide.sent.lock().unwrap()[0].clone();
+    let decoded = decode_active_message(header, payload).unwrap();
+    assert_eq!(decoded.metadata.handler_name, "_rv_detach");
+
+    end_lease_remote(
+        n.messenger.client(),
+        handle,
+        8,
+        Some(narrow),
+        LeaseEndKind::Release,
+    )
+    .await
+    .unwrap();
+    reaches(|| n.wide.sent_count(), 2).await;
+    assert_eq!(n.narrow.sent_count(), 0);
+    let (_, header, payload) = n.wide.sent.lock().unwrap()[1].clone();
+    let decoded = decode_active_message(header, payload).unwrap();
+    assert_eq!(decoded.metadata.handler_name, "_rv_release");
+
+    // Control: when the peer serves the pinned route, send once with no retry.
+    end_lease_remote(
+        n.messenger.client(),
+        handle,
+        9,
+        Some(wide),
+        LeaseEndKind::Detach,
+    )
+    .await
+    .unwrap();
+    assert_eq!(n.wide.sent_count(), 3);
+    assert_eq!(n.narrow.sent_count(), 0);
+}

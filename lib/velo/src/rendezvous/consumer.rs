@@ -496,6 +496,50 @@ impl Consumer {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LeaseEndKind {
+    Detach,
+    Release,
+}
+
+/// End a lease on its owner. A route refused here, before anything was sent,
+/// is tried once more with no route: the frame carries no payload, and a lost
+/// route must not strand a lease that has no deadline.
+pub(crate) async fn end_lease_remote(
+    client: &Arc<ActiveMessageClient>,
+    handle: DataHandle,
+    lease_id: u64,
+    route: Option<TransferRoute>,
+    kind: LeaseEndKind,
+) -> Result<()> {
+    let build = |r| match kind {
+        LeaseEndKind::Detach => Consumer::detach_request(client, handle, lease_id, r),
+        LeaseEndKind::Release => Consumer::release_request(client, handle, lease_id, r),
+    };
+    let first = build(route)?.send().await;
+    match first {
+        Err(ref e)
+            if route.is_some()
+                && matches!(
+                    e.downcast_ref::<crate::TransportChoiceError>(),
+                    Some(
+                        crate::TransportChoiceError::NotServedByPeer { .. }
+                            | crate::TransportChoiceError::PeerNotRegistered { .. }
+                    )
+                ) =>
+        {
+            tracing::warn!(
+                %handle,
+                lease = lease_id,
+                error = %e,
+                "rendezvous: pinned route refused lease end; retrying unrouted"
+            );
+            build(None)?.send().await
+        }
+        other => other,
+    }
+}
+
 /// Detach a lease through the client alone.
 async fn detach(
     client: &Arc<ActiveMessageClient>,
@@ -503,9 +547,7 @@ async fn detach(
     lease_id: u64,
     route: TransferRoute,
 ) -> Result<()> {
-    Consumer::detach_request(client, handle, lease_id, Some(route))?
-        .send()
-        .await
+    end_lease_remote(client, handle, lease_id, Some(route), LeaseEndKind::Detach).await
 }
 
 /// Give up a lease after a failed pull.
@@ -523,10 +565,7 @@ async fn abandon(
     error: &anyhow::Error,
 ) {
     let sent = if error.downcast_ref::<PayloadTooLarge>().is_some() {
-        match Consumer::release_request(client, handle, lease_id, Some(route)) {
-            Ok(release) => release.send().await,
-            Err(e) => Err(e),
-        }
+        end_lease_remote(client, handle, lease_id, Some(route), LeaseEndKind::Release).await
     } else {
         detach(client, handle, lease_id, route).await
     };

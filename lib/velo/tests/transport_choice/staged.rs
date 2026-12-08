@@ -30,6 +30,32 @@ fn reply_reroutes(reg: &Registry) -> u64 {
     total
 }
 
+fn response_bytes(reg: &Registry, transport: &str) -> u64 {
+    reg.gather()
+        .into_iter()
+        .find(|f| f.name() == "velo_transport_frame_bytes_total")
+        .map(|f| {
+            f.get_metric()
+                .iter()
+                .filter(|m| {
+                    [
+                        ("transport", transport),
+                        ("direction", "outbound"),
+                        ("message_type", "response"),
+                    ]
+                    .into_iter()
+                    .all(|(name, value)| {
+                        m.get_label()
+                            .iter()
+                            .any(|label| label.name() == name && label.value() == value)
+                    })
+                })
+                .map(|m| m.get_counter().value() as u64)
+                .sum::<u64>()
+        })
+        .unwrap_or(0)
+}
+
 async fn node_with_transports(transports: Vec<Arc<dyn Transport>>) -> Node {
     let reg = Registry::new();
     let mut builder = Velo::builder()
@@ -223,11 +249,13 @@ async fn an_active_get_keeps_the_route_it_acquired_on() {
     })
     .await;
     assert_eq!(seen.a_to_b.get(&("uds".into(), "message".into())), Some(&1));
+    // the one unrouted detach; payload frames never leave the pinned route
     assert_eq!(
         seen.a_to_b.get(&("tcp".into(), "message".into())),
-        None,
+        Some(&1),
         "the get sent a pull on TCP after acquiring on UDS; payload returned: {fetched}",
     );
+    assert!(!fetched);
     shutdown([&owner, &consumer]).await;
 }
 
@@ -451,32 +479,7 @@ async fn staged_bytes_do_not_reroute_after_the_owner_loses_the_named_route() {
         }),
     ));
 
-    let tcp_response_bytes = || {
-        owner
-            .reg
-            .gather()
-            .into_iter()
-            .find(|f| f.name() == "velo_transport_frame_bytes_total")
-            .unwrap()
-            .get_metric()
-            .iter()
-            .filter(|m| {
-                [
-                    ("transport", "tcp"),
-                    ("direction", "outbound"),
-                    ("message_type", "response"),
-                ]
-                .into_iter()
-                .all(|(name, value)| {
-                    m.get_label()
-                        .iter()
-                        .any(|label| label.name() == name && label.value() == value)
-                })
-            })
-            .map(|m| m.get_counter().value() as u64)
-            .sum::<u64>()
-    };
-    let before = tcp_response_bytes();
+    let before = response_bytes(&owner.reg, "tcp");
     let len = 300 * 1024;
     let mut response = None;
     let seen = traffic(&owner.reg, &consumer.reg, async {
@@ -508,7 +511,7 @@ async fn staged_bytes_do_not_reroute_after_the_owner_loses_the_named_route() {
         "expected both _rv_acquire and _rv_pull on UDS: {:?}",
         seen.b_to_a
     );
-    let rerouted_bytes = tcp_response_bytes() - before;
+    let rerouted_bytes = response_bytes(&owner.reg, "tcp") - before;
     assert!(
         rerouted_bytes < len as u64,
         "TCP carried {rerouted_bytes} response bytes for a staged UDS call. Result: {response:?}",
@@ -900,4 +903,62 @@ async fn a_failure_reported_after_the_acquire_reply_was_written_keeps_the_lease(
     );
     reader.velo.detach(handle, lease).await.unwrap();
     shutdown([&owner, &reader]).await;
+}
+
+/// Invariant I3: when the consumer loses its pinned route after `_rv_acquire`,
+/// `_rv_pull` fails without leaving the pinned route, and the cleanup detach
+/// takes one unrouted retry over the primary so the public lease is reclaimed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_route_after_acquire_still_ends_the_public_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
+    let owner = node_with_transports(vec![transport(Kind::Tcp, &dir), uds.clone()]).await;
+    let consumer = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
+    let owner_id = owner.velo.instance_id();
+    owner.velo.register_peer(consumer.velo.peer_info()).unwrap();
+    consumer.velo.register_peer(owner.velo.peer_info()).unwrap();
+    consumer.velo.available_handlers(owner_id).await.unwrap();
+
+    let original = owner.velo.peer_info();
+    let tcp = original.worker_address().get_entry("tcp").unwrap().unwrap();
+    let encoded = rmp_serde::to_vec(&BTreeMap::from([("tcp", tcp)])).unwrap();
+    let tcp_only_owner = PeerInfo::new(owner_id, WorkerAddress::from_encoded(Bytes::from(encoded)));
+    let peer = consumer.velo.clone();
+    *uds.before_response.lock().unwrap() = Some(Box::new(move || {
+        peer.register_peer(tcp_only_owner).unwrap();
+        assert_eq!(peer.peer_transports(owner_id), Some(vec!["tcp".into()]));
+    }));
+
+    let before_tcp_resp = response_bytes(&owner.reg, "tcp");
+    let data = Bytes::from(vec![7; 300 * 1024]);
+    let handle = owner.velo.register_data(data.clone());
+    let mut fetched = false;
+    let seen = traffic(&consumer.reg, &owner.reg, async {
+        let result = tokio::time::timeout(DEADLINE, consumer.velo.get(handle))
+            .await
+            .expect("get reached no result before its deadline");
+        if let Ok((bytes, _)) = result {
+            assert!(bytes == data);
+            fetched = true;
+        }
+    })
+    .await;
+    assert_eq!(seen.a_to_b.get(&("uds".into(), "message".into())), Some(&1));
+    // the one unrouted detach; payload frames never leave the pinned route
+    assert_eq!(
+        seen.a_to_b.get(&("tcp".into(), "message".into())),
+        Some(&1),
+        "expected only the one unrouted detach on TCP; payload returned: {fetched}",
+    );
+    assert!(
+        response_bytes(&owner.reg, "tcp") - before_tcp_resp < 1024,
+        "owner-to-consumer TCP response bytes exceeded 1024"
+    );
+    assert!(!fetched);
+    assert!(owner.velo.unregister_data(handle));
+    assert!(
+        owner.velo.metadata(handle).await.is_err(),
+        "undeliverable detach left a live slot after unregister_data"
+    );
+    shutdown([&owner, &consumer]).await;
 }
