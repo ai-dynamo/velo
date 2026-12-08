@@ -1006,3 +1006,101 @@ async fn an_unnamed_get_whose_owner_loses_the_arrival_transport_is_answered_over
     consumer.velo.detach(handle, lease).await.unwrap();
     shutdown([&owner, &consumer]).await;
 }
+
+/// When an unnamed acquire reply falls back to a tiny primary transport (32 B),
+/// the `ReplyTooLarge` error reply is cut to fit that transport so the caller
+/// fails at once and the lease is ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_acquire_reply_is_answered_within_a_small_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
+    let owner = node_with_transports(vec![
+        CappedUds::new(transport(Kind::Tcp, &dir), 32),
+        uds.clone(),
+    ])
+    .await;
+    let consumer = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
+    let consumer_id = consumer.velo.instance_id();
+    owner.velo.register_peer(consumer.velo.peer_info()).unwrap();
+    consumer.velo.register_peer(owner.velo.peer_info()).unwrap();
+
+    let info = consumer.velo.peer_info();
+    let tcp = info.worker_address().get_entry("tcp").unwrap().unwrap();
+    let filtered = rmp_serde::to_vec(&BTreeMap::from([("tcp", tcp)])).unwrap();
+    let tcp_only_consumer = PeerInfo::new(
+        consumer_id,
+        WorkerAddress::from_encoded(Bytes::from(filtered)),
+    );
+    let owner_velo = owner.velo.clone();
+    *uds.on_max_message_size.lock().unwrap() = Some(Box::new(move || {
+        owner_velo.register_peer(tcp_only_consumer).unwrap();
+        assert_eq!(
+            owner_velo.peer_transports(consumer_id),
+            Some(vec!["tcp".into()])
+        );
+    }));
+
+    let len = 300 * 1024;
+    let handle = owner.velo.register_data(Bytes::from(vec![0xab; len]));
+    let _error = tokio::time::timeout(Duration::from_secs(2), consumer.velo.get(handle))
+        .await
+        .expect("get timed out")
+        .expect_err("get must fail when fallback reply is too large");
+    assert!(owner.velo.unregister_data(handle));
+    assert!(
+        owner.velo.metadata(handle).await.is_err(),
+        "slot stayed alive after unregister_data: acquire lease was orphaned"
+    );
+    shutdown([&owner, &consumer]).await;
+}
+
+/// When a strict acquire reply is refused with `NotServedByPeer` and the
+/// ordinary fallback transport is tiny (32 B), `send_refused_reply` cuts the
+/// replacement error text to fit the fallback transport so the caller fails
+/// at once instead of hanging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_strict_refusal_is_answered_within_a_small_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
+    let owner = node_with_transports(vec![
+        CappedUds::new(transport(Kind::Tcp, &dir), 32),
+        uds.clone(),
+    ])
+    .await;
+    let consumer = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
+    let consumer_id = consumer.velo.instance_id();
+    owner.velo.register_peer(consumer.velo.peer_info()).unwrap();
+    consumer.velo.register_peer(owner.velo.peer_info()).unwrap();
+
+    let info = consumer.velo.peer_info();
+    let tcp = info.worker_address().get_entry("tcp").unwrap().unwrap();
+    let filtered = rmp_serde::to_vec(&BTreeMap::from([("tcp", tcp)])).unwrap();
+    let tcp_only_consumer = PeerInfo::new(
+        consumer_id,
+        WorkerAddress::from_encoded(Bytes::from(filtered)),
+    );
+    let owner_velo = owner.velo.clone();
+    *uds.on_max_message_size.lock().unwrap() = Some(Box::new(move || {
+        owner_velo.register_peer(tcp_only_consumer).unwrap();
+        assert_eq!(
+            owner_velo.peer_transports(consumer_id),
+            Some(vec!["tcp".into()])
+        );
+    }));
+
+    let len = 300 * 1024;
+    let handle = owner.velo.register_data(Bytes::from(vec![0xab; len]));
+    let _error = tokio::time::timeout(
+        Duration::from_secs(2),
+        consumer.velo.get_named(handle, "uds"),
+    )
+    .await
+    .expect("get_named timed out")
+    .expect_err("get_named must fail when strict acquire reply is refused");
+    assert!(owner.velo.unregister_data(handle));
+    assert!(
+        owner.velo.metadata(handle).await.is_err(),
+        "slot stayed alive after unregister_data: acquire lease was orphaned"
+    );
+    shutdown([&owner, &consumer]).await;
+}

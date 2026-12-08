@@ -1340,7 +1340,10 @@ async fn replace_refused(
 /// request headers, so its size does not depend on the request, and it uses
 /// the non-strict reply route so a caller whose strict route vanished fails at
 /// once. When `capacity` is given, its text is cut to the room the header
-/// leaves under that limit. If it is refused too, nothing more is sent.
+/// leaves under that limit. If the fallback transport itself refuses the text
+/// with [`ReplyTooLarge`], the text is cut to that fallback transport's limit
+/// and sent once more. If the bare header alone exceeds the transport limit
+/// (a transport under 19 bytes), nothing more is sent.
 #[cold]
 async fn send_refused_reply(
     backend: &VeloBackend,
@@ -1356,23 +1359,45 @@ async fn send_refused_reply(
             .map_err(|e| anyhow::anyhow!("Failed to encode response header: {}", e))?,
         _ => encode_event_header(EventType::Ack(response_id, Outcome::Error)),
     };
+    let worker = WorkerId::from_u64(response_id.worker_id());
     if let Some(capacity) = capacity {
         let room = capacity.saturating_sub(header.len());
         text.truncate(text.floor_char_boundary(room));
     }
-    backend
+    let first = backend
         .send_reply_to_worker(
-            WorkerId::from_u64(response_id.worker_id()),
+            worker,
             origin,
             false,
             OutboundFrame {
-                header,
-                payload: Bytes::from(text),
+                header: header.clone(),
+                payload: Bytes::from(text.clone()),
                 message_type,
             },
-            on_error,
+            Arc::clone(&on_error),
         )
-        .await
+        .await;
+    if let Err(ref err) = first
+        && let Some(ReplyTooLarge { capacity, .. }) = err.downcast_ref::<ReplyTooLarge>()
+        && *capacity >= header.len()
+    {
+        let room = capacity.saturating_sub(header.len());
+        text.truncate(text.floor_char_boundary(room));
+        return backend
+            .send_reply_to_worker(
+                worker,
+                origin,
+                false,
+                OutboundFrame {
+                    header,
+                    payload: Bytes::from(text),
+                    message_type,
+                },
+                on_error,
+            )
+            .await;
+    }
+    first
 }
 
 async fn send_ack(
