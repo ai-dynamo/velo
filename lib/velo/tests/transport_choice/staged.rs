@@ -1926,6 +1926,11 @@ async fn a_get_cancelled_before_its_acquire_answer_keeps_the_lease() {
 /// waits for the first registration; resume and join both; send a 300 KiB
 /// named `uds` message and assert `WouldStage` with nothing reaching the
 /// replacement endpoint.
+///
+/// The downgrade has reached the lock when the lock's count reads 3: the map,
+/// the paused registration, and the downgrade. A fixed sleep instead let a
+/// slow worker thread start the downgrade after the check, and the test then
+/// passed with the lock removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_completed_downgrade_is_not_undone_by_an_earlier_registration() {
     let dir = tempfile::tempdir().unwrap();
@@ -1965,11 +1970,25 @@ async fn a_completed_downgrade_is_not_undone_by_an_earlier_registration() {
         .unwrap();
     let client2 = a.velo.clone();
     let downgrade = tokio::task::spawn_blocking(move || client2.register_peer(new_peer));
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        !downgrade.is_finished(),
-        "second registration of the same peer must wait for the running one"
-    );
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while a.velo.registration_lock_count(peer) != 3 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the downgrade never reached the registration lock: count {}",
+            a.velo.registration_lock_count(peer)
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // With the lock the downgrade cannot finish now. One that skipped the
+    // lock finishes well inside this time.
+    let end = tokio::time::Instant::now() + Duration::from_millis(200);
+    while tokio::time::Instant::now() < end {
+        assert!(
+            !downgrade.is_finished(),
+            "second registration of the same peer must wait for the running one"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     resume.send(()).unwrap();
     change.await.unwrap().unwrap();
     downgrade.await.unwrap().unwrap();

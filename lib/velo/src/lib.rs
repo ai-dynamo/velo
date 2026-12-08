@@ -1937,6 +1937,35 @@ impl Velo {
             .map(|key| key.as_str().to_string())
     }
 
+    /// How many hold `peer`'s registration lock: the backend's map, the
+    /// registration of `peer` that runs, and each one that waits for it. `0`
+    /// when no registration of `peer` runs.
+    ///
+    /// Exposed for tests only. A test that checks that a second registration
+    /// waits for the first waits until this reads 3, not for a fixed time: a
+    /// slow worker thread can start the second registration after any sleep.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub fn registration_lock_count(&self, peer: InstanceId) -> usize {
+        self.inner
+            .messenger
+            .backend()
+            .registration_lock_strong_count(peer)
+    }
+
+    /// How many leases on this instance's data a consumer has ended with a
+    /// detach (`_rv_detach`).
+    ///
+    /// Exposed for tests only. A detach and a reap both free a slot, and the
+    /// reaper removes the slot before it counts the reap. So a test that must
+    /// tell the two apart reads this count, which the owner raises as it
+    /// takes the detach.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub fn rendezvous_detached_leases(&self) -> u64 {
+        self.inner.rendezvous_manager.data_store().remote_detaches()
+    }
+
     /// How many response slots this instance holds right now: one for each
     /// request that is still waiting for its answer.
     ///

@@ -316,6 +316,11 @@ pub struct DataStore {
     rdma: std::sync::OnceLock<super::RdmaContext>,
     #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
     answer_without_offer: std::sync::atomic::AtomicBool,
+    /// Leases a consumer ended with `_rv_detach`. A test reads it to tell a
+    /// detach from a reap: both free the slot, and the reaper counts its
+    /// reap only after it removed the slot.
+    #[cfg(feature = "test-helpers")]
+    remote_detaches: AtomicU64,
 }
 
 impl DataStore {
@@ -337,7 +342,19 @@ impl DataStore {
             rdma: std::sync::OnceLock::new(),
             #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
             answer_without_offer: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-helpers")]
+            remote_detaches: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(feature = "test-helpers")]
+    pub(crate) fn note_remote_detach(&self) {
+        self.remote_detaches.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "test-helpers")]
+    pub(crate) fn remote_detaches(&self) -> u64 {
+        self.remote_detaches.load(Ordering::SeqCst)
     }
 
     #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]

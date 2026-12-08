@@ -2289,6 +2289,11 @@ async fn a_named_fetch_renews_its_lease_on_the_named_transport() {
 /// the spawned GET task until the GET finishes, so the owner never reaps the
 /// lease while the NIC is still reading. After the GET completes, the guard
 /// detaches the lease so `unregister_data` frees the slot with 0 leases reaped.
+///
+/// The owner counts the detach as it takes it. A reap frees the slot too, and
+/// the reaper counts its reap only after it removed the slot. So a test that
+/// waited for the slot to go and then read the reap count passed with the
+/// guard's detach removed, when the reaper was slow to count.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_rdma_get_renews_its_lease_while_the_get_runs() {
     let pair = Pair::with_configs(
@@ -2308,6 +2313,7 @@ async fn a_cancelled_rdma_get_renews_its_lease_while_the_get_runs() {
         &pair.consumer.velo,
         RdmaTestHook::SlowGet(Duration::from_secs(4)),
     );
+    let detached = pair.owner.velo.rendezvous_detached_leases();
 
     let consumer = pair.consumer.velo.clone();
     let getter = tokio::spawn(async move { consumer.get_pinned(handle).await });
@@ -2338,9 +2344,22 @@ async fn a_cancelled_rdma_get_renews_its_lease_while_the_get_runs() {
         || format!("active={}", pair.consumer.velo.rdma_in_flight_transfers()),
     )
     .await;
+    wait_until(
+        "the owner took the cancelled GET's detach",
+        || async { pair.owner.velo.rendezvous_detached_leases() == detached + 1 },
+        || {
+            format!(
+                "detached={}, reaped={}",
+                pair.owner.velo.rendezvous_detached_leases() - detached,
+                pair.owner
+                    .counter("velo_rendezvous_rdma_leases_reaped_total")
+            )
+        },
+    )
+    .await;
 
-    // Now drop the owner's reference; the guard must have detached the lease so
-    // the slot frees with zero leases reaped.
+    // Now drop the owner's reference; the guard detached the lease, so the
+    // slot frees with zero leases reaped.
     assert!(pair.owner.velo.unregister_data(handle));
     wait_until(
         "owner freed the slot after the cancelled GET detached its lease",

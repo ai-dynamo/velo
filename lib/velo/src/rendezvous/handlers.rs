@@ -442,7 +442,10 @@ pub fn create_rv_detach_handler(store: Arc<DataStore>) -> crate::Handler {
         let (_, local_id) = handle.unpack();
 
         match store.end_lease(req.lease_id, local_id, LeaseEnd::Detach) {
-            LeaseOutcome::Consumed => {}
+            LeaseOutcome::Consumed => {
+                #[cfg(feature = "test-helpers")]
+                store.note_remote_detach();
+            }
             // Nothing was consumed, so nothing is released and the lease keeps
             // its deadline — a mismatched detach cannot strand the slot it
             // names *or* the slot it does not.

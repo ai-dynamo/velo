@@ -165,7 +165,9 @@ and a callee that must not block or call back (rule 2).
   renewed its lease in an arm's body. While a renewal waited for admission on
   a full send channel, the task did not see the GET finish, and kept the
   destination reserved and the caller waiting. Select the work against the
-  whole side loop (`renew_every` in `rendezvous/consumer.rs`).
+  whole side loop (`renew_every` in `rendezvous/consumer.rs`):
+  `a_cancelled_get_releases_its_destination_while_its_renewal_waits`
+  (`lib/velo/src/transports/ucx/tests.rs`).
 
 **Failure.** A peer-table mutex around route writes deadlocked. An unregister
 held it and waited for the shard that a failing send held, and the send's error
@@ -177,7 +179,10 @@ registered peer Q, on the send's own shard, while a registration of Q ran. The
 handler waited for Q's registration lock. The registration held that lock and
 waited for the shard, to publish Q's route. The send held the shard until its
 handler returned. A record that every transport refuses deadlocked too: it
-publishes nothing, but it waits for the lock.
+publishes nothing, but it waits for the lock
+(`a_refused_registration_can_return_to_an_inline_error_handler`). So did an
+earlier send's failure that a later send reported
+(`an_earlier_sends_failure_reported_by_a_later_send_waits_for_its_route`).
 
 **Test.** From inside the call out, wait with a 1 s to 2 s bound for another
 thread's work that needs the lock, such as registering a peer or dropping the
@@ -194,13 +199,9 @@ deadlocked `spawn_blocking` hangs the test instead. For a task that waits on a
 side effect, hold the side effect at a gate whose channel nobody reads, let
 the work finish, and check that the task releases within 1 s.
 
-Test: `transports::tests::a_refused_registration_can_return_to_an_inline_error_handler`,
-`transports::tests::an_earlier_sends_failure_reported_by_a_later_send_waits_for_its_route`,
-`transports::tests::unregister_does_not_block_registration_from_an_active_send_error_handler`
+Test: `transports::tests::unregister_does_not_block_registration_from_an_active_send_error_handler`
 and `transports::tests::a_send_error_handler_can_register_a_peer_whose_registration_runs`
-(`lib/velo/src/transports/tests.rs`);
-`transports::ucx::transport::tests::a_cancelled_get_releases_its_destination_while_its_renewal_waits`
-(`lib/velo/src/transports/ucx/tests.rs`).
+(`lib/velo/src/transports/tests.rs`).
 
 ## 4. Tear down in the order of what depends on what
 
@@ -312,6 +313,13 @@ ends by itself.
   which a loaded host delays. In the mux tests that first tick, the only
   one in an hour, retires every idle batcher. Wait for `MuxCore::ticks` (test
   builds) before you set up state that a tick changes.
+- A fact that another path also moves is no proof. A lease ends by a detach
+  or by the reaper, and the reaper frees the slot before it counts the reap.
+  A test waited for the slot to go, then read the reap count, and passed with
+  the detach removed. Count the detach where the owner takes it
+  (`rendezvous_detached_leases`, `test-helpers`):
+  `a_cancelled_rdma_get_renews_its_lease_while_the_get_runs`
+  (`lib/velo/tests/rendezvous_rdma.rs`).
 
 **Failure.** The mux control inbox dropped a reply for an ended session. The
 batcher woke, found nothing, and returned to its select before the barrier.
@@ -377,6 +385,14 @@ work, a short timeout, or an arranged wake.
   `record_frame` left the sender's `stopped()` waiting for an acknowledgement.
 - Hold a watchdog with `DrainSignal::hold_watchdog` (test builds) until the
   records the test needs have arrived, or in a byte-budget test have been read.
+- To show that a thread waits, wait until it reaches the wait, then check for
+  a while that it does not finish. A sleep and one check prove nothing: a
+  thread that has not started has not finished either, so on a loaded host
+  the check passes with the lock removed. A second registration of a peer has
+  reached the per-peer lock when the lock's strong count reads 3
+  (`Velo::registration_lock_count`, `test-helpers`):
+  `a_completed_downgrade_is_not_undone_by_an_earlier_registration`
+  (`lib/velo/tests/transport_choice/staged.rs`).
 
 **Failure.** The UCX reaper test sent 64 MiB over the tcp lane to keep GETs in
 flight through a 10 ms idle window. Under load the transfer finished first. A

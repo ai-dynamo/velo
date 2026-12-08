@@ -1194,11 +1194,6 @@ impl VeloBackend {
         }
     }
 
-    /// Register a remote peer with all compatible transports.
-    ///
-    /// The highest-priority compatible transport becomes the peer's *primary*.
-    /// Returns [`VeloBackendError::NoCompatibleTransports`] if no transport
-    /// can accept the peer's address.
     /// Number of peers currently holding a registration lock entry.
     #[cfg(test)]
     pub(crate) fn registration_locks_len(&self) -> usize {
@@ -1208,13 +1203,18 @@ impl VeloBackend {
     /// Strong count of `peer`'s registration lock entry, or `0` if absent.
     /// A count of `3` means one registration holds the lock and one waiter is
     /// queued behind it (plus the map's own `Arc`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-helpers"))]
     pub(crate) fn registration_lock_strong_count(&self, peer: InstanceId) -> usize {
         self.registration_locks
             .get(&peer)
             .map_or(0, |entry| Arc::strong_count(entry.value()))
     }
 
+    /// Register a remote peer with all compatible transports.
+    ///
+    /// The highest-priority compatible transport becomes the peer's *primary*.
+    /// Returns [`VeloBackendError::NoCompatibleTransports`] if no transport
+    /// can accept the peer's address.
     pub fn register_peer(&self, peer: PeerInfo) -> Result<(), VeloBackendError> {
         let instance_id = peer.instance_id();
         // Registrations of one peer run one at a time, so the flag a send
