@@ -1015,13 +1015,6 @@ impl VeloBackend {
         }
     }
 
-    /// Whether `target` is registered and advertised [`choice::ROUTED_FETCH_ENTRY`].
-    pub(crate) fn fetches_on_route(&self, target: InstanceId) -> bool {
-        self.primary_transport
-            .get(&target)
-            .is_some_and(|peer| peer.fetches_on_route)
-    }
-
     /// Pin `target`'s current primary transport as a [`TransportRoute`].
     pub(crate) fn primary_route(
         &self,

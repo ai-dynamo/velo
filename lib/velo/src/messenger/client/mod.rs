@@ -23,7 +23,7 @@ use crate::transports::{OutboundFrame, SendOutcome, TransportErrorHandler, VeloB
 use peer_registry::PeerRegistry;
 use velo_ext::InstanceId;
 
-const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Combine what is known about a target into the largest payload the messenger
 /// will carry to it *eagerly* — inline, in one message, without a round trip.
@@ -420,15 +420,14 @@ impl ActiveMessageClient {
         if len <= stager.threshold() {
             return None;
         }
-        // Read the handler and routed-fetch capability first, then registration
-        // last. A peer forgotten at any point before this is reported as not
-        // registered, not as a peer that needs a `_hello`.
+        // Read the handler first and the registration last. A peer forgotten
+        // at any point before this is then reported as not registered, not
+        // as a peer that needs a `_hello`.
         let known = handler.starts_with('_') || self.peer_registry.handler_exists(target, handler);
-        let fetches = self.backend.fetches_on_route(target);
         if !self.is_peer_registered(target) {
             return Some(TransportChoiceError::PeerNotRegistered { peer: target });
         }
-        if known || fetches {
+        if known {
             return None;
         }
         Some(TransportChoiceError::WouldStage {
@@ -457,13 +456,13 @@ impl ActiveMessageClient {
         // Send _hello with our peer info
         let payload = self.hello_payload()?;
 
-        // A call that keeps to one transport stages its `_hello` only when the
-        // peer advertised routed-fetch support. `named_hello_refusal` refuses
-        // before the call's slot; this check covers every other way here,
-        // before the `_hello`'s slot.
+        // A call that keeps to one transport does not stage its `_hello`
+        // either: the peer would fetch the address apart from the route, and
+        // on first contact has no address to fetch from. `named_hello_refusal`
+        // refuses the call before its own slot; this check covers every other
+        // way here, before the `_hello`'s slot.
         if let Route::Named(origin) = route
             && let Some(stager) = self.stager_for(payload.len())
-            && !self.backend.fetches_on_route(target)
         {
             let refused = TransportChoiceError::WouldStage {
                 transport: self.backend.transport_key(origin),
@@ -487,7 +486,8 @@ impl ActiveMessageClient {
             payload: bytes::Bytes::from(payload),
         };
 
-        let send_outcome = self.send_message(target, message, 0, route, None)?;
+        let fetch_by = Some(tokio::time::Instant::now() + self.handshake_timeout);
+        let send_outcome = self.send_message(target, message, 0, route, fetch_by)?;
 
         // Share a single handshake_timeout budget across both the admission
         // wait (if the frame was queued) and the response receive. A failed

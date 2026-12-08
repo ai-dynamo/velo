@@ -172,11 +172,11 @@ async fn a_named_call_fetches_its_staged_payload_on_the_named_transport() {
     shutdown([&a, &b]).await;
 }
 
-/// When a node's own address makes `_hello` cross the staging threshold, a
-/// named call with no prior handshake stages `_hello` and the peer fetches it
-/// on the named transport.
+/// Invariant I7: a named `_hello` over the staging threshold is refused with
+/// `WouldStage` before taking a slot, even when the receiver already knows the
+/// sender and advertises routed fetch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_named_call_whose_hello_stages_fetches_it_on_the_named_transport() {
+async fn a_named_hello_over_the_threshold_is_refused_by_a_peer_that_knows_the_sender() {
     let dir = tempfile::tempdir().unwrap();
     let a = node_with_transports(vec![
         transport(Kind::Tcp, &dir),
@@ -189,26 +189,81 @@ async fn a_named_call_whose_hello_stages_fetches_it_on_the_named_transport() {
     b.velo.register_peer(a.velo.peer_info()).unwrap();
 
     let route = a.velo.transport_route("uds").unwrap();
-    let payload = Bytes::from_static(b"hello");
-    let seen = traffic(&a.reg, &b.reg, async {
-        let reply = a
-            .velo
-            .unary("echo_len")
-            .unwrap()
-            .route(route)
-            .raw_payload(payload.clone())
-            .instance(b.velo.instance_id())
-            .timeout(DEADLINE)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(&reply[..], &payload.len().to_le_bytes());
-    })
-    .await;
+    let err = a
+        .velo
+        .unary("echo_len")
+        .unwrap()
+        .route(route)
+        .raw_payload(Bytes::from_static(b"hello"))
+        .instance(b.velo.instance_id())
+        .timeout(DEADLINE)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<velo::TransportChoiceError>(),
+            Some(velo::TransportChoiceError::WouldStage { transport, len, .. })
+                if transport.as_str() == "uds" && *len > 300 * 1024
+        ),
+        "expected WouldStage for oversized named _hello, got {err:#}"
+    );
+    assert!(
+        super::frames(&a.reg)
+            .iter()
+            .all(|((_, dir, mtype), count)| !(dir == "outbound"
+                && mtype == "message"
+                && *count > 0)),
+        "a refused named _hello sent an outbound message"
+    );
+    assert_eq!(active_slots(&a.reg), 0);
+    shutdown([&a, &b]).await;
+}
 
-    assert_eq!(seen.transports(), vec!["uds".to_string()]);
-    assert_eq!(reply_reroutes(&a.reg), 0);
-    assert_eq!(reply_reroutes(&b.reg), 0);
+/// Invariant I7 (first contact): a named `_hello` over the staging threshold
+/// is refused with `WouldStage` before any slot or staging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_first_contact_hello_over_the_threshold_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_with_transports(vec![
+        transport(Kind::Tcp, &dir),
+        transport(Kind::Uds, &dir),
+        Arc::new(Pad),
+    ])
+    .await;
+    let b = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
+    a.velo.register_peer(b.velo.peer_info()).unwrap();
+    assert!(b.velo.peer_transports(a.velo.instance_id()).is_none());
+
+    let route = a.velo.transport_route("uds").unwrap();
+    let err = a
+        .velo
+        .unary("echo_len")
+        .unwrap()
+        .route(route)
+        .raw_payload(Bytes::from_static(b"hello"))
+        .instance(b.velo.instance_id())
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<velo::TransportChoiceError>(),
+            Some(velo::TransportChoiceError::WouldStage { transport, len, .. })
+                if transport.as_str() == "uds" && *len > 300 * 1024
+        ),
+        "expected WouldStage for first-contact oversized named _hello, got {err:#}"
+    );
+    assert!(
+        super::frames(&a.reg)
+            .iter()
+            .all(|((_, dir, mtype), count)| !(dir == "outbound"
+                && mtype == "message"
+                && *count > 0)),
+        "a refused first-contact named _hello sent an outbound message"
+    );
+    assert_eq!(active_slots(&a.reg), 0);
     shutdown([&a, &b]).await;
 }
 

@@ -1476,8 +1476,14 @@ async fn a_named_send_to_a_peer_that_fetches_on_its_route_is_staged() {
         headers.get(RV_ROUTE_HEADER_KEY).map(String::as_str),
         Some("narrow")
     );
+}
 
-    // Same for a `_hello` over a threshold of 16 bytes.
+/// Invariant I7: a named `_hello` over the threshold is refused with
+/// `WouldStage` even when the peer advertises routed-fetch support.
+#[tokio::test]
+async fn a_named_hello_is_not_staged_for_a_peer_that_fetches_on_its_route() {
+    use super::ROUTED_FETCH_ENTRY;
+
     let hello_node = node_with_narrow(&["wide", "narrow"], NARROW).await;
     let hello_peer = InstanceId::new_v4();
     hello_node
@@ -1499,31 +1505,131 @@ async fn a_named_send_to_a_peer_that_fetches_on_its_route_is_staged() {
             hello_manager,
         )),
     );
+    let err = hello_node
+        .messenger
+        .unary("sized")
+        .unwrap()
+        .transport("narrow")
+        .raw_payload(Bytes::from_static(&[0, 0, 0, 0]))
+        .instance(hello_peer)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<TransportChoiceError>(),
+        Some(TransportChoiceError::WouldStage { transport, threshold: 16, .. })
+            if transport.as_str() == "narrow"
+    ));
+    assert_eq!(hello_node.wide.sent_count(), 0);
+    assert_eq!(hello_node.narrow.sent_count(), 0);
+}
+
+/// Invariant I7: a named call with a deadline whose `_hello` exceeds the
+/// threshold returns `WouldStage` and stages nothing.
+#[tokio::test]
+async fn a_named_hello_with_a_deadline_stages_nothing() {
+    use super::ROUTED_FETCH_ENTRY;
+
+    let hello_node = node_with_narrow(&["wide", "narrow"], NARROW).await;
+    let hello_peer = InstanceId::new_v4();
+    hello_node
+        .messenger
+        .register_peer(PeerInfo::new(
+            hello_peer,
+            address(&["wide", "narrow", ROUTED_FETCH_ENTRY]),
+        ))
+        .unwrap();
+    let hello_manager = Arc::new(crate::rendezvous::RendezvousManager::new(
+        velo_ext::WorkerId::from_u64(8),
+    ));
+    hello_node.messenger.set_large_payload_support(
+        Arc::new(
+            crate::rendezvous::transparent::RendezvousStager::new(hello_manager.clone())
+                .with_threshold(16),
+        ),
+        Arc::new(crate::rendezvous::transparent::RendezvousResolver::new(
+            hello_manager.clone(),
+        )),
+    );
+    let err = hello_node
+        .messenger
+        .unary("sized")
+        .unwrap()
+        .transport("narrow")
+        .raw_payload(Bytes::from_static(&[0, 0, 0, 0]))
+        .timeout(Duration::from_secs(10))
+        .instance(hello_peer)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<TransportChoiceError>(),
+        Some(TransportChoiceError::WouldStage { .. })
+    ));
+    let (_leases, slots) = hello_manager
+        .data_store()
+        .sweep_expired(std::time::Instant::now() + Duration::from_secs(86_400));
+    assert_eq!(slots, 0);
+}
+
+/// Invariant I7: an unnamed `_hello` over the threshold is staged with a TTL
+/// equal to the handshake timeout so it expires instead of staying forever.
+#[tokio::test]
+async fn a_staged_unnamed_hello_expires_with_the_handshake_timeout() {
+    use super::ROUTED_FETCH_ENTRY;
+    use crate::messenger::client::DEFAULT_HANDSHAKE_TIMEOUT;
+
+    let hello_node = node_with_narrow(&["wide", "narrow"], NARROW).await;
+    let hello_peer = InstanceId::new_v4();
+    hello_node
+        .messenger
+        .register_peer(PeerInfo::new(
+            hello_peer,
+            address(&["wide", "narrow", ROUTED_FETCH_ENTRY]),
+        ))
+        .unwrap();
+    let hello_manager = Arc::new(crate::rendezvous::RendezvousManager::new(
+        velo_ext::WorkerId::from_u64(8),
+    ));
+    hello_node.messenger.set_large_payload_support(
+        Arc::new(
+            crate::rendezvous::transparent::RendezvousStager::new(hello_manager.clone())
+                .with_threshold(16),
+        ),
+        Arc::new(crate::rendezvous::transparent::RendezvousResolver::new(
+            hello_manager.clone(),
+        )),
+    );
     let pending = tokio::spawn({
         let messenger = hello_node.messenger.clone();
         async move {
             messenger
                 .unary("sized")
                 .unwrap()
-                .transport("narrow")
                 .raw_payload(Bytes::from_static(&[0, 0, 0, 0]))
                 .instance(hello_peer)
                 .send()
                 .await
         }
     });
-    reaches(|| hello_node.narrow.sent_count(), 1).await;
+    reaches(|| hello_node.wide.sent_count(), 1).await;
     pending.abort();
-    assert_eq!(hello_node.wide.sent_count(), 0);
-    let (_, header, payload) = hello_node.narrow.sent.lock().unwrap()[0].clone();
-    let decoded = decode_active_message(header, payload).unwrap();
-    assert_eq!(decoded.metadata.handler_name, "_hello");
-    assert!(decoded.payload.is_empty());
-    let headers = decoded.metadata.headers.as_ref().unwrap();
-    assert!(headers.contains_key(RV_HEADER_KEY));
+
     assert_eq!(
-        headers.get(RV_ROUTE_HEADER_KEY).map(String::as_str),
-        Some("narrow")
+        hello_manager
+            .data_store()
+            .sweep_expired(std::time::Instant::now())
+            .1,
+        0
+    );
+    assert_eq!(
+        hello_manager
+            .data_store()
+            .sweep_expired(
+                std::time::Instant::now() + DEFAULT_HANDSHAKE_TIMEOUT + Duration::from_secs(1)
+            )
+            .1,
+        1
     );
 }
 
