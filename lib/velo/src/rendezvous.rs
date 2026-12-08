@@ -726,7 +726,7 @@ impl RendezvousManager {
         let backend = Arc::clone(self.messenger()?.backend());
         if let Some(key) = named {
             let route = backend.transport_route(&velo_ext::TransportKey::from(key))?;
-            return Ok(consumer::TransferRoute { route, named: true });
+            return Ok(consumer::TransferRoute::named(route));
         }
         let instance = match backend.try_translate_worker_id(worker) {
             Ok(instance) => instance,
@@ -742,10 +742,7 @@ impl RendezvousManager {
             Err(miss) => return Err(miss.into()),
         };
         let route = backend.primary_route(instance)?;
-        Ok(consumer::TransferRoute {
-            route,
-            named: false,
-        })
+        Ok(consumer::TransferRoute::primary(route))
     }
 
     /// Pull data from a handle. Acquires a read lock on the owner side.

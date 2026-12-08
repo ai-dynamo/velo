@@ -66,7 +66,26 @@ use crate::rendezvous::protocol::RvLeaseRenewRequest;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TransferRoute {
     pub(crate) route: TransportRoute,
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub(crate) named: bool,
+}
+
+impl TransferRoute {
+    pub(crate) fn named(route: TransportRoute) -> Self {
+        Self {
+            route,
+            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            named: true,
+        }
+    }
+
+    pub(crate) fn primary(route: TransportRoute) -> Self {
+        Self {
+            route,
+            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            named: false,
+        }
+    }
 }
 
 /// Consumer-side operations for the rendezvous protocol.

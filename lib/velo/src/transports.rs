@@ -523,13 +523,8 @@ impl VeloBackend {
     }
 
     /// Returns the [`TransportKey`] of the primary transport selected for `target`,
-    /// or `None` if the peer has not been registered. For the RDMA path's
-    /// eligibility check, and for tests.
-    #[cfg(any(
-        test,
-        feature = "test-helpers",
-        all(target_os = "linux", feature = "ucx")
-    ))]
+    /// or `None` if the peer has not been registered. For tests.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)]
     pub fn primary_transport_key(&self, target: InstanceId) -> Option<TransportKey> {
         self.primary_transport
