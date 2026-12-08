@@ -172,6 +172,8 @@ that time.
 
 **Workaround.** Keep blocking work off the task that calls velo. Run it in `tokio::task::spawn_blocking`, or wrap it in `tokio::task::block_in_place`, which hands the worker's queued tasks, the LIFO slot included, to another worker before it blocks.
 
+**Lifted by.** Not scheduled. Running velo's own tasks on a runtime the application cannot hold would lift it; what that costs per message is not measured. `lib/velo/tests/streaming/held_thread.rs` tests the workaround, and shows the stall in an ignored test (`--ignored`): no test setup can force the stall, because another wake can reach the velo task first.
+
 ## Re-registering an instance ID does not move live connections
 
 **What happens.** Re-registering an existing `InstanceId` with a new endpoint updates the transport's peer map, but already-open TCP, UDS, QUIC, and gRPC connections keep their original endpoint, and ZMQ and UCX dial lazily on first use. A staged named frame admitted while `fetches_on_route` is true can therefore still reach an older endpoint if the same `InstanceId` was reused across mixed-version records.
@@ -181,8 +183,6 @@ that time.
 **Why.** In-tree transports bind an endpoint when opening a connection rather than closing live connections during `Transport::register`. As a backstop, an older receiver cannot parse `<handle>@<key>` in `_rv`, so it fetches nothing and answers a unary or ack/nack call with a resolve error.
 
 **Lifted by.** Not scheduled. Closing it fully requires changing the `Transport` contract so every transport closes live connections when a peer's endpoint changes.
-
-**Lifted by.** Not scheduled. Running velo's own tasks on a runtime the application cannot hold would lift it; what that costs per message is not measured. `lib/velo/tests/streaming/held_thread.rs` tests the workaround, and shows the stall in an ignored test (`--ignored`): no test setup can force the stall, because another wake can reach the velo task first.
 
 ## No RDMA rendezvous over a TCP-only lane
 
