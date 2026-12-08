@@ -648,6 +648,7 @@ async fn a_reply_whose_route_went_after_its_worker_hit_resolves_again() {
         .send_reply_to_worker(
             peer.instance_id().worker_id(),
             None,
+            false,
             OutboundFrame {
                 header: Bytes::new(),
                 payload: Bytes::new(),
@@ -731,6 +732,7 @@ async fn a_reply_hit_costs_what_its_send_costs() {
             .send_reply_to_worker(
                 peer.instance_id().worker_id(),
                 None,
+                false,
                 OutboundFrame {
                     header: Bytes::new(),
                     payload: Bytes::new(),
@@ -755,6 +757,7 @@ async fn a_reply_hit_costs_what_its_send_costs() {
         crate::messenger::handlers::send_reply(
             &backend,
             None,
+            false,
             response_id,
             OutboundFrame {
                 header: Bytes::new(),
@@ -791,6 +794,7 @@ async fn a_reply_lookup_gives_up_at_the_builder_bound() {
         .send_reply_to_worker(
             WorkerId::from_u64(7),
             None,
+            false,
             OutboundFrame {
                 header: Bytes::new(),
                 payload: Bytes::new(),
@@ -1044,6 +1048,7 @@ async fn a_reply_bound_too_large_to_add_falls_back() {
         .send_reply_to_worker(
             peer.instance_id().worker_id(),
             None,
+            false,
             OutboundFrame {
                 header: Bytes::new(),
                 payload: Bytes::new(),
@@ -1105,6 +1110,7 @@ async fn a_reply_lookup_answer_for_another_worker_is_refused() {
         .send_reply_to_worker(
             InstanceId::new_v4().worker_id(),
             None,
+            false,
             OutboundFrame {
                 header: Bytes::new(),
                 payload: Bytes::new(),
@@ -1174,6 +1180,7 @@ async fn a_reply_miss_trusts_discovery_for_its_worker_id() {
         .send_reply_to_worker(
             peer.instance_id().worker_id(),
             None,
+            false,
             OutboundFrame {
                 header: Bytes::new(),
                 payload: Bytes::new(),

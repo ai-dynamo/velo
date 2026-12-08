@@ -132,6 +132,10 @@ pub(crate) enum Route {
     /// registered on it, and the primary otherwise. The fallback is counted
     /// in `velo_transport_reply_reroutes_total`.
     Reply(Option<TransportOrigin>),
+    /// A strict reply: the transport the request came in on, or fail with
+    /// [`TransportChoiceError::NotServedByPeer`] without falling back to the
+    /// primary.
+    StrictReply(TransportOrigin),
 }
 
 tokio::task_local! {

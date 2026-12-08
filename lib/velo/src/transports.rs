@@ -601,7 +601,7 @@ impl VeloBackend {
             // The transport the send will use: no peer lookup, so the named
             // path reads an index. A send to a peer not registered on it
             // fails at the send, not here.
-            Route::Named(origin) | Route::Reply(Some(origin)) => self
+            Route::Named(origin) | Route::Reply(Some(origin)) | Route::StrictReply(origin) => self
                 .by_index
                 .get(origin_slot(origin))
                 .and_then(|transport| transport.max_message_size(target)),
@@ -776,8 +776,18 @@ impl VeloBackend {
                 &peer.primary
             }
             Route::Reply(None) => &peer.primary,
+            Route::StrictReply(origin) if peer.serves(origin) => {
+                &self.by_index[origin_slot(origin)]
+            }
+            Route::StrictReply(origin) => {
+                return Ok(Err(TransportChoiceError::NotServedByPeer {
+                    peer: target,
+                    transport: self.key_of(origin),
+                }
+                .into()));
+            }
         };
-        if let Route::Reply(_) = route {
+        if matches!(route, Route::Reply(_) | Route::StrictReply(_)) {
             let len = header.len() + payload.len();
             if let Some(capacity) = transport.max_message_size(target)
                 && len > capacity
@@ -860,10 +870,11 @@ impl VeloBackend {
         &self,
         worker_id: WorkerId,
         origin: Option<TransportOrigin>,
+        strict: bool,
         frame: OutboundFrame,
         on_error: Arc<dyn TransportErrorHandler>,
     ) -> anyhow::Result<()> {
-        match self.try_send_reply_to_worker(worker_id, origin, frame, on_error) {
+        match self.try_send_reply_to_worker(worker_id, origin, strict, frame, on_error) {
             Ok(sent) => admitted(sent?).await,
             // Boxed, so a hit's future does not carry the lookup's state.
             Err(miss) => Box::pin(self.send_reply_miss(miss)).await,
@@ -882,10 +893,14 @@ impl VeloBackend {
         &self,
         worker_id: WorkerId,
         origin: Option<TransportOrigin>,
+        strict: bool,
         frame: OutboundFrame,
         on_error: Arc<dyn TransportErrorHandler>,
     ) -> Result<anyhow::Result<SendOutcome>, ReplyMiss> {
-        let route = Route::Reply(origin);
+        let route = match (strict, origin) {
+            (true, Some(origin)) => Route::StrictReply(origin),
+            (_, origin) => Route::Reply(origin),
+        };
         let (unsent, miss) = match self.try_translate_worker_id(worker_id) {
             Ok(target) => match self.try_send_routed(target, route, 0, frame, on_error) {
                 Ok(sent) => return Ok(sent),
@@ -1038,10 +1053,10 @@ impl VeloBackend {
         Ok(transport.max_message_size(target))
     }
 
-    /// The transport a reply to `worker` takes, given the transport its
-    /// request came in on, and that transport's capacity to the worker. The
-    /// choice [`Route::Reply`] makes: the request's transport when the worker
-    /// is registered on it, the primary otherwise.
+    /// The transport a strict reply to `worker` takes, given the transport its
+    /// request came in on, and that transport's capacity to the worker. Fails
+    /// with [`TransportChoiceError::NotServedByPeer`] when `origin` is `Some`
+    /// and the worker is not registered on it.
     pub(crate) fn reply_capacity(
         &self,
         worker: WorkerId,
@@ -1057,7 +1072,14 @@ impl VeloBackend {
                 Some(origin) if peer.serves(origin) => {
                     Arc::clone(&self.by_index[origin_slot(origin)])
                 }
-                _ => Arc::clone(&peer.primary),
+                Some(origin) => {
+                    return Err(TransportChoiceError::NotServedByPeer {
+                        peer: target,
+                        transport: self.key_of(origin),
+                    }
+                    .into());
+                }
+                None => Arc::clone(&peer.primary),
             }
         };
         Ok((transport.key(), transport.max_message_size(target)))

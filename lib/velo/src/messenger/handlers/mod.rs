@@ -524,12 +524,20 @@ where
                 ResponseType::AckNack => {
                     let failure = DispatchFailure::ResponseSendAckNack;
                     let send_result = match result {
-                        Ok(()) => send_ack(backend, origin, response_id, failure).await,
+                        Ok(()) => send_ack(backend, origin, false, response_id, failure).await,
                         Err(err) => {
                             error!("AM handler '{}' failed: {}", name, err);
                             response_bytes = err.to_string().len();
                             outcome = HandlerOutcome::Error;
-                            send_nack(backend, origin, response_id, err.to_string(), failure).await
+                            send_nack(
+                                backend,
+                                origin,
+                                false,
+                                response_id,
+                                err.to_string(),
+                                failure,
+                            )
+                            .await
                         }
                     };
                     if let Err(e) = send_result {
@@ -558,6 +566,7 @@ where
                     let send_result = send_response_error(
                         backend,
                         origin,
+                        false,
                         response_id,
                         headers,
                         error_message,
@@ -609,14 +618,18 @@ struct UnaryExecutorAdapter<E> {
     executor: Arc<E>,
     name: Arc<str>,
     metrics: OnceLock<Option<crate::observability::HandlerMetricsHandle>>,
+    /// Replies go over the request's arrival transport or fail without falling
+    /// back to the primary.
+    strict_reply: bool,
 }
 
 impl<E> UnaryExecutorAdapter<E> {
-    fn new(executor: E, name: String) -> Self {
+    fn new(executor: E, name: String, strict_reply: bool) -> Self {
         Self {
             executor: Arc::new(executor),
             name: Arc::from(name),
             metrics: OnceLock::new(),
+            strict_reply,
         }
     }
 }
@@ -638,6 +651,7 @@ where
         let backend = ctx.system.backend().clone();
         let response_id = ctx.message_id;
         let origin = ctx.origin;
+        let strict_reply = self.strict_reply;
         let response_type = ctx.response_type;
         let headers = ctx.headers.clone();
         #[cfg(feature = "distributed-tracing")]
@@ -672,26 +686,43 @@ where
             let failure = DispatchFailure::ResponseSendUnary;
             let send_result = match (response_type, result) {
                 (ResponseType::AckNack, Ok(None)) => {
-                    send_ack(backend, origin, response_id, failure).await
+                    send_ack(backend, origin, strict_reply, response_id, failure).await
                 }
                 (ResponseType::AckNack, Ok(Some(_))) => {
                     // AckNack response carries no payload on wire.
-                    send_ack(backend, origin, response_id, failure).await
+                    send_ack(backend, origin, strict_reply, response_id, failure).await
                 }
                 (ResponseType::AckNack, Err(err)) => {
                     let error_msg = err.to_string();
                     outcome = HandlerOutcome::Error;
                     response_bytes = error_msg.len();
-                    send_nack(backend, origin, response_id, error_msg, failure).await
+                    send_nack(
+                        backend,
+                        origin,
+                        strict_reply,
+                        response_id,
+                        error_msg,
+                        failure,
+                    )
+                    .await
                 }
                 (ResponseType::Unary, Ok(None)) => {
-                    send_response_ok(backend, origin, response_id, headers.clone(), failure).await
+                    send_response_ok(
+                        backend,
+                        origin,
+                        strict_reply,
+                        response_id,
+                        headers.clone(),
+                        failure,
+                    )
+                    .await
                 }
                 (ResponseType::Unary, Ok(Some(bytes))) => {
                     response_bytes = bytes.len();
                     send_response(
                         backend,
                         origin,
+                        strict_reply,
                         response_id,
                         headers.clone(),
                         bytes,
@@ -706,6 +737,7 @@ where
                     send_response_error(
                         backend,
                         origin,
+                        strict_reply,
                         response_id,
                         headers.clone(),
                         error_msg,
@@ -766,16 +798,20 @@ struct TypedUnaryExecutorAdapter<E, I, O> {
     /// The handler reads its request's arrival transport
     /// ([`request_origin`](crate::transports::choice::request_origin)).
     reads_origin: bool,
+    /// Replies go over the request's arrival transport or fail without falling
+    /// back to the primary.
+    strict_reply: bool,
     _phantom: PhantomData<fn(I) -> O>,
 }
 
 impl<E, I, O> TypedUnaryExecutorAdapter<E, I, O> {
-    fn new(executor: E, name: String, reads_origin: bool) -> Self {
+    fn new(executor: E, name: String, reads_origin: bool, strict_reply: bool) -> Self {
         Self {
             executor: Arc::new(executor),
             name: Arc::from(name),
             metrics: OnceLock::new(),
             reads_origin,
+            strict_reply,
             _phantom: PhantomData,
         }
     }
@@ -800,6 +836,7 @@ where
         let origin = ctx.origin;
         let request_origin = ctx.origin;
         let reads_origin = self.reads_origin;
+        let strict_reply = self.strict_reply;
         let response_type = ctx.response_type;
         let executor = self.executor.clone();
         let handler_name = self.name.clone();
@@ -844,12 +881,21 @@ where
                     let failure = DispatchFailure::ResponseSendTypedDeserialize;
                     let send_result = match response_type {
                         ResponseType::AckNack => {
-                            send_nack(backend, origin, response_id, error_msg, failure).await
+                            send_nack(
+                                backend,
+                                origin,
+                                strict_reply,
+                                response_id,
+                                error_msg,
+                                failure,
+                            )
+                            .await
                         }
                         ResponseType::Unary => {
                             send_response_error(
                                 backend,
                                 origin,
+                                strict_reply,
                                 response_id,
                                 headers.clone(),
                                 error_msg,
@@ -901,13 +947,21 @@ where
             let failure = DispatchFailure::ResponseSendTypedUnary;
             let send_result = match (response_type, result) {
                 (ResponseType::AckNack, Ok(_output)) => {
-                    send_ack(backend, origin, response_id, failure).await
+                    send_ack(backend, origin, strict_reply, response_id, failure).await
                 }
                 (ResponseType::AckNack, Err(err)) => {
                     let error_msg = err.to_string();
                     outcome = HandlerOutcome::Error;
                     response_bytes = error_msg.len();
-                    send_nack(backend, origin, response_id, error_msg, failure).await
+                    send_nack(
+                        backend,
+                        origin,
+                        strict_reply,
+                        response_id,
+                        error_msg,
+                        failure,
+                    )
+                    .await
                 }
                 (ResponseType::Unary, Ok(output)) => match serde_json::to_vec(&output) {
                     Ok(serialized) => {
@@ -916,6 +970,7 @@ where
                         send_response(
                             backend,
                             origin,
+                            strict_reply,
                             response_id,
                             headers.clone(),
                             bytes,
@@ -933,6 +988,7 @@ where
                         send_response_error(
                             backend,
                             origin,
+                            strict_reply,
                             response_id,
                             headers.clone(),
                             error_msg,
@@ -948,6 +1004,7 @@ where
                     send_response_error(
                         backend,
                         origin,
+                        strict_reply,
                         response_id,
                         headers.clone(),
                         error_msg,
@@ -1078,6 +1135,7 @@ fn get_response_error_handler() -> Arc<dyn crate::transports::TransportErrorHand
 pub(crate) async fn send_reply(
     backend: &Arc<VeloBackend>,
     origin: Option<TransportOrigin>,
+    strict: bool,
     response_id: ResponseId,
     frame: OutboundFrame,
     on_error: impl Fn() -> Arc<dyn crate::transports::TransportErrorHandler>,
@@ -1085,7 +1143,7 @@ pub(crate) async fn send_reply(
 ) -> Result<()> {
     let worker = WorkerId::from_u64(response_id.worker_id());
     let message_type = frame.message_type;
-    let error = match backend.try_send_reply_to_worker(worker, origin, frame, on_error()) {
+    let error = match backend.try_send_reply_to_worker(worker, origin, strict, frame, on_error()) {
         Ok(Ok(outcome)) => match admitted(outcome).await {
             Ok(()) => return Ok(()),
             Err(error) => error,
@@ -1103,7 +1161,7 @@ pub(crate) async fn send_reply(
             return Ok(());
         }
     };
-    Err(replace_too_large(
+    Err(replace_refused(
         backend,
         error,
         origin,
@@ -1149,7 +1207,7 @@ async fn finish_reply_miss(
             on_error,
         } = reply;
         let error =
-            replace_too_large(&backend, error, origin, response_id, message_type, on_error).await;
+            replace_refused(&backend, error, origin, response_id, message_type, on_error).await;
         if let Some(failure) = on_failure
             && let Some(metrics) = backend.observability()
         {
@@ -1163,9 +1221,9 @@ async fn finish_reply_miss(
     }
 }
 
-/// Return `error`, first sending the short error reply in place of a reply
-/// it refused as too large.
-async fn replace_too_large(
+/// Return `error`, first sending a short error reply in place of a reply
+/// refused as too large or refused on a strict reply route.
+async fn replace_refused(
     backend: &VeloBackend,
     error: anyhow::Error,
     origin: Option<TransportOrigin>,
@@ -1173,13 +1231,27 @@ async fn replace_too_large(
     message_type: MessageType,
     on_error: Arc<dyn crate::transports::TransportErrorHandler>,
 ) -> anyhow::Error {
-    if let Some(too_large) = error.downcast_ref::<ReplyTooLarge>()
-        && let Err(second) = send_too_large_reply(
+    let replacement = if let Some(too_large) = error.downcast_ref::<ReplyTooLarge>() {
+        Some((
+            format!("Reply not sent: {too_large}"),
+            Some(too_large.capacity),
+        ))
+    } else if let Some(
+        choice @ crate::transports::choice::TransportChoiceError::NotServedByPeer { .. },
+    ) = error.downcast_ref::<crate::transports::choice::TransportChoiceError>()
+    {
+        Some((format!("Reply not sent: {choice}"), None))
+    } else {
+        None
+    };
+    if let Some((text, capacity)) = replacement
+        && let Err(second) = send_refused_reply(
             backend,
             origin,
             response_id,
             message_type,
-            too_large,
+            text,
+            capacity,
             on_error,
         )
         .await
@@ -1189,18 +1261,19 @@ async fn replace_too_large(
     error
 }
 
-/// The short error reply that takes the place of a reply its transport cannot
-/// carry. It echoes no request headers, so its size does not depend on the
-/// request. Its text is cut to the room the header leaves under the same
-/// limit, so a transport that carries the bare header carries this reply.
-/// If it is refused too, nothing more is sent.
+/// The short error reply that takes the place of a refused reply. It echoes no
+/// request headers, so its size does not depend on the request, and it uses
+/// the non-strict reply route so a caller whose strict route vanished fails at
+/// once. When `capacity` is given, its text is cut to the room the header
+/// leaves under that limit. If it is refused too, nothing more is sent.
 #[cold]
-async fn send_too_large_reply(
+async fn send_refused_reply(
     backend: &VeloBackend,
     origin: Option<TransportOrigin>,
     response_id: ResponseId,
     message_type: MessageType,
-    too_large: &ReplyTooLarge,
+    mut text: String,
+    capacity: Option<usize>,
     on_error: Arc<dyn crate::transports::TransportErrorHandler>,
 ) -> Result<()> {
     let header = match message_type {
@@ -1208,13 +1281,15 @@ async fn send_too_large_reply(
             .map_err(|e| anyhow::anyhow!("Failed to encode response header: {}", e))?,
         _ => encode_event_header(EventType::Ack(response_id, Outcome::Error)),
     };
-    let mut text = format!("Reply not sent: {too_large}");
-    let room = too_large.capacity.saturating_sub(header.len());
-    text.truncate(text.floor_char_boundary(room));
+    if let Some(capacity) = capacity {
+        let room = capacity.saturating_sub(header.len());
+        text.truncate(text.floor_char_boundary(room));
+    }
     backend
         .send_reply_to_worker(
             WorkerId::from_u64(response_id.worker_id()),
             origin,
+            false,
             OutboundFrame {
                 header,
                 payload: Bytes::from(text),
@@ -1228,6 +1303,7 @@ async fn send_too_large_reply(
 async fn send_ack(
     backend: Arc<VeloBackend>,
     origin: Option<TransportOrigin>,
+    strict: bool,
     response_id: ResponseId,
     on_failure: DispatchFailure,
 ) -> Result<()> {
@@ -1239,6 +1315,7 @@ async fn send_ack(
     send_reply(
         &backend,
         origin,
+        strict,
         response_id,
         frame,
         get_ack_error_handler,
@@ -1267,6 +1344,7 @@ fn handler_response_type(response_type: ResponseType) -> HandlerResponseType {
 async fn send_nack(
     backend: Arc<VeloBackend>,
     origin: Option<TransportOrigin>,
+    strict: bool,
     response_id: ResponseId,
     error_message: String,
     on_failure: DispatchFailure,
@@ -1279,6 +1357,7 @@ async fn send_nack(
     send_reply(
         &backend,
         origin,
+        strict,
         response_id,
         frame,
         get_nack_error_handler,
@@ -1290,6 +1369,7 @@ async fn send_nack(
 async fn send_response_ok(
     backend: Arc<VeloBackend>,
     origin: Option<TransportOrigin>,
+    strict: bool,
     response_id: ResponseId,
     headers: Option<std::collections::HashMap<String, String>>,
     on_failure: DispatchFailure,
@@ -1304,6 +1384,7 @@ async fn send_response_ok(
     send_reply(
         &backend,
         origin,
+        strict,
         response_id,
         frame,
         get_response_error_handler,
@@ -1315,6 +1396,7 @@ async fn send_response_ok(
 async fn send_response(
     backend: Arc<VeloBackend>,
     origin: Option<TransportOrigin>,
+    strict: bool,
     response_id: ResponseId,
     headers: Option<std::collections::HashMap<String, String>>,
     payload: Bytes,
@@ -1330,6 +1412,7 @@ async fn send_response(
     send_reply(
         &backend,
         origin,
+        strict,
         response_id,
         frame,
         get_response_error_handler,
@@ -1341,6 +1424,7 @@ async fn send_response(
 async fn send_response_error(
     backend: Arc<VeloBackend>,
     origin: Option<TransportOrigin>,
+    strict: bool,
     response_id: ResponseId,
     headers: Option<std::collections::HashMap<String, String>>,
     error_message: String,
@@ -1356,6 +1440,7 @@ async fn send_response_error(
     send_reply(
         &backend,
         origin,
+        strict,
         response_id,
         frame,
         get_response_error_handler,
@@ -1508,6 +1593,7 @@ pub struct UnaryHandlerBuilder<E> {
     executor: E,
     name: String,
     ordered: Option<OrderedConfig>,
+    strict_reply: bool,
 }
 
 impl<E> UnaryHandlerBuilder<E>
@@ -1519,11 +1605,19 @@ where
             executor,
             name,
             ordered: None,
+            strict_reply: false,
         }
     }
 
+    /// Require replies to stay on the request's arrival transport instead of
+    /// falling back to the primary.
+    pub(crate) fn strict_reply(mut self) -> Self {
+        self.strict_reply = true;
+        self
+    }
+
     pub fn build(self) -> Handler {
-        let adapter = UnaryExecutorAdapter::new(self.executor, self.name);
+        let adapter = UnaryExecutorAdapter::new(self.executor, self.name, self.strict_reply);
         let dispatcher = make_dispatcher(adapter, self.ordered);
         Handler { dispatcher }
     }
@@ -1536,6 +1630,7 @@ pub struct TypedUnaryHandlerBuilder<E, I, O> {
     name: String,
     ordered: Option<OrderedConfig>,
     reads_origin: bool,
+    strict_reply: bool,
     _phantom: PhantomData<fn(I) -> O>,
 }
 
@@ -1551,6 +1646,7 @@ where
             name,
             ordered: None,
             reads_origin: false,
+            strict_reply: false,
             _phantom: PhantomData,
         }
     }
@@ -1562,8 +1658,20 @@ where
         self
     }
 
+    /// Require replies to stay on the request's arrival transport instead of
+    /// falling back to the primary.
+    pub(crate) fn strict_reply(mut self) -> Self {
+        self.strict_reply = true;
+        self
+    }
+
     pub fn build(self) -> Handler {
-        let adapter = TypedUnaryExecutorAdapter::new(self.executor, self.name, self.reads_origin);
+        let adapter = TypedUnaryExecutorAdapter::new(
+            self.executor,
+            self.name,
+            self.reads_origin,
+            self.strict_reply,
+        );
         let dispatcher = make_dispatcher(adapter, self.ordered);
         Handler { dispatcher }
     }

@@ -68,6 +68,7 @@ pub fn create_rv_acquire_handler(store: Arc<DataStore>) -> crate::Handler {
         },
     )
     .reads_origin()
+    .strict_reply()
     .build()
 }
 
@@ -318,6 +319,7 @@ pub fn create_rv_pull_handler(store: Arc<DataStore>) -> crate::Handler {
             }
         },
     )
+    .strict_reply()
     .build()
 }
 
