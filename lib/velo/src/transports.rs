@@ -596,7 +596,10 @@ impl VeloBackend {
             // The transport the send will use: no peer lookup, so the named
             // path reads an index. A send to a peer not registered on it
             // fails at the send, not here.
-            Route::Named(origin) | Route::Reply(Some(origin)) | Route::StrictReply(origin) => self
+            Route::Named(origin)
+            | Route::NamedStaged(origin)
+            | Route::Reply(Some(origin))
+            | Route::StrictReply(origin) => self
                 .by_index
                 .get(origin_slot(origin))
                 .and_then(|transport| transport.max_message_size(target)),
@@ -723,7 +726,7 @@ impl VeloBackend {
                 // passed, for example during its `_hello`, still gets the
                 // typed error.
                 Err(match route {
-                    Route::Named(_) => {
+                    Route::Named(_) | Route::NamedStaged(_) => {
                         anyhow::Error::new(TransportChoiceError::PeerNotRegistered { peer: target })
                     }
                     _ => VeloBackendError::InstanceNotRegistered(target).into(),
@@ -759,6 +762,22 @@ impl VeloBackend {
             Route::Named(origin) => {
                 return Ok(Err(TransportChoiceError::NotServedByPeer {
                     peer: target,
+                    transport: self.key_of(origin),
+                }
+                .into()));
+            }
+            Route::NamedStaged(origin) if peer.serves(origin) && peer.fetches_on_route => {
+                &self.by_index[origin_slot(origin)]
+            }
+            Route::NamedStaged(origin) if !peer.serves(origin) => {
+                return Ok(Err(TransportChoiceError::NotServedByPeer {
+                    peer: target,
+                    transport: self.key_of(origin),
+                }
+                .into()));
+            }
+            Route::NamedStaged(origin) => {
+                return Ok(Err(choice::RoutedFetchRefused {
                     transport: self.key_of(origin),
                 }
                 .into()));

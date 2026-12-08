@@ -1318,6 +1318,8 @@ async fn a_peer_forgotten_during_the_hello_preflight_is_reported_as_unregistered
         fn stage(&self, _: Bytes, _: Option<Duration>) -> String {
             panic!("the request payload is empty");
         }
+
+        fn discard(&self, _: &str) {}
     }
 
     let node = node(&["wide", "narrow"]).await;
@@ -1745,4 +1747,251 @@ async fn a_lease_end_whose_pinned_route_is_gone_goes_over_the_primary() {
     .unwrap();
     assert_eq!(n.wide.sent_count(), 3);
     assert_eq!(n.narrow.sent_count(), 0);
+}
+
+/// Invariant I5 preflight: a named send to a registered peer without routed
+/// fetch is refused before taking a slot and never calls `stage`.
+#[tokio::test]
+async fn a_named_send_to_a_peer_without_routed_fetch_never_stages() {
+    use crate::messenger::large_payload::LargePayloadStager;
+
+    struct PanicStager;
+    impl LargePayloadStager for PanicStager {
+        fn stage(&self, _: Bytes, _: Option<Duration>) -> String {
+            panic!("preflight must refuse before staging")
+        }
+        fn threshold(&self) -> usize {
+            16
+        }
+        fn discard(&self, _: &str) {
+            panic!("nothing was staged")
+        }
+    }
+
+    let n = node(&["wide", "narrow"]).await;
+    let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
+        velo_ext::WorkerId::from_u64(7),
+    ));
+    n.messenger.set_large_payload_support(
+        Arc::new(PanicStager),
+        Arc::new(crate::rendezvous::RendezvousResolver::new(manager)),
+    );
+
+    let err = n
+        .messenger
+        .am_send_streaming("_sink")
+        .unwrap()
+        .transport("narrow")
+        .raw_payload(Bytes::from(vec![1u8; 17]))
+        .instance(n.peer)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<TransportChoiceError>(),
+        Some(TransportChoiceError::WouldStage { transport, len: 17, threshold: 16 })
+            if transport.as_str() == "narrow"
+    ));
+    assert_eq!(
+        n.messenger
+            .client()
+            .response_manager
+            .pending_outcome_count(),
+        0
+    );
+    assert_eq!(n.wide.sent_count() + n.narrow.sent_count(), 0);
+}
+
+/// Invariant I5 after discovery: a discovered peer without routed fetch is
+/// refused before taking a slot and never calls `stage`.
+#[tokio::test]
+async fn a_discovered_peer_without_routed_fetch_never_stages() {
+    use crate::messenger::large_payload::LargePayloadStager;
+    use futures::future::BoxFuture;
+    use velo_ext::{PeerDiscovery, WorkerId};
+
+    struct PanicStager;
+    impl LargePayloadStager for PanicStager {
+        fn stage(&self, _: Bytes, _: Option<Duration>) -> String {
+            panic!("post-discovery check must refuse before staging")
+        }
+        fn threshold(&self) -> usize {
+            16
+        }
+        fn discard(&self, _: &str) {
+            panic!("nothing was staged")
+        }
+    }
+
+    struct Discovery(PeerInfo);
+    impl PeerDiscovery for Discovery {
+        fn discover_by_worker_id(
+            &self,
+            worker: WorkerId,
+        ) -> BoxFuture<'_, anyhow::Result<PeerInfo>> {
+            assert_eq!(worker, self.0.instance_id().worker_id());
+            let peer = self.0.clone();
+            Box::pin(async move { Ok(peer) })
+        }
+        fn discover_by_instance_id(
+            &self,
+            _: InstanceId,
+        ) -> BoxFuture<'_, anyhow::Result<PeerInfo>> {
+            unreachable!("send resolves by worker ID")
+        }
+    }
+
+    let peer = InstanceId::new_v4();
+    let wide = Recording::new("wide", WIDE);
+    let narrow = Recording::new("narrow", NARROW);
+    let messenger = crate::messenger::MessengerParts::new()
+        .add_transport(wide.clone())
+        .add_transport(narrow.clone())
+        .discovery(Arc::new(Discovery(PeerInfo::new(
+            peer,
+            address(&["wide", "narrow"]),
+        ))))
+        .build()
+        .await
+        .unwrap();
+    let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
+        velo_ext::WorkerId::from_u64(8),
+    ));
+    messenger.set_large_payload_support(
+        Arc::new(PanicStager),
+        Arc::new(crate::rendezvous::RendezvousResolver::new(manager)),
+    );
+
+    let err = messenger
+        .am_send_streaming("_sink")
+        .unwrap()
+        .transport("narrow")
+        .raw_payload(Bytes::from(vec![1u8; 17]))
+        .worker(peer.worker_id())
+        .send()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<TransportChoiceError>(),
+        Some(TransportChoiceError::WouldStage { transport, len: 17, threshold: 16 })
+            if transport.as_str() == "narrow"
+    ));
+    assert_eq!(
+        messenger.client().response_manager.pending_outcome_count(),
+        0
+    );
+    assert_eq!(wide.sent_count() + narrow.sent_count(), 0);
+}
+
+/// Invariant I6: a payload staged inside `send_message` is discarded before
+/// `send_message` returns if the peer vanished before `send_routed` or if
+/// header encoding fails.
+#[tokio::test]
+async fn a_send_refused_after_staging_discards_the_payload() {
+    use super::ROUTED_FETCH_ENTRY;
+    use crate::messenger::large_payload::LargePayloadStager;
+
+    struct ForgetOnStage {
+        messenger: std::sync::Weak<Messenger>,
+        peer: InstanceId,
+        forget: std::sync::atomic::AtomicBool,
+        discards: Arc<AtomicUsize>,
+    }
+    impl LargePayloadStager for ForgetOnStage {
+        fn stage(&self, _: Bytes, _: Option<Duration>) -> String {
+            if self.forget.load(Ordering::SeqCst) {
+                self.messenger.upgrade().unwrap().unregister_peer(self.peer);
+            }
+            "1".to_string()
+        }
+        fn threshold(&self) -> usize {
+            16
+        }
+        fn discard(&self, _: &str) {
+            self.discards.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let n = node(&["wide", "narrow", ROUTED_FETCH_ENTRY]).await;
+    let discards = Arc::new(AtomicUsize::new(0));
+    let stager = Arc::new(ForgetOnStage {
+        messenger: Arc::downgrade(&n.messenger),
+        peer: n.peer,
+        forget: std::sync::atomic::AtomicBool::new(true),
+        discards: Arc::clone(&discards),
+    });
+    let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
+        velo_ext::WorkerId::from_u64(9),
+    ));
+    n.messenger.set_large_payload_support(
+        stager.clone(),
+        Arc::new(crate::rendezvous::RendezvousResolver::new(manager)),
+    );
+
+    // Named send: peer forgotten during stage -> PeerNotRegistered, discard 1.
+    let err = n
+        .messenger
+        .am_send_streaming("_sink")
+        .unwrap()
+        .transport("narrow")
+        .raw_payload(Bytes::from(vec![1u8; 17]))
+        .instance(n.peer)
+        .send()
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TransportChoiceError>(),
+        Some(&TransportChoiceError::PeerNotRegistered { peer: n.peer })
+    );
+    assert_eq!(discards.load(Ordering::SeqCst), 1);
+
+    // Unnamed send: peer forgotten during stage -> InstanceNotRegistered, discard 2.
+    n.messenger
+        .register_peer(PeerInfo::new(
+            n.peer,
+            address(&["wide", "narrow", ROUTED_FETCH_ENTRY]),
+        ))
+        .unwrap();
+    let err = n
+        .messenger
+        .am_send_streaming("_sink")
+        .unwrap()
+        .raw_payload(Bytes::from(vec![1u8; 17]))
+        .instance(n.peer)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Transport not found for instance"),
+        "expected InstanceNotRegistered, got {err:#}"
+    );
+    assert_eq!(discards.load(Ordering::SeqCst), 2);
+
+    // Encoding fails (headers > 64 KiB) after staging -> error, discard 3.
+    stager.forget.store(false, Ordering::SeqCst);
+    n.messenger
+        .register_peer(PeerInfo::new(
+            n.peer,
+            address(&["wide", "narrow", ROUTED_FETCH_ENTRY]),
+        ))
+        .unwrap();
+    let huge_headers =
+        std::collections::HashMap::from([("big".to_string(), "x".repeat(70 * 1024))]);
+    let err = n
+        .messenger
+        .am_send_streaming("_sink")
+        .unwrap()
+        .headers(huge_headers)
+        .raw_payload(Bytes::from(vec![1u8; 17]))
+        .instance(n.peer)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Header")
+            || err.to_string().contains("header")
+            || err.to_string().contains("too large"),
+        "{err:#}"
+    );
+    assert_eq!(discards.load(Ordering::SeqCst), 3);
 }

@@ -52,6 +52,10 @@ pub trait LargePayloadStager: Send + Sync {
     /// Minimum payload size (in bytes) to trigger staging.
     /// Payloads smaller than this are sent inline as usual.
     fn threshold(&self) -> usize;
+
+    /// Discard a payload staged for a send that was refused before reaching a
+    /// transport.
+    fn discard(&self, handle: &str);
 }
 
 /// Receiver-side: resolves a handle string back to the full payload.

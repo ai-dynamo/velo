@@ -174,32 +174,50 @@ impl ActiveMessageClient {
         route: Route,
         fetch_by: Option<tokio::time::Instant>,
     ) -> Result<SendOutcome> {
+        let len = message.payload.len();
         // Transparent large payload staging: a payload over the threshold is
         // staged, and the message carries its handle instead.
-        let staged = match self.stager_for(message.payload.len()) {
+        let mut staged_guard = None;
+        let staged = match self.stager_for(len) {
             Some(stager) => {
                 let payload = std::mem::take(&mut message.payload);
                 let budget =
                     fetch_by.map(|at| at.saturating_duration_since(tokio::time::Instant::now()));
-                let route = match route {
+                let route_key = match route {
                     Route::Named(origin) => Some(self.backend.transport_key(origin)),
                     _ => None,
                 };
                 // The budget is also the payload's time-to-live here: once
                 // the caller has given up, nobody waits for it.
+                let handle = stager.stage(payload, budget);
+                let threshold = stager.threshold();
+                staged_guard = Some((stager, handle.clone(), threshold));
                 Some(Staged {
-                    handle: stager.stage(payload, budget),
+                    handle,
                     budget,
-                    route,
+                    route: route_key,
                 })
             }
             None => None,
         };
 
-        let (header, payload, message_type) = encode_outbound(message, staged)?;
+        let send_route = match (route, staged.is_some()) {
+            (Route::Named(origin), true) => Route::NamedStaged(origin),
+            (r, _) => r,
+        };
+
+        let (header, payload, message_type) = match encode_outbound(message, staged) {
+            Ok(encoded) => encoded,
+            Err(e) => {
+                if let Some((stager, handle, _)) = staged_guard {
+                    stager.discard(&handle);
+                }
+                return Err(e.into());
+            }
+        };
 
         #[cfg(feature = "distributed-tracing")]
-        {
+        let result = {
             let span = tracing::info_span!(
                 "velo.messenger.client_send",
                 target = %target,
@@ -209,7 +227,7 @@ impl ActiveMessageClient {
             let _entered = span.enter();
             self.backend.send_routed(
                 target,
-                route,
+                send_route,
                 lane,
                 OutboundFrame {
                     header,
@@ -218,12 +236,12 @@ impl ActiveMessageClient {
                 },
                 self.error_handler.clone(),
             )
-        }
+        };
 
         #[cfg(not(feature = "distributed-tracing"))]
-        self.backend.send_routed(
+        let result = self.backend.send_routed(
             target,
-            route,
+            send_route,
             lane,
             OutboundFrame {
                 header,
@@ -231,7 +249,31 @@ impl ActiveMessageClient {
                 message_type,
             },
             self.error_handler.clone(),
-        )
+        );
+
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                let threshold = if let Some((stager, handle, threshold)) = staged_guard {
+                    stager.discard(&handle);
+                    Some(threshold)
+                } else {
+                    None
+                };
+                if let Some(refused) =
+                    err.downcast_ref::<crate::transports::choice::RoutedFetchRefused>()
+                    && let Some(threshold) = threshold
+                {
+                    return Err(TransportChoiceError::WouldStage {
+                        transport: refused.transport.clone(),
+                        len,
+                        threshold,
+                    }
+                    .into());
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Largest payload this client will carry to `target` in one eager send

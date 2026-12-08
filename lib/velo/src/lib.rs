@@ -3771,6 +3771,7 @@ mod tests {
         fn threshold(&self) -> usize {
             usize::MAX
         }
+        fn discard(&self, _: &str) {}
     }
     impl crate::messenger::large_payload::LargePayloadResolver for NeverResolves {
         fn resolve(

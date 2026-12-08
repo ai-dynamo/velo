@@ -1104,3 +1104,132 @@ async fn a_strict_refusal_is_answered_within_a_small_fallback() {
     );
     shutdown([&owner, &consumer]).await;
 }
+
+fn active_slots(reg: &Registry) -> u64 {
+    reg.gather()
+        .into_iter()
+        .find(|f| f.name() == "velo_rendezvous_active_slots")
+        .and_then(|f| f.get_metric().first().map(|m| m.get_gauge().value() as u64))
+        .unwrap_or(0)
+}
+
+/// Invariants I5 & I6: if the peer loses routed-fetch capability during the
+/// `_hello` handshake before the staged payload frame is sent, the final check
+/// inside `try_send_routed` refuses with `WouldStage` and discards the staged
+/// payload so `velo_rendezvous_active_slots` returns to 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_capability_lost_before_dispatch_refuses_and_discards_the_staged_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
+    let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
+    let b = node_with_transports(vec![transport(Kind::Tcp, &dir), uds.clone()]).await;
+    let info = b.velo.peer_info();
+    let id = info.instance_id();
+    a.velo.register_peer(info.clone()).unwrap();
+    b.velo.register_peer(a.velo.peer_info()).unwrap();
+    let plain: BTreeMap<_, _> = ["tcp", "uds"]
+        .into_iter()
+        .map(|k| (k, info.worker_address().get_entry(k).unwrap().unwrap()))
+        .collect();
+    let old = PeerInfo::new(
+        id,
+        WorkerAddress::from_encoded(Bytes::from(rmp_serde::to_vec(&plain).unwrap())),
+    );
+    let av = a.velo.clone();
+    let ran = Arc::new(AtomicU64::new(0));
+    let nr = ran.clone();
+    *uds.before_response.lock().unwrap() = Some(Box::new(move || {
+        av.register_peer(old).unwrap();
+        nr.fetch_add(1, Ordering::SeqCst);
+    }));
+    let sent = a
+        .velo
+        .unary("echo_len")
+        .unwrap()
+        .raw_payload(Bytes::from(vec![1; 300 * 1024]))
+        .instance(id)
+        .transport("uds")
+        .timeout(DEADLINE)
+        .send()
+        .await;
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    let err = sent.expect_err("capability removed before payload dispatch must fail");
+    assert!(
+        matches!(
+            err.downcast_ref::<velo::TransportChoiceError>(),
+            Some(velo::TransportChoiceError::WouldStage { transport, .. }) if transport.as_str() == "uds"
+        ),
+        "expected WouldStage on uds, got {err:#}"
+    );
+    assert_eq!(
+        active_slots(&a.reg),
+        0,
+        "staged payload was not discarded on WouldStage"
+    );
+    let control = a
+        .velo
+        .unary("echo_len")
+        .unwrap()
+        .raw_payload(Bytes::from(vec![1; 300 * 1024]))
+        .instance(id)
+        .transport("uds")
+        .timeout(DEADLINE)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        control.downcast_ref::<velo::TransportChoiceError>(),
+        Some(velo::TransportChoiceError::WouldStage { .. })
+    ));
+    shutdown([&a, &b]).await;
+}
+
+#[cfg(feature = "services")]
+#[tokio::test]
+async fn a_discovered_older_peer_refuses_a_large_named_send() {
+    use velo::discovery::FilesystemPeerDiscovery;
+
+    let dir = tempfile::tempdir().unwrap();
+    let peer = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
+    let info = peer.velo.peer_info();
+    let id = info.instance_id();
+    let plain: BTreeMap<_, _> = ["tcp", "uds"]
+        .into_iter()
+        .map(|k| (k, info.worker_address().get_entry(k).unwrap().unwrap()))
+        .collect();
+    let legacy = PeerInfo::new(
+        id,
+        WorkerAddress::from_encoded(Bytes::from(rmp_serde::to_vec(&plain).unwrap())),
+    );
+    let discovery = Arc::new(FilesystemPeerDiscovery::new(dir.path().join("peers.json")).unwrap());
+    let _registration = discovery.register_peer_info(&legacy).await.unwrap();
+    let caller = super::node_with_builder(
+        &dir,
+        &[Kind::Tcp, Kind::Uds],
+        Velo::builder().discovery(discovery),
+    )
+    .await;
+    peer.velo.register_peer(caller.velo.peer_info()).unwrap();
+    assert!(caller.velo.peer_transports(id).is_none());
+    let result = caller
+        .velo
+        .unary("echo_len")
+        .unwrap()
+        .transport("uds")
+        .raw_payload(Bytes::from(vec![1; 300 * 1024]))
+        .worker(id.worker_id())
+        .timeout(DEADLINE)
+        .send()
+        .await;
+    assert!(
+        matches!(
+            result
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<velo::TransportChoiceError>()),
+            Some(velo::TransportChoiceError::WouldStage { .. })
+        ),
+        "discovery sent without the capability: {result:?}"
+    );
+    shutdown([&caller, &peer]).await;
+}

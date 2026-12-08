@@ -93,6 +93,15 @@ impl LargePayloadStager for RendezvousStager {
     fn threshold(&self) -> usize {
         self.threshold
     }
+
+    fn discard(&self, handle: &str) {
+        if let Ok(raw) = handle.parse::<u128>() {
+            let removed = self
+                .manager
+                .unregister_data(crate::DataHandle::from_u128(raw));
+            debug_assert!(removed, "staged handle {handle} vanished before discard");
+        }
+    }
 }
 
 /// Receiver-side: resolves staged payloads via the [`RendezvousManager`].
