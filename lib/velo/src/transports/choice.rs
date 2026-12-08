@@ -17,8 +17,11 @@ use velo_ext::{InstanceId, Transport, TransportKey, TransportOrigin};
 pub(crate) const MAX_TRANSPORTS: usize = 32;
 
 /// Worker-address entry advertising that this node fetches staged payloads
-/// over the transport named in `_rv_route`.
+/// over the transport named in `_rv`.
 pub(crate) const ROUTED_FETCH_ENTRY: &str = "_velo_routed_fetch";
+
+/// Exact value stored under [`ROUTED_FETCH_ENTRY`] to advertise routed fetch.
+pub(crate) const ROUTED_FETCH_TOKEN: &[u8] = b"velo-routed-fetch/1";
 
 /// A transport of this node, resolved once with
 /// [`Velo::transport_route`](crate::Velo::transport_route), to name on many
@@ -179,8 +182,8 @@ pub(crate) struct PeerRoute {
     pub(crate) primary_origin: TransportOrigin,
     /// One bit per transport index that accepted the peer.
     pub(crate) served: u32,
-    /// The peer advertised [`ROUTED_FETCH_ENTRY`] and can fetch staged
-    /// payloads on the transport named in `_rv_route`.
+    /// The peer advertised [`ROUTED_FETCH_ENTRY`] with [`ROUTED_FETCH_TOKEN`]
+    /// and can fetch staged payloads on the transport named in `_rv`.
     pub(crate) fetches_on_route: bool,
 }
 

@@ -1288,3 +1288,163 @@ async fn a_discovered_older_peer_refuses_a_large_named_send() {
     );
     shutdown([&caller, &peer]).await;
 }
+
+/// Invariant I8: a node with a transport keyed `_velo_routed_fetch` still
+/// builds instead of colliding with the routed-fetch marker.
+#[tokio::test]
+async fn a_transport_keyed_like_the_marker_still_builds() {
+    let t = velo::transports::tcp::TcpTransportBuilder::new()
+        .key("_velo_routed_fetch".into())
+        .from_listener(std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .unwrap()
+        .build()
+        .unwrap();
+    let v = Velo::builder()
+        .mux_only()
+        .add_transport(Arc::new(t))
+        .build()
+        .await
+        .expect("existing transport key must still build");
+    v.shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(2)))
+        .await;
+}
+
+/// Invariant I8: an endpoint value under `_velo_routed_fetch` that does not
+/// equal the exact marker token must not be treated as routed-fetch support.
+#[cfg(feature = "services")]
+#[tokio::test]
+async fn an_endpoint_under_the_marker_key_is_not_routed_fetch_support() {
+    use velo::discovery::FilesystemPeerDiscovery;
+
+    let dir = tempfile::tempdir().unwrap();
+    let peer = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
+    let info = peer.velo.peer_info();
+    let id = info.instance_id();
+    let mut plain: BTreeMap<_, _> = ["tcp", "uds"]
+        .into_iter()
+        .map(|k| (k, info.worker_address().get_entry(k).unwrap().unwrap()))
+        .collect();
+    plain.insert("_velo_routed_fetch", Bytes::from_static(b"127.0.0.1:9988"));
+    let legacy = PeerInfo::new(
+        id,
+        WorkerAddress::from_encoded(Bytes::from(rmp_serde::to_vec(&plain).unwrap())),
+    );
+    let discovery = Arc::new(FilesystemPeerDiscovery::new(dir.path().join("peers.json")).unwrap());
+    let _registration = discovery.register_peer_info(&legacy).await.unwrap();
+    let caller = super::node_with_builder(
+        &dir,
+        &[Kind::Tcp, Kind::Uds],
+        Velo::builder().discovery(discovery),
+    )
+    .await;
+    peer.velo.register_peer(caller.velo.peer_info()).unwrap();
+    assert!(caller.velo.peer_transports(id).is_none());
+    let result = caller
+        .velo
+        .unary("echo_len")
+        .unwrap()
+        .transport("uds")
+        .raw_payload(Bytes::from(vec![1; 300 * 1024]))
+        .worker(id.worker_id())
+        .timeout(DEADLINE)
+        .send()
+        .await;
+    assert!(
+        matches!(
+            result
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<velo::TransportChoiceError>()),
+            Some(velo::TransportChoiceError::WouldStage { .. })
+        ),
+        "discovery sent without the capability: {result:?}"
+    );
+    shutdown([&caller, &peer]).await;
+}
+
+/// Invariant I8: `_rv_route` is an ordinary application header again; the
+/// fetch route rides inside `_rv` as `<handle>@<key>`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_application_rv_route_header_passes_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, receiver) = pair(&dir, &[Kind::Tcp, Kind::Uds], &[Kind::Tcp, Kind::Uds]).await;
+    let id = receiver.velo.instance_id();
+    owner.velo.available_handlers(id).await.unwrap();
+    let info = owner.velo.peer_info();
+    let plain: BTreeMap<_, _> = ["tcp", "uds"]
+        .into_iter()
+        .map(|k| (k, info.worker_address().get_entry(k).unwrap().unwrap()))
+        .collect();
+    receiver
+        .velo
+        .register_peer(PeerInfo::new(
+            owner.velo.instance_id(),
+            WorkerAddress::from_encoded(Bytes::from(rmp_serde::to_vec(&plain).unwrap())),
+        ))
+        .unwrap();
+    let len = 300usize * 1024;
+    let handle = owner.velo.register_data(Bytes::from(vec![1; len]));
+    let hdr = std::collections::HashMap::from([
+        ("_rv".into(), handle.as_u128().to_string()),
+        ("_rv_route".into(), "app-value".into()),
+    ]);
+    let response = owner
+        .velo
+        .unary("echo_len")
+        .unwrap()
+        .headers(hdr)
+        .instance(id)
+        .timeout(DEADLINE)
+        .send()
+        .await;
+    assert_eq!(
+        response.unwrap(),
+        Bytes::copy_from_slice(&len.to_le_bytes())
+    );
+    shutdown([&owner, &receiver]).await;
+}
+
+/// Invariant I8: a node with a transport keyed `_velo_routed_fetch` neither
+/// advertises routed-fetch support nor accepts a newer peer's marker token as
+/// a TCP endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_with_a_transport_keyed_like_the_marker_neither_advertises_nor_misreads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker_tcp = Arc::new(
+        velo::transports::tcp::TcpTransportBuilder::new()
+            .key("_velo_routed_fetch".into())
+            .from_listener(std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .unwrap()
+            .build()
+            .unwrap(),
+    );
+    let x = node_with_transports(vec![marker_tcp, transport(Kind::Uds, &dir)]).await;
+    let y = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
+
+    x.velo.register_peer(y.velo.peer_info()).unwrap();
+    assert_eq!(
+        x.velo.peer_transports(y.velo.instance_id()),
+        Some(vec!["uds".into()])
+    );
+
+    y.velo.register_peer(x.velo.peer_info()).unwrap();
+    let err = y
+        .velo
+        .unary("echo_len")
+        .unwrap()
+        .transport("uds")
+        .raw_payload(Bytes::from(vec![1; 300 * 1024]))
+        .instance(x.velo.instance_id())
+        .timeout(DEADLINE)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<velo::TransportChoiceError>(),
+            Some(velo::TransportChoiceError::WouldStage { transport, .. }) if transport.as_str() == "uds"
+        ),
+        "expected WouldStage when peer did not advertise marker token, got {err:#}"
+    );
+    shutdown([&x, &y]).await;
+}

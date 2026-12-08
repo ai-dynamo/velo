@@ -145,9 +145,12 @@ impl Transport for Recording {
 fn address(keys: &[&str]) -> WorkerAddress {
     let mut builder = WorkerAddressBuilder::new();
     for key in keys {
-        builder
-            .add_entry(*key, Bytes::from(format!("{key}://peer")))
-            .unwrap();
+        let value = if *key == super::ROUTED_FETCH_ENTRY {
+            Bytes::from_static(super::ROUTED_FETCH_TOKEN)
+        } else {
+            Bytes::from(format!("{key}://peer"))
+        };
+        builder.add_entry(*key, value).unwrap();
     }
     builder.build().unwrap()
 }
@@ -1424,14 +1427,14 @@ async fn an_acquire_needs_room_for_its_answer_on_the_reply_transport() {
     );
 }
 
-/// A peer whose address carries `_velo_routed_fetch` accepts staged named
-/// sends and staged named `_hello` handshakes: the frame goes out on the named
-/// transport only, with empty payload and both `_rv` and `_rv_route` headers.
+/// A peer whose address carries `_velo_routed_fetch` with the marker token
+/// accepts staged named sends: the frame goes out on the named transport only,
+/// with empty payload and `_rv = "<handle>@narrow"`.
 #[tokio::test]
 async fn a_named_send_to_a_peer_that_fetches_on_its_route_is_staged() {
     use super::ROUTED_FETCH_ENTRY;
     use crate::messenger::common::messages::decode_active_message;
-    use crate::messenger::large_payload::{RV_HEADER_KEY, RV_ROUTE_HEADER_KEY};
+    use crate::messenger::large_payload::RV_HEADER_KEY;
 
     const THRESHOLD: usize = 1024;
     let node = node(&["wide", "narrow"]).await;
@@ -1471,11 +1474,13 @@ async fn a_named_send_to_a_peer_that_fetches_on_its_route_is_staged() {
     let decoded = decode_active_message(header, payload).unwrap();
     assert!(decoded.payload.is_empty());
     let headers = decoded.metadata.headers.as_ref().unwrap();
-    assert!(headers.contains_key(RV_HEADER_KEY));
-    assert_eq!(
-        headers.get(RV_ROUTE_HEADER_KEY).map(String::as_str),
-        Some("narrow")
+    assert!(
+        headers
+            .get(RV_HEADER_KEY)
+            .is_some_and(|v| v.ends_with("@narrow")),
+        "expected @narrow route in _rv: {headers:?}"
     );
+    assert!(!headers.contains_key("_rv_route"));
 }
 
 /// Invariant I7: a named `_hello` over the threshold is refused with

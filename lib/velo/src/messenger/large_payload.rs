@@ -70,7 +70,7 @@ pub trait LargePayloadResolver: Send + Sync {
     /// future when it runs out and tells the owner nothing, so the owner
     /// should be asked to end, by then, whatever the fetch leaves behind.
     ///
-    /// `route` is the transport key from [`RV_ROUTE_HEADER_KEY`], when the
+    /// `route` is the transport key parsed from [`RV_HEADER_KEY`], when the
     /// send named a transport. `None` fetches over the receiver's primary.
     fn resolve(
         &self,
@@ -87,6 +87,10 @@ pub trait LargePayloadResolver: Send + Sync {
 }
 
 /// Header key used to signal that the payload was staged via rendezvous.
+///
+/// Encoded as `<u128>` for an unnamed send, or `<u128>@<transport key>` when
+/// the send named a transport. Only a sender that sees the receiver's
+/// routed-fetch marker writes the second form.
 pub const RV_HEADER_KEY: &str = "_rv";
 
 /// A staged payload over the receiver's limit (`VeloBuilder::staged_payload_max`),
@@ -133,13 +137,6 @@ pub(crate) type RefusalHook = std::sync::Arc<dyn Fn(&RefusedPayload<'_>) + Send 
 /// that does not set it) uses only its own bound.
 pub const RV_BUDGET_HEADER_KEY: &str = "_rv_budget_ms";
 
-/// Header key for the transport key a named send requires its staged payload
-/// to be fetched over.
-///
-/// Written only by [`write_staging`] when the send named a transport, and
-/// removed by [`take_staging`] before the handler runs.
-pub const RV_ROUTE_HEADER_KEY: &str = "_rv_route";
-
 /// The budget to send for a call that gives up `left` from now: whole
 /// milliseconds, rounded up from nanoseconds, so the receiver's bound cannot
 /// end before the caller's. Saturates at `u64::MAX` milliseconds, the most a
@@ -150,10 +147,10 @@ pub(crate) fn budget_ms(left: Duration) -> String {
     u64::try_from(ms).unwrap_or(u64::MAX).to_string()
 }
 
-/// Write the staging headers of a send that staged its payload: its handle,
-/// its `budget` if the call has one, and its `route` if the send named a
-/// transport. A budget or route already in `headers` is removed when the send
-/// has none, so only the send's own go on the wire.
+/// Write the staging headers of a send that staged its payload: its handle
+/// (with `@<route>` when the send named a transport), and its `budget` if the
+/// call has one. A budget already in `headers` is removed when the send has
+/// none, so only the send's own go on the wire.
 pub(crate) fn write_staging(
     headers: &mut Option<HashMap<String, String>>,
     handle: String,
@@ -161,21 +158,17 @@ pub(crate) fn write_staging(
     route: Option<&str>,
 ) {
     let headers = headers.get_or_insert_with(HashMap::new);
-    headers.insert(RV_HEADER_KEY.to_string(), handle);
+    let value = match route {
+        Some(key) => format!("{handle}@{key}"),
+        None => handle,
+    };
+    headers.insert(RV_HEADER_KEY.to_string(), value);
     match budget {
         Some(left) => {
             headers.insert(RV_BUDGET_HEADER_KEY.to_string(), budget_ms(left));
         }
         None => {
             headers.remove(RV_BUDGET_HEADER_KEY);
-        }
-    }
-    match route {
-        Some(key) => {
-            headers.insert(RV_ROUTE_HEADER_KEY.to_string(), key.to_string());
-        }
-        None => {
-            headers.remove(RV_ROUTE_HEADER_KEY);
         }
     }
 }
@@ -194,15 +187,18 @@ pub(crate) struct Staging {
 /// Take the staging headers out of an inbound message's `headers`.
 ///
 /// `None` for a message without a handle, whose headers are left as they
-/// are: a budget or route without a handle means nothing. A staged message
-/// whose headers are left empty gets `None`, as an eager message without
-/// headers has. One map lookup for a message that was not staged, as a read
-/// of the handle would cost.
+/// are: a budget without a handle means nothing. A staged message whose
+/// headers are left empty gets `None`, as an eager message without headers
+/// has. One map lookup for a message that was not staged, as a read of the
+/// handle would cost.
 pub(crate) fn take_staging(headers: &mut Option<HashMap<String, String>>) -> Option<Staging> {
     let map = headers.as_mut()?;
-    let handle = map.remove(RV_HEADER_KEY)?;
+    let raw = map.remove(RV_HEADER_KEY)?;
+    let (handle, route) = match raw.split_once('@') {
+        Some((h, k)) => (h.to_string(), Some(k.to_string())),
+        None => (raw, None),
+    };
     let budget = map.remove(RV_BUDGET_HEADER_KEY);
-    let route = map.remove(RV_ROUTE_HEADER_KEY);
     if map.is_empty() {
         *headers = None;
     }
@@ -325,7 +321,7 @@ mod tests {
 
         let eager = map(&[
             (RV_BUDGET_HEADER_KEY, "7"),
-            (RV_ROUTE_HEADER_KEY, "uds"),
+            ("_rv_route", "app-value"),
             ("trace", "t"),
         ]);
         let mut headers = Some(eager.clone());
@@ -333,9 +329,9 @@ mod tests {
         assert_eq!(headers, Some(eager));
 
         let mut headers = Some(map(&[
-            (RV_HEADER_KEY, "42"),
+            (RV_HEADER_KEY, "42@uds"),
             (RV_BUDGET_HEADER_KEY, "7"),
-            (RV_ROUTE_HEADER_KEY, "uds"),
+            ("_rv_route", "app-value"),
             ("trace", "t"),
         ]));
         assert_eq!(
@@ -346,7 +342,10 @@ mod tests {
                 route: Some("uds".into()),
             })
         );
-        assert_eq!(headers, Some(map(&[("trace", "t")])));
+        assert_eq!(
+            headers,
+            Some(map(&[("_rv_route", "app-value"), ("trace", "t")]))
+        );
 
         let mut headers = Some(map(&[(RV_HEADER_KEY, "42")]));
         assert_eq!(
@@ -363,8 +362,9 @@ mod tests {
         );
     }
 
-    /// The sender writes its own handle, budget, and route (or none): any
-    /// staging header the map already carried is replaced or removed.
+    /// The sender writes its own handle (with `@<route>` when named) and its
+    /// own budget (or none). Application headers including `_rv_route` pass
+    /// through untouched.
     #[test]
     fn write_staging_writes_only_the_sends_own() {
         let mut headers = None;
@@ -374,12 +374,19 @@ mod tests {
         let inherited = map(&[
             (RV_HEADER_KEY, "1"),
             (RV_BUDGET_HEADER_KEY, "7"),
-            (RV_ROUTE_HEADER_KEY, "stale"),
+            ("_rv_route", "app-value"),
             ("trace", "t"),
         ]);
         let mut headers = Some(inherited.clone());
         write_staging(&mut headers, "42".into(), None, None);
-        assert_eq!(headers, Some(map(&[(RV_HEADER_KEY, "42"), ("trace", "t")])));
+        assert_eq!(
+            headers,
+            Some(map(&[
+                (RV_HEADER_KEY, "42"),
+                ("_rv_route", "app-value"),
+                ("trace", "t")
+            ]))
+        );
 
         let mut headers = Some(inherited);
         write_staging(
@@ -391,9 +398,9 @@ mod tests {
         assert_eq!(
             headers,
             Some(map(&[
-                (RV_HEADER_KEY, "42"),
+                (RV_HEADER_KEY, "42@uds"),
                 (RV_BUDGET_HEADER_KEY, "2"),
-                (RV_ROUTE_HEADER_KEY, "uds"),
+                ("_rv_route", "app-value"),
                 ("trace", "t")
             ]))
         );

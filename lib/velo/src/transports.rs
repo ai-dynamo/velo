@@ -359,7 +359,17 @@ impl VeloBackend {
                 builder.merge(&transport.address())?;
                 priorities.push(key.clone());
             }
-            builder.add_entry(choice::ROUTED_FETCH_ENTRY, Bytes::from_static(b"1"))?;
+            if builder.has_entry(choice::ROUTED_FETCH_ENTRY) {
+                tracing::warn!(
+                    key = choice::ROUTED_FETCH_ENTRY,
+                    "a transport uses the routed-fetch marker's key; this node does not advertise routed fetch"
+                );
+            } else {
+                builder.add_entry(
+                    choice::ROUTED_FETCH_ENTRY,
+                    Bytes::from_static(choice::ROUTED_FETCH_TOKEN),
+                )?;
+            }
             Ok::<_, anyhow::Error>(builder.build()?)
         }
         .await;
@@ -1222,7 +1232,7 @@ impl VeloBackend {
             .fold(0u32, |bits, origin| bits | (1 << origin.index()));
         let fetches_on_route = matches!(
             peer.worker_address().get_entry(choice::ROUTED_FETCH_ENTRY),
-            Ok(Some(_))
+            Ok(Some(v)) if v.as_ref() == choice::ROUTED_FETCH_TOKEN
         );
 
         // The route's entry orders this against an unregister of the same
