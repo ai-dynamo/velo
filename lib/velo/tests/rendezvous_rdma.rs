@@ -2167,7 +2167,7 @@ async fn a_named_fetch_renews_its_lease_on_the_named_transport() {
     let warm = pair.owner.velo.register_data_pinned(&pattern(4096)).await;
     assert!(pair.owner.velo.metadata(warm).await.unwrap().pinned);
 
-    let tcp_outbound_messages = || -> u64 {
+    let outbound_messages = |transport: &str| -> u64 {
         pair.consumer
             .registry
             .gather()
@@ -2176,7 +2176,7 @@ async fn a_named_fetch_renews_its_lease_on_the_named_transport() {
             .flat_map(|f| f.get_metric().to_vec())
             .filter(|m| {
                 [
-                    ("transport", "tcp"),
+                    ("transport", transport),
                     ("direction", "outbound"),
                     ("message_type", "message"),
                 ]
@@ -2194,7 +2194,8 @@ async fn a_named_fetch_renews_its_lease_on_the_named_transport() {
     pair.consumer
         .velo
         .arm_rdma_hook(RdmaTestHook::SlowGet(Duration::from_secs(5)));
-    let before_tcp = tcp_outbound_messages();
+    let before_tcp = outbound_messages("tcp");
+    let before_ucx = outbound_messages("ucx");
     let before_ok = pair.consumer.path_count("ok");
     let len = 600 * 1024;
     let reply = pair
@@ -2211,10 +2212,15 @@ async fn a_named_fetch_renews_its_lease_on_the_named_transport() {
         .unwrap();
     assert_eq!(&reply[..], &len.to_le_bytes());
     assert_eq!(
-        tcp_outbound_messages() - before_tcp,
+        outbound_messages("tcp") - before_tcp,
         0,
         "lease renewals left the named UCX route onto TCP"
     );
     assert_eq!(pair.consumer.path_count("ok") - before_ok, 1);
+    let messages = outbound_messages("ucx") - before_ucx;
+    assert!(
+        messages > 2,
+        "expected an acquire, release, and at least one renewal on UCX, saw {messages} messages"
+    );
     shutdown(pair).await;
 }

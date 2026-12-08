@@ -1,6 +1,8 @@
 # Discovery
 
-Discovery finds the addresses of peers. A backend implements the `PeerDiscovery` trait. It resolves an `InstanceId` or a `WorkerId` to a `PeerInfo`, which holds the transport addresses of the peer.
+Discovery finds the addresses of peers. A backend implements the `PeerDiscovery` trait. It resolves an `InstanceId` or a `WorkerId` to a `PeerInfo`, which holds the transport addresses and runtime capabilities of the peer.
+
+A discovery backend must store and return the whole `PeerInfo`, not its `WorkerAddress` alone. A backend or older hub that drops `capabilities` makes its peers read as supporting no capabilities, which refuses named staged sends with `WouldStage` and changes nothing else. `NatsPeerDiscovery` writes `PeerInfo` in MessagePack map form (`to_vec_named`) so older readers ignore the extra field.
 
 ```rust,ignore
 use velo::discovery::FilesystemPeerDiscovery;

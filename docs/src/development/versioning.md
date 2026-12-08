@@ -10,7 +10,7 @@
 4. **A new trait method in `velo-ext` needs a default implementation.** A method with no default breaks every external implementation. A defaulted addition is a patch release (`0.5.0` to `0.5.1`). Before 1.0, Cargo reads `0.y` as the breaking position.
 5. **A change to a signature, bound, or parameter of a trait method is breaking.** Before 1.0, that is a minor bump (`0.5` to `0.6`), and `velo` must carry a bump over its latest published version too.
 6. **Removing a public item from `velo-ext` is breaking.**
-7. **A bump is measured against the latest published version.** Only versions on crates.io take part in Cargo's resolution. So `main` must carry a large enough bump over the latest published version for everything merged since that publish. Several breaking changes between two publishes share one bump. For example, if crates.io has `0.17.0` and `main` is at `0.18.0`, a breaking change stays at `0.18.0`. After the next publish, the first breaking change bumps again.
+7. **A bump is measured against the latest published version.** Only versions on crates.io take part in Cargo's resolution. So `main` must carry a large enough bump over the latest published version for everything merged since that publish. Several breaking changes between two publishes share one bump. For example, if crates.io has `0.17.0` and `main` is at `0.18.0`, a breaking change stays at `0.18.0`. After the next publish, the first breaking change bumps again. For example, `velo-ext` 0.6.0 adds `PeerInfo.capabilities` and marks `PeerInfo` `#[non_exhaustive]`.
 
 ## velo-hub
 

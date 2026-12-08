@@ -35,10 +35,10 @@ A send can name a transport: `.transport("uds")` on an `am_send`, `am_sync`, `un
 - `PeerNotRegistered`: the instance is not registered on this node.
 - `NotServedByPeer`: the peer is registered, but not on that transport. Its address has no entry for it, or the transport refused the entry.
 - `ForeignRoute`: the route was made by another node.
-- `WouldStage`: the payload is over the staging threshold, and either the receiver did not advertise routed-fetch support (`_velo_routed_fetch` set to `velo-routed-fetch/1` in its `WorkerAddress`) or the frame is a named `_hello`. A named `_hello` over the threshold is always refused before taking a slot, because a first-contact `_hello` carries the address the receiver would need to fetch it.
+- `WouldStage`: the payload is over the staging threshold, and either the receiver's peer record does not list `velo.routed-fetch/1` or the frame is any named `_hello` over the threshold, from the handshake or from a caller. A named `_hello` over the threshold is always refused before taking a slot, because a first-contact `_hello` carries the address the receiver would need to fetch it.
 - `StagingHeader`: the send's headers carry staging metadata (`_rv`), which bypasses the sender's route check. A named send refuses caller-written staging headers whatever the size of its payload.
 
-A refused send takes no response slot and sends nothing, on every path. A send to a worker that discovery must find first runs the discovery, checks the route against the peer it found, and only then takes a slot. With every slot taken, a refused route still reports `NotServedByPeer` or `PeerNotRegistered`, not a full arena. A discovery that fails reports its own error, not a `TransportChoiceError`, and takes no slot either.
+A refusal found before dispatch takes no response slot and sends nothing. One check runs at dispatch: if the peer was registered again without routed-fetch support after that check, the send is refused there with `WouldStage`. By then the call has taken its response slot and may have sent a `_hello`. The staged payload is discarded and the call fails at once. A send to a worker that discovery must find first runs the discovery, checks the route against the peer it found, and only then takes a slot. With every slot taken, a refused route still reports `NotServedByPeer` or `PeerNotRegistered`, not a full arena. A discovery that fails reports its own error, not a `TransportChoiceError`, and takes no slot either.
 
 To send many times over one transport, resolve the key once with `Velo::transport_route(key)`, and give the `TransportRoute` it returns to `.route(route)`. A send with a route hashes nothing. It checks one bit in the peer's route, which the send reads anyway to find the primary.
 
@@ -50,7 +50,7 @@ let reply = node_a.unary("ping")?.route(uds).raw_payload(Bytes::new()).instance(
 Everything the call sends goes over the named transport:
 
 - **The handshake.** A call to a peer whose handlers are not known yet sends `_hello` first, over the same transport. A named `_hello` over the staging threshold is never staged and fails with `WouldStage`.
-- **Staged payloads.** A named send over the staging threshold stages its payload and encodes the transport key in `_rv` as `<handle>@<key>` when the peer advertised `_velo_routed_fetch` with `velo-routed-fetch/1`. The receiver fetches the payload over that transport. See [Which transport carries the chunks](rendezvous.md#which-transport-carries-the-chunks).
+- **Staged payloads.** A named send over the staging threshold stages its payload and encodes the transport key in `_rv` as `<handle>@<key>` when the peer's record lists `velo.routed-fetch/1`. The receiver fetches the payload over that transport. See [Which transport carries the chunks](rendezvous.md#which-transport-carries-the-chunks).
 - **The frame size check.** Each transport checks its own frames, so the named transport's limit applies. The staging decision compares the payload with the staging threshold only, for every send.
 
 Two calls let a caller check an edge before it sends:

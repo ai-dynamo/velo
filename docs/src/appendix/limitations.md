@@ -136,8 +136,8 @@ receiver (including a send whose `SendOutcome::Pending` admission later
 fails), or the receiver stops before it releases the payload. Also a fetch
 that gives up against a sender from before the `_rv_lease_ms` header, an
 `_rv_acquire` reply that the transport reports as failed after it took the
-frame, or a consumer that abandons a public chunked `get` after the
-`_rv_acquire` reply was delivered.
+frame, or a consumer whose `get` is cancelled after it sent `_rv_acquire` and
+before the answer arrived.
 
 **Why.** Only the receiver's `release` frees a transparently staged payload.
 A time-to-live comes only from a call's `.timeout`, and a chunked lease gets a
@@ -171,6 +171,16 @@ that time.
 **Why.** The call wakes the velo task (the peer's batcher, a connection's writer, the credit sweep) from the application's worker. tokio puts a task woken there in that worker's LIFO slot, unless it has turned the slot off for the rest of a tick after three LIFO polls in a row, and no other worker steals from the slot. tokio 1.51.0 made the slot stealable, and 1.51.2 and 1.52.2 reverted it for its cost; `disable_lifo_slot` needs `tokio_unstable`.
 
 **Workaround.** Keep blocking work off the task that calls velo. Run it in `tokio::task::spawn_blocking`, or wrap it in `tokio::task::block_in_place`, which hands the worker's queued tasks, the LIFO slot included, to another worker before it blocks.
+
+## Re-registering an instance ID does not move live connections
+
+**What happens.** Re-registering an existing `InstanceId` with a new endpoint updates the transport's peer map, but already-open TCP, UDS, QUIC, and gRPC connections keep their original endpoint, and ZMQ and UCX dial lazily on first use. A staged named frame admitted while `fetches_on_route` is true can therefore still reach an older endpoint if the same `InstanceId` was reused across mixed-version records.
+
+**When.** One `InstanceId` is registered with two different records, one of them from a velo release before routed-fetch support. Normal operation assigns a fresh `InstanceId` to every process.
+
+**Why.** In-tree transports bind an endpoint when opening a connection rather than closing live connections during `Transport::register`. As a backstop, an older receiver cannot parse `<handle>@<key>` in `_rv`, so it fetches nothing and answers a unary or ack/nack call with a resolve error.
+
+**Lifted by.** Not scheduled. Closing it fully requires changing the `Transport` contract so every transport closes live connections when a peer's endpoint changes.
 
 **Lifted by.** Not scheduled. Running velo's own tasks on a runtime the application cannot hold would lift it; what that costs per message is not measured. `lib/velo/tests/streaming/held_thread.rs` tests the workaround, and shows the stall in an ignored test (`--ignored`): no test setup can force the stall, because another wake can reach the velo task first.
 

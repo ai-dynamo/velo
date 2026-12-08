@@ -22,9 +22,9 @@
 //! Nothing is asked of the owner, which is what makes the scheme skew-safe: an
 //! owner that does not understand the offer ignores it and answers chunked.
 //!
-//! The cold-start consequence is worth stating plainly: a peer that has not
-//! been registered yet translates to nothing, so the *first* get to an unknown
-//! owner offers nothing and pulls chunks. Every later one takes the fast path.
+//! A peer that is not registered yet is looked up through discovery before the
+//! offer is built, so the first get can take the RDMA path. Without discovery,
+//! a get to an unknown owner fails, as any send to it does.
 //!
 //! # Falling back is a routing decision, never an error
 //!
