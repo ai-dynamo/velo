@@ -59,8 +59,6 @@ use crate::transports::choice::TransportRoute;
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 use crate::observability::RdmaPathReason;
-#[cfg(all(target_os = "linux", feature = "ucx"))]
-use crate::rendezvous::protocol::RvLeaseRenewRequest;
 
 /// The transport route pinned once at the start of a remote transfer.
 #[derive(Clone, Copy, Debug)]
@@ -953,12 +951,11 @@ async fn run_get(
     manager: &RendezvousManager,
     handle: DataHandle,
     lease: &mut Option<super::LeaseGuard>,
-    route: TransferRoute,
+    _route: TransferRoute,
     desc: &crate::rendezvous::descriptor::RdmaDescriptor,
     mut dest: crate::rendezvous::write::RdmaDestination<'_>,
     lease_timeout_ms: u64,
 ) -> Result<(), RdmaFallback> {
-    let lease_id = lease.as_ref().expect("lease guard armed").lease_id;
     let store = manager.data_store();
     let ctx = store.rdma().ok_or_else(|| {
         RdmaFallback::new(
@@ -999,21 +996,25 @@ async fn run_get(
     };
 
     // The transfer is *spawned*, not awaited in place, and both the
-    // destination's reservation and the owner's `LeaseGuard` move into it.
+    // destination's reservation and the owner's `LeaseGuard` move into it,
+    // along with the lease-renewal loop.
     //
     // Dropping a `get`, `get_pinned`, or `get_into` future must neither free
-    // the destination's granules nor detach the owner's pinned slot while the
-    // NIC is still reading from it. Moving `lease_guard` into the detached task
-    // ensures the lease ends only *after* `registry.get(req)` completes or is
-    // cancelled at the UCX level ("cancel before drop").
+    // the destination's granules nor stop renewing or detach the owner's pinned
+    // slot while the NIC is still reading from it. Running `with_lease_renewal`
+    // inside the spawned task keeps the lease alive until `registry.get(req)`
+    // completes or is cancelled at the UCX level ("cancel before drop").
     let hold = dest.take_hold();
-    let lease_guard = lease.take();
+    let lease_guard = lease.take().expect("lease guard armed");
     let registry = Arc::clone(&ctx.registry);
     let transfer = ctx.registry.runtime().spawn(async move {
-        if let Some(delay) = delay {
-            tokio::time::sleep(delay).await;
-        }
-        let outcome = registry.get(req).await;
+        let outcome = with_lease_renewal(&lease_guard, lease_timeout_ms, async {
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+            registry.get(req).await
+        })
+        .await;
         // Released here and nowhere else: after the backend has finished with
         // the range, whether it succeeded or failed.
         drop(hold);
@@ -1021,27 +1022,17 @@ async fn run_get(
     });
 
     let started = std::time::Instant::now();
-    let outcome = with_lease_renewal(
-        manager,
-        handle,
-        lease_id,
-        route,
-        lease_timeout_ms,
-        async move {
-            match transfer.await {
-                Ok((outcome, lease_guard)) => {
-                    *lease = lease_guard;
-                    outcome
-                }
-                // The task panicked or the runtime is going down. The reservation
-                // and lease guard went with it either way.
-                Err(join) => Err(crate::rendezvous::rdma::RdmaError::Backend(format!(
-                    "rdma transfer task: {join}"
-                ))),
-            }
-        },
-    )
-    .await;
+    let outcome = match transfer.await {
+        Ok((outcome, lease_guard)) => {
+            *lease = Some(lease_guard);
+            outcome
+        }
+        // The task panicked or the runtime is going down. The reservation
+        // and lease guard went with it either way.
+        Err(join) => Err(crate::rendezvous::rdma::RdmaError::Backend(format!(
+            "rdma transfer task: {join}"
+        ))),
+    };
 
     match outcome {
         Ok(()) => {
@@ -1057,11 +1048,9 @@ async fn run_get(
 
 /// Run `transfer` while keeping its lease alive with `_rv_lease_renew` (D8).
 ///
-/// The renewal is transfer-scoped and nothing else. It exists so a *slow link*
-/// is not mistaken for a dead consumer, and it stops the moment the transfer
-/// resolves — by completion, by failure, or by this future being dropped, since
-/// the ticker is a `select!` arm rather than a spawned task and so cannot
-/// outlive the thing it is renewing for.
+/// The renewal is GET-scoped and nothing else. It runs inside the spawned GET
+/// task and stops when the GET ends — not when the caller's future is dropped,
+/// because the NIC may still be reading the source until the backend finishes.
 ///
 /// **Holding a lease idle is not supported in v1.** Once the transfer is done
 /// the standing deadline applies and the reaper is the backstop, so a caller
@@ -1074,10 +1063,7 @@ async fn run_get(
 /// nothing to renew, and the transfer runs unwrapped.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 async fn with_lease_renewal<F, T>(
-    manager: &RendezvousManager,
-    handle: DataHandle,
-    lease_id: u64,
-    route: TransferRoute,
+    guard: &super::LeaseGuard,
     lease_timeout_ms: u64,
     transfer: F,
 ) -> T
@@ -1097,47 +1083,9 @@ where
         tokio::select! {
             out = &mut transfer => return out,
             _ = tokio::time::sleep(period) => {
-                send_lease_renewal(manager, handle, lease_id, route).await;
+                guard.renew().await;
             }
         }
-    }
-}
-
-/// Fire one keepalive. Losing it is benign — the standing deadline still
-/// applies and the next tick is half a deadline away — so a failure is a debug
-/// line rather than something that interrupts the transfer.
-#[cfg(all(target_os = "linux", feature = "ucx"))]
-async fn send_lease_renewal(
-    manager: &RendezvousManager,
-    handle: DataHandle,
-    lease_id: u64,
-    route: TransferRoute,
-) {
-    let payload = match serde_json::to_vec(&RvLeaseRenewRequest {
-        handle: RvHandleWire::from_handle(handle),
-        lease_id,
-    }) {
-        Ok(payload) => payload,
-        Err(e) => {
-            tracing::debug!(error = %e, "rendezvous: could not encode a lease renewal");
-            return;
-        }
-    };
-    let sent = async {
-        AmSendBuilder::new_unchecked(manager.client()?, "_rv_lease_renew")
-            .raw_payload(Bytes::from(payload))
-            .worker(handle.worker_id())
-            .route(route.route)
-            .send()
-            .await
-    }
-    .await;
-    if let Err(e) = sent {
-        tracing::debug!(
-            lease = lease_id,
-            error = %e,
-            "rendezvous: lease renewal not delivered; the standing deadline still applies"
-        );
     }
 }
 

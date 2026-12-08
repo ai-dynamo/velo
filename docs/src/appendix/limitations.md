@@ -136,8 +136,9 @@ receiver (including a send whose `SendOutcome::Pending` admission later
 fails), or the receiver stops before it releases the payload. Also a fetch
 that gives up against a sender from before the `_rv_lease_ms` header, an
 `_rv_acquire` reply that the transport reports as failed after it took the
-frame, or a consumer whose `get` is cancelled after it sent `_rv_acquire` and
-before the answer arrived.
+frame, a consumer whose `get` is cancelled after it sent `_rv_acquire` and
+before the answer arrived, or an RDMA backend GET with no timeout of its own
+(which keeps renewing its lease while the GET task runs).
 
 **Why.** Only the receiver's `release` frees a transparently staged payload.
 A time-to-live comes only from a call's `.timeout`, and a chunked lease gets a

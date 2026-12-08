@@ -1261,6 +1261,54 @@ impl LeaseGuard {
         self.armed = false;
         self.lease_id
     }
+
+    /// Fire one `_rv_lease_renew` keepalive from the guard's own client so
+    /// renewal does not keep the `Messenger` alive.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub(crate) async fn renew(&self) {
+        let (client, route) = match &self.lease {
+            Lease::Remote(Some(client), route) => (client, *route),
+            Lease::Remote(None, _) => {
+                tracing::debug!(
+                    handle = %self.handle,
+                    lease = self.lease_id,
+                    "rendezvous: skipping lease renewal because no client was given"
+                );
+                return;
+            }
+            Lease::Local => {
+                debug_assert!(false, "RDMA GET lease guard should never be Local");
+                return;
+            }
+        };
+        let payload = match serde_json::to_vec(&protocol::RvLeaseRenewRequest {
+            handle: protocol::RvHandleWire::from_handle(self.handle),
+            lease_id: self.lease_id,
+        }) {
+            Ok(payload) => payload,
+            Err(e) => {
+                tracing::debug!(error = %e, "rendezvous: could not encode a lease renewal");
+                return;
+            }
+        };
+        let builder = crate::messenger::client::builders::AmSendBuilder::new_unchecked(
+            Arc::clone(client),
+            "_rv_lease_renew",
+        )
+        .raw_payload(Bytes::from(payload))
+        .worker(self.handle.worker_id());
+        let sent = match route {
+            Some(route) => builder.route(route.route).send().await,
+            None => builder.send().await,
+        };
+        if let Err(e) = sent {
+            tracing::debug!(
+                lease = self.lease_id,
+                error = %e,
+                "rendezvous: lease renewal not delivered; the standing deadline still applies"
+            );
+        }
+    }
 }
 
 impl Drop for LeaseGuard {

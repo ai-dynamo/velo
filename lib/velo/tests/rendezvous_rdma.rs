@@ -2284,3 +2284,136 @@ async fn a_named_fetch_renews_its_lease_on_the_named_transport() {
     );
     shutdown(pair).await;
 }
+
+/// Invariant I3: cancelling a slow RDMA GET must keep renewing the lease from
+/// the spawned GET task until the GET finishes, so the owner never reaps the
+/// lease while the NIC is still reading. After the GET completes, the guard
+/// detaches the lease so `unregister_data` frees the slot with 0 leases reaped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_rdma_get_renews_its_lease_while_the_get_runs() {
+    let pair = Pair::with_configs(
+        Some(RdmaConfig {
+            rendezvous: RdmaRendezvousConfig {
+                lease_timeout: Duration::from_millis(500),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        None,
+    )
+    .await;
+    let payload = pattern(512 * 1024);
+    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    arm_rdma_hook(
+        &pair.consumer.velo,
+        RdmaTestHook::SlowGet(Duration::from_secs(4)),
+    );
+
+    let consumer = pair.consumer.velo.clone();
+    let getter = tokio::spawn(async move { consumer.get_pinned(handle).await });
+    wait_until(
+        "the RDMA GET is in flight",
+        || async { pair.consumer.velo.rdma_in_flight_transfers() > 0 },
+        || {
+            format!(
+                "in_flight={}",
+                pair.consumer.velo.rdma_in_flight_transfers()
+            )
+        },
+    )
+    .await;
+
+    getter.abort();
+    assert!(getter.await.unwrap_err().is_cancelled());
+
+    // Keep the owner's reference throughout the GET so the source stays registered.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let running = pair.consumer.velo.rdma_in_flight_transfers();
+    let reaped_mid = pair
+        .owner
+        .counter("velo_rendezvous_rdma_leases_reaped_total");
+    wait_until(
+        "GET finished",
+        || async { pair.consumer.velo.rdma_in_flight_transfers() == 0 },
+        || format!("active={}", pair.consumer.velo.rdma_in_flight_transfers()),
+    )
+    .await;
+
+    // Now drop the owner's reference; the guard must have detached the lease so
+    // the slot frees with zero leases reaped.
+    assert!(pair.owner.velo.unregister_data(handle));
+    wait_until(
+        "owner freed the slot after the cancelled GET detached its lease",
+        || async { pair.owner.velo.metadata(handle).await.is_err() },
+        || "slot still present".to_string(),
+    )
+    .await;
+    let reaped_end = pair
+        .owner
+        .counter("velo_rendezvous_rdma_leases_reaped_total");
+    shutdown(pair).await;
+    assert!(running > 0, "test did not hold GET open");
+    assert_eq!(
+        reaped_mid, 0,
+        "lease reaped with {running} GET still in flight"
+    );
+    assert_eq!(
+        reaped_end, 0,
+        "lease was reaped instead of detached by the guard"
+    );
+}
+
+/// Control for `a_cancelled_rdma_get_renews_its_lease_while_the_get_runs`:
+/// a live caller waiting on a 4 s GET with a 500 ms lease renews throughout.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_caller_renews_its_lease_while_the_get_runs() {
+    let pair = Pair::with_configs(
+        Some(RdmaConfig {
+            rendezvous: RdmaRendezvousConfig {
+                lease_timeout: Duration::from_millis(500),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        None,
+    )
+    .await;
+    let payload = pattern(512 * 1024);
+    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    arm_rdma_hook(
+        &pair.consumer.velo,
+        RdmaTestHook::SlowGet(Duration::from_secs(4)),
+    );
+
+    let consumer = pair.consumer.velo.clone();
+    let getter = tokio::spawn(async move { consumer.get_pinned(handle).await });
+    wait_until(
+        "the RDMA GET is in flight",
+        || async { pair.consumer.velo.rdma_in_flight_transfers() > 0 },
+        || {
+            format!(
+                "in_flight={}",
+                pair.consumer.velo.rdma_in_flight_transfers()
+            )
+        },
+    )
+    .await;
+
+    // Keep the owner's reference throughout so the source always stays registered.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let running = pair.consumer.velo.rdma_in_flight_transfers();
+    let reaped = pair
+        .owner
+        .counter("velo_rendezvous_rdma_leases_reaped_total");
+    wait_until(
+        "GET finished",
+        || async { pair.consumer.velo.rdma_in_flight_transfers() == 0 },
+        || format!("active={}", pair.consumer.velo.rdma_in_flight_transfers()),
+    )
+    .await;
+    let (_, lease) = getter.await.unwrap().unwrap();
+    pair.consumer.velo.release(handle, lease).await.unwrap();
+    shutdown(pair).await;
+    assert!(running > 0, "test did not hold GET open");
+    assert_eq!(reaped, 0, "lease reaped with {running} GET still in flight");
+}
