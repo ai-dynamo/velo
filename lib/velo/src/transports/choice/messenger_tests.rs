@@ -2277,3 +2277,122 @@ async fn an_upgrade_raises_the_flag_only_when_the_route_is_published() {
             .is_ok()
     );
 }
+
+/// Invariant I7: an explicit caller-sent named `_hello` over the threshold is
+/// refused in `make_stage` before reaching the stager or taking a response slot.
+#[tokio::test]
+async fn a_caller_sent_named_hello_never_reaches_the_stager() {
+    use crate::messenger::large_payload::LargePayloadStager;
+
+    struct NoStage(usize);
+    impl LargePayloadStager for NoStage {
+        fn stage(&self, _: Bytes, _: Option<Duration>) -> String {
+            panic!("stager must not be called for a named _hello")
+        }
+        fn threshold(&self) -> usize {
+            self.0
+        }
+        fn discard(&self, _: &str) {}
+    }
+
+    let n = node_routed(&["wide", "narrow"]).await;
+    let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
+        velo_ext::WorkerId::from_u64(9),
+    ));
+    n.messenger.set_large_payload_support(
+        Arc::new(NoStage(16)),
+        Arc::new(crate::rendezvous::RendezvousResolver::new(manager)),
+    );
+    let route = n
+        .messenger
+        .backend()
+        .transport_route(&"narrow".into())
+        .unwrap();
+    let err = n
+        .messenger
+        .unary_streaming("_hello")
+        .route(route)
+        .raw_payload(Bytes::from(vec![1u8; 17]))
+        .instance(n.peer)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<TransportChoiceError>(),
+            Some(TransportChoiceError::WouldStage {
+                transport,
+                len: 17,
+                threshold: 16,
+            }) if transport.as_str() == "narrow"
+        ),
+        "expected WouldStage on narrow, got {err:#}"
+    );
+    assert_eq!(
+        n.messenger
+            .client()
+            .response_manager
+            .pending_outcome_count(),
+        0
+    );
+    assert_eq!(n.narrow.sent_count(), 0);
+}
+
+/// Invariant I7: `send_message` itself refuses a named `_hello` over the
+/// staging threshold before calling `stager.stage`, even if preflight is bypassed.
+#[tokio::test]
+async fn send_message_refuses_a_named_hello_before_staging() {
+    use crate::messenger::large_payload::LargePayloadStager;
+
+    struct NoStage(usize);
+    impl LargePayloadStager for NoStage {
+        fn stage(&self, _: Bytes, _: Option<Duration>) -> String {
+            panic!("stager must not be called for a named _hello")
+        }
+        fn threshold(&self) -> usize {
+            self.0
+        }
+        fn discard(&self, _: &str) {}
+    }
+
+    let n = node_routed(&["wide", "narrow"]).await;
+    let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
+        velo_ext::WorkerId::from_u64(9),
+    ));
+    n.messenger.set_large_payload_support(
+        Arc::new(NoStage(16)),
+        Arc::new(crate::rendezvous::RendezvousResolver::new(manager)),
+    );
+    let origin = n
+        .messenger
+        .backend()
+        .transport_route(&"narrow".into())
+        .unwrap()
+        .origin;
+    let outcome = n.messenger.client().register_outcome().unwrap();
+    let msg = crate::messenger::common::ActiveMessage {
+        metadata: crate::messenger::common::messages::MessageMetadata::new_unary(
+            outcome.response_id(),
+            "_hello".to_string(),
+            None,
+        ),
+        payload: Bytes::from(vec![1u8; 17]),
+    };
+    let err = n
+        .messenger
+        .client()
+        .send_message(n.peer, msg, 0, Route::Named(origin), None)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<TransportChoiceError>(),
+            Some(TransportChoiceError::WouldStage {
+                transport,
+                len: 17,
+                threshold: 16,
+            }) if transport.as_str() == "narrow"
+        ),
+        "expected WouldStage on narrow, got {err:#}"
+    );
+    assert_eq!(n.narrow.sent_count(), 0);
+}

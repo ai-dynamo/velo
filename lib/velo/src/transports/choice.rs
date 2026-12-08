@@ -56,8 +56,9 @@ pub enum TransportChoiceError {
         /// The transport the send named.
         transport: TransportKey,
     },
-    /// The payload is over the staging threshold, and the receiver cannot
-    /// fetch on the named route.
+    /// The payload is over the staging threshold, and either the receiver
+    /// cannot fetch on the named route or it is any named `_hello` over the
+    /// threshold, from the handshake or from a caller.
     #[error(
         "a payload of {len} bytes is over the staging threshold of {threshold} bytes; \
          the receiver cannot fetch staged payloads on transport {transport}"

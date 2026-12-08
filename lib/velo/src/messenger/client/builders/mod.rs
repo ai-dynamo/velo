@@ -1023,6 +1023,17 @@ impl MessageBuilder {
             }
             let len = self.payload.as_ref().map_or(0, Bytes::len);
             let staged = self.client.stager_for(len).map(|s| s.threshold());
+            // A named `_hello` is never staged, whoever sends it (see
+            // `named_hello_refusal`).
+            if let Some(threshold) = staged
+                && self.handler == crate::messenger::server::system_handlers::HELLO_HANDLER
+            {
+                return SendStage::refused(TransportChoiceError::WouldStage {
+                    transport: self.client.backend.transport_key(origin),
+                    len,
+                    threshold,
+                });
+            }
 
             match &target_result {
                 Ok(target) => {

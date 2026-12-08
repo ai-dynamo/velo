@@ -180,6 +180,17 @@ impl ActiveMessageClient {
         let mut staged_guard = None;
         let staged = match self.stager_for(len) {
             Some(stager) => {
+                if let Route::Named(origin) = route
+                    && message.metadata.handler_name
+                        == crate::messenger::server::system_handlers::HELLO_HANDLER
+                {
+                    return Err(TransportChoiceError::WouldStage {
+                        transport: self.backend.transport_key(origin),
+                        len,
+                        threshold: stager.threshold(),
+                    }
+                    .into());
+                }
                 let payload = std::mem::take(&mut message.payload);
                 let budget =
                     fetch_by.map(|at| at.saturating_duration_since(tokio::time::Instant::now()));
@@ -480,7 +491,7 @@ impl ActiveMessageClient {
         let message = crate::messenger::common::ActiveMessage {
             metadata: crate::messenger::common::messages::MessageMetadata::new_unary(
                 response_id,
-                "_hello".to_string(),
+                crate::messenger::server::system_handlers::HELLO_HANDLER.to_string(),
                 None,
             ),
             payload: bytes::Bytes::from(payload),

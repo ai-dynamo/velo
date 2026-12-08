@@ -1730,3 +1730,65 @@ async fn a_live_connection_outlasts_a_reregistration() {
     assert!(reached_old, "expected live UDS connection to keep Old");
     assert_eq!(replacement_inbound, 0);
 }
+
+/// Invariant I7: an explicit caller-sent named `_hello` over the staging
+/// threshold is refused with `WouldStage` even when the receiver knows the sender.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_sent_named_hello_over_the_threshold_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_with_transports(vec![transport(Kind::Uds, &dir), Arc::new(Pad)]).await;
+    let b = node(&dir, &[Kind::Uds]).await;
+    a.velo.register_peer(b.velo.peer_info()).unwrap();
+    b.velo.register_peer(a.velo.peer_info()).unwrap();
+    let info = serde_json::to_vec(&serde_json::json!({"peer_info": a.velo.peer_info()})).unwrap();
+    assert!(info.len() > 256 * 1024);
+    let reply = a
+        .velo
+        .messenger()
+        .unary_streaming("_hello")
+        .transport("uds")
+        .raw_payload(Bytes::from(info))
+        .instance(b.velo.instance_id())
+        .timeout(DEADLINE)
+        .send()
+        .await;
+    shutdown([&a, &b]).await;
+    assert!(
+        reply.as_ref().is_err_and(|e| matches!(
+            e.downcast_ref::<velo::TransportChoiceError>(),
+            Some(velo::TransportChoiceError::WouldStage { .. })
+        )),
+        "oversized named hello returned {reply:?}"
+    );
+}
+
+/// Invariant I7: an explicit caller-sent named `_hello` over the staging
+/// threshold on first contact is refused immediately with `WouldStage`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_sent_named_hello_on_first_contact_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_with_transports(vec![transport(Kind::Uds, &dir), Arc::new(Pad)]).await;
+    let b = node(&dir, &[Kind::Uds]).await;
+    a.velo.register_peer(b.velo.peer_info()).unwrap();
+    assert!(b.velo.peer_transports(a.velo.instance_id()).is_none());
+    let info = serde_json::to_vec(&serde_json::json!({"peer_info": a.velo.peer_info()})).unwrap();
+    assert!(info.len() > 256 * 1024);
+    let reply = a
+        .velo
+        .messenger()
+        .unary_streaming("_hello")
+        .transport("uds")
+        .raw_payload(Bytes::from(info))
+        .instance(b.velo.instance_id())
+        .timeout(DEADLINE)
+        .send()
+        .await;
+    shutdown([&a, &b]).await;
+    assert!(
+        reply.as_ref().is_err_and(|e| matches!(
+            e.downcast_ref::<velo::TransportChoiceError>(),
+            Some(velo::TransportChoiceError::WouldStage { .. })
+        )),
+        "oversized named hello returned {reply:?}"
+    );
+}
