@@ -46,8 +46,10 @@ A file that is not compiled (docs, CI, scripts) has no tier. Check for
 - `lib/velo/src/messenger/common/responses.rs`: `try_register_outcome`,
   `register_outcome`, `SlotArena`, `try_acquire`, `complete_outcome`.
 - `lib/velo/src/messenger/common/messages.rs`: `encode_active_message`.
-- `lib/velo/src/transports.rs`: `VeloBackend::send_message_on_lane`,
-  `instrument_transport_error_handler`, `finalize_send_outcome`.
+- `lib/velo/src/transports.rs`: `VeloBackend::try_send_routed`,
+  `ReportHold::{begin, release}`, `instrument_transport_error_handler`,
+  `finalize_send_outcome`. A send clones its caller's `SendErrorHandler`;
+  it builds none (`a_send_without_metrics_allocates_nothing`).
 - `lib/velo/src/transports/{tcp,quic}/transport.rs`:
   `send_message_on_lane`, `admit`. `transports/uds/transport.rs`:
   `send_message`, `admit`.

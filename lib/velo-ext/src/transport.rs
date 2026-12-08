@@ -304,8 +304,9 @@ pub trait Transport: Send + Sync {
     ///
     /// Returning `Err` must leave any previously registered state for this peer
     /// untouched. Implementations must not register or unregister peers through
-    /// the runtime from inside `register`, because registrations of one peer
-    /// run one at a time.
+    /// the runtime from inside `register`, directly or by running a send's
+    /// [`TransportErrorHandler`], because registrations of one peer run one at
+    /// a time.
     fn register(&self, peer_info: PeerInfo) -> Result<(), TransportError>;
 
     /// Forget a peer that [`register`](Transport::register) added.
@@ -561,6 +562,16 @@ pub trait Transport: Send + Sync {
 ///
 /// The original `header` and `payload` are returned so higher layers can
 /// retry or log the failure.
+///
+/// A handler can call back into the runtime, for example to register a peer,
+/// and a registration of that peer can be running inside this transport's
+/// `register`. So a transport calls `on_error` with no lock or map entry of
+/// its own held. One call is safe either way: a call made inside
+/// `send_message` or `send_message_on_lane`, on the thread that called it, for
+/// that send or another one. The runtime keeps that failure and runs the
+/// handler after the send returns and the runtime has let go of the peer's
+/// route. For the same reason, `send_message` must not wait for another
+/// thread that runs a handler: the runtime holds the route until it returns.
 pub trait TransportErrorHandler: Send + Sync {
     /// Called when message delivery fails. Receives the original data and error description.
     fn on_error(&self, header: Bytes, payload: Bytes, error: String);

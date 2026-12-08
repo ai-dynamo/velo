@@ -1120,32 +1120,31 @@ impl crate::transports::TransportErrorHandler for ResponseErrorHandler {
     }
 }
 
-static ACK_ERROR_HANDLER: std::sync::OnceLock<Arc<dyn crate::transports::TransportErrorHandler>> =
+static ACK_ERROR_HANDLER: std::sync::OnceLock<crate::transports::SendErrorHandler> =
     std::sync::OnceLock::new();
-static NACK_ERROR_HANDLER: std::sync::OnceLock<Arc<dyn crate::transports::TransportErrorHandler>> =
+static NACK_ERROR_HANDLER: std::sync::OnceLock<crate::transports::SendErrorHandler> =
     std::sync::OnceLock::new();
-static RESPONSE_ERROR_HANDLER: std::sync::OnceLock<
-    Arc<dyn crate::transports::TransportErrorHandler>,
-> = std::sync::OnceLock::new();
+static RESPONSE_ERROR_HANDLER: std::sync::OnceLock<crate::transports::SendErrorHandler> =
+    std::sync::OnceLock::new();
 
 #[inline(always)]
-fn get_ack_error_handler() -> Arc<dyn crate::transports::TransportErrorHandler> {
+fn get_ack_error_handler() -> crate::transports::SendErrorHandler {
     ACK_ERROR_HANDLER
-        .get_or_init(|| Arc::new(AckErrorHandler))
+        .get_or_init(|| crate::transports::SendErrorHandler::new(Arc::new(AckErrorHandler)))
         .clone()
 }
 
 #[inline(always)]
-fn get_nack_error_handler() -> Arc<dyn crate::transports::TransportErrorHandler> {
+fn get_nack_error_handler() -> crate::transports::SendErrorHandler {
     NACK_ERROR_HANDLER
-        .get_or_init(|| Arc::new(NackErrorHandler))
+        .get_or_init(|| crate::transports::SendErrorHandler::new(Arc::new(NackErrorHandler)))
         .clone()
 }
 
 #[inline(always)]
-fn get_response_error_handler() -> Arc<dyn crate::transports::TransportErrorHandler> {
+fn get_response_error_handler() -> crate::transports::SendErrorHandler {
     RESPONSE_ERROR_HANDLER
-        .get_or_init(|| Arc::new(ResponseErrorHandler))
+        .get_or_init(|| crate::transports::SendErrorHandler::new(Arc::new(ResponseErrorHandler)))
         .clone()
 }
 
@@ -1199,7 +1198,7 @@ pub(crate) async fn send_reply(
     strict: bool,
     response_id: ResponseId,
     frame: OutboundFrame,
-    on_error: impl Fn() -> Arc<dyn crate::transports::TransportErrorHandler>,
+    on_error: impl Fn() -> crate::transports::SendErrorHandler,
     on_failure: Option<DispatchFailure>,
 ) -> Result<()> {
     send_reply_inner(
@@ -1224,7 +1223,7 @@ async fn send_reply_inner(
     strict: bool,
     response_id: ResponseId,
     frame: OutboundFrame,
-    on_error: impl Fn() -> Arc<dyn crate::transports::TransportErrorHandler>,
+    on_error: impl Fn() -> crate::transports::SendErrorHandler,
     delivery: ReplyDelivery,
 ) -> Result<()> {
     let ReplyDelivery {
@@ -1272,7 +1271,7 @@ struct ReplyTo {
     origin: Option<TransportOrigin>,
     response_id: ResponseId,
     message_type: MessageType,
-    on_error: Arc<dyn crate::transports::TransportErrorHandler>,
+    on_error: crate::transports::SendErrorHandler,
     undelivered: Option<UndeliveredHook>,
 }
 
@@ -1328,7 +1327,7 @@ async fn replace_refused(
     origin: Option<TransportOrigin>,
     response_id: ResponseId,
     message_type: MessageType,
-    on_error: Arc<dyn crate::transports::TransportErrorHandler>,
+    on_error: crate::transports::SendErrorHandler,
 ) -> anyhow::Error {
     let replacement = if let Some(too_large) = error.downcast_ref::<ReplyTooLarge>() {
         Some((
@@ -1377,7 +1376,7 @@ async fn send_refused_reply(
     message_type: MessageType,
     mut text: String,
     capacity: Option<usize>,
-    on_error: Arc<dyn crate::transports::TransportErrorHandler>,
+    on_error: crate::transports::SendErrorHandler,
 ) -> Result<()> {
     let header = match message_type {
         MessageType::Response => encode_response_header(response_id, Outcome::Error, None)
@@ -1399,7 +1398,7 @@ async fn send_refused_reply(
                 payload: Bytes::from(text.clone()),
                 message_type,
             },
-            Arc::clone(&on_error),
+            on_error.clone(),
         )
         .await;
     if let Err(ref err) = first

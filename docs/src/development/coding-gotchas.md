@@ -127,17 +127,25 @@ Test: `an_update_beside_a_registration_reaches_the_new_member`
 
 **Rule.** Release every lock, `DashMap` entry, and watch guard of your own
 before a call that can block or run another party's code. The exceptions: the
-`primary_transport` entry a send runs under, the per-peer `registration_locks`
-mutex held across `Transport::register` (safe because `Transport::register`
-must not call back to register or unregister peers, and `unregister_peer` does
-not take it), and a callee that must not block or call back (rule 2).
+`primary_transport` entry a send runs under (safe because no error handler runs
+under it, see the first point), the per-peer `registration_locks` mutex held
+across `Transport::register` (safe because `Transport::register` must not call
+back to register or unregister peers, and `unregister_peer` does not take it),
+and a callee that must not block or call back (rule 2).
 
-- A transport runs a send's `TransportErrorHandler` inline: in a send that
-  fails at once, and in `Transport::unregister` for queued sends.
-  `VeloBackend` holds the route's `primary_transport` shard during a send, and
-  a handler can call back into the backend. So add no backend lock of its own
-  around route writes, and hold no other lock or entry across
-  `Transport::register`, `Transport::unregister`, or a send.
+- A transport can report a send's failure while the send runs: in
+  `send_message`, through an admission that has already failed, or for an
+  earlier send, as TCP fails a dead connection's queued frames when a send
+  reaps it. The send holds the route's `primary_transport` shard, and a
+  registration needs that shard to publish its route. So the backend keeps
+  each failure reported on the sending thread, and runs its handler after the
+  send drops the entry (`SendErrorHandler`). A handler can then register any
+  peer. Build a `SendErrorHandler` once per handler: a wrapper per send is an
+  allocation per message.
+- Anywhere else, a handler runs at once. So call one, or anything that can
+  run one, with no lock or entry of your own held: `Transport::unregister`
+  fails queued sends and runs their handlers, and the backend calls it under
+  no entry. Add no backend lock of its own around route writes.
 - `DashMap::entry` write-locks the shard for a vacant entry too.
   `if let Entry::Occupied(entry) = entry { entry.remove(); }` keeps a vacant
   entry to the end of the scope. Drop it in every arm.
@@ -156,12 +164,30 @@ not take it), and a callee that must not block or call back (rule 2).
 held it and waited for the shard that a failing send held, and the send's error
 handler waited for the mutex to register a peer.
 
+Another failure: a callback ran while its caller held a shared map's guard, and
+a lock's holder waited for that map. A send's error handler ran inline and
+registered peer Q, on the send's own shard, while a registration of Q ran. The
+handler waited for Q's registration lock. The registration held that lock and
+waited for the shard, to publish Q's route. The send held the shard until its
+handler returned. A record that every transport refuses deadlocked too: it
+publishes nothing, but it waits for the lock.
+
 **Test.** From inside the call out, wait with a 1 s to 2 s bound for another
 thread's work that needs the lock, such as registering a peer or dropping the
 last client. For a vacant entry, find a peer on the same shard with
-`try_get_mut`, and unregister the first peer twice.
+`try_get_mut`, and unregister the first peer twice. For a callback under a
+map's guard, put the second peer on the guarded shard: hold the first peer's
+entry, and take a candidate for which `try_get_mut` returns `Locked`. Pause the
+second peer's registration inside `Transport::register`, and release it only
+when the callback waits for its lock: the lock's strong count is then 3. Cover
+each way a transport reports during a send. Wait on a channel each thread
+sends to when it finishes, then join it, so a deadlock fails the test in time
+and a panic fails it too. A runtime's drop waits for its blocking tasks, so a
+deadlocked `spawn_blocking` hangs the test instead.
 
-Test: `transports::tests::unregister_does_not_block_registration_from_an_active_send_error_handler`
+Test: `transports::tests::a_refused_registration_can_return_to_an_inline_error_handler`,
+`transports::tests::an_earlier_sends_failure_reported_by_a_later_send_waits_for_its_route`,
+`transports::tests::unregister_does_not_block_registration_from_an_active_send_error_handler`
 and `transports::tests::a_send_error_handler_can_register_a_peer_whose_registration_runs`
 (`lib/velo/src/transports/tests.rs`).
 
