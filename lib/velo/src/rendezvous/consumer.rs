@@ -194,10 +194,11 @@ impl Consumer {
                     lease.disarm();
                     return Err(refused);
                 }
+                let mut lease = Some(lease);
                 match rdma_pull(
                     manager,
                     handle,
-                    lease_id,
+                    &mut lease,
                     route,
                     &descriptor,
                     lease_timeout_ms,
@@ -208,7 +209,10 @@ impl Consumer {
                     // ordinary `Bytes` with no relationship to the pool and the
                     // space goes back immediately. `get_pinned` is the version
                     // that skips this copy.
-                    Ok(buf) => Ok((Bytes::copy_from_slice(&buf), lease.disarm())),
+                    Ok(buf) => Ok((
+                        Bytes::copy_from_slice(&buf),
+                        lease.map_or(lease_id, super::LeaseGuard::disarm),
+                    )),
                     Err(reason) => {
                         fallback_chunked(
                             manager,
@@ -290,17 +294,18 @@ impl Consumer {
                 lease_timeout_ms,
             } => {
                 let descriptor = with_descriptor_hook(manager, descriptor);
+                let mut lease = Some(lease);
                 match rdma_pull(
                     manager,
                     handle,
-                    lease_id,
+                    &mut lease,
                     route,
                     &descriptor,
                     lease_timeout_ms,
                 )
                 .await
                 {
-                    Ok(buf) => Ok((buf, lease.disarm())),
+                    Ok(buf) => Ok((buf, lease.map_or(lease_id, super::LeaseGuard::disarm))),
                     Err(reason) => {
                         // The fallback returns a *fresh* lease, and the copy
                         // below can still fail — a pool under pressure, a
@@ -442,10 +447,11 @@ impl Consumer {
                 lease_timeout_ms,
             } => {
                 let descriptor = with_descriptor_hook(manager, descriptor);
+                let mut lease = Some(lease);
                 match rdma_pull_into(
                     manager,
                     handle,
-                    lease_id,
+                    &mut lease,
                     route,
                     &descriptor,
                     lease_timeout_ms,
@@ -453,7 +459,7 @@ impl Consumer {
                 )
                 .await
                 {
-                    Ok(()) => Ok(lease.disarm()),
+                    Ok(()) => Ok(lease.map_or(lease_id, super::LeaseGuard::disarm)),
                     Err(reason) => {
                         let (data, lease_id) = fallback_chunked(
                             manager,
@@ -792,7 +798,7 @@ impl RdmaFallback {
 async fn rdma_pull(
     manager: &RendezvousManager,
     handle: DataHandle,
-    lease_id: u64,
+    lease: &mut Option<super::LeaseGuard>,
     route: TransferRoute,
     descriptor: &[u8],
     lease_timeout_ms: u64,
@@ -827,16 +833,7 @@ async fn rdma_pull(
         // the backend has finished writing into it.
         buf.hold(),
     );
-    run_get(
-        manager,
-        handle,
-        lease_id,
-        route,
-        &desc,
-        dest,
-        lease_timeout_ms,
-    )
-    .await?;
+    run_get(manager, handle, lease, route, &desc, dest, lease_timeout_ms).await?;
     Ok(buf)
 }
 
@@ -846,7 +843,7 @@ async fn rdma_pull(
 async fn rdma_pull_into(
     manager: &RendezvousManager,
     handle: DataHandle,
-    lease_id: u64,
+    lease: &mut Option<super::LeaseGuard>,
     route: TransferRoute,
     descriptor: &[u8],
     lease_timeout_ms: u64,
@@ -879,7 +876,7 @@ async fn rdma_pull_into(
         return run_get(
             manager,
             handle,
-            lease_id,
+            lease,
             route,
             &desc,
             target,
@@ -901,15 +898,7 @@ async fn rdma_pull_into(
     // nothing about whether the write would have succeeded. The registered
     // branch above does need its check, because the NIC writes without asking.
     let _ = len;
-    let buf = rdma_pull(
-        manager,
-        handle,
-        lease_id,
-        route,
-        descriptor,
-        lease_timeout_ms,
-    )
-    .await?;
+    let buf = rdma_pull(manager, handle, lease, route, descriptor, lease_timeout_ms).await?;
     // A destination that refuses the write refuses it on the chunked path too,
     // so this reaches the caller as an error either way — one extra round trip
     // for a destination that was never going to work.
@@ -963,12 +952,13 @@ fn decode_for<'a>(
 async fn run_get(
     manager: &RendezvousManager,
     handle: DataHandle,
-    lease_id: u64,
+    lease: &mut Option<super::LeaseGuard>,
     route: TransferRoute,
     desc: &crate::rendezvous::descriptor::RdmaDescriptor,
     mut dest: crate::rendezvous::write::RdmaDestination<'_>,
     lease_timeout_ms: u64,
 ) -> Result<(), RdmaFallback> {
+    let lease_id = lease.as_ref().expect("lease guard armed").lease_id;
     let store = manager.data_store();
     let ctx = store.rdma().ok_or_else(|| {
         RdmaFallback::new(
@@ -1008,22 +998,16 @@ async fn run_get(
         None => None,
     };
 
-    // The transfer is *spawned*, not awaited in place, and the destination's
-    // reservation moves into it.
+    // The transfer is *spawned*, not awaited in place, and both the
+    // destination's reservation and the owner's `LeaseGuard` move into it.
     //
-    // Dropping a `get_pinned` or `get_into` future must not free the
-    // destination's granules: the backend's cancel-safety is arena-granular —
-    // the transfer completes and the arena stays mapped — but the
-    // suballocation would go back on the free list and the next allocation
-    // would be handed memory a still-running NIC write is about to overwrite.
-    //
-    // A detached task is exactly the tool for that. Dropping a `JoinHandle`
-    // detaches the task rather than cancelling it, so the caller going away
-    // leaves the transfer running with its reservation intact, and the space
-    // comes back when the backend says the write is over. The Phase-1 contract
-    // is what makes that terminate: every submitted RMA op completes or is
-    // cancelled, and either way the completion fires.
+    // Dropping a `get`, `get_pinned`, or `get_into` future must neither free
+    // the destination's granules nor detach the owner's pinned slot while the
+    // NIC is still reading from it. Moving `lease_guard` into the detached task
+    // ensures the lease ends only *after* `registry.get(req)` completes or is
+    // cancelled at the UCX level ("cancel before drop").
     let hold = dest.take_hold();
+    let lease_guard = lease.take();
     let registry = Arc::clone(&ctx.registry);
     let transfer = ctx.registry.runtime().spawn(async move {
         if let Some(delay) = delay {
@@ -1033,7 +1017,7 @@ async fn run_get(
         // Released here and nowhere else: after the backend has finished with
         // the range, whether it succeeded or failed.
         drop(hold);
-        outcome
+        (outcome, lease_guard)
     });
 
     let started = std::time::Instant::now();
@@ -1045,10 +1029,12 @@ async fn run_get(
         lease_timeout_ms,
         async move {
             match transfer.await {
-                Ok(outcome) => outcome,
+                Ok((outcome, lease_guard)) => {
+                    *lease = lease_guard;
+                    outcome
+                }
                 // The task panicked or the runtime is going down. The reservation
-                // went with it either way, so this is a failed transfer and not a
-                // leak.
+                // and lease guard went with it either way.
                 Err(join) => Err(crate::rendezvous::rdma::RdmaError::Backend(format!(
                     "rdma transfer task: {join}"
                 ))),
@@ -1166,17 +1152,16 @@ async fn fallback_chunked(
     manager: &RendezvousManager,
     client: &Arc<ActiveMessageClient>,
     handle: DataHandle,
-    lease: super::LeaseGuard,
+    lease: Option<super::LeaseGuard>,
     route: TransferRoute,
     fallback: RdmaFallback,
     limits: FetchLimits,
 ) -> Result<(Bytes, u64)> {
-    let lease_id = lease.lease_id;
     let store = manager.data_store();
     store.record_path(fallback.reason);
     tracing::warn!(
         %handle,
-        lease = lease_id,
+        lease = lease.as_ref().map(|g| g.lease_id),
         reason = fallback.reason.as_str(),
         detail = %fallback.detail,
         "rendezvous: falling back to the chunked path for this transfer"
@@ -1185,10 +1170,13 @@ async fn fallback_chunked(
     // The owner's lease is tied to a transfer that will never happen. Detach it
     // before asking for another, or the slot carries two read locks and the
     // first is released only when its deadline passes.
-    if let Err(e) = detach(client, handle, lease_id, route).await {
-        tracing::warn!(%handle, error = %e, "rendezvous: could not detach before falling back");
+    if let Some(lease) = lease {
+        let lease_id = lease.lease_id;
+        if let Err(e) = detach(client, handle, lease_id, route).await {
+            tracing::warn!(%handle, error = %e, "rendezvous: could not detach before falling back");
+        }
+        lease.disarm();
     }
-    lease.disarm();
     chunked_only(
         manager,
         client,

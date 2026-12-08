@@ -1648,6 +1648,66 @@ async fn a_cancelled_transfer_does_not_release_its_destination() {
     shutdown(pair).await;
 }
 
+/// Cancelling a `get_pinned` future while an RDMA GET is in flight must not
+/// detach the owner's lease until the GET has finished (cancel before drop):
+/// the owner's pinned slot stays live while `rdma_in_flight_transfers() > 0`,
+/// and is freed once the GET completes and drops its lease guard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_rdma_get_keeps_the_owner_slot_until_the_get_finishes() {
+    let pair = Pair::new().await;
+    let payload = pattern(512 * 1024);
+    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    arm_rdma_hook(
+        &pair.consumer.velo,
+        RdmaTestHook::SlowGet(Duration::from_millis(700)),
+    );
+
+    let consumer = pair.consumer.velo.clone();
+    let getter = tokio::spawn(async move { consumer.get_pinned(handle).await });
+    wait_until(
+        "the RDMA GET is in flight",
+        || async { pair.consumer.velo.rdma_in_flight_transfers() > 0 },
+        || {
+            format!(
+                "in_flight={}",
+                pair.consumer.velo.rdma_in_flight_transfers()
+            )
+        },
+    )
+    .await;
+
+    getter.abort();
+    assert!(getter.await.unwrap_err().is_cancelled());
+
+    // Owner drops its own reference while the GET is still running.
+    assert!(pair.owner.velo.unregister_data(handle));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let running = pair.consumer.velo.rdma_in_flight_transfers() > 0;
+    let freed_early = pair.owner.velo.metadata(handle).await.is_err();
+    assert!(
+        running && !freed_early,
+        "owner freed pinned slot while RDMA GET was still running (running={running}, freed_early={freed_early})"
+    );
+
+    // Once the GET finishes, the lease guard drops and the owner frees the slot.
+    wait_until(
+        "the owner frees the slot after the cancelled GET completes",
+        || async {
+            pair.consumer.velo.rdma_in_flight_transfers() == 0
+                && pair.owner.velo.metadata(handle).await.is_err()
+        },
+        || {
+            format!(
+                "in_flight={}",
+                pair.consumer.velo.rdma_in_flight_transfers()
+            )
+        },
+    )
+    .await;
+
+    shutdown(pair).await;
+}
+
 /// Shutdown waits for a live transfer before unmapping the arena under it.
 ///
 /// The arena counterpart of `reads_refuse_once_the_region_behind_them_is_gone`.
