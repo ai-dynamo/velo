@@ -1155,7 +1155,6 @@ async fn send_lease_renewal(
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
 struct FetchLimits {
     limit: u64,
     lease_timeout: Option<std::time::Duration>,
