@@ -133,7 +133,9 @@ down when nobody fetches and releases it, and nothing gives it a deadline.
 
 **When.** The message of a send without a `.timeout` never reaches a
 receiver, or the receiver stops before it releases the payload. Also a fetch
-that gives up against a sender from before the `_rv_lease_ms` header.
+that gives up against a sender from before the `_rv_lease_ms` header, or a
+consumer that abandons a public chunked `get` after the `_rv_acquire` reply
+was delivered.
 
 **Why.** Only the receiver's `release` frees a transparently staged payload.
 A time-to-live comes only from a call's `.timeout`, and a chunked lease gets a
@@ -148,7 +150,7 @@ that time.
 
 ## A reply that its transport refuses is not answered
 
-**What happens.** A responder's transport refuses a reply frame at the responder and tells only the send's error handler, which logs it. Nothing reaches the caller. A call without a `.timeout` then waits for ever. When the reply was the answer to an `_rv_acquire`, the lease it granted also stays, as in [A staged payload without a deadline can stay staged](#a-staged-payload-without-a-deadline-can-stay-staged).
+**What happens.** A responder's transport refuses a reply frame at the responder and tells only the send's error handler, which logs it. Nothing reaches the caller. A call without a `.timeout` then waits for ever. For `_rv_acquire`, the error handler detaches the lease that the owner granted, so the lease does not stay.
 
 **When.** In three cases. The transport reports no frame limit (`Transport::max_message_size` returns `None`) and then refuses a frame for its size: gRPC and ZMQ report none. Or the transport's limit falls after the responder checked the reply against it: NATS reads a new limit from the server when it reconnects, and UCX takes a peer's limit from the peer's newest registration. Or the transport has a second limit that it does not report: UCX also caps the header alone (`max_am_header`, about 8 KiB), and a reply echoes its request's headers in its header.
 
