@@ -1710,7 +1710,7 @@ async fn a_live_connection_outlasts_a_reregistration() {
             let now = *super::frames(&old_address.reg)
                 .get(&("uds".into(), "inbound".into(), "message".into()))
                 .unwrap_or(&0);
-            if now >= before_old + 1 {
+            if now > before_old {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;

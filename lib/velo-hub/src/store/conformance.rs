@@ -378,6 +378,36 @@ pub fn continuity_starts_live<S: HubStore>(store: &S) {
     assert_eq!(*store.continuity().borrow(), Continuity::Live);
 }
 
+/// Storing a `PeerInfo` with capabilities returns those capabilities through
+/// `get`, `peers`, `discover_by_instance_id`, and `discover_by_worker_id`.
+pub async fn a_registration_keeps_its_peer_capabilities<S: HubStore>(store: &S) {
+    let caps: velo::PeerCapabilities = ["velo.routed-fetch/1"].into_iter().collect();
+    let p = peer().with_capabilities(caps.clone());
+    let id = p.instance_id();
+    let worker = p.worker_id();
+    let rec = record(&p);
+    store.put(rec, None).await.expect("put with capabilities");
+
+    let by_get = store.get(id).expect("stored peer");
+    assert_eq!(by_get.record.peer.capabilities(), &caps);
+    let listed = store
+        .peers()
+        .into_iter()
+        .find(|r| r.peer.instance_id() == id)
+        .expect("listed peer");
+    assert_eq!(listed.peer.capabilities(), &caps);
+    let by_inst = store
+        .discover_by_instance_id(id)
+        .await
+        .expect("discover_by_instance_id");
+    assert_eq!(by_inst.capabilities(), &caps);
+    let by_worker = store
+        .discover_by_worker_id(worker)
+        .await
+        .expect("discover_by_worker_id");
+    assert_eq!(by_worker.capabilities(), &caps);
+}
+
 #[cfg(test)]
 mod tests {
     use futures::future::BoxFuture;
@@ -474,34 +504,4 @@ mod tests {
     async fn a_deferred_hook_fails_the_barrier_check() {
         removals_are_reported_before_the_call_returns(&DeferredHookStore::default()).await;
     }
-}
-
-/// Storing a `PeerInfo` with capabilities returns those capabilities through
-/// `get`, `peers`, `discover_by_instance_id`, and `discover_by_worker_id`.
-pub async fn a_registration_keeps_its_peer_capabilities<S: HubStore>(store: &S) {
-    let caps: velo::PeerCapabilities = ["velo.routed-fetch/1"].into_iter().collect();
-    let p = peer().with_capabilities(caps.clone());
-    let id = p.instance_id();
-    let worker = p.worker_id();
-    let rec = record(&p);
-    store.put(rec, None).await.expect("put with capabilities");
-
-    let by_get = store.get(id).expect("stored peer");
-    assert_eq!(by_get.record.peer.capabilities(), &caps);
-    let listed = store
-        .peers()
-        .into_iter()
-        .find(|r| r.peer.instance_id() == id)
-        .expect("listed peer");
-    assert_eq!(listed.peer.capabilities(), &caps);
-    let by_inst = store
-        .discover_by_instance_id(id)
-        .await
-        .expect("discover_by_instance_id");
-    assert_eq!(by_inst.capabilities(), &caps);
-    let by_worker = store
-        .discover_by_worker_id(worker)
-        .await
-        .expect("discover_by_worker_id");
-    assert_eq!(by_worker.capabilities(), &caps);
 }
