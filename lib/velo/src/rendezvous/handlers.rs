@@ -268,6 +268,18 @@ fn rdma_response(
         None
     };
 
+    #[cfg(feature = "test-helpers")]
+    let forced = (offer.is_none() && store.take_answer_without_offer())
+        .then(|| {
+            store
+                .rdma()
+                .map(|r| crate::rendezvous::protocol::RdmaOffer {
+                    backends: vec![r.backend.key().to_string()],
+                })
+        })
+        .flatten();
+    #[cfg(feature = "test-helpers")]
+    let offer = offer.or(forced.as_ref());
     let Some(offer) = offer else {
         return decline(RdmaPathReason::NoOffer);
     };

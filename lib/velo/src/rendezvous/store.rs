@@ -314,6 +314,8 @@ pub struct DataStore {
     /// by `RendezvousManager::set_rdma_context`.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     rdma: std::sync::OnceLock<super::RdmaContext>,
+    #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+    answer_without_offer: std::sync::atomic::AtomicBool,
 }
 
 impl DataStore {
@@ -333,7 +335,19 @@ impl DataStore {
             metrics: None,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             rdma: std::sync::OnceLock::new(),
+            #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+            answer_without_offer: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+    pub(crate) fn arm_answer_without_offer(&self) {
+        self.answer_without_offer.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+    pub(crate) fn take_answer_without_offer(&self) -> bool {
+        self.answer_without_offer.swap(false, Ordering::SeqCst)
     }
 
     /// A store that emits into `metrics`.

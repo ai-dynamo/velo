@@ -176,6 +176,9 @@ pub enum RdmaTestHook {
     /// deadline is the condition the renewal ticker exists for, and over
     /// `UCX_TLS=tcp` on a loopback there is no honest way to produce one.
     SlowGet(std::time::Duration),
+    /// Owner-side fault: answer the next `_rv_acquire` with an RDMA descriptor
+    /// even when the consumer sent no offer.
+    AnswerWithoutOffer,
 }
 
 #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
@@ -215,7 +218,7 @@ impl RdmaTestHook {
                     descriptor[at..at + 2].copy_from_slice(&u16::MAX.to_le_bytes());
                 }
             }
-            Self::FailGet | Self::SlowGet(_) => {}
+            Self::FailGet | Self::SlowGet(_) | Self::AnswerWithoutOffer => {}
         }
         descriptor
     }
@@ -653,6 +656,10 @@ impl RendezvousManager {
     #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
     #[doc(hidden)]
     pub fn arm_rdma_hook(&self, hook: RdmaTestHook) {
+        if matches!(hook, RdmaTestHook::AnswerWithoutOffer) {
+            self.store.arm_answer_without_offer();
+            return;
+        }
         *self.test_hook.lock() = Some(hook);
     }
 

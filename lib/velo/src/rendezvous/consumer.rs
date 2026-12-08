@@ -125,14 +125,9 @@ impl Consumer {
     ) -> Result<(Bytes, u64)> {
         let client = &manager.client()?;
         let target_worker = handle.worker_id();
-        let response = acquire(
-            client,
-            handle,
-            route,
-            rdma_offer(manager, target_worker, &route),
-            lease_timeout,
-        )
-        .await?;
+        let offer = rdma_offer(manager, target_worker, &route);
+        let offered = offer.is_some();
+        let response = acquire(client, handle, route, offer, lease_timeout).await?;
 
         match response {
             AcquireResponse::Ready {
@@ -162,6 +157,10 @@ impl Consumer {
                         Err(e)
                     }
                 }
+            }
+            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            AcquireResponse::Rdma { lease_id, .. } if !offered => {
+                unsolicited_rdma(client, handle, lease_id, route, limit, lease_timeout).await
             }
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             AcquireResponse::Rdma {
@@ -215,7 +214,8 @@ impl Consumer {
             }
             #[cfg(not(all(target_os = "linux", feature = "ucx")))]
             AcquireResponse::Rdma { lease_id, .. } => {
-                unsolicited_rdma(client, handle, lease_id, route, limit).await
+                let _ = offered;
+                unsolicited_rdma(client, handle, lease_id, route, limit, lease_timeout).await
             }
         }
     }
@@ -236,16 +236,18 @@ impl Consumer {
     ) -> Result<(crate::rendezvous::rdma::PinnedBuf, u64)> {
         let client = &manager.client()?;
         let target_worker = handle.worker_id();
-        let response = acquire(
-            client,
-            handle,
-            route,
-            rdma_offer(manager, target_worker, &route),
-            None,
-        )
-        .await?;
+        let offer = rdma_offer(manager, target_worker, &route);
+        let offered = offer.is_some();
+        let response = acquire(client, handle, route, offer, None).await?;
 
         match response {
+            AcquireResponse::Rdma { lease_id, .. } if !offered => {
+                let (data, lease_id) =
+                    unsolicited_rdma(client, handle, lease_id, route, u64::MAX, None).await?;
+                let lease = manager.lease_guard_on(handle, lease_id, Some(client), Some(route));
+                let buf = copy_into_pool(manager, &data).await?;
+                Ok((buf, lease.disarm()))
+            }
             AcquireResponse::Rdma {
                 lease_id,
                 descriptor,
@@ -340,14 +342,9 @@ impl Consumer {
     ) -> Result<u64> {
         let client = &manager.client()?;
         let target_worker = handle.worker_id();
-        let response = acquire(
-            client,
-            handle,
-            route,
-            rdma_offer(manager, target_worker, &route),
-            None,
-        )
-        .await?;
+        let offer = rdma_offer(manager, target_worker, &route);
+        let offered = offer.is_some();
+        let response = acquire(client, handle, route, offer, None).await?;
 
         match response {
             AcquireResponse::Ready {
@@ -382,6 +379,14 @@ impl Consumer {
                         Err(e)
                     }
                 }
+            }
+            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            AcquireResponse::Rdma { lease_id, .. } if !offered => {
+                let (data, lease_id) =
+                    unsolicited_rdma(client, handle, lease_id, route, u64::MAX, None).await?;
+                let lease = manager.lease_guard_on(handle, lease_id, Some(client), Some(route));
+                dest.write_chunk(0, &data)?;
+                Ok(lease.disarm())
             }
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             AcquireResponse::Rdma {
@@ -428,8 +433,9 @@ impl Consumer {
             }
             #[cfg(not(all(target_os = "linux", feature = "ucx")))]
             AcquireResponse::Rdma { lease_id, .. } => {
+                let _ = offered;
                 let (data, lease_id) =
-                    unsolicited_rdma(client, handle, lease_id, route, u64::MAX).await?;
+                    unsolicited_rdma(client, handle, lease_id, route, u64::MAX, None).await?;
                 let lease = manager.lease_guard_on(handle, lease_id, Some(client), Some(route));
                 dest.write_chunk(0, &data)?;
                 Ok(lease.disarm())
@@ -1130,16 +1136,16 @@ async fn fallback_chunked(
 
 /// An owner answered `Rdma` to an acquire that carried no offer.
 ///
-/// Reachable only from a build without the RDMA path, or from an owner that
-/// ignored a missing offer. Either way the lease names a transfer this side
-/// cannot perform.
-#[cfg(not(all(target_os = "linux", feature = "ucx")))]
+/// Reachable from a build without the RDMA path, or from a nonconforming owner
+/// that ignored a missing offer (for example on a non-UCX named route). Detach
+/// that lease and re-acquire chunked with no offer.
 async fn unsolicited_rdma(
     client: &Arc<ActiveMessageClient>,
     handle: DataHandle,
     lease_id: u64,
     route: TransferRoute,
     limit: u64,
+    lease_timeout: Option<std::time::Duration>,
 ) -> Result<(Bytes, u64)> {
     tracing::warn!(
         %handle,
@@ -1149,7 +1155,7 @@ async fn unsolicited_rdma(
     if let Err(e) = detach(client, handle, lease_id, route).await {
         tracing::warn!(%handle, error = %e, "rendezvous: could not detach before falling back");
     }
-    chunked_only(client, handle, route, limit, None).await
+    chunked_only(client, handle, route, limit, lease_timeout).await
 }
 
 /// Acquire with no offer and pull the chunks.

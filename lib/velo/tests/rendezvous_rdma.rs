@@ -2062,3 +2062,70 @@ async fn a_named_fetch_uses_rdma_only_on_the_transport_that_owns_it() {
     shutdown(pair).await;
     assert_eq!(gets, [0, 1], "only ucx-rma has an RDMA registry");
 }
+
+/// Even if a nonconforming owner answers an offerless acquire with an RDMA
+/// descriptor, the consumer must not run a GET; it detaches that lease and
+/// fetches chunks over the named transport instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_rdma_answer_to_an_acquire_without_an_offer_is_not_fetched_by_rdma() {
+    let pair = Pair::with_split_transports().await;
+    let receiver = pair.consumer.velo.instance_id();
+    pair.consumer
+        .velo
+        .register_handler(
+            Handler::unary_handler("len", |ctx| {
+                Ok(Some(Bytes::from(ctx.payload.len().to_le_bytes().to_vec())))
+            })
+            .build(),
+        )
+        .unwrap();
+    tokio::time::timeout(T, pair.owner.velo.wait_for_handler(receiver, "len"))
+        .await
+        .unwrap()
+        .unwrap();
+    let warm = pair.owner.velo.register_data_pinned(&pattern(4096)).await;
+    assert!(pair.owner.velo.metadata(warm).await.unwrap().pinned);
+
+    pair.owner
+        .velo
+        .arm_rdma_hook(RdmaTestHook::AnswerWithoutOffer);
+    let before = pair.consumer.path_count("ok");
+    let len = 600 * 1024;
+    let reply = pair
+        .owner
+        .velo
+        .unary("len")
+        .unwrap()
+        .raw_payload(Bytes::from(pattern(len)))
+        .transport("tcp")
+        .instance(receiver)
+        .timeout(T)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(&reply[..], &len.to_le_bytes());
+    assert_eq!(
+        pair.consumer.path_count("ok") - before,
+        0,
+        "consumer ran an RDMA GET despite making no offer"
+    );
+    let active_slots = || -> u64 {
+        pair.owner
+            .registry
+            .gather()
+            .into_iter()
+            .find(|f| f.name() == "velo_rendezvous_active_slots")
+            .and_then(|f| f.get_metric().first().map(|m| m.get_gauge().value() as u64))
+            .unwrap_or(0)
+    };
+    // Drop the warm slot so active_slots must return to 0 once the staged slot
+    // and its unsolicited RDMA lease are both released.
+    assert!(pair.owner.velo.unregister_data(warm));
+    wait_until(
+        "owner active_slots reaches 0",
+        || async { active_slots() == 0 },
+        || format!("active_slots={}", active_slots()),
+    )
+    .await;
+    shutdown(pair).await;
+}
