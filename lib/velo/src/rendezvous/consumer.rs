@@ -1052,6 +1052,12 @@ async fn run_get(
 /// task and stops when the GET ends — not when the caller's future is dropped,
 /// because the NIC may still be reading the source until the backend finishes.
 ///
+/// The GET's end stops it at once, also while a renewal waits for admission
+/// on a full send channel. So the task polls the GET beside the whole renewal
+/// loop. A renewal in a `select!` arm's body would run alone: the task would
+/// not see the GET finish, and would keep the destination pinned and the
+/// caller waiting until the renewal was admitted.
+///
 /// **Holding a lease idle is not supported in v1.** Once the transfer is done
 /// the standing deadline applies and the reaper is the backstop, so a caller
 /// that wants to hold a lease across a long pause should release and re-acquire
@@ -1078,14 +1084,22 @@ where
     // if one is lost.
     let period = std::time::Duration::from_millis(lease_timeout_ms / 2)
         .max(std::time::Duration::from_millis(5));
-    let mut transfer = std::pin::pin!(transfer);
+    tokio::select! {
+        biased;
+        out = transfer => out,
+        never = renew_every(guard, period) => match never {},
+    }
+}
+
+/// Renew `guard`'s lease every `period`, until dropped.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+async fn renew_every(
+    guard: &super::LeaseGuard,
+    period: std::time::Duration,
+) -> std::convert::Infallible {
     loop {
-        tokio::select! {
-            out = &mut transfer => return out,
-            _ = tokio::time::sleep(period) => {
-                guard.renew().await;
-            }
-        }
+        tokio::time::sleep(period).await;
+        guard.renew().await;
     }
 }
 

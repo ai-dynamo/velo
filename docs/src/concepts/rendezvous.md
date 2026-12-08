@@ -222,7 +222,7 @@ The owner sees every chunk request, so it sees an abandoned chunked transfer sto
 - `lease_timeout` defaults to 30 s. The owner sends it to the consumer as `lease_timeout_ms`.
 - The owner reaper scans every `lease_timeout / 2`, with a 10 ms floor. A silent lease is force-released between one and one and a half timeouts after its last renewal.
 - While a GET runs, the consumer sends `_rv_lease_renew` every `lease_timeout / 2`, with a 5 ms floor. A lost renewal is harmless, because the next one is half a deadline away.
-- Renewal runs as long as the GET does, even when the caller stopped waiting, because the NIC may still be reading the source. Holding an RDMA lease idle past its deadline is not supported. A caller that holds data across a long pause releases it and acquires again.
+- Renewal runs as long as the GET does, even when the caller stopped waiting, because the NIC may still be reading the source. It also stops when the GET does: the GET's task polls the GET beside the renewal loop, so a renewal that waits for a full send channel does not keep the destination reserved, or the caller waiting, after the GET ends. Holding an RDMA lease idle past its deadline is not supported. A caller that holds data across a long pause releases it and acquires again.
 
 On the wire, `0` means "no deadline". A consumer that gets `0` starts no renewal ticker. A sub-millisecond `lease_timeout` therefore clamps to 1 ms at build time. Without the clamp, the owner arms a deadline that the consumer was told does not exist, and the lease never renews. The clamp makes small values defined, not useful. Renewals go out at most every 5 ms and the reaper scans at most every 10 ms, so values below about 100 ms reap live transfers.
 

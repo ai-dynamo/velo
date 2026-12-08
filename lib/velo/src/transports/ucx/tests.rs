@@ -4383,3 +4383,239 @@ async fn bench_am_send() {
         assert_rma_balanced(&b);
     }
 }
+
+/// What the caller of [`a_finished_get_ends_while_its_renewal_waits`] does.
+#[derive(Clone, Copy, Debug)]
+enum GetCaller {
+    /// Drops its future while the GET runs.
+    Cancels,
+    /// Waits for the data.
+    Waits,
+}
+
+/// An RDMA GET ends when UCX finishes it, also while a lease renewal waits
+/// for admission: the destination's hold is released, and a waiting caller
+/// gets its data.
+///
+/// The GET's task renews the lease beside the GET. It once renewed in a
+/// `select!` arm, and an arm's body runs alone. While a renewal waited for
+/// admission on a full send channel, the task did not poll the GET, so a
+/// finished GET kept its destination pinned, and its caller waited, until the
+/// renewal was admitted.
+///
+/// The consumer's messenger transport holds every `_rv_lease_renew` frame at
+/// a gate whose channel nobody reads. The owner's progress thread is held, so
+/// the GET cannot finish before a renewal waits. The owner's 10 s lease
+/// timeout puts the first renewal 5 s in, and keeps its reaper out of the
+/// test.
+async fn a_finished_get_ends_while_its_renewal_waits(caller: GetCaller) {
+    use crate::ext::{
+        AdmissionGate, HealthCheckError, MessageType, SendOutcome, Transport, TransportAdapter,
+        TransportError, TransportErrorHandler, TransportKey,
+    };
+    use crate::rendezvous::rdma::{RdmaConfig, RdmaRendezvousConfig};
+    use crate::{ShutdownPolicy, Velo, WorkerAddress};
+    use futures::future::BoxFuture;
+
+    type Frame = (
+        InstanceId,
+        Bytes,
+        Bytes,
+        MessageType,
+        Arc<dyn TransportErrorHandler>,
+    );
+    /// TCP, with every `_rv_lease_renew` frame held at `gate`.
+    struct DelayedRenewal {
+        tcp: Arc<dyn Transport>,
+        gate: AdmissionGate<Frame>,
+        waiting: tokio::sync::Notify,
+    }
+    impl Transport for DelayedRenewal {
+        fn key(&self) -> TransportKey {
+            self.tcp.key()
+        }
+        fn address(&self) -> WorkerAddress {
+            self.tcp.address()
+        }
+        fn register(&self, peer: PeerInfo) -> Result<(), TransportError> {
+            self.tcp.register(peer)
+        }
+        fn unregister(&self, id: InstanceId) {
+            self.tcp.unregister(id);
+        }
+        fn send_message(
+            &self,
+            id: InstanceId,
+            h: Bytes,
+            p: Bytes,
+            ty: MessageType,
+            err: Arc<dyn TransportErrorHandler>,
+        ) -> SendOutcome {
+            if ty == MessageType::Message
+                && h.windows(b"_rv_lease_renew".len())
+                    .any(|w| w == b"_rv_lease_renew")
+            {
+                let outcome = self.gate.send((id, h, p, ty, err));
+                assert!(matches!(outcome, SendOutcome::Pending(_)));
+                self.waiting.notify_one();
+                return outcome;
+            }
+            self.tcp.send_message(id, h, p, ty, err)
+        }
+        fn start(
+            &self,
+            id: InstanceId,
+            a: TransportAdapter,
+            rt: tokio::runtime::Handle,
+        ) -> BoxFuture<'_, anyhow::Result<()>> {
+            self.tcp.start(id, a, rt)
+        }
+        fn check_health(
+            &self,
+            id: InstanceId,
+            t: Duration,
+        ) -> BoxFuture<'_, Result<(), HealthCheckError>> {
+            self.tcp.check_health(id, t)
+        }
+        fn closed(&self) -> BoxFuture<'_, ()> {
+            self.tcp.closed()
+        }
+        fn shutdown(&self) {
+            self.tcp.shutdown();
+        }
+    }
+
+    fn tcp() -> Arc<dyn Transport> {
+        Arc::new(
+            crate::transports::tcp::TcpTransportBuilder::new()
+                .from_listener(std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+                .unwrap()
+                .build()
+                .unwrap(),
+        )
+    }
+    let (tx, rx) = flume::bounded(0);
+    let slow = Arc::new(DelayedRenewal {
+        tcp: tcp(),
+        gate: AdmissionGate::new(tx, tokio::runtime::Handle::current()),
+        waiting: Default::default(),
+    });
+    let make_ucx = || {
+        Arc::new(
+            UcxTransportBuilder::new()
+                .tls("tcp")
+                .allow_software_rma(true)
+                .build()
+                .unwrap(),
+        )
+    };
+    let src = make_ucx();
+    let dst = make_ucx();
+    let owner = Velo::builder()
+        .add_transport(tcp())
+        .add_ucx_transport(src.clone())
+        .rdma_config(RdmaConfig {
+            rendezvous: RdmaRendezvousConfig {
+                lease_timeout: Duration::from_secs(10),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    let consumer = Velo::builder()
+        .add_transport(slow.clone())
+        .add_ucx_transport(dst.clone())
+        .build()
+        .await
+        .unwrap();
+    consumer.register_peer(owner.peer_info()).unwrap();
+    owner.register_peer(consumer.peer_info()).unwrap();
+    consumer
+        .wait_for_handler(owner.instance_id(), "_rv_lease_renew")
+        .await
+        .unwrap();
+    let handle = owner.register_data_pinned(&vec![17; 512 * 1024]).await;
+    // The first GET wires up UCX, so the held one below is only a GET.
+    let (warm, id) = consumer.get_pinned(handle).await.unwrap();
+    assert_eq!(warm[0], 17);
+    consumer.detach(handle, id).await.unwrap();
+    drop(warm);
+    let owner_hold = hold_at(
+        &src.shared.progress_hold,
+        &src.shared.progress_held,
+        "owner",
+    )
+    .await;
+    let v = consumer.clone();
+    let mut getter = tokio::spawn(async move { v.get_pinned(handle).await });
+    assert!(
+        wait_until(T, || dst.live_rkeys() > 0).await,
+        "GET must be posted"
+    );
+    tokio::time::timeout(Duration::from_secs(12), slow.waiting.notified())
+        .await
+        .expect("no renewal reached the gate");
+    if let GetCaller::Cancels = caller {
+        getter.abort();
+    }
+    drop(owner_hold);
+    assert!(
+        wait_until(T, || dst.live_rkeys() == 0).await,
+        "UCX never finished the GET"
+    );
+    let ended = match caller {
+        GetCaller::Cancels => {
+            assert!((&mut getter).await.unwrap_err().is_cancelled());
+            None
+        }
+        GetCaller::Waits => Some(tokio::time::timeout(Duration::from_secs(2), &mut getter).await),
+    };
+    let released = wait_until(Duration::from_secs(1), || {
+        consumer.rdma_in_flight_transfers() == 0
+    })
+    .await;
+    // Admit the waiting renewal, so a failed run still shuts down.
+    if let Ok(Ok((id, h, p, ty, err))) =
+        tokio::time::timeout(Duration::from_millis(100), rx.recv_async()).await
+    {
+        let _ = slow.tcp.send_message(id, h, p, ty, err);
+    }
+    let got = match ended {
+        Some(Ok(joined)) => Some(joined.expect("the GET's caller panicked")),
+        Some(Err(_)) => {
+            getter.abort();
+            None
+        }
+        None => None,
+    };
+    if let Some(Ok((_, id))) = &got {
+        consumer.detach(handle, *id).await.unwrap();
+    }
+    assert!(wait_until(T, || consumer.rdma_in_flight_transfers() == 0).await);
+    consumer.shutdown(ShutdownPolicy::Timeout(T)).await;
+    owner.shutdown(ShutdownPolicy::Timeout(T)).await;
+    assert!(
+        released,
+        "{caller:?}: UCX finished the GET, but the waiting renewal kept its destination"
+    );
+    if let GetCaller::Waits = caller {
+        let (data, _) = got
+            .expect("the caller waited for the renewal after UCX finished the GET")
+            .expect("the GET failed");
+        assert_eq!(data[0], 17);
+    }
+}
+
+/// See [`a_finished_get_ends_while_its_renewal_waits`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_get_releases_its_destination_while_its_renewal_waits() {
+    a_finished_get_ends_while_its_renewal_waits(GetCaller::Cancels).await;
+}
+
+/// See [`a_finished_get_ends_while_its_renewal_waits`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_caller_gets_its_data_while_its_renewal_waits() {
+    a_finished_get_ends_while_its_renewal_waits(GetCaller::Waits).await;
+}

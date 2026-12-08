@@ -159,6 +159,13 @@ and a callee that must not block or call back (rule 2).
   send. Registration and the heartbeat handler set `HubClient::recovered()`
   under the state lock, and deadlocked an observer that held a borrow and
   called `ext_typed()`.
+- A task that releases a guard when its work ends must keep polling that
+  work while it waits on anything else. A `tokio::select!` arm's body runs
+  alone: no other branch is polled until it returns. An RDMA GET's task
+  renewed its lease in an arm's body. While a renewal waited for admission on
+  a full send channel, the task did not see the GET finish, and kept the
+  destination reserved and the caller waiting. Select the work against the
+  whole side loop (`renew_every` in `rendezvous/consumer.rs`).
 
 **Failure.** A peer-table mutex around route writes deadlocked. An unregister
 held it and waited for the shard that a failing send held, and the send's error
@@ -183,13 +190,17 @@ when the callback waits for its lock: the lock's strong count is then 3. Cover
 each way a transport reports during a send. Wait on a channel each thread
 sends to when it finishes, then join it, so a deadlock fails the test in time
 and a panic fails it too. A runtime's drop waits for its blocking tasks, so a
-deadlocked `spawn_blocking` hangs the test instead.
+deadlocked `spawn_blocking` hangs the test instead. For a task that waits on a
+side effect, hold the side effect at a gate whose channel nobody reads, let
+the work finish, and check that the task releases within 1 s.
 
 Test: `transports::tests::a_refused_registration_can_return_to_an_inline_error_handler`,
 `transports::tests::an_earlier_sends_failure_reported_by_a_later_send_waits_for_its_route`,
 `transports::tests::unregister_does_not_block_registration_from_an_active_send_error_handler`
 and `transports::tests::a_send_error_handler_can_register_a_peer_whose_registration_runs`
-(`lib/velo/src/transports/tests.rs`).
+(`lib/velo/src/transports/tests.rs`);
+`transports::ucx::transport::tests::a_cancelled_get_releases_its_destination_while_its_renewal_waits`
+(`lib/velo/src/transports/ucx/tests.rs`).
 
 ## 4. Tear down in the order of what depends on what
 
