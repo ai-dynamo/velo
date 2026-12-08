@@ -663,11 +663,13 @@ impl Transport for FailingResponseTransport {
     }
 }
 
-/// If `_rv_acquire` grants a deadline-free lease and the transport reports a
-/// failure through `on_error` while returning `SendOutcome::Admitted`, the
-/// owner must release the lease so `unregister_data` frees the slot.
+/// Invariant I2: any `TransportErrorHandler::on_error` after the transport
+/// returned `SendOutcome::Admitted` is ambiguous (a partial batch write can
+/// report a frame that already reached the peer), so the owner keeps the
+/// acquire lease rather than revoking a potentially live lease. Limitation:
+/// a public chunked `get` without a deadline keeps its slot until teardown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_orphaned_acquire_lease_is_released_when_transport_reports_on_error() {
+async fn an_acquire_reply_failed_through_on_error_keeps_its_lease() {
     let dir = tempfile::tempdir().unwrap();
     let failed = Arc::new(tokio::sync::Notify::new());
     let failing_uds = Arc::new(FailingResponseTransport {
@@ -694,8 +696,8 @@ async fn an_orphaned_acquire_lease_is_released_when_transport_reports_on_error()
 
     assert!(owner.velo.unregister_data(handle));
     assert!(
-        owner.velo.metadata(handle).await.is_err(),
-        "slot stayed alive after unregister_data: acquire lease leaked after Admitted + on_error"
+        owner.velo.metadata(handle).await.is_ok(),
+        "ambiguous on_error after Admitted must keep the lease"
     );
     shutdown([&owner, &consumer]).await;
 }
@@ -741,11 +743,11 @@ async fn an_orphaned_acquire_lease_is_released_when_admission_fails() {
     shutdown([&owner, &consumer]).await;
 }
 
-/// If the owner forgets the consumer between `_rv_acquire` and sending its
-/// reply, discovery resolves the consumer back, and the transport then fails
-/// the reply via `Admitted + on_error`, the owner must still release the lease.
+/// Invariant I2 after a discovery miss: when discovery resolves the peer and
+/// the transport reports `on_error` after `Admitted`, the failure is ambiguous
+/// so the owner keeps the lease rather than revoking a potentially live one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_orphaned_acquire_lease_is_released_after_discovery_miss_on_error() {
+async fn an_acquire_reply_failed_through_on_error_after_a_miss_keeps_its_lease() {
     use velo::ext::discovery::PeerDiscovery;
 
     struct StaticDiscovery(PeerInfo);
@@ -809,8 +811,8 @@ async fn an_orphaned_acquire_lease_is_released_after_discovery_miss_on_error() {
 
     assert!(owner.unregister_data(handle));
     assert!(
-        owner.metadata(handle).await.is_err(),
-        "slot stayed alive after unregister_data: acquire lease leaked after discovery miss + on_error"
+        owner.metadata(handle).await.is_ok(),
+        "ambiguous on_error after discovery miss must keep the lease"
     );
     owner
         .shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(2)))
@@ -819,4 +821,83 @@ async fn an_orphaned_acquire_lease_is_released_after_discovery_miss_on_error() {
         .velo
         .shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(2)))
         .await;
+}
+
+/// Invariant I1 case e: when the acquire reply misses the peer table and
+/// cannot be resolved (no discovery), the reply definitely never left and the
+/// owner ends the lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acquire_lease_is_ended_when_its_reply_misses_and_the_lookup_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let unregistered = Arc::new(tokio::sync::Notify::new());
+    let failing_uds = Arc::new(FailingResponseTransport {
+        inner: transport(Kind::Uds, &dir),
+        failed: Arc::new(tokio::sync::Notify::new()),
+        fail_admission: false,
+        on_max_message_size: std::sync::Mutex::new(None),
+    });
+    let owner = node_with_transports(vec![transport(Kind::Tcp, &dir), failing_uds.clone()]).await;
+    let consumer = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
+    let consumer_id = consumer.velo.instance_id();
+    owner.velo.register_peer(consumer.velo.peer_info()).unwrap();
+    consumer.velo.register_peer(owner.velo.peer_info()).unwrap();
+
+    let owner_velo = owner.velo.clone();
+    let notify = Arc::clone(&unregistered);
+    *failing_uds.on_max_message_size.lock().unwrap() = Some(Box::new(move || {
+        owner_velo.unregister_peer(consumer_id);
+        notify.notify_one();
+    }));
+
+    let len = 300 * 1024;
+    let handle = owner.velo.register_data(Bytes::from(vec![0x55; len]));
+    let get_task = tokio::spawn({
+        let consumer_velo = consumer.velo.clone();
+        async move { consumer_velo.get(handle).await }
+    });
+    tokio::time::timeout(DEADLINE, unregistered.notified())
+        .await
+        .expect("acquire handler never ran");
+    get_task.abort();
+
+    assert!(owner.velo.unregister_data(handle));
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while owner.velo.metadata(handle).await.is_ok() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "slot stayed alive after unregister_data: acquire lease leaked on failed miss"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    shutdown([&owner, &consumer]).await;
+}
+
+/// Invariant I2: a transport `on_error` reported after the acquire reply was
+/// already delivered (for example from a partial batch write) must never
+/// revoke a live lease that the consumer holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_reported_after_the_acquire_reply_was_written_keeps_the_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
+    let owner = node_with_transports(vec![uds.clone()]).await;
+    let reader = node(&dir, &[Kind::Uds]).await;
+    owner.velo.register_peer(reader.velo.peer_info()).unwrap();
+    reader.velo.register_peer(owner.velo.peer_info()).unwrap();
+    let handle = owner.velo.register_data(Bytes::from_static(b"data"));
+    uds.capture_report.store(true, Ordering::SeqCst);
+    let (data, lease) = reader.velo.get(handle).await.unwrap();
+    assert_eq!(data, Bytes::from_static(b"data"));
+    assert!(owner.velo.unregister_data(handle));
+    assert!(owner.velo.metadata(handle).await.is_ok());
+    uds.report
+        .lock()
+        .unwrap()
+        .take()
+        .expect("acquire reply error handler")();
+    assert!(
+        owner.velo.metadata(handle).await.is_ok(),
+        "late batch failure freed a slot while the reader still held lease {lease}"
+    );
+    reader.velo.detach(handle, lease).await.unwrap();
+    shutdown([&owner, &reader]).await;
 }

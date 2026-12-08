@@ -984,8 +984,7 @@ where
                     Ok(serialized) => {
                         let bytes = Bytes::from(serialized);
                         response_bytes = bytes.len();
-                        let on_undelivered = on_reply_failed
-                            .map(|hook| Box::new(move || hook(&output)) as UndeliveredHook);
+                        let on_undelivered = on_reply_failed.map(|hook| move || hook(&output));
                         send_response_with_hook(
                             backend,
                             origin,
@@ -1161,38 +1160,9 @@ fn get_response_error_handler() -> Arc<dyn crate::transports::TransportErrorHand
 ///
 /// `on_error` makes the transport error handler, and is called again only
 /// for the error reply.
-/// Runs a handler's undelivered-reply hook at most once across every failure
-/// path: route refusal, failed admission, discovery miss failure, or a
-/// transport `on_error` callback after `SendOutcome::Admitted`.
-struct Undelivered(parking_lot::Mutex<Option<UndeliveredHook>>);
-
-impl Undelivered {
-    fn new(hook: UndeliveredHook) -> Arc<Self> {
-        Arc::new(Self(parking_lot::Mutex::new(Some(hook))))
-    }
-
-    fn fire(&self) {
-        if let Some(hook) = self.0.lock().take() {
-            hook();
-        }
-    }
-}
-
-struct UndeliveredErrorHandler {
-    inner: Arc<dyn crate::transports::TransportErrorHandler>,
-    undelivered: Arc<Undelivered>,
-}
-
-impl crate::transports::TransportErrorHandler for UndeliveredErrorHandler {
-    fn on_error(&self, header: Bytes, payload: Bytes, error: String) {
-        self.undelivered.fire();
-        self.inner.on_error(header, payload, error);
-    }
-}
-
-struct ReplyDelivery {
+struct ReplyDelivery<H> {
     on_failure: Option<DispatchFailure>,
-    on_undelivered: Option<UndeliveredHook>,
+    on_undelivered: Option<H>,
 }
 
 #[inline]
@@ -1212,7 +1182,7 @@ pub(crate) async fn send_reply(
         response_id,
         frame,
         on_error,
-        ReplyDelivery {
+        ReplyDelivery::<fn()> {
             on_failure,
             on_undelivered: None,
         },
@@ -1221,51 +1191,42 @@ pub(crate) async fn send_reply(
 }
 
 #[inline]
-async fn send_reply_inner(
+async fn send_reply_inner<H: FnOnce() + Send + 'static>(
     backend: &Arc<VeloBackend>,
     origin: Option<TransportOrigin>,
     strict: bool,
     response_id: ResponseId,
     frame: OutboundFrame,
     on_error: impl Fn() -> Arc<dyn crate::transports::TransportErrorHandler>,
-    delivery: ReplyDelivery,
+    delivery: ReplyDelivery<H>,
 ) -> Result<()> {
     let ReplyDelivery {
         on_failure,
         on_undelivered,
     } = delivery;
-    let undelivered = on_undelivered.map(Undelivered::new);
-    let send_error_handler: Arc<dyn crate::transports::TransportErrorHandler> = match &undelivered {
-        Some(undelivered) => Arc::new(UndeliveredErrorHandler {
-            inner: on_error(),
-            undelivered: Arc::clone(undelivered),
-        }),
-        None => on_error(),
-    };
     let worker = WorkerId::from_u64(response_id.worker_id());
     let message_type = frame.message_type;
-    let error =
-        match backend.try_send_reply_to_worker(worker, origin, strict, frame, send_error_handler) {
-            Ok(Ok(outcome)) => match admitted(outcome).await {
-                Ok(()) => return Ok(()),
-                Err(error) => error,
-            },
-            Ok(Err(error)) => error,
-            Err(miss) => {
-                let reply = ReplyTo {
-                    origin,
-                    response_id,
-                    message_type,
-                    on_error: on_error(),
-                    undelivered,
-                };
-                // Boxed, so a hit's future does not carry the miss's state.
-                Box::pin(finish_reply_miss(backend, miss, reply, on_failure)).await;
-                return Ok(());
-            }
-        };
-    if let Some(undelivered) = undelivered {
-        undelivered.fire();
+    let error = match backend.try_send_reply_to_worker(worker, origin, strict, frame, on_error()) {
+        Ok(Ok(outcome)) => match admitted(outcome).await {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        },
+        Ok(Err(error)) => error,
+        Err(miss) => {
+            let reply = ReplyTo {
+                origin,
+                response_id,
+                message_type,
+                on_error: on_error(),
+                undelivered: on_undelivered.map(|h| Box::new(h) as UndeliveredHook),
+            };
+            // Boxed, so a hit's future does not carry the miss's state.
+            Box::pin(finish_reply_miss(backend, miss, reply, on_failure)).await;
+            return Ok(());
+        }
+    };
+    if let Some(hook) = on_undelivered {
+        hook();
     }
     Err(replace_refused(
         backend,
@@ -1285,7 +1246,7 @@ struct ReplyTo {
     response_id: ResponseId,
     message_type: MessageType,
     on_error: Arc<dyn crate::transports::TransportErrorHandler>,
-    undelivered: Option<Arc<Undelivered>>,
+    undelivered: Option<UndeliveredHook>,
 }
 
 /// Finish a reply that missed the table, on the messenger's tracker. A
@@ -1314,8 +1275,8 @@ async fn finish_reply_miss(
             on_error,
             undelivered,
         } = reply;
-        if let Some(undelivered) = undelivered {
-            undelivered.fire();
+        if let Some(hook) = undelivered {
+            hook();
         }
         let error =
             replace_refused(&backend, error, origin, response_id, message_type, on_error).await;
@@ -1521,7 +1482,7 @@ async fn send_response(
         response_id,
         headers,
         payload,
-        ReplyDelivery {
+        ReplyDelivery::<fn()> {
             on_failure: Some(on_failure),
             on_undelivered: None,
         },
@@ -1529,14 +1490,14 @@ async fn send_response(
     .await
 }
 
-async fn send_response_with_hook(
+async fn send_response_with_hook<H: FnOnce() + Send + 'static>(
     backend: Arc<VeloBackend>,
     origin: Option<TransportOrigin>,
     strict: bool,
     response_id: ResponseId,
     headers: Option<std::collections::HashMap<String, String>>,
     payload: Bytes,
-    delivery: ReplyDelivery,
+    delivery: ReplyDelivery<H>,
 ) -> Result<()> {
     let header = match encode_response_header(response_id, Outcome::Ok, headers) {
         Ok(header) => header,

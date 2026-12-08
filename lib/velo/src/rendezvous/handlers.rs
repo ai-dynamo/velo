@@ -49,15 +49,19 @@ pub fn create_rv_metadata_handler(store: Arc<DataStore>) -> crate::Handler {
 /// consumer gets never changes what it must do afterwards: both carry a lease,
 /// and both end in a detach or a release.
 ///
-/// Rule: a lease granted by `_rv_acquire` ends on every path where its reply
-/// does not reach the consumer. `on_reply_failed` detaches the lease once
-/// across every undelivered path (serialization or header encoding failure,
-/// route refusal, failed admission, failed discovery miss, and a transport
-/// `on_error` callback after `SendOutcome::Admitted`). `DataStore::end_lease`
-/// consumes the lease id atomically, so a lease can never be released twice.
-/// When the reply does reach the wire and the consumer gives up later, a
-/// bounded fetch or RDMA lease ends via the store reaper (or the slot TTL); a
-/// public chunked `get` carries no deadline by design.
+/// Rule: the owner ends an `_rv_acquire` lease when its reply definitely did
+/// not leave this node, and only then. That covers serialization or header
+/// encoding failure, route refusal before `Transport::send_message`, failed
+/// admission (`SendOutcome::Pending` resolving to `Err`), a failed discovery
+/// miss, and a request whose response type carries no output.
+///
+/// Any `TransportErrorHandler::on_error` after the transport took the frame
+/// is ambiguous, because a partial batch write can report a frame that already
+/// reached the peer. The owner keeps the lease in that case so it never
+/// revokes a live lease. Limitation: a public chunked `get` without a deadline
+/// keeps its slot until owner teardown when its acquire reply fails
+/// ambiguously; bounded fetches and RDMA leases still end through the reaper
+/// or the slot TTL.
 pub fn create_rv_acquire_handler(store: Arc<DataStore>) -> crate::Handler {
     let cleanup_store = Arc::clone(&store);
     crate::Handler::typed_unary(
