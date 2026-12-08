@@ -1232,6 +1232,7 @@ fn normalize_lease_timeout(configured: std::time::Duration) -> std::time::Durati
 /// released a lease it failed to return. It is a real gap nonetheless, and the
 /// honest fix is an owner-side TTL on chunked leases, which is named as future
 /// work in the milestone plan rather than smuggled into this phase.
+/// Armed from the acquire answer, so a dropped future ends the lease.
 #[must_use = "the lease is released when this is dropped; call disarm() to keep it"]
 pub(crate) struct LeaseGuard {
     store: Arc<store::DataStore>,

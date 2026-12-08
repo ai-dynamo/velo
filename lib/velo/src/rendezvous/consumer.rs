@@ -128,6 +128,7 @@ impl Consumer {
         let offer = rdma_offer(manager, target_worker, &route);
         let offered = offer.is_some();
         let response = acquire(client, handle, route, offer, lease_timeout).await?;
+        let lease = manager.lease_guard_on(handle, response.lease_id(), Some(client), Some(route));
 
         match response {
             AcquireResponse::Ready {
@@ -151,16 +152,28 @@ impl Consumer {
                 )
                 .await
                 {
-                    Ok(data) => Ok((data.freeze(), lease_id)),
+                    Ok(data) => Ok((data.freeze(), lease.disarm())),
                     Err(e) => {
                         abandon(client, handle, lease_id, route, &e).await;
+                        lease.disarm();
                         Err(e)
                     }
                 }
             }
             #[cfg(all(target_os = "linux", feature = "ucx"))]
-            AcquireResponse::Rdma { lease_id, .. } if !offered => {
-                unsolicited_rdma(client, handle, lease_id, route, limit, lease_timeout).await
+            AcquireResponse::Rdma { .. } if !offered => {
+                unsolicited_rdma(
+                    manager,
+                    client,
+                    handle,
+                    lease,
+                    route,
+                    FetchLimits {
+                        limit,
+                        lease_timeout,
+                    },
+                )
+                .await
             }
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             AcquireResponse::Rdma {
@@ -178,6 +191,7 @@ impl Consumer {
                 {
                     let refused = PayloadTooLarge { len, limit }.into();
                     abandon(client, handle, lease_id, route, &refused).await;
+                    lease.disarm();
                     return Err(refused);
                 }
                 match rdma_pull(
@@ -194,13 +208,13 @@ impl Consumer {
                     // ordinary `Bytes` with no relationship to the pool and the
                     // space goes back immediately. `get_pinned` is the version
                     // that skips this copy.
-                    Ok(buf) => Ok((Bytes::copy_from_slice(&buf), lease_id)),
+                    Ok(buf) => Ok((Bytes::copy_from_slice(&buf), lease.disarm())),
                     Err(reason) => {
                         fallback_chunked(
                             manager,
                             client,
                             handle,
-                            lease_id,
+                            lease,
                             route,
                             reason,
                             FetchLimits {
@@ -213,9 +227,20 @@ impl Consumer {
                 }
             }
             #[cfg(not(all(target_os = "linux", feature = "ucx")))]
-            AcquireResponse::Rdma { lease_id, .. } => {
+            AcquireResponse::Rdma { .. } => {
                 let _ = offered;
-                unsolicited_rdma(client, handle, lease_id, route, limit, lease_timeout).await
+                unsolicited_rdma(
+                    manager,
+                    client,
+                    handle,
+                    lease,
+                    route,
+                    FetchLimits {
+                        limit,
+                        lease_timeout,
+                    },
+                )
+                .await
             }
         }
     }
@@ -239,11 +264,22 @@ impl Consumer {
         let offer = rdma_offer(manager, target_worker, &route);
         let offered = offer.is_some();
         let response = acquire(client, handle, route, offer, None).await?;
+        let lease = manager.lease_guard_on(handle, response.lease_id(), Some(client), Some(route));
 
         match response {
-            AcquireResponse::Rdma { lease_id, .. } if !offered => {
-                let (data, lease_id) =
-                    unsolicited_rdma(client, handle, lease_id, route, u64::MAX, None).await?;
+            AcquireResponse::Rdma { .. } if !offered => {
+                let (data, lease_id) = unsolicited_rdma(
+                    manager,
+                    client,
+                    handle,
+                    lease,
+                    route,
+                    FetchLimits {
+                        limit: u64::MAX,
+                        lease_timeout: None,
+                    },
+                )
+                .await?;
                 let lease = manager.lease_guard_on(handle, lease_id, Some(client), Some(route));
                 let buf = copy_into_pool(manager, &data).await?;
                 Ok((buf, lease.disarm()))
@@ -264,7 +300,7 @@ impl Consumer {
                 )
                 .await
                 {
-                    Ok(buf) => Ok((buf, lease_id)),
+                    Ok(buf) => Ok((buf, lease.disarm())),
                     Err(reason) => {
                         // The fallback returns a *fresh* lease, and the copy
                         // below can still fail — a pool under pressure, a
@@ -274,7 +310,7 @@ impl Consumer {
                             manager,
                             client,
                             handle,
-                            lease_id,
+                            lease,
                             route,
                             reason,
                             FetchLimits {
@@ -312,8 +348,6 @@ impl Consumer {
                 .await
                 {
                     Ok(data) => {
-                        let lease =
-                            manager.lease_guard_on(handle, lease_id, Some(client), Some(route));
                         let buf = copy_into_pool(manager, &data).await?;
                         Ok((buf, lease.disarm()))
                     }
@@ -323,6 +357,7 @@ impl Consumer {
                                 "Failed to detach lease {lease_id} after pull failure: {cleanup_err}"
                             );
                         }
+                        lease.disarm();
                         Err(e)
                     }
                 }
@@ -345,6 +380,7 @@ impl Consumer {
         let offer = rdma_offer(manager, target_worker, &route);
         let offered = offer.is_some();
         let response = acquire(client, handle, route, offer, None).await?;
+        let lease = manager.lease_guard_on(handle, response.lease_id(), Some(client), Some(route));
 
         match response {
             AcquireResponse::Ready {
@@ -368,7 +404,7 @@ impl Consumer {
                 )
                 .await
                 {
-                    Ok(()) => Ok(lease_id),
+                    Ok(()) => Ok(lease.disarm()),
                     Err(e) => {
                         // Best-effort cleanup: release read lock to prevent owner-side leak
                         if let Err(cleanup_err) = detach(client, handle, lease_id, route).await {
@@ -376,14 +412,25 @@ impl Consumer {
                                 "Failed to detach lease {lease_id} after pull failure: {cleanup_err}"
                             );
                         }
+                        lease.disarm();
                         Err(e)
                     }
                 }
             }
             #[cfg(all(target_os = "linux", feature = "ucx"))]
-            AcquireResponse::Rdma { lease_id, .. } if !offered => {
-                let (data, lease_id) =
-                    unsolicited_rdma(client, handle, lease_id, route, u64::MAX, None).await?;
+            AcquireResponse::Rdma { .. } if !offered => {
+                let (data, lease_id) = unsolicited_rdma(
+                    manager,
+                    client,
+                    handle,
+                    lease,
+                    route,
+                    FetchLimits {
+                        limit: u64::MAX,
+                        lease_timeout: None,
+                    },
+                )
+                .await?;
                 let lease = manager.lease_guard_on(handle, lease_id, Some(client), Some(route));
                 dest.write_chunk(0, &data)?;
                 Ok(lease.disarm())
@@ -406,13 +453,13 @@ impl Consumer {
                 )
                 .await
                 {
-                    Ok(()) => Ok(lease_id),
+                    Ok(()) => Ok(lease.disarm()),
                     Err(reason) => {
                         let (data, lease_id) = fallback_chunked(
                             manager,
                             client,
                             handle,
-                            lease_id,
+                            lease,
                             route,
                             reason,
                             FetchLimits {
@@ -432,10 +479,20 @@ impl Consumer {
                 }
             }
             #[cfg(not(all(target_os = "linux", feature = "ucx")))]
-            AcquireResponse::Rdma { lease_id, .. } => {
+            AcquireResponse::Rdma { .. } => {
                 let _ = offered;
-                let (data, lease_id) =
-                    unsolicited_rdma(client, handle, lease_id, route, u64::MAX, None).await?;
+                let (data, lease_id) = unsolicited_rdma(
+                    manager,
+                    client,
+                    handle,
+                    lease,
+                    route,
+                    FetchLimits {
+                        limit: u64::MAX,
+                        lease_timeout: None,
+                    },
+                )
+                .await?;
                 let lease = manager.lease_guard_on(handle, lease_id, Some(client), Some(route));
                 dest.write_chunk(0, &data)?;
                 Ok(lease.disarm())
@@ -1110,11 +1167,12 @@ async fn fallback_chunked(
     manager: &RendezvousManager,
     client: &Arc<ActiveMessageClient>,
     handle: DataHandle,
-    lease_id: u64,
+    lease: super::LeaseGuard,
     route: TransferRoute,
     fallback: RdmaFallback,
     limits: FetchLimits,
 ) -> Result<(Bytes, u64)> {
+    let lease_id = lease.lease_id;
     let store = manager.data_store();
     store.record_path(fallback.reason);
     tracing::warn!(
@@ -1131,7 +1189,16 @@ async fn fallback_chunked(
     if let Err(e) = detach(client, handle, lease_id, route).await {
         tracing::warn!(%handle, error = %e, "rendezvous: could not detach before falling back");
     }
-    chunked_only(client, handle, route, limits.limit, limits.lease_timeout).await
+    lease.disarm();
+    chunked_only(
+        manager,
+        client,
+        handle,
+        route,
+        limits.limit,
+        limits.lease_timeout,
+    )
+    .await
 }
 
 /// An owner answered `Rdma` to an acquire that carried no offer.
@@ -1140,13 +1207,14 @@ async fn fallback_chunked(
 /// that ignored a missing offer (for example on a non-UCX named route). Detach
 /// that lease and re-acquire chunked with no offer.
 async fn unsolicited_rdma(
+    manager: &RendezvousManager,
     client: &Arc<ActiveMessageClient>,
     handle: DataHandle,
-    lease_id: u64,
+    lease: super::LeaseGuard,
     route: TransferRoute,
-    limit: u64,
-    lease_timeout: Option<std::time::Duration>,
+    limits: FetchLimits,
 ) -> Result<(Bytes, u64)> {
+    let lease_id = lease.lease_id;
     tracing::warn!(
         %handle,
         "rendezvous: owner answered with an RDMA descriptor for an acquire that offered \
@@ -1155,7 +1223,16 @@ async fn unsolicited_rdma(
     if let Err(e) = detach(client, handle, lease_id, route).await {
         tracing::warn!(%handle, error = %e, "rendezvous: could not detach before falling back");
     }
-    chunked_only(client, handle, route, limit, lease_timeout).await
+    lease.disarm();
+    chunked_only(
+        manager,
+        client,
+        handle,
+        route,
+        limits.limit,
+        limits.lease_timeout,
+    )
+    .await
 }
 
 /// Acquire with no offer and pull the chunks.
@@ -1165,6 +1242,7 @@ async fn unsolicited_rdma(
 /// than recursing — a retry loop here would turn one such owner into an
 /// unbounded storm of round trips.
 async fn chunked_only(
+    manager: &RendezvousManager,
     client: &Arc<ActiveMessageClient>,
     handle: DataHandle,
     route: TransferRoute,
@@ -1172,7 +1250,9 @@ async fn chunked_only(
     lease_timeout: Option<std::time::Duration>,
 ) -> Result<(Bytes, u64)> {
     let target_worker = handle.worker_id();
-    match acquire(client, handle, route, None, lease_timeout).await? {
+    let response = acquire(client, handle, route, None, lease_timeout).await?;
+    let lease = manager.lease_guard_on(handle, response.lease_id(), Some(client), Some(route));
+    match response {
         AcquireResponse::Ready {
             lease_id,
             transfer_id,
@@ -1194,9 +1274,10 @@ async fn chunked_only(
             )
             .await
             {
-                Ok(data) => Ok((data.freeze(), lease_id)),
+                Ok(data) => Ok((data.freeze(), lease.disarm())),
                 Err(e) => {
                     abandon(client, handle, lease_id, route, &e).await;
+                    lease.disarm();
                     Err(e)
                 }
             }
@@ -1209,6 +1290,7 @@ async fn chunked_only(
                     "rendezvous: could not detach an unusable lease"
                 );
             }
+            lease.disarm();
             anyhow::bail!(
                 "rendezvous owner answered {handle} with an RDMA descriptor for an acquire that \
                  carried no offer; refusing to retry"

@@ -27,6 +27,8 @@ pub(super) struct CappedUds {
     pub(super) on_max_message_size: Mutex<Option<Hook>>,
     pub(super) before_message: Mutex<Option<(usize, Hook)>>,
     pub(super) after_register: Mutex<Option<Hook>>,
+    pub(super) hold_chunk: Mutex<Option<Hook>>,
+    pub(super) hold_first_response: Mutex<Option<Hook>>,
     outbound_messages: AtomicUsize,
 }
 
@@ -43,6 +45,8 @@ impl CappedUds {
             on_max_message_size: Mutex::new(None),
             before_message: Mutex::new(None),
             after_register: Mutex::new(None),
+            hold_chunk: Mutex::new(None),
+            hold_first_response: Mutex::new(None),
             outbound_messages: AtomicUsize::new(0),
         })
     }
@@ -104,6 +108,18 @@ impl Transport for CappedUds {
                 format!("frame of {size} exceeds {capacity}"),
             );
             return SendOutcome::Admitted;
+        }
+        if message_type == MessageType::Response {
+            let hook = self.hold_first_response.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            if payload.len() > 1024 {
+                let hook = self.hold_chunk.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
         }
         if message_type == MessageType::Response {
             if self.capture_report.swap(false, Ordering::SeqCst) {
