@@ -411,15 +411,20 @@ async fn every_staged_frame_follows_the_call_route() {
     }
 }
 
-/// When the owner loses the requester's arrival transport mid-transfer,
-/// strict replies on `_rv_acquire` and `_rv_pull` refuse to move the staged
-/// chunks onto TCP and return a short error reply instead.
-#[tokio::test]
+/// When the owner loses the requester's arrival transport after granting
+/// `_rv_acquire` and before answering `_rv_pull`, strict replies refuse to
+/// move the staged chunks onto TCP and return a short error reply instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn staged_bytes_do_not_reroute_after_the_owner_loses_the_named_route() {
     let dir = tempfile::tempdir().unwrap();
-    let (owner, consumer) = pair(&dir, &[Kind::Tcp, Kind::Uds], &[Kind::Tcp, Kind::Uds]).await;
+    let owner = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
+    let consumer_uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
+    let consumer =
+        node_with_transports(vec![transport(Kind::Tcp, &dir), consumer_uds.clone()]).await;
     let owner_id = owner.velo.instance_id();
     let consumer_id = consumer.velo.instance_id();
+    owner.velo.register_peer(consumer.velo.peer_info()).unwrap();
+    consumer.velo.register_peer(owner.velo.peer_info()).unwrap();
     owner.velo.available_handlers(consumer_id).await.unwrap();
     consumer.velo.available_handlers(owner_id).await.unwrap();
 
@@ -430,6 +435,22 @@ async fn staged_bytes_do_not_reroute_after_the_owner_loses_the_named_route() {
         consumer_id,
         WorkerAddress::from_encoded(Bytes::from(filtered)),
     );
+    // The consumer's 1st outbound UDS message is `_rv_acquire` (which the owner
+    // grants on UDS) and its 2nd is `_rv_pull`. Drop UDS on the owner right
+    // before `_rv_pull` leaves the consumer so only `_rv_pull`'s strict reply
+    // keeps the 300 KiB chunk off TCP.
+    let owner_velo = owner.velo.clone();
+    *consumer_uds.before_message.lock().unwrap() = Some((
+        2,
+        Box::new(move || {
+            owner_velo.register_peer(filtered_peer).unwrap();
+            assert_eq!(
+                owner_velo.peer_transports(consumer_id),
+                Some(vec!["tcp".into()])
+            );
+        }),
+    ));
+
     let tcp_response_bytes = || {
         owner
             .reg
@@ -459,29 +480,34 @@ async fn staged_bytes_do_not_reroute_after_the_owner_loses_the_named_route() {
     let len = 300 * 1024;
     let mut response = None;
     let seen = traffic(&owner.reg, &consumer.reg, async {
-        let call = owner
-            .velo
-            .unary("echo_len")
-            .unwrap()
-            .transport("uds")
-            .raw_payload(Bytes::from(vec![1; len]))
-            .instance(consumer_id)
-            .timeout(DEADLINE)
-            .send();
-        // The current-thread runtime cannot run the consumer until this task yields.
-        owner.velo.register_peer(filtered_peer).unwrap();
-        assert_eq!(
-            owner.velo.peer_transports(consumer_id),
-            Some(vec!["tcp".into()])
+        response = Some(
+            owner
+                .velo
+                .unary("echo_len")
+                .unwrap()
+                .transport("uds")
+                .raw_payload(Bytes::from(vec![1; len]))
+                .instance(consumer_id)
+                .timeout(DEADLINE)
+                .send()
+                .await,
         );
-        response = Some(call.await);
     })
     .await;
     assert!(
         response.as_ref().is_some_and(Result::is_err),
-        "expected strict reply failure after losing UDS route, got {response:?}"
+        "expected strict reply failure after losing UDS route mid-transfer, got {response:?}"
     );
     assert_eq!(seen.a_to_b.get(&("uds".into(), "message".into())), Some(&1));
+    assert!(
+        seen.b_to_a
+            .get(&("uds".into(), "message".into()))
+            .copied()
+            .unwrap_or(0)
+            >= 2,
+        "expected both _rv_acquire and _rv_pull on UDS: {:?}",
+        seen.b_to_a
+    );
     let rerouted_bytes = tcp_response_bytes() - before;
     assert!(
         rerouted_bytes < len as u64,

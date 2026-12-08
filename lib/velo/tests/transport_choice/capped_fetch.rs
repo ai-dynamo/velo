@@ -14,13 +14,17 @@ use velo::ext::{
     TransportError, TransportErrorHandler, TransportKey, TransportObservability, WorkerAddress,
 };
 
+type Hook = Box<dyn FnOnce() + Send>;
+
 pub(super) struct CappedUds {
     pub(super) inner: Arc<dyn Transport>,
     pub(super) capacity: AtomicUsize,
     pub(super) rejected_bytes: AtomicUsize,
     pub(super) rejected: Notify,
-    pub(super) before_response: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    pub(super) on_max_message_size: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(super) before_response: Mutex<Option<Hook>>,
+    pub(super) on_max_message_size: Mutex<Option<Hook>>,
+    pub(super) before_message: Mutex<Option<(usize, Hook)>>,
+    outbound_messages: AtomicUsize,
 }
 
 impl CappedUds {
@@ -32,6 +36,8 @@ impl CappedUds {
             rejected: Notify::new(),
             before_response: Mutex::new(None),
             on_max_message_size: Mutex::new(None),
+            before_message: Mutex::new(None),
+            outbound_messages: AtomicUsize::new(0),
         })
     }
 }
@@ -91,6 +97,20 @@ impl Transport for CappedUds {
         }
         if message_type == MessageType::Response {
             let action = self.before_response.lock().unwrap().take();
+            if let Some(action) = action {
+                action();
+            }
+        }
+        if message_type == MessageType::Message {
+            let n = self.outbound_messages.fetch_add(1, Ordering::Relaxed) + 1;
+            let action = {
+                let mut guard = self.before_message.lock().unwrap();
+                if guard.as_ref().is_some_and(|(at, _)| *at == n) {
+                    guard.take().map(|(_, f)| f)
+                } else {
+                    None
+                }
+            };
             if let Some(action) = action {
                 action();
             }
