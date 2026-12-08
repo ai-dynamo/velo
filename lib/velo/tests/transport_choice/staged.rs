@@ -566,3 +566,257 @@ async fn an_orphaned_acquire_lease_is_released_when_strict_reply_fails() {
     );
     shutdown([&owner, &consumer]).await;
 }
+
+/// Transport wrapper with unknown frame capacity (`max_message_size() == None`)
+/// that rejects `MessageType::Response` frames via `on_error` while still
+/// returning `SendOutcome::Admitted`, or fails admission via a closed
+/// `AdmissionGate`.
+struct FailingResponseTransport {
+    inner: Arc<dyn Transport>,
+    failed: Arc<tokio::sync::Notify>,
+    fail_admission: bool,
+    on_max_message_size: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Transport for FailingResponseTransport {
+    fn key(&self) -> TransportKey {
+        self.inner.key()
+    }
+
+    fn address(&self) -> WorkerAddress {
+        self.inner.address()
+    }
+
+    fn register(&self, peer: PeerInfo) -> Result<(), TransportError> {
+        self.inner.register(peer)
+    }
+
+    fn unregister(&self, instance_id: InstanceId) {
+        self.inner.unregister(instance_id)
+    }
+
+    fn set_observability(&self, observability: Arc<dyn velo::ext::TransportObservability>) {
+        self.inner.set_observability(observability)
+    }
+
+    fn begin_drain(&self) {
+        self.inner.begin_drain()
+    }
+
+    fn max_message_size(&self, _: InstanceId) -> Option<usize> {
+        let action = self.on_max_message_size.lock().unwrap().take();
+        if let Some(action) = action {
+            action();
+        }
+        None
+    }
+
+    fn send_message(
+        &self,
+        instance: InstanceId,
+        header: Bytes,
+        payload: Bytes,
+        message_type: MessageType,
+        on_error: Arc<dyn TransportErrorHandler>,
+    ) -> SendOutcome {
+        if message_type == MessageType::Response {
+            if self.fail_admission {
+                let (tx, rx) = flume::bounded::<()>(1);
+                tx.try_send(()).unwrap();
+                let gate = velo::ext::AdmissionGate::new(tx, tokio::runtime::Handle::current());
+                let outcome = gate.send(());
+                drop(rx);
+                self.failed.notify_one();
+                return outcome;
+            }
+            on_error.on_error(header, payload, "zero-byte send limit".to_string());
+            self.failed.notify_one();
+            return SendOutcome::Admitted;
+        }
+        self.inner
+            .send_message(instance, header, payload, message_type, on_error)
+    }
+
+    fn start(
+        &self,
+        instance: InstanceId,
+        adapter: TransportAdapter,
+        runtime: tokio::runtime::Handle,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.inner.start(instance, adapter, runtime)
+    }
+
+    fn shutdown(&self) {
+        self.inner.shutdown()
+    }
+
+    fn closed(&self) -> BoxFuture<'_, ()> {
+        self.inner.closed()
+    }
+
+    fn check_health(
+        &self,
+        instance: InstanceId,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<(), HealthCheckError>> {
+        self.inner.check_health(instance, timeout)
+    }
+}
+
+/// If `_rv_acquire` grants a deadline-free lease and the transport reports a
+/// failure through `on_error` while returning `SendOutcome::Admitted`, the
+/// owner must release the lease so `unregister_data` frees the slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_orphaned_acquire_lease_is_released_when_transport_reports_on_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let failed = Arc::new(tokio::sync::Notify::new());
+    let failing_uds = Arc::new(FailingResponseTransport {
+        inner: transport(Kind::Uds, &dir),
+        failed: Arc::clone(&failed),
+        fail_admission: false,
+        on_max_message_size: std::sync::Mutex::new(None),
+    });
+    let owner = node_with_transports(vec![transport(Kind::Tcp, &dir), failing_uds]).await;
+    let consumer = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
+    owner.velo.register_peer(consumer.velo.peer_info()).unwrap();
+    consumer.velo.register_peer(owner.velo.peer_info()).unwrap();
+
+    let len = 300 * 1024;
+    let handle = owner.velo.register_data(Bytes::from(vec![0xcd; len]));
+    let get_task = tokio::spawn({
+        let consumer_velo = consumer.velo.clone();
+        async move { consumer_velo.get(handle).await }
+    });
+    tokio::time::timeout(DEADLINE, failed.notified())
+        .await
+        .expect("acquire reply never hit on_error");
+    get_task.abort();
+
+    assert!(owner.velo.unregister_data(handle));
+    assert!(
+        owner.velo.metadata(handle).await.is_err(),
+        "slot stayed alive after unregister_data: acquire lease leaked after Admitted + on_error"
+    );
+    shutdown([&owner, &consumer]).await;
+}
+
+/// If `_rv_acquire` grants a deadline-free lease and the reply's
+/// `SendOutcome::Pending` admission fails, the owner must release the lease
+/// once (never twice) so `unregister_data` frees the slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_orphaned_acquire_lease_is_released_when_admission_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let failed = Arc::new(tokio::sync::Notify::new());
+    let failing_uds = Arc::new(FailingResponseTransport {
+        inner: transport(Kind::Uds, &dir),
+        failed: Arc::clone(&failed),
+        fail_admission: true,
+        on_max_message_size: std::sync::Mutex::new(None),
+    });
+    let owner = node_with_transports(vec![transport(Kind::Tcp, &dir), failing_uds]).await;
+    let consumer = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
+    owner.velo.register_peer(consumer.velo.peer_info()).unwrap();
+    consumer.velo.register_peer(owner.velo.peer_info()).unwrap();
+
+    let len = 300 * 1024;
+    let handle = owner.velo.register_data(Bytes::from(vec![0xef; len]));
+    let get_task = tokio::spawn({
+        let consumer_velo = consumer.velo.clone();
+        async move { consumer_velo.get(handle).await }
+    });
+    tokio::time::timeout(DEADLINE, failed.notified())
+        .await
+        .expect("acquire reply never hit failing admission");
+    get_task.abort();
+
+    assert!(owner.velo.unregister_data(handle));
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while owner.velo.metadata(handle).await.is_ok() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "slot stayed alive after unregister_data: acquire lease leaked after failed admission"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    shutdown([&owner, &consumer]).await;
+}
+
+/// If the owner forgets the consumer between `_rv_acquire` and sending its
+/// reply, discovery resolves the consumer back, and the transport then fails
+/// the reply via `Admitted + on_error`, the owner must still release the lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_orphaned_acquire_lease_is_released_after_discovery_miss_on_error() {
+    use velo::ext::discovery::PeerDiscovery;
+
+    struct StaticDiscovery(PeerInfo);
+    impl PeerDiscovery for StaticDiscovery {
+        fn discover_by_worker_id(
+            &self,
+            worker: velo::WorkerId,
+        ) -> BoxFuture<'_, anyhow::Result<PeerInfo>> {
+            assert_eq!(worker, self.0.instance_id().worker_id());
+            let info = self.0.clone();
+            Box::pin(async move { Ok(info) })
+        }
+
+        fn discover_by_instance_id(
+            &self,
+            _: InstanceId,
+        ) -> BoxFuture<'_, anyhow::Result<PeerInfo>> {
+            unreachable!("reply discovery resolves by worker id")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let consumer = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
+    let consumer_id = consumer.velo.instance_id();
+    let failed = Arc::new(tokio::sync::Notify::new());
+    let failing_uds = Arc::new(FailingResponseTransport {
+        inner: transport(Kind::Uds, &dir),
+        failed: Arc::clone(&failed),
+        fail_admission: false,
+        on_max_message_size: std::sync::Mutex::new(None),
+    });
+    let owner = Velo::builder()
+        .mux_only()
+        .add_transport(transport(Kind::Tcp, &dir))
+        .add_transport(failing_uds.clone())
+        .discovery(Arc::new(StaticDiscovery(consumer.velo.peer_info())))
+        .build()
+        .await
+        .unwrap();
+    owner.register_peer(consumer.velo.peer_info()).unwrap();
+    consumer.velo.register_peer(owner.peer_info()).unwrap();
+
+    // Unregister consumer inside `max_message_size` so `serve_acquire` runs
+    // and then `try_send_reply_to_worker` misses the table and spawns
+    // `finish_reply_miss`, which re-discovers consumer and hits `on_error`.
+    let owner_for_hook = owner.clone();
+    *failing_uds.on_max_message_size.lock().unwrap() = Some(Box::new(move || {
+        owner_for_hook.unregister_peer(consumer_id);
+    }));
+
+    let len = 300 * 1024;
+    let handle = owner.register_data(Bytes::from(vec![0x77; len]));
+    let get_task = tokio::spawn({
+        let consumer_velo = consumer.velo.clone();
+        async move { consumer_velo.get(handle).await }
+    });
+    tokio::time::timeout(DEADLINE, failed.notified())
+        .await
+        .expect("discovery-miss acquire reply never hit on_error");
+    get_task.abort();
+
+    assert!(owner.unregister_data(handle));
+    assert!(
+        owner.metadata(handle).await.is_err(),
+        "slot stayed alive after unregister_data: acquire lease leaked after discovery miss + on_error"
+    );
+    owner
+        .shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(2)))
+        .await;
+    consumer
+        .velo
+        .shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(2)))
+        .await;
+}

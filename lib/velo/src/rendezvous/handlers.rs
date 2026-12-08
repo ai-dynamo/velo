@@ -48,6 +48,16 @@ pub fn create_rv_metadata_handler(store: Arc<DataStore>) -> crate::Handler {
 /// slot cannot be freed between the decision and the response. Which answer the
 /// consumer gets never changes what it must do afterwards: both carry a lease,
 /// and both end in a detach or a release.
+///
+/// Rule: a lease granted by `_rv_acquire` ends on every path where its reply
+/// does not reach the consumer. `on_reply_failed` detaches the lease once
+/// across every undelivered path (serialization or header encoding failure,
+/// route refusal, failed admission, failed discovery miss, and a transport
+/// `on_error` callback after `SendOutcome::Admitted`). `DataStore::end_lease`
+/// consumes the lease id atomically, so a lease can never be released twice.
+/// When the reply does reach the wire and the consumer gives up later, a
+/// bounded fetch or RDMA lease ends via the store reaper (or the slot TTL); a
+/// public chunked `get` carries no deadline by design.
 pub fn create_rv_acquire_handler(store: Arc<DataStore>) -> crate::Handler {
     let cleanup_store = Arc::clone(&store);
     crate::Handler::typed_unary(
