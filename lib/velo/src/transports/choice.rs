@@ -16,6 +16,10 @@ use velo_ext::{InstanceId, Transport, TransportKey, TransportOrigin};
 /// transport in a `u32`.
 pub(crate) const MAX_TRANSPORTS: usize = 32;
 
+/// Capability name in `PeerInfo.capabilities` advertising that this node
+/// fetches staged payloads over the transport named in `_rv`.
+pub(crate) const ROUTED_FETCH: &str = "velo.routed-fetch/1";
+
 /// Worker-address entry advertising that this node fetches staged payloads
 /// over the transport named in `_rv`.
 pub(crate) const ROUTED_FETCH_ENTRY: &str = "_velo_routed_fetch";

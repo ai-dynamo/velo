@@ -1539,3 +1539,46 @@ async fn a_transport_keyed_like_the_marker_with_an_empty_address_does_not_advert
     );
     shutdown([&x, &y]).await;
 }
+
+/// A peer learned only through `_hello` carries its capabilities in its
+/// `PeerInfo`, so the responder can send a 1 MiB named staged call back to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_learned_by_hello_keeps_its_routed_fetch_support() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
+    let b = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
+    a.velo.register_peer(b.velo.peer_info()).unwrap();
+    assert!(b.velo.peer_transports(a.velo.instance_id()).is_none());
+
+    // A makes a small unnamed call to B so B learns A via `_hello`.
+    let reply = a
+        .velo
+        .unary("echo_len")
+        .unwrap()
+        .raw_payload(Bytes::from_static(b"hi"))
+        .instance(b.velo.instance_id())
+        .timeout(DEADLINE)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(&reply[..], &2usize.to_le_bytes());
+
+    let len = 1024 * 1024;
+    let seen = traffic(&b.reg, &a.reg, async {
+        let reply = b
+            .velo
+            .unary("echo_len")
+            .unwrap()
+            .transport("uds")
+            .raw_payload(Bytes::from(vec![0x5a; len]))
+            .instance(a.velo.instance_id())
+            .timeout(DEADLINE)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(&reply[..], &len.to_le_bytes());
+    })
+    .await;
+    assert_eq!(seen.transports(), vec!["uds".to_string()]);
+    shutdown([&a, &b]).await;
+}

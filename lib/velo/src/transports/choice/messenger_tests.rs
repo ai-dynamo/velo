@@ -2106,3 +2106,10 @@ async fn a_send_refused_after_staging_discards_the_payload() {
     );
     assert_eq!(discards.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn a_backend_advertises_routed_fetch_in_its_peer_record() {
+    let n = node(&["wide"]).await;
+    let info = n.messenger.peer_info();
+    assert!(info.capabilities().contains(super::ROUTED_FETCH));
+}

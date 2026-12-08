@@ -142,6 +142,7 @@ pub enum VeloBackendError {
 pub(crate) struct VeloBackend {
     instance_id: InstanceId,
     address: WorkerAddress,
+    capabilities: velo_ext::PeerCapabilities,
     priorities: Mutex<Vec<TransportKey>>,
     transports: HashMap<TransportKey, Arc<dyn Transport>>,
     /// The transports in the order they were added. A transport's index here
@@ -428,6 +429,7 @@ impl VeloBackend {
                 peers: DashMap::new(),
                 peer_observer: OnceLock::new(),
                 advertised: OnceLock::new(),
+                capabilities: [choice::ROUTED_FETCH].into_iter().collect(),
                 peer_discovery: OnceLock::new(),
                 lookup_permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_LOOKUPS),
                 lookup_places: tokio::sync::Semaphore::new(
@@ -451,9 +453,10 @@ impl VeloBackend {
         self.instance_id
     }
 
-    /// Returns a [`PeerInfo`] describing this backend (instance ID + composite address).
+    /// Returns a [`PeerInfo`] describing this backend (instance ID + composite address + capabilities).
     pub fn peer_info(&self) -> PeerInfo {
         PeerInfo::new(self.instance_id, self.address.clone())
+            .with_capabilities(self.capabilities.clone())
     }
 
     /// What this node sends to a peer in `_hello`: its complete address.
