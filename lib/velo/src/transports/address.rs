@@ -45,6 +45,7 @@ impl WorkerAddressBuilder {
     }
 
     /// Check if a key exists in the map.
+    #[allow(dead_code)]
     pub fn has_entry(&self, key: &str) -> bool {
         self.entries.contains_key(key)
     }

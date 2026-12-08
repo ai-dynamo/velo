@@ -1290,9 +1290,9 @@ async fn a_discovered_older_peer_refuses_a_large_named_send() {
 }
 
 /// Invariant I8: a node with a transport keyed `_velo_routed_fetch` still
-/// builds instead of colliding with the routed-fetch marker.
+/// builds and advertises routed fetch in `PeerInfo.capabilities`.
 #[tokio::test]
-async fn a_transport_keyed_like_the_marker_still_builds() {
+async fn a_transport_keyed_like_the_old_marker_still_builds() {
     let t = velo::transports::tcp::TcpTransportBuilder::new()
         .key("_velo_routed_fetch".into())
         .from_listener(std::net::TcpListener::bind("127.0.0.1:0").unwrap())
@@ -1305,6 +1305,7 @@ async fn a_transport_keyed_like_the_marker_still_builds() {
         .build()
         .await
         .expect("existing transport key must still build");
+    assert!(v.peer_info().capabilities().contains("velo.routed-fetch/1"));
     v.shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(2)))
         .await;
 }
@@ -1404,11 +1405,11 @@ async fn an_application_rv_route_header_passes_through() {
     shutdown([&owner, &receiver]).await;
 }
 
-/// Invariant I8: a node with a transport keyed `_velo_routed_fetch` neither
-/// advertises routed-fetch support nor accepts a newer peer's marker token as
-/// a TCP endpoint.
+/// Invariant I8: a transport keyed `_velo_routed_fetch` is an ordinary
+/// transport, and its node still advertises routed-fetch support in
+/// `PeerInfo.capabilities`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_node_with_a_transport_keyed_like_the_marker_neither_advertises_nor_misreads_it() {
+async fn a_transport_keyed_like_the_old_marker_is_an_ordinary_transport() {
     let dir = tempfile::tempdir().unwrap();
     let marker_tcp = Arc::new(
         velo::transports::tcp::TcpTransportBuilder::new()
@@ -1428,32 +1429,30 @@ async fn a_node_with_a_transport_keyed_like_the_marker_neither_advertises_nor_mi
     );
 
     y.velo.register_peer(x.velo.peer_info()).unwrap();
-    let err = y
-        .velo
-        .unary("echo_len")
-        .unwrap()
-        .transport("uds")
-        .raw_payload(Bytes::from(vec![1; 300 * 1024]))
-        .instance(x.velo.instance_id())
-        .timeout(DEADLINE)
-        .send()
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            err.downcast_ref::<velo::TransportChoiceError>(),
-            Some(velo::TransportChoiceError::WouldStage { transport, .. }) if transport.as_str() == "uds"
-        ),
-        "expected WouldStage when peer did not advertise marker token, got {err:#}"
-    );
+    let len = 300 * 1024;
+    let seen = traffic(&y.reg, &x.reg, async {
+        let reply = y
+            .velo
+            .unary("echo_len")
+            .unwrap()
+            .transport("uds")
+            .raw_payload(Bytes::from(vec![1; len]))
+            .instance(x.velo.instance_id())
+            .timeout(DEADLINE)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(&reply[..], &len.to_le_bytes());
+    })
+    .await;
+    assert_eq!(seen.transports(), vec!["uds".to_string()]);
     shutdown([&x, &y]).await;
 }
 
 /// Invariant I8: a transport keyed `_velo_routed_fetch` whose address is empty
-/// still occupies that key, so the node must build and must not advertise the
-/// routed-fetch marker under it.
+/// does not interfere with routed-fetch support in `PeerInfo.capabilities`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_transport_keyed_like_the_marker_with_an_empty_address_does_not_advertise_it() {
+async fn a_transport_with_an_empty_address_does_not_change_routed_fetch_support() {
     struct EmptyMarkerTransport;
 
     impl Transport for EmptyMarkerTransport {
@@ -1507,37 +1506,15 @@ async fn a_transport_keyed_like_the_marker_with_an_empty_address_does_not_advert
         transport(Kind::Uds, &dir),
     ])
     .await;
+    let info = x.velo.peer_info();
     assert_eq!(
-        x.velo
-            .peer_info()
-            .worker_address()
+        info.worker_address()
             .get_entry("_velo_routed_fetch")
             .unwrap(),
-        None,
-        "node advertised routed-fetch marker under an installed transport's key"
+        None
     );
-
-    let y = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
-    y.velo.register_peer(x.velo.peer_info()).unwrap();
-    let err = y
-        .velo
-        .unary("echo_len")
-        .unwrap()
-        .transport("uds")
-        .raw_payload(Bytes::from(vec![1; 300 * 1024]))
-        .instance(x.velo.instance_id())
-        .timeout(DEADLINE)
-        .send()
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            err.downcast_ref::<velo::TransportChoiceError>(),
-            Some(velo::TransportChoiceError::WouldStage { transport, .. }) if transport.as_str() == "uds"
-        ),
-        "expected WouldStage when marker was suppressed, got {err:#}"
-    );
-    shutdown([&x, &y]).await;
+    assert!(info.capabilities().contains("velo.routed-fetch/1"));
+    shutdown([&x, &x]).await;
 }
 
 /// A peer learned only through `_hello` carries its capabilities in its

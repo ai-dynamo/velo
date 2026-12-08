@@ -360,19 +360,6 @@ impl VeloBackend {
                 builder.merge(&transport.address())?;
                 priorities.push(key.clone());
             }
-            if started.transports.contains_key(choice::ROUTED_FETCH_ENTRY)
-                || builder.has_entry(choice::ROUTED_FETCH_ENTRY)
-            {
-                tracing::warn!(
-                    key = choice::ROUTED_FETCH_ENTRY,
-                    "a transport uses the routed-fetch marker's key; this node does not advertise routed fetch"
-                );
-            } else {
-                builder.add_entry(
-                    choice::ROUTED_FETCH_ENTRY,
-                    Bytes::from_static(choice::ROUTED_FETCH_TOKEN),
-                )?;
-            }
             Ok::<_, anyhow::Error>(builder.build()?)
         }
         .await;
@@ -1199,6 +1186,7 @@ impl VeloBackend {
     /// can accept the peer's address.
     pub fn register_peer(&self, peer: PeerInfo) -> Result<(), VeloBackendError> {
         let instance_id = peer.instance_id();
+        let supports = peer.capabilities().contains(choice::ROUTED_FETCH);
         let mut compatible_transports = Vec::new();
         let mut failures = Vec::new();
         for (key, transport) in self.transports.iter() {
@@ -1235,10 +1223,6 @@ impl VeloBackend {
             .iter()
             .filter_map(|key| self.index_of.get(key))
             .fold(0u32, |bits, origin| bits | (1 << origin.index()));
-        let fetches_on_route = matches!(
-            peer.worker_address().get_entry(choice::ROUTED_FETCH_ENTRY),
-            Ok(Some(v)) if v.as_ref() == choice::ROUTED_FETCH_TOKEN
-        );
 
         // The route's entry orders this against an unregister of the same
         // peer, so the observer's table ends as the route does. No lock of
@@ -1247,7 +1231,7 @@ impl VeloBackend {
             primary: primary_transport.clone(),
             primary_origin: self.index_of[&primary_transport_key],
             served,
-            fetches_on_route,
+            fetches_on_route: supports,
         });
         self.peers.insert(instance_id, peer.clone());
         if let Some(observer) = self.peer_observer.get() {

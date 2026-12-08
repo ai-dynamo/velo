@@ -145,14 +145,25 @@ impl Transport for Recording {
 fn address(keys: &[&str]) -> WorkerAddress {
     let mut builder = WorkerAddressBuilder::new();
     for key in keys {
-        let value = if *key == super::ROUTED_FETCH_ENTRY {
-            Bytes::from_static(super::ROUTED_FETCH_TOKEN)
-        } else {
-            Bytes::from(format!("{key}://peer"))
-        };
-        builder.add_entry(*key, value).unwrap();
+        builder
+            .add_entry(*key, Bytes::from(format!("{key}://peer")))
+            .unwrap();
     }
     builder.build().unwrap()
+}
+
+/// Add the routed-fetch capability to `peer`.
+fn routed(peer: PeerInfo) -> PeerInfo {
+    let caps = [super::ROUTED_FETCH].into_iter().collect();
+    peer.with_capabilities(caps)
+}
+
+async fn node_routed(peer_keys: &[&str]) -> Node {
+    let n = node(peer_keys).await;
+    n.messenger
+        .register_peer(routed(PeerInfo::new(n.peer, address(peer_keys))))
+        .unwrap();
+    n
 }
 
 struct Node {
@@ -1427,12 +1438,11 @@ async fn an_acquire_needs_room_for_its_answer_on_the_reply_transport() {
     );
 }
 
-/// A peer whose address carries `_velo_routed_fetch` with the marker token
-/// accepts staged named sends: the frame goes out on the named transport only,
-/// with empty payload and `_rv = "<handle>@narrow"`.
+/// A peer whose record carries `velo.routed-fetch/1` accepts staged named
+/// sends: the frame goes out on the named transport only, with empty payload
+/// and `_rv = "<handle>@narrow"`.
 #[tokio::test]
 async fn a_named_send_to_a_peer_that_fetches_on_its_route_is_staged() {
-    use super::ROUTED_FETCH_ENTRY;
     use crate::messenger::common::messages::decode_active_message;
     use crate::messenger::large_payload::RV_HEADER_KEY;
 
@@ -1440,10 +1450,10 @@ async fn a_named_send_to_a_peer_that_fetches_on_its_route_is_staged() {
     let node = node(&["wide", "narrow"]).await;
     let capable_peer = InstanceId::new_v4();
     node.messenger
-        .register_peer(PeerInfo::new(
+        .register_peer(routed(PeerInfo::new(
             capable_peer,
-            address(&["wide", "narrow", ROUTED_FETCH_ENTRY]),
-        ))
+            address(&["wide", "narrow"]),
+        )))
         .unwrap();
 
     let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
@@ -1487,16 +1497,14 @@ async fn a_named_send_to_a_peer_that_fetches_on_its_route_is_staged() {
 /// `WouldStage` even when the peer advertises routed-fetch support.
 #[tokio::test]
 async fn a_named_hello_is_not_staged_for_a_peer_that_fetches_on_its_route() {
-    use super::ROUTED_FETCH_ENTRY;
-
     let hello_node = node_with_narrow(&["wide", "narrow"], NARROW).await;
     let hello_peer = InstanceId::new_v4();
     hello_node
         .messenger
-        .register_peer(PeerInfo::new(
+        .register_peer(routed(PeerInfo::new(
             hello_peer,
-            address(&["wide", "narrow", ROUTED_FETCH_ENTRY]),
-        ))
+            address(&["wide", "narrow"]),
+        )))
         .unwrap();
     let hello_manager = Arc::new(crate::rendezvous::RendezvousManager::new(
         velo_ext::WorkerId::from_u64(8),
@@ -1533,16 +1541,14 @@ async fn a_named_hello_is_not_staged_for_a_peer_that_fetches_on_its_route() {
 /// threshold returns `WouldStage` and stages nothing.
 #[tokio::test]
 async fn a_named_hello_with_a_deadline_stages_nothing() {
-    use super::ROUTED_FETCH_ENTRY;
-
     let hello_node = node_with_narrow(&["wide", "narrow"], NARROW).await;
     let hello_peer = InstanceId::new_v4();
     hello_node
         .messenger
-        .register_peer(PeerInfo::new(
+        .register_peer(routed(PeerInfo::new(
             hello_peer,
-            address(&["wide", "narrow", ROUTED_FETCH_ENTRY]),
-        ))
+            address(&["wide", "narrow"]),
+        )))
         .unwrap();
     let hello_manager = Arc::new(crate::rendezvous::RendezvousManager::new(
         velo_ext::WorkerId::from_u64(8),
@@ -1581,17 +1587,16 @@ async fn a_named_hello_with_a_deadline_stages_nothing() {
 /// equal to the handshake timeout so it expires instead of staying forever.
 #[tokio::test]
 async fn a_staged_unnamed_hello_expires_with_the_handshake_timeout() {
-    use super::ROUTED_FETCH_ENTRY;
     use crate::messenger::client::DEFAULT_HANDSHAKE_TIMEOUT;
 
     let hello_node = node_with_narrow(&["wide", "narrow"], NARROW).await;
     let hello_peer = InstanceId::new_v4();
     hello_node
         .messenger
-        .register_peer(PeerInfo::new(
+        .register_peer(routed(PeerInfo::new(
             hello_peer,
-            address(&["wide", "narrow", ROUTED_FETCH_ENTRY]),
-        ))
+            address(&["wide", "narrow"]),
+        )))
         .unwrap();
     let hello_manager = Arc::new(crate::rendezvous::RendezvousManager::new(
         velo_ext::WorkerId::from_u64(8),
@@ -1999,7 +2004,6 @@ async fn a_discovered_peer_without_routed_fetch_never_stages() {
 /// header encoding fails.
 #[tokio::test]
 async fn a_send_refused_after_staging_discards_the_payload() {
-    use super::ROUTED_FETCH_ENTRY;
     use crate::messenger::large_payload::LargePayloadStager;
 
     struct ForgetOnStage {
@@ -2023,7 +2027,7 @@ async fn a_send_refused_after_staging_discards_the_payload() {
         }
     }
 
-    let n = node(&["wide", "narrow", ROUTED_FETCH_ENTRY]).await;
+    let n = node_routed(&["wide", "narrow"]).await;
     let discards = Arc::new(AtomicUsize::new(0));
     let stager = Arc::new(ForgetOnStage {
         messenger: Arc::downgrade(&n.messenger),
@@ -2058,10 +2062,7 @@ async fn a_send_refused_after_staging_discards_the_payload() {
 
     // Unnamed send: peer forgotten during stage -> InstanceNotRegistered, discard 2.
     n.messenger
-        .register_peer(PeerInfo::new(
-            n.peer,
-            address(&["wide", "narrow", ROUTED_FETCH_ENTRY]),
-        ))
+        .register_peer(routed(PeerInfo::new(n.peer, address(&["wide", "narrow"]))))
         .unwrap();
     let err = n
         .messenger
@@ -2081,10 +2082,7 @@ async fn a_send_refused_after_staging_discards_the_payload() {
     // Encoding fails (headers > 64 KiB) after staging -> error, discard 3.
     stager.forget.store(false, Ordering::SeqCst);
     n.messenger
-        .register_peer(PeerInfo::new(
-            n.peer,
-            address(&["wide", "narrow", ROUTED_FETCH_ENTRY]),
-        ))
+        .register_peer(routed(PeerInfo::new(n.peer, address(&["wide", "narrow"]))))
         .unwrap();
     let huge_headers =
         std::collections::HashMap::from([("big".to_string(), "x".repeat(70 * 1024))]);
@@ -2112,4 +2110,61 @@ async fn a_backend_advertises_routed_fetch_in_its_peer_record() {
     let n = node(&["wide"]).await;
     let info = n.messenger.peer_info();
     assert!(info.capabilities().contains(super::ROUTED_FETCH));
+    let mut keys = info.worker_address().available_transports().unwrap();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![TransportKey::from("narrow"), TransportKey::from("wide")]
+    );
+}
+
+/// Invariant I8: a capability in `PeerInfo.capabilities` is never placed in
+/// `WorkerAddress`, so an opaque transport cannot mistake it for an endpoint.
+#[tokio::test]
+async fn a_capability_is_never_a_transport_endpoint() {
+    let opaque = Recording::new("_velo_routed_fetch", WIDE);
+    let wide = Recording::new("wide", WIDE);
+    let x = crate::messenger::MessengerParts::new()
+        .add_transport(opaque.clone())
+        .add_transport(wide)
+        .build()
+        .await
+        .unwrap();
+    let other = node(&["wide"]).await;
+    let info = other.messenger.backend().peer_info();
+    let peer = info.instance_id();
+    x.register_peer(info).unwrap();
+    assert_eq!(
+        x.backend().peer_transports(peer).unwrap(),
+        vec![TransportKey::from("wide")]
+    );
+}
+
+/// Invariant I8: an address entry under `_velo_routed_fetch` never grants
+/// routed-fetch support when `PeerInfo.capabilities` is empty.
+#[tokio::test]
+async fn an_endpoint_named_like_a_capability_is_not_support() {
+    let marker_transport = Recording::new("_velo_routed_fetch", WIDE);
+    let other_wide = Recording::new("wide", WIDE);
+    let x = crate::messenger::MessengerParts::new()
+        .add_transport(marker_transport)
+        .add_transport(other_wide)
+        .build()
+        .await
+        .unwrap();
+    let sender = node(&["wide"]).await;
+    let info = x.peer_info();
+    let peer = info.instance_id();
+    // Register X's address without capabilities.
+    let without_caps = PeerInfo::new(peer, info.worker_address().clone());
+    sender.messenger.register_peer(without_caps).unwrap();
+    let backend = sender.messenger.backend();
+    let origin = backend.transport_route(&"wide".into()).unwrap().origin;
+    assert!(
+        matches!(
+            backend.check_named_stage(peer, origin, 4096, 64),
+            Err(TransportChoiceError::WouldStage { .. })
+        ),
+        "the endpoint bytes alone authorized staging"
+    );
 }
