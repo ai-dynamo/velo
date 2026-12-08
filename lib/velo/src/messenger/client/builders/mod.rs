@@ -1022,17 +1022,18 @@ impl MessageBuilder {
                 });
             }
             let len = self.payload.as_ref().map_or(0, Bytes::len);
-            if let Some(stager) = self.client.stager_for(len) {
-                return SendStage::refused(TransportChoiceError::WouldStage {
-                    transport: self.client.backend.transport_key(origin),
-                    len,
-                    threshold: stager.threshold(),
-                });
-            }
+            let staged = self.client.stager_for(len).map(|s| s.threshold());
 
             match &target_result {
                 Ok(target) => {
-                    if let Err(choice) = self.client.backend.check_served(*target, route) {
+                    let check = match staged {
+                        Some(threshold) => self
+                            .client
+                            .backend
+                            .check_named_stage(*target, origin, len, threshold),
+                        None => self.client.backend.check_served(*target, route),
+                    };
+                    if let Err(choice) = check {
                         return SendStage::refused(choice);
                     }
                     if let Some(choice) =
@@ -1046,7 +1047,13 @@ impl MessageBuilder {
                 // against what it finds, before a slot is taken.
                 Err(ResolveError::UnresolvedPeer(worker)) => {
                     let worker = *worker;
-                    return self.discover_then_send(worker, message_type, route, fetch_by);
+                    return self.discover_then_send(
+                        worker,
+                        message_type,
+                        route,
+                        staged.map(|threshold| (len, threshold)),
+                        fetch_by,
+                    );
                 }
                 Err(ResolveError::Other(_)) => unreachable!("returned above"),
             }
@@ -1086,6 +1093,7 @@ impl MessageBuilder {
         worker: WorkerId,
         message_type: MsgType,
         route: Route,
+        staged: Option<(usize, usize)>,
         fetch_by: Option<tokio::time::Instant>,
     ) -> SendStage {
         // The lookup ends at the call's deadline, as the slow path's does.
@@ -1115,7 +1123,14 @@ impl MessageBuilder {
                     });
                 }
             };
-            if let Err(choice) = self.client.backend.check_served(target, route) {
+            let check = match (route, staged) {
+                (Route::Named(origin), Some((len, threshold))) => self
+                    .client
+                    .backend
+                    .check_named_stage(target, origin, len, threshold),
+                _ => self.client.backend.check_served(target, route),
+            };
+            if let Err(choice) = check {
                 return Discovered::Done(Dispatched::refused(choice));
             }
             if let Some(choice) = self

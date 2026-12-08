@@ -323,6 +323,7 @@ async fn create_message_handler(
                         let response_type = message.metadata.response_type;
                         let headers = message.metadata.headers.take();
                         let handle_str = staging.handle;
+                        let route = staging.route;
                         // The resolve waits on the payload's owner, so the
                         // task must not hold the Messenger across it: that
                         // would keep its final drop, and teardown, from ever
@@ -336,6 +337,7 @@ async fn create_message_handler(
                             response_type,
                             headers,
                             handle_str,
+                            route,
                             fetch_bound,
                             in_flight,
                             backend,
@@ -438,6 +440,7 @@ struct ResolveJob {
     response_type: crate::messenger::common::messages::ResponseType,
     headers: Option<std::collections::HashMap<String, String>>,
     handle_str: String,
+    route: Option<String>,
     /// When to give up the fetch. See [`resolve_within`].
     fetch_bound: Option<crate::messenger::large_payload::FetchBound>,
     in_flight: Option<Arc<velo_ext::InFlightGuard>>,
@@ -478,13 +481,18 @@ async fn resolve_and_dispatch(job: ResolveJob) {
         response_type,
         headers,
         handle_str,
+        route,
         fetch_bound,
         in_flight,
         backend,
         origin,
     } = job;
     let within = fetch_bound.map(|bound| bound.within);
-    let Some(resolved) = resolve_within(resolver.resolve(&handle_str, within), fetch_bound).await
+    let Some(resolved) = resolve_within(
+        resolver.resolve(&handle_str, within, route.as_deref()),
+        fetch_bound,
+    )
+    .await
     else {
         tracing::debug!(
             target: "crate::messenger::server",
@@ -743,6 +751,7 @@ mod tests {
             &self,
             _: &str,
             _: Option<std::time::Duration>,
+            _: Option<&str>,
         ) -> futures::future::BoxFuture<'_, anyhow::Result<Bytes>> {
             Box::pin(std::future::pending())
         }
@@ -770,6 +779,7 @@ mod tests {
             response_type: crate::messenger::common::messages::ResponseType::Unary,
             headers: None,
             handle_str: "1".to_string(),
+            route: None,
             fetch_bound: None,
             in_flight: None,
             backend: Arc::clone(&backend),

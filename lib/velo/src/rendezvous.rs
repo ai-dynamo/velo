@@ -237,6 +237,8 @@ pub(crate) struct RdmaContext {
     /// The wire discriminator for `registry`'s backend, resolved once at bind
     /// time rather than re-parsed from a string on every acquire.
     pub(crate) backend: descriptor::DescriptorBackend,
+    /// The key of the UCX transport whose endpoint owns `registry`.
+    pub(crate) transport: velo_ext::TransportKey,
 }
 
 impl RendezvousManager {
@@ -520,6 +522,7 @@ impl RendezvousManager {
         &self,
         registry: Arc<rdma::RdmaRegistry>,
         config: rdma::RdmaRendezvousConfig,
+        transport: velo_ext::TransportKey,
         runtime: &tokio::runtime::Handle,
     ) -> Result<()> {
         let key = registry.backend_key().to_string();
@@ -554,6 +557,7 @@ impl RendezvousManager {
             registry: Arc::clone(&registry),
             config,
             backend,
+            transport,
         };
         if self.store.set_rdma(ctx).is_err() {
             anyhow::bail!("set_rdma_context called twice");
@@ -708,6 +712,42 @@ impl RendezvousManager {
         result
     }
 
+    /// Pin the transport route for one remote transfer before its first frame.
+    ///
+    /// A named transfer resolves the named transport key on this node. An
+    /// unnamed transfer resolves the owner's current primary transport once
+    /// (discovering the worker first when discovery is configured) so every
+    /// frame of the transfer stays on that route.
+    pub(crate) async fn transfer_route(
+        &self,
+        worker: WorkerId,
+        named: Option<&str>,
+    ) -> Result<consumer::TransferRoute> {
+        let backend = Arc::clone(self.messenger()?.backend());
+        if let Some(key) = named {
+            let route = backend.transport_route(&velo_ext::TransportKey::from(key))?;
+            return Ok(consumer::TransferRoute { route, named: true });
+        }
+        let instance = match backend.try_translate_worker_id(worker) {
+            Ok(instance) => instance,
+            Err(miss) if backend.has_peer_discovery() => {
+                backend
+                    .resolve_peer(
+                        crate::transports::PeerKey::Worker(worker),
+                        None,
+                        crate::transports::LookupFor::Send,
+                    )
+                    .await?
+            }
+            Err(miss) => return Err(miss.into()),
+        };
+        let route = backend.primary_route(instance)?;
+        Ok(consumer::TransferRoute {
+            route,
+            named: false,
+        })
+    }
+
     /// Pull data from a handle. Acquires a read lock on the owner side.
     ///
     /// Returns `(data, lease_id)`. The `lease_id` must be passed to
@@ -716,7 +756,8 @@ impl RendezvousManager {
     /// For local handles: DashMap lookup + `Bytes::clone()` (cheap refcount bump).
     /// For remote handles: receiver-driven pull via `_rv_acquire` + `_rv_pull` AMs.
     pub async fn get(&self, handle: DataHandle) -> Result<(Bytes, u64)> {
-        self.get_within(handle, u64::MAX, None).await
+        let (data, lease_id, _) = self.get_within(handle, u64::MAX, None, None).await?;
+        Ok((data, lease_id))
     }
 
     /// As [`get`](Self::get), for the messenger's resolver: refuse a remote
@@ -730,7 +771,8 @@ impl RendezvousManager {
         handle: DataHandle,
         limit: u64,
         lease_timeout: Option<std::time::Duration>,
-    ) -> Result<(Bytes, u64)> {
+        named: Option<&str>,
+    ) -> Result<(Bytes, u64, Option<consumer::TransferRoute>)> {
         let started = Instant::now();
         let (target_worker, local_id) = handle.unpack();
         let result = if target_worker == self.worker_id {
@@ -744,9 +786,16 @@ impl RendezvousManager {
                 .store
                 .get_data(local_id)
                 .ok_or_else(|| anyhow::anyhow!("slot vanished after lock acquire"))?;
-            Ok((data, lease.disarm()))
+            Ok((data, lease.disarm(), None))
         } else {
-            consumer::Consumer::get_within(self, handle, limit, lease_timeout).await
+            match self.transfer_route(target_worker, named).await {
+                Ok(route) => {
+                    consumer::Consumer::get_within(self, handle, limit, lease_timeout, route)
+                        .await
+                        .map(|(data, lease_id)| (data, lease_id, Some(route)))
+                }
+                Err(e) => Err(e),
+            }
         };
         if let Some(m) = &self.metrics {
             let outcome = if result.is_ok() {
@@ -755,7 +804,7 @@ impl RendezvousManager {
                 HandlerOutcome::Error
             };
             m.record_rendezvous_operation(RendezvousOp::Get, outcome, started.elapsed());
-            if let Ok((ref data, _)) = result {
+            if let Ok((ref data, _, _)) = result {
                 m.record_rendezvous_bytes(RendezvousOp::Get, data.len());
             }
         }
@@ -790,7 +839,10 @@ impl RendezvousManager {
             buf.copy_from_slice(&data);
             Ok((buf, lease.disarm()))
         } else {
-            consumer::Consumer::get_pinned(self, handle).await
+            match self.transfer_route(target_worker, None).await {
+                Ok(route) => consumer::Consumer::get_pinned(self, handle, route).await,
+                Err(e) => Err(e),
+            }
         };
         if let Some(m) = &self.metrics {
             let outcome = if result.is_ok() {
@@ -879,7 +931,10 @@ impl RendezvousManager {
             dest.write_chunk(0, &data)?;
             Ok(lease.disarm())
         } else {
-            consumer::Consumer::get_into(self, handle, dest).await
+            match self.transfer_route(target_worker, None).await {
+                Ok(route) => consumer::Consumer::get_into(self, handle, dest, route).await,
+                Err(e) => Err(e),
+            }
         };
         if let Some(m) = &self.metrics {
             let outcome = if result.is_ok() {
@@ -937,8 +992,12 @@ impl RendezvousManager {
             }
         } else {
             // Built in its own statement so the Messenger is dropped before the wait.
-            let send =
-                consumer::Consumer::detach_request(self.messenger()?.client(), handle, lease_id)?;
+            let send = consumer::Consumer::detach_request(
+                self.messenger()?.client(),
+                handle,
+                lease_id,
+                None,
+            )?;
             send.send().await
         };
         if let Some(m) = &self.metrics {
@@ -955,6 +1014,17 @@ impl RendezvousManager {
     /// Release the read lock AND decrement refcount. Data is freed when both
     /// refcount and read_lock_count reach zero.
     pub async fn release(&self, handle: DataHandle, lease_id: u64) -> Result<()> {
+        self.release_on(handle, lease_id, None).await
+    }
+
+    /// As [`release`](Self::release), sending the remote release over `route`
+    /// when one was pinned for the transfer.
+    pub(crate) async fn release_on(
+        &self,
+        handle: DataHandle,
+        lease_id: u64,
+        route: Option<consumer::TransferRoute>,
+    ) -> Result<()> {
         let started = Instant::now();
         let (target_worker, local_id) = handle.unpack();
         let result = if target_worker == self.worker_id {
@@ -971,8 +1041,12 @@ impl RendezvousManager {
             }
         } else {
             // Built in its own statement so the Messenger is dropped before the wait.
-            let send =
-                consumer::Consumer::release_request(self.messenger()?.client(), handle, lease_id)?;
+            let send = consumer::Consumer::release_request(
+                self.messenger()?.client(),
+                handle,
+                lease_id,
+                route,
+            )?;
             send.send().await
         };
         if let Some(m) = &self.metrics {
@@ -1021,6 +1095,16 @@ impl RendezvousManager {
         lease_id: u64,
         client: Option<&Arc<crate::messenger::ActiveMessageClient>>,
     ) -> LeaseGuard {
+        self.lease_guard_on(handle, lease_id, client, None)
+    }
+
+    pub(crate) fn lease_guard_on(
+        &self,
+        handle: DataHandle,
+        lease_id: u64,
+        client: Option<&Arc<crate::messenger::ActiveMessageClient>>,
+        route: Option<consumer::TransferRoute>,
+    ) -> LeaseGuard {
         // Locality comes from the handle, never from whether there is a
         // client: a remote get can lose its Messenger while it waits, and a
         // remote lease read as local would be released from this store, where
@@ -1028,7 +1112,7 @@ impl RendezvousManager {
         let lease = if handle.worker_id() == self.worker_id {
             Lease::Local
         } else {
-            Lease::Remote(client.cloned())
+            Lease::Remote(client.cloned(), route)
         };
         let runtime = self
             .messenger_lock
@@ -1158,7 +1242,10 @@ enum Lease {
     Local,
     /// On another instance, detached through the client. `None` when the
     /// caller gave no client, so the lease cannot be detached from here.
-    Remote(Option<Arc<crate::messenger::ActiveMessageClient>>),
+    Remote(
+        Option<Arc<crate::messenger::ActiveMessageClient>>,
+        Option<consumer::TransferRoute>,
+    ),
 }
 
 impl LeaseGuard {
@@ -1178,14 +1265,14 @@ impl Drop for LeaseGuard {
         let lease_id = self.lease_id;
         let handle = self.handle;
 
-        let client = match std::mem::replace(&mut self.lease, Lease::Local) {
+        let (client, route) = match std::mem::replace(&mut self.lease, Lease::Local) {
             Lease::Local => {
                 self.store
                     .end_lease(lease_id, local_id, store::LeaseEnd::Detach);
                 return;
             }
-            Lease::Remote(Some(client)) => client,
-            Lease::Remote(None) => {
+            Lease::Remote(Some(client), route) => (client, route),
+            Lease::Remote(None, _) => {
                 tracing::warn!(%handle, lease = lease_id,
                     "rendezvous: could not detach a lease after a failed get: no client was given, so \
                      the lease cannot be detached from here");
@@ -1202,7 +1289,7 @@ impl Drop for LeaseGuard {
         // owner that stopped answering, the likely reason this guard is armed,
         // and a task holding the Messenger there would keep its final drop, and
         // so its transport teardown, from ever happening.
-        let send = match consumer::Consumer::detach_request(&client, handle, lease_id) {
+        let send = match consumer::Consumer::detach_request(&client, handle, lease_id, route) {
             Ok(send) => send,
             Err(e) => {
                 tracing::warn!(%handle, lease = lease_id, error = %e,

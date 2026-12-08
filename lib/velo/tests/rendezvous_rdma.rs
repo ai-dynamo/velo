@@ -1922,3 +1922,143 @@ async fn a_draining_owner_still_records_a_heap_staged_slot_as_not_pinned() {
     assert_eq!(pair.owner.path_count("ok"), 0);
     shutdown(pair).await;
 }
+
+/// A staged payload is fetched by RDMA only when its send named no transport,
+/// or named UCX. A send named on TCP is fetched over TCP, chunked, even with
+/// UCX beside it, so that a caller who keeps an edge on TCP keeps its bytes
+/// there. The unnamed send in the middle is the control: the same pair takes
+/// the RDMA path when nothing pins it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staged_payload_named_on_another_transport_is_not_fetched_by_rdma() {
+    let pair = Pair::with_split_transports().await;
+    let receiver = pair.consumer.velo.instance_id();
+    pair.consumer
+        .velo
+        .register_handler(
+            Handler::unary_handler("len", |ctx| {
+                Ok(Some(Bytes::from(ctx.payload.len().to_le_bytes().to_vec())))
+            })
+            .build(),
+        )
+        .unwrap();
+    tokio::time::timeout(T, pair.owner.velo.wait_for_handler(receiver, "len"))
+        .await
+        .unwrap()
+        .unwrap();
+    let warm = pair.owner.velo.register_data_pinned(&pattern(4096)).await;
+    assert!(pair.owner.velo.metadata(warm).await.unwrap().pinned);
+    let len = 600 * 1024;
+    let call = |key: Option<&str>| {
+        let mut builder = pair
+            .owner
+            .velo
+            .unary("len")
+            .unwrap()
+            .raw_payload(Bytes::from(pattern(len)))
+            .instance(receiver)
+            .timeout(T);
+        if let Some(key) = key {
+            builder = builder.transport(key);
+        }
+        builder.send()
+    };
+
+    let reply = call(Some("tcp")).await.unwrap();
+    assert_eq!(&reply[..], &len.to_le_bytes());
+    assert_eq!(
+        pair.consumer.path_count("ok"),
+        0,
+        "a TCP-named fetch used RDMA"
+    );
+    assert_eq!(pair.consumer.path_count("no_offer"), 1);
+
+    let reply = call(None).await.unwrap();
+    assert_eq!(&reply[..], &len.to_le_bytes());
+    assert_eq!(
+        pair.consumer.path_count("ok"),
+        1,
+        "an unnamed fetch may use RDMA"
+    );
+
+    let reply = call(Some("ucx")).await.unwrap();
+    assert_eq!(&reply[..], &len.to_le_bytes());
+    assert_eq!(
+        pair.consumer.path_count("ok"),
+        2,
+        "a UCX-named fetch may use RDMA"
+    );
+    shutdown(pair).await;
+}
+
+/// When two UCX transports exist on a node (`ucx` for messaging only and
+/// `ucx-rma` registered via `add_ucx_transport`), a named fetch uses RDMA only
+/// when it names `ucx-rma`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_fetch_uses_rdma_only_on_the_transport_that_owns_it() {
+    async fn node() -> Node {
+        let messenger = Arc::new(UcxTransportBuilder::new().tls("tcp").build().unwrap());
+        let rma = Arc::new(
+            ucx_with_software_get()
+                .key("ucx-rma".into())
+                .build()
+                .unwrap(),
+        );
+        let registry = Registry::new();
+        let velo = Velo::builder()
+            .mux_only()
+            .metrics(Arc::new(VeloMetrics::register(&registry).unwrap()))
+            .add_transport(messenger)
+            .add_ucx_transport(rma)
+            .build()
+            .await
+            .unwrap();
+        Node { velo, registry }
+    }
+
+    let pair = Pair {
+        owner: node().await,
+        consumer: node().await,
+    };
+    pair.owner
+        .velo
+        .register_peer(pair.consumer.velo.peer_info())
+        .unwrap();
+    pair.consumer
+        .velo
+        .register_peer(pair.owner.velo.peer_info())
+        .unwrap();
+    let receiver = pair.consumer.velo.instance_id();
+    pair.consumer
+        .velo
+        .register_handler(
+            Handler::unary_handler("len", |ctx| {
+                Ok(Some(Bytes::from(ctx.payload.len().to_le_bytes().to_vec())))
+            })
+            .build(),
+        )
+        .unwrap();
+    let warm = pair.owner.velo.register_data_pinned(&pattern(4096)).await;
+    assert!(pair.owner.velo.metadata(warm).await.unwrap().pinned);
+
+    let len = 600 * 1024;
+    let mut gets = Vec::new();
+    for key in ["ucx", "ucx-rma"] {
+        let before = pair.consumer.path_count("ok");
+        let reply = pair
+            .owner
+            .velo
+            .unary("len")
+            .unwrap()
+            .raw_payload(Bytes::from(pattern(len)))
+            .transport(key)
+            .instance(receiver)
+            .timeout(T)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(&reply[..], &len.to_le_bytes());
+        gets.push(pair.consumer.path_count("ok") - before);
+    }
+    shutdown(pair).await;
+    assert_eq!(gets, [0, 1], "only ucx-rma has an RDMA registry");
+}

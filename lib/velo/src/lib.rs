@@ -770,6 +770,7 @@ impl VeloBuilder {
                 rendezvous_manager.set_rdma_context(
                     Arc::clone(&registry),
                     rendezvous_config,
+                    transport.key(),
                     messenger.runtime(),
                 )?;
                 Some(registry)
@@ -3760,6 +3761,7 @@ mod tests {
             &self,
             _: &str,
             _: Option<std::time::Duration>,
+            _: Option<&str>,
         ) -> futures::future::BoxFuture<'_, anyhow::Result<bytes::Bytes>> {
             self.called.store(true, std::sync::atomic::Ordering::SeqCst);
             Box::pin(std::future::pending())

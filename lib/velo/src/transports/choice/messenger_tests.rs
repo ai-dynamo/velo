@@ -670,10 +670,12 @@ async fn a_timed_out_named_send_waiting_for_a_slot_stays_unsent() {
 }
 
 /// A named send whose payload the stager would take is refused before it
-/// takes a slot. Staging would move the payload's bytes in a fetch the call
-/// does not route, possibly by RDMA, so a call that keeps to one transport
-/// cannot stage. One byte under the threshold goes out on the named
-/// transport; the unnamed send of the same large payload stages as before.
+/// takes a slot when the peer did not advertise routed-fetch support (the
+/// older-receiver case: `node()`'s peer address omits `_velo_routed_fetch`).
+/// Staging without receiver support would move the payload's bytes in a fetch
+/// the call does not route, possibly by RDMA. One byte under the threshold
+/// goes out on the named transport; the unnamed send of the same large payload
+/// stages as before.
 #[tokio::test]
 async fn a_named_send_that_would_stage_is_refused_before_a_slot() {
     const THRESHOLD: usize = 1024;
@@ -1399,5 +1401,108 @@ async fn an_acquire_needs_room_for_its_answer_on_the_reply_transport() {
         )
         .unwrap(),
         ACQUIRE_ANSWER_ROOM as u32
+    );
+}
+
+/// A peer whose address carries `_velo_routed_fetch` accepts staged named
+/// sends and staged named `_hello` handshakes: the frame goes out on the named
+/// transport only, with empty payload and both `_rv` and `_rv_route` headers.
+#[tokio::test]
+async fn a_named_send_to_a_peer_that_fetches_on_its_route_is_staged() {
+    use super::ROUTED_FETCH_ENTRY;
+    use crate::messenger::common::messages::decode_active_message;
+    use crate::messenger::large_payload::{RV_HEADER_KEY, RV_ROUTE_HEADER_KEY};
+
+    const THRESHOLD: usize = 1024;
+    let node = node(&["wide", "narrow"]).await;
+    let capable_peer = InstanceId::new_v4();
+    node.messenger
+        .register_peer(PeerInfo::new(
+            capable_peer,
+            address(&["wide", "narrow", ROUTED_FETCH_ENTRY]),
+        ))
+        .unwrap();
+
+    let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
+        velo_ext::WorkerId::from_u64(7),
+    ));
+    node.messenger.set_large_payload_support(
+        Arc::new(
+            crate::rendezvous::transparent::RendezvousStager::new(manager.clone())
+                .with_threshold(THRESHOLD),
+        ),
+        Arc::new(crate::rendezvous::transparent::RendezvousResolver::new(
+            manager,
+        )),
+    );
+
+    node.messenger
+        .am_send_streaming("_sink")
+        .unwrap()
+        .transport("narrow")
+        .raw_payload(Bytes::from(vec![0u8; THRESHOLD + 1]))
+        .instance(capable_peer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(node.wide.sent_count(), 0);
+    assert_eq!(node.narrow.sent_count(), 1);
+    let (_, header, payload) = node.narrow.sent.lock().unwrap()[0].clone();
+    let decoded = decode_active_message(header, payload).unwrap();
+    assert!(decoded.payload.is_empty());
+    let headers = decoded.metadata.headers.as_ref().unwrap();
+    assert!(headers.contains_key(RV_HEADER_KEY));
+    assert_eq!(
+        headers.get(RV_ROUTE_HEADER_KEY).map(String::as_str),
+        Some("narrow")
+    );
+
+    // Same for a `_hello` over a threshold of 16 bytes.
+    let hello_node = node_with_narrow(&["wide", "narrow"], NARROW).await;
+    let hello_peer = InstanceId::new_v4();
+    hello_node
+        .messenger
+        .register_peer(PeerInfo::new(
+            hello_peer,
+            address(&["wide", "narrow", ROUTED_FETCH_ENTRY]),
+        ))
+        .unwrap();
+    let hello_manager = Arc::new(crate::rendezvous::RendezvousManager::new(
+        velo_ext::WorkerId::from_u64(8),
+    ));
+    hello_node.messenger.set_large_payload_support(
+        Arc::new(
+            crate::rendezvous::transparent::RendezvousStager::new(hello_manager.clone())
+                .with_threshold(16),
+        ),
+        Arc::new(crate::rendezvous::transparent::RendezvousResolver::new(
+            hello_manager,
+        )),
+    );
+    let pending = tokio::spawn({
+        let messenger = hello_node.messenger.clone();
+        async move {
+            messenger
+                .unary("sized")
+                .unwrap()
+                .transport("narrow")
+                .raw_payload(Bytes::from_static(&[0, 0, 0, 0]))
+                .instance(hello_peer)
+                .send()
+                .await
+        }
+    });
+    reaches(|| hello_node.narrow.sent_count(), 1).await;
+    pending.abort();
+    assert_eq!(hello_node.wide.sent_count(), 0);
+    let (_, header, payload) = hello_node.narrow.sent.lock().unwrap()[0].clone();
+    let decoded = decode_active_message(header, payload).unwrap();
+    assert_eq!(decoded.metadata.handler_name, "_hello");
+    assert!(decoded.payload.is_empty());
+    let headers = decoded.metadata.headers.as_ref().unwrap();
+    assert!(headers.contains_key(RV_HEADER_KEY));
+    assert_eq!(
+        headers.get(RV_ROUTE_HEADER_KEY).map(String::as_str),
+        Some("narrow")
     );
 }

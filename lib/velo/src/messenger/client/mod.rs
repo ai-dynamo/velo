@@ -93,8 +93,13 @@ pub(crate) fn finalize_outbound_headers(headers: &mut Option<HashMap<String, Str
     let _ = headers;
 }
 
-/// A staged payload's handle, and the budget its call has left, if any.
-pub(crate) type Staged = (String, Option<Duration>);
+/// A staged payload's handle, the budget its call has left, and the named
+/// transport key when the send named one.
+pub(crate) struct Staged {
+    pub(crate) handle: String,
+    pub(crate) budget: Option<Duration>,
+    pub(crate) route: Option<velo_ext::TransportKey>,
+}
 
 /// Turn an outbound message into wire bytes: finalize its headers, write its
 /// staging headers if its payload was staged, then encode.
@@ -108,11 +113,12 @@ pub(crate) fn encode_outbound(
     staged: Option<Staged>,
 ) -> Result<(bytes::Bytes, bytes::Bytes, crate::transports::MessageType), EncodeError> {
     finalize_outbound_headers(&mut message.metadata.headers);
-    if let Some((handle, budget)) = staged {
+    if let Some(staged) = staged {
         crate::messenger::large_payload::write_staging(
             &mut message.metadata.headers,
-            handle,
-            budget,
+            staged.handle,
+            staged.budget,
+            staged.route.as_ref().map(velo_ext::TransportKey::as_str),
         );
     }
     message.encode()
@@ -175,9 +181,17 @@ impl ActiveMessageClient {
                 let payload = std::mem::take(&mut message.payload);
                 let budget =
                     fetch_by.map(|at| at.saturating_duration_since(tokio::time::Instant::now()));
+                let route = match route {
+                    Route::Named(origin) => Some(self.backend.transport_key(origin)),
+                    _ => None,
+                };
                 // The budget is also the payload's time-to-live here: once
                 // the caller has given up, nobody waits for it.
-                Some((stager.stage(payload, budget), budget))
+                Some(Staged {
+                    handle: stager.stage(payload, budget),
+                    budget,
+                    route,
+                })
             }
             None => None,
         };
@@ -364,14 +378,15 @@ impl ActiveMessageClient {
         if len <= stager.threshold() {
             return None;
         }
-        // Read the handler first and the registration last. A peer forgotten
-        // at any point before this is then reported as not registered, not
-        // as a peer that needs a `_hello`.
+        // Read the handler and routed-fetch capability first, then registration
+        // last. A peer forgotten at any point before this is reported as not
+        // registered, not as a peer that needs a `_hello`.
         let known = handler.starts_with('_') || self.peer_registry.handler_exists(target, handler);
+        let fetches = self.backend.fetches_on_route(target);
         if !self.is_peer_registered(target) {
             return Some(TransportChoiceError::PeerNotRegistered { peer: target });
         }
-        if known {
+        if known || fetches {
             return None;
         }
         Some(TransportChoiceError::WouldStage {
@@ -400,12 +415,13 @@ impl ActiveMessageClient {
         // Send _hello with our peer info
         let payload = self.hello_payload()?;
 
-        // A call that keeps to one transport does not stage its `_hello`
-        // either: the peer would fetch the address apart from the route.
-        // `named_hello_refusal` refuses the call before its own slot; this
-        // check covers every other way here, before the `_hello`'s slot.
+        // A call that keeps to one transport stages its `_hello` only when the
+        // peer advertised routed-fetch support. `named_hello_refusal` refuses
+        // before the call's slot; this check covers every other way here,
+        // before the `_hello`'s slot.
         if let Route::Named(origin) = route
             && let Some(stager) = self.stager_for(payload.len())
+            && !self.backend.fetches_on_route(target)
         {
             let refused = TransportChoiceError::WouldStage {
                 transport: self.backend.transport_key(origin),

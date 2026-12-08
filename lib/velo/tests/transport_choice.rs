@@ -557,6 +557,8 @@ async fn a_discovered_peer_missing_the_named_transport_takes_no_slot() {
 
 #[path = "transport_choice/capped_fetch.rs"]
 mod capped_fetch;
+#[path = "transport_choice/staged.rs"]
+mod staged;
 
 #[tokio::test]
 async fn a_named_send_cannot_request_staging_through_its_headers() {

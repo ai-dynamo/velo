@@ -4,21 +4,34 @@
 use super::{DEADLINE, Kind, node, transport};
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 use velo::Velo;
 use velo::ext::{
     HealthCheckError, InstanceId, MessageType, PeerInfo, SendOutcome, Transport, TransportAdapter,
-    TransportError, TransportErrorHandler, TransportKey, WorkerAddress,
+    TransportError, TransportErrorHandler, TransportKey, TransportObservability, WorkerAddress,
 };
 
-struct CappedUds {
-    inner: Arc<dyn Transport>,
-    capacity: AtomicUsize,
-    rejected_bytes: AtomicUsize,
-    rejected: Notify,
+pub(super) struct CappedUds {
+    pub(super) inner: Arc<dyn Transport>,
+    pub(super) capacity: AtomicUsize,
+    pub(super) rejected_bytes: AtomicUsize,
+    pub(super) rejected: Notify,
+    pub(super) before_response: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl CappedUds {
+    pub(super) fn new(inner: Arc<dyn Transport>, capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            capacity: AtomicUsize::new(capacity),
+            rejected_bytes: AtomicUsize::new(0),
+            rejected: Notify::new(),
+            before_response: Mutex::new(None),
+        })
+    }
 }
 
 impl Transport for CappedUds {
@@ -32,6 +45,18 @@ impl Transport for CappedUds {
 
     fn register(&self, peer: PeerInfo) -> Result<(), TransportError> {
         self.inner.register(peer)
+    }
+
+    fn unregister(&self, instance_id: InstanceId) {
+        self.inner.unregister(instance_id)
+    }
+
+    fn set_observability(&self, observability: Arc<dyn TransportObservability>) {
+        self.inner.set_observability(observability)
+    }
+
+    fn begin_drain(&self) {
+        self.inner.begin_drain()
     }
 
     fn max_message_size(&self, _: InstanceId) -> Option<usize> {
@@ -57,6 +82,12 @@ impl Transport for CappedUds {
                 format!("frame of {size} exceeds {capacity}"),
             );
             return SendOutcome::Admitted;
+        }
+        if message_type == MessageType::Response {
+            let action = self.before_response.lock().unwrap().take();
+            if let Some(action) = action {
+                action();
+            }
         }
         self.inner
             .send_message(instance, header, payload, message_type, on_error)
@@ -98,12 +129,7 @@ async fn an_unnamed_get_sizes_chunks_for_the_consumers_primary() {
     let dir = tempfile::tempdir().unwrap();
     let consumer = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
     let narrow = 128 * 1024;
-    let cap = Arc::new(CappedUds {
-        inner: transport(Kind::Uds, &dir),
-        capacity: AtomicUsize::new(narrow),
-        rejected_bytes: AtomicUsize::new(0),
-        rejected: Notify::new(),
-    });
+    let cap = CappedUds::new(transport(Kind::Uds, &dir), narrow);
     let owner = Velo::builder()
         .mux_only()
         .add_transport(transport(Kind::Tcp, &dir))
@@ -142,12 +168,7 @@ async fn a_reply_over_the_request_transports_limit_fails_the_call() {
     let dir = tempfile::tempdir().unwrap();
     let caller = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
     let narrow = 64 * 1024;
-    let cap = Arc::new(CappedUds {
-        inner: transport(Kind::Uds, &dir),
-        capacity: AtomicUsize::new(narrow),
-        rejected_bytes: AtomicUsize::new(0),
-        rejected: Notify::new(),
-    });
+    let cap = CappedUds::new(transport(Kind::Uds, &dir), narrow);
     let responder = Velo::builder()
         .mux_only()
         .add_transport(transport(Kind::Tcp, &dir))

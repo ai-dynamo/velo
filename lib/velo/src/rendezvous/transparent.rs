@@ -134,16 +134,27 @@ impl LargePayloadResolver for RendezvousResolver {
     /// With a bound, the owner is asked to end the lease once no pull renews
     /// it within that bound: the fetch is dropped at the bound with no word
     /// to the owner, which would otherwise keep the payload staged.
-    fn resolve(&self, handle_str: &str, within: Option<Duration>) -> BoxFuture<'_, Result<Bytes>> {
+    fn resolve(
+        &self,
+        handle_str: &str,
+        within: Option<Duration>,
+        route: Option<&str>,
+    ) -> BoxFuture<'_, Result<Bytes>> {
         let handle_str = handle_str.to_string();
+        let route = route.map(str::to_string);
         Box::pin(async move {
             let raw: u128 = handle_str
                 .parse()
                 .map_err(|e| anyhow::anyhow!("invalid rendezvous handle: {e}"))?;
             let handle = crate::DataHandle::from_u128(raw);
-            let (data, lease_id) = self.manager.get_within(handle, self.limit, within).await?;
+            let (data, lease_id, transfer_route) = self
+                .manager
+                .get_within(handle, self.limit, within, route.as_deref())
+                .await?;
             // Auto-release: transparent staging uses refcount=1
-            self.manager.release(handle, lease_id).await?;
+            self.manager
+                .release_on(handle, lease_id, transfer_route)
+                .await?;
             Ok(data)
         })
     }

@@ -16,6 +16,10 @@ use velo_ext::{InstanceId, Transport, TransportKey, TransportOrigin};
 /// transport in a `u32`.
 pub(crate) const MAX_TRANSPORTS: usize = 32;
 
+/// Worker-address entry advertising that this node fetches staged payloads
+/// over the transport named in `_rv_route`.
+pub(crate) const ROUTED_FETCH_ENTRY: &str = "_velo_routed_fetch";
+
 /// A transport of this node, resolved once with
 /// [`Velo::transport_route`](crate::Velo::transport_route), to name on many
 /// sends with `.route(...)`.
@@ -52,13 +56,11 @@ pub enum TransportChoiceError {
         /// The transport the send named.
         transport: TransportKey,
     },
-    /// The payload is over the staging threshold. A send that names its
-    /// transport is never staged: the staged payload would be fetched apart
-    /// from the call's route, maybe by RDMA. The `_hello` that goes before
-    /// a named call is held to the same rule, and `len` is then its length.
+    /// The payload is over the staging threshold, and the receiver cannot
+    /// fetch on the named route.
     #[error(
         "a payload of {len} bytes is over the staging threshold of {threshold} bytes; \
-         a send named on transport {transport} is not staged"
+         the receiver cannot fetch staged payloads on transport {transport}"
     )]
     WouldStage {
         /// The transport the send named.
@@ -161,6 +163,9 @@ pub(crate) struct PeerRoute {
     pub(crate) primary_origin: TransportOrigin,
     /// One bit per transport index that accepted the peer.
     pub(crate) served: u32,
+    /// The peer advertised [`ROUTED_FETCH_ENTRY`] and can fetch staged
+    /// payloads on the transport named in `_rv_route`.
+    pub(crate) fetches_on_route: bool,
 }
 
 impl PeerRoute {

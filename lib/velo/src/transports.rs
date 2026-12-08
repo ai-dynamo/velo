@@ -359,6 +359,7 @@ impl VeloBackend {
                 builder.merge(&transport.address())?;
                 priorities.push(key.clone());
             }
+            builder.add_entry(choice::ROUTED_FETCH_ENTRY, Bytes::from_static(b"1"))?;
             Ok::<_, anyhow::Error>(builder.build()?)
         }
         .await;
@@ -609,7 +610,7 @@ impl VeloBackend {
 
     /// Returns the ordered list of alternative [`TransportKey`]s for `target`,
     /// or `None` if the peer has not been registered.
-    #[cfg(any(test, all(target_os = "linux", feature = "ucx")))]
+    #[cfg(test)]
     pub fn alternative_transport_keys(&self, target: InstanceId) -> Option<Vec<TransportKey>> {
         self.alternative_transports
             .get(&target)
@@ -965,6 +966,51 @@ impl VeloBackend {
         }
     }
 
+    /// Check that a staged named send on `origin` can reach `target` and that
+    /// `target` can fetch staged payloads on that route.
+    pub(crate) fn check_named_stage(
+        &self,
+        target: InstanceId,
+        origin: TransportOrigin,
+        len: usize,
+        threshold: usize,
+    ) -> Result<(), TransportChoiceError> {
+        match self.primary_transport.get(&target) {
+            None => Err(TransportChoiceError::PeerNotRegistered { peer: target }),
+            Some(peer) if !peer.serves(origin) => Err(TransportChoiceError::NotServedByPeer {
+                peer: target,
+                transport: self.key_of(origin),
+            }),
+            Some(peer) if !peer.fetches_on_route => Err(TransportChoiceError::WouldStage {
+                transport: self.key_of(origin),
+                len,
+                threshold,
+            }),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Whether `target` is registered and advertised [`choice::ROUTED_FETCH_ENTRY`].
+    pub(crate) fn fetches_on_route(&self, target: InstanceId) -> bool {
+        self.primary_transport
+            .get(&target)
+            .is_some_and(|peer| peer.fetches_on_route)
+    }
+
+    /// Pin `target`'s current primary transport as a [`TransportRoute`].
+    pub(crate) fn primary_route(
+        &self,
+        target: InstanceId,
+    ) -> Result<TransportRoute, TransportChoiceError> {
+        self.primary_transport
+            .get(&target)
+            .map(|peer| TransportRoute {
+                owner: self.instance_id,
+                origin: peer.primary_origin,
+            })
+            .ok_or(TransportChoiceError::PeerNotRegistered { peer: target })
+    }
+
     /// The largest frame `route`'s transport reports it carries to `target`:
     /// [`Transport::max_message_size`]. `Ok(None)` when the transport cannot
     /// say.
@@ -1134,6 +1180,10 @@ impl VeloBackend {
             .iter()
             .filter_map(|key| self.index_of.get(key))
             .fold(0u32, |bits, origin| bits | (1 << origin.index()));
+        let fetches_on_route = matches!(
+            peer.worker_address().get_entry(choice::ROUTED_FETCH_ENTRY),
+            Ok(Some(_))
+        );
 
         // The route's entry orders this against an unregister of the same
         // peer, so the observer's table ends as the route does. No lock of
@@ -1142,6 +1192,7 @@ impl VeloBackend {
             primary: primary_transport.clone(),
             primary_origin: self.index_of[&primary_transport_key],
             served,
+            fetches_on_route,
         });
         self.peers.insert(instance_id, peer.clone());
         if let Some(observer) = self.peer_observer.get() {
