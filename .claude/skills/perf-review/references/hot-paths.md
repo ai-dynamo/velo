@@ -56,11 +56,14 @@ A file that is not compiled (docs, CI, scripts) has no tier. Check for
   (`a_send_with_metrics_allocates_only_its_counting_handler`). Its report
   list keeps two reports in place
   (`a_send_that_carries_two_reports_allocates_nothing`). The hold costs
-  133 instructions per admitted send: cachegrind, aarch64, a release
+  128 instructions per admitted send: cachegrind, aarch64, a release
   build without metrics, a transport that admits at once, counted
-  against the same build with the hold compiled out. About 107 are in
-  the frame around the send, which `catch_unwind` keeps out of line. The
-  other 26 drop the empty report list.
+  against the same build with the hold compiled out
+  (`with_report_hold` only calls its closure). About 102 are in the
+  frame around the send, which `catch_unwind` keeps out of line. The
+  other 26 drop the empty report list. `HeldReports::deliver` stays cold
+  and out of line: inlined into the send, it adds 6 instructions to each
+  admitted send.
 - `lib/velo/src/transports/{tcp,quic}/transport.rs`:
   `send_message_on_lane`, `admit`. `transports/uds/transport.rs`:
   `send_message`, `admit`.
