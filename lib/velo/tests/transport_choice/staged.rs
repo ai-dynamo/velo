@@ -1500,6 +1500,7 @@ async fn a_downgrade_in_progress_refuses_a_staged_named_send() {
     // The registration is paused inside UDS `register`, after the endpoint
     // changed. The send ends now: a refused send stages nothing, and no send
     // waits for a registration.
+    let handed_before = uds.outbound_messages();
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         a.velo
@@ -1511,9 +1512,9 @@ async fn a_downgrade_in_progress_refuses_a_staged_named_send() {
             .send(),
     )
     .await;
-    let reached_unmarked_endpoint = super::frames(&replacement.reg)
-        .iter()
-        .any(|((t, d, m), n)| t == "uds" && d == "inbound" && m == "message" && *n > 0);
+    // Counted where the frame leaves the sender. The replacement's inbound
+    // count rises only when the frame arrives, which can be after this line.
+    let handed_off = uds.outbound_messages() - handed_before;
     resume.send(()).unwrap();
     change.await.unwrap().unwrap();
     shutdown([&a, &old_address]).await;
@@ -1530,9 +1531,9 @@ async fn a_downgrade_in_progress_refuses_a_staged_named_send() {
         )),
         "expected WouldStage on uds, got {result:?}"
     );
-    assert!(
-        !reached_unmarked_endpoint,
-        "staged frame reached the replacement UDS endpoint before its missing capability was published"
+    assert_eq!(
+        handed_off, 0,
+        "staged frame given to UDS for the replacement endpoint before its missing capability was published"
     );
 }
 
@@ -1886,6 +1887,7 @@ async fn a_completed_downgrade_is_not_undone_by_an_earlier_registration() {
     resume.send(()).unwrap();
     change.await.unwrap().unwrap();
     downgrade.await.unwrap().unwrap();
+    let handed_before = uds.outbound_messages();
     let result = a
         .velo
         .am_send("note")
@@ -1895,9 +1897,9 @@ async fn a_completed_downgrade_is_not_undone_by_an_earlier_registration() {
         .instance(peer)
         .send()
         .await;
-    let reached_unmarked_endpoint = super::frames(&replacement.reg)
-        .iter()
-        .any(|((t, d, m), n)| t == "uds" && d == "inbound" && m == "message" && *n > 0);
+    // Counted where the frame leaves the sender. The replacement's inbound
+    // count rises only when the frame arrives, which can be after this line.
+    let handed_off = uds.outbound_messages() - handed_before;
     shutdown([&a, &old_address]).await;
     replacement
         .velo
@@ -1911,8 +1913,8 @@ async fn a_completed_downgrade_is_not_undone_by_an_earlier_registration() {
         )),
         "expected WouldStage on uds, got {result:?}"
     );
-    assert!(
-        !reached_unmarked_endpoint,
-        "staged frame reached the replacement UDS endpoint after its downgrade completed"
+    assert_eq!(
+        handed_off, 0,
+        "staged frame given to UDS for the replacement endpoint after its downgrade completed"
     );
 }

@@ -51,6 +51,11 @@ impl CappedUds {
             outbound_messages: AtomicUsize::new(0),
         })
     }
+
+    /// How many `Message` frames the runtime gave this transport to send.
+    pub(super) fn outbound_messages(&self) -> usize {
+        self.outbound_messages.load(Ordering::Relaxed)
+    }
 }
 
 impl Transport for CappedUds {
