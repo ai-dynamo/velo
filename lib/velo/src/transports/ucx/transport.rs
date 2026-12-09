@@ -41,6 +41,7 @@ use super::rma::{RdmaEndpoint, RmaState};
 use super::worker::{
     Cmd, Doorbell, SendTask, StartupOut, StartupSlot, WorkerArgs, WorkerShared, worker_main,
 };
+use crate::transports::peer_state;
 
 /// Hard ceiling on `eager_max`, matching the TCP codec's frame cap.
 const MAX_EAGER: u32 = 16 * 1024 * 1024;
@@ -288,13 +289,13 @@ impl UcxTransport {
             return Ok(handle.clone());
         }
         let rt = self.runtime.get().ok_or(TransportError::NotStarted)?;
-        if !self.shared.peers.contains_key(&peer) {
-            return Err(TransportError::PeerNotRegistered(peer));
-        }
-        let handle = self
-            .connections
-            .entry(peer)
-            .or_insert_with(|| {
+        // The check runs under the entry, so a send that arrives after
+        // `unregister` leaves no connection and no forwarder task.
+        let handle = peer_state::for_registered(
+            &self.connections,
+            peer,
+            || self.shared.peers.contains_key(&peer),
+            || {
                 let (tx, rx) = flume::bounded::<SendTask>(self.config.channel_capacity);
                 let gate = AdmissionGate::new(tx, rt.clone());
                 // Identifies this epoch in cleanup; cheaper per send than a
@@ -370,8 +371,9 @@ impl UcxTransport {
                     }
                 });
                 ConnHandle { admission, gate, _lifetime: lifetime }
-            })
-            .clone();
+            },
+        )
+        .ok_or(TransportError::PeerNotRegistered(peer))?;
         if let Some(m) = self.shared.metrics.get() {
             m.set_active_connections(self.connections.len());
         }
@@ -528,7 +530,8 @@ impl Transport for UcxTransport {
     /// The endpoint lives on the progress thread, which may close it only at
     /// a safe point in its loop (see `revalidate_eps`). So this drops the
     /// peer's blob and gate here, and bumps `reg_epoch`: the next pass finds
-    /// the endpoint's peer gone and closes it.
+    /// the endpoint's peer gone and closes it. The blob goes first and the
+    /// connection second, which `get_or_create_connection` relies on.
     fn unregister(&self, instance_id: InstanceId) {
         let known = self.shared.peers.remove(&instance_id).is_some();
         self.shared.failed_peers.remove(&instance_id);

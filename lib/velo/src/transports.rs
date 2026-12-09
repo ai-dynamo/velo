@@ -43,6 +43,14 @@ pub(crate) mod ingress;
 /// tears down, and for how long.
 pub(crate) mod teardown_grace;
 
+/// The state a transport makes for a peer on the first send to it.
+#[cfg(any(
+    feature = "nats-transport",
+    feature = "zmq",
+    all(target_os = "linux", feature = "ucx")
+))]
+pub(crate) mod peer_state;
+
 pub mod tcp;
 
 /// Shared utility functions for transport implementations.
