@@ -48,31 +48,7 @@ pub fn create_rv_metadata_handler(store: Arc<DataStore>) -> crate::Handler {
 /// slot cannot be freed between the decision and the response. Which answer the
 /// consumer gets never changes what it must do afterwards: both carry a lease,
 /// and both end in a detach or a release.
-///
-/// Rule: the owner ends an `_rv_acquire` lease when its reply definitely did
-/// not leave this node, and only then. That covers serialization or header
-/// encoding failure, route refusal before `Transport::send_message`, failed
-/// admission (`SendOutcome::Pending` resolving to `Err`), a failed discovery
-/// miss, and a request whose response type carries no output.
-///
-/// A failed admission is exact for every frame but one per gate. A gate that
-/// fails while its driver waits to put a frame in the channel can report
-/// `Err` for a frame that the channel took at that moment. It is the window
-/// that `SendAdmission::cancel` documents. The frame reaches the consumer
-/// only if the connection's writer still writes it, as TCP's does at
-/// shutdown. The consumer then holds a lease that the owner has ended: its
-/// pulls fail, and its RDMA GET runs as on an expired lease (see
-/// `DataStore::end_lease`).
-///
-/// Any `TransportErrorHandler::on_error` after the transport took the frame
-/// is ambiguous, because a partial batch write can report a frame that already
-/// reached the peer. The owner keeps the lease in that case so it never
-/// revokes a live lease. Limitation: a public chunked `get` without a deadline
-/// keeps its slot until owner teardown when its acquire reply fails
-/// ambiguously; bounded fetches and RDMA leases still end through the reaper
-/// or the slot TTL.
 pub fn create_rv_acquire_handler(store: Arc<DataStore>) -> crate::Handler {
-    let cleanup_store = Arc::clone(&store);
     crate::Handler::typed_unary(
         "_rv_acquire",
         move |ctx: crate::TypedContext<RvAcquireRequest>| {
@@ -94,12 +70,6 @@ pub fn create_rv_acquire_handler(store: Arc<DataStore>) -> crate::Handler {
     )
     .reads_origin()
     .strict_reply_when_marked()
-    .on_reply_failed(move |response: &AcquireResponse| {
-        let lease_id = response.lease_id();
-        if let Some(local_id) = cleanup_store.lease_slot(lease_id) {
-            cleanup_store.end_lease(lease_id, local_id, LeaseEnd::Detach);
-        }
-    })
     .build()
 }
 

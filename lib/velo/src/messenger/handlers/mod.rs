@@ -792,9 +792,6 @@ where
     }
 }
 
-type ReplyFailureHook<O> = Arc<dyn Fn(&O) + Send + Sync>;
-type UndeliveredHook = Box<dyn FnOnce() + Send>;
-
 struct TypedUnaryExecutorAdapter<E, I, O> {
     executor: Arc<E>,
     name: Arc<str>,
@@ -805,27 +802,17 @@ struct TypedUnaryExecutorAdapter<E, I, O> {
     /// Replies go over the request's arrival transport or fail without falling
     /// back to the primary.
     strict_reply: bool,
-    /// Invoked if the handler produced an output whose reply could not be
-    /// delivered (serialization error, refused strict reply, or failed miss).
-    on_reply_failed: Option<ReplyFailureHook<O>>,
     _phantom: PhantomData<fn(I) -> O>,
 }
 
 impl<E, I, O> TypedUnaryExecutorAdapter<E, I, O> {
-    fn new(
-        executor: E,
-        name: String,
-        reads_origin: bool,
-        strict_reply: bool,
-        on_reply_failed: Option<ReplyFailureHook<O>>,
-    ) -> Self {
+    fn new(executor: E, name: String, reads_origin: bool, strict_reply: bool) -> Self {
         Self {
             executor: Arc::new(executor),
             name: Arc::from(name),
             metrics: OnceLock::new(),
             reads_origin,
             strict_reply,
-            on_reply_failed,
             _phantom: PhantomData,
         }
     }
@@ -852,7 +839,6 @@ where
         let reads_origin = self.reads_origin;
         let strict_reply =
             self.strict_reply && crate::rendezvous::protocol::is_strict(ctx.headers.as_ref());
-        let on_reply_failed = self.on_reply_failed.clone();
         let response_type = ctx.response_type;
         let executor = self.executor.clone();
         let handler_name = self.name.clone();
@@ -962,10 +948,7 @@ where
 
             let failure = DispatchFailure::ResponseSendTypedUnary;
             let send_result = match (response_type, result) {
-                (ResponseType::AckNack, Ok(output)) => {
-                    if let Some(hook) = on_reply_failed.as_ref() {
-                        hook(&output);
-                    }
+                (ResponseType::AckNack, Ok(_output)) => {
                     send_ack(backend, origin, strict_reply, response_id, failure).await
                 }
                 (ResponseType::AckNack, Err(err)) => {
@@ -986,26 +969,18 @@ where
                     Ok(serialized) => {
                         let bytes = Bytes::from(serialized);
                         response_bytes = bytes.len();
-                        let on_undelivered: Option<UndeliveredHook> = on_reply_failed
-                            .map(|hook| Box::new(move || hook(&output)) as UndeliveredHook);
-                        send_response_with_hook(
+                        send_response(
                             backend,
                             origin,
                             strict_reply,
                             response_id,
                             headers.clone(),
                             bytes,
-                            ReplyDelivery {
-                                on_failure: Some(failure),
-                                on_undelivered,
-                            },
+                            failure,
                         )
                         .await
                     }
                     Err(e) => {
-                        if let Some(hook) = on_reply_failed.as_ref() {
-                            hook(&output);
-                        }
                         let error_msg = format!("Failed to serialize output: {}", e);
                         if let Some(metrics) = observability.as_ref() {
                             metrics.record_dispatch_failure(DispatchFailure::SerializeTypedOutput);
@@ -1039,12 +1014,7 @@ where
                     )
                     .await
                 }
-                (ResponseType::FireAndForget, outcome_res) => {
-                    if let Ok(output) = outcome_res
-                        && let Some(hook) = on_reply_failed.as_ref()
-                    {
-                        hook(&output);
-                    }
+                (ResponseType::FireAndForget, _) => {
                     outcome = HandlerOutcome::Error;
                     error!("FireAndForget message incorrectly routed to typed unary handler");
                     Ok(())
@@ -1068,11 +1038,6 @@ where
                 );
             }
         };
-
-        #[cfg(test)]
-        if self.name.as_ref().starts_with(FUTURE_SIZE_PROBE) {
-            record_future_size(self.name.as_ref(), std::mem::size_of_val(&future));
-        }
 
         #[cfg(feature = "distributed-tracing")]
         {
@@ -1168,30 +1133,6 @@ fn get_response_error_handler() -> Arc<dyn crate::transports::TransportErrorHand
 ///
 /// `on_error` makes the transport error handler, and is called again only
 /// for the error reply.
-/// Prefix for test-only typed-unary future size probes.
-#[cfg(test)]
-pub(crate) const FUTURE_SIZE_PROBE: &str = "future_size_probe_";
-
-#[cfg(test)]
-static FUTURE_SIZES: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<String, usize>>,
-> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
-
-#[cfg(test)]
-pub(crate) fn record_future_size(name: &str, size: usize) {
-    FUTURE_SIZES.lock().insert(name.to_string(), size);
-}
-
-#[cfg(test)]
-pub(crate) fn future_size(name: &str) -> Option<usize> {
-    FUTURE_SIZES.lock().get(name).copied()
-}
-
-struct ReplyDelivery {
-    on_failure: Option<DispatchFailure>,
-    on_undelivered: Option<UndeliveredHook>,
-}
-
 #[inline]
 pub(crate) async fn send_reply(
     backend: &Arc<VeloBackend>,
@@ -1202,35 +1143,6 @@ pub(crate) async fn send_reply(
     on_error: impl Fn() -> Arc<dyn crate::transports::TransportErrorHandler>,
     on_failure: Option<DispatchFailure>,
 ) -> Result<()> {
-    send_reply_inner(
-        backend,
-        origin,
-        strict,
-        response_id,
-        frame,
-        on_error,
-        ReplyDelivery {
-            on_failure,
-            on_undelivered: None,
-        },
-    )
-    .await
-}
-
-#[inline]
-async fn send_reply_inner(
-    backend: &Arc<VeloBackend>,
-    origin: Option<TransportOrigin>,
-    strict: bool,
-    response_id: ResponseId,
-    frame: OutboundFrame,
-    on_error: impl Fn() -> Arc<dyn crate::transports::TransportErrorHandler>,
-    delivery: ReplyDelivery,
-) -> Result<()> {
-    let ReplyDelivery {
-        on_failure,
-        on_undelivered,
-    } = delivery;
     let worker = WorkerId::from_u64(response_id.worker_id());
     let message_type = frame.message_type;
     let error = match backend.try_send_reply_to_worker(worker, origin, strict, frame, on_error()) {
@@ -1245,16 +1157,12 @@ async fn send_reply_inner(
                 response_id,
                 message_type,
                 on_error: on_error(),
-                undelivered: on_undelivered,
             };
             // Boxed, so a hit's future does not carry the miss's state.
             Box::pin(finish_reply_miss(backend, miss, reply, on_failure)).await;
             return Ok(());
         }
     };
-    if let Some(hook) = on_undelivered {
-        hook();
-    }
     Err(replace_refused(
         backend,
         error,
@@ -1273,7 +1181,6 @@ struct ReplyTo {
     response_id: ResponseId,
     message_type: MessageType,
     on_error: Arc<dyn crate::transports::TransportErrorHandler>,
-    undelivered: Option<UndeliveredHook>,
 }
 
 /// Finish a reply that missed the table, on the messenger's tracker. A
@@ -1300,11 +1207,7 @@ async fn finish_reply_miss(
             response_id,
             message_type,
             on_error,
-            undelivered,
         } = reply;
-        if let Some(hook) = undelivered {
-            hook();
-        }
         let error =
             replace_refused(&backend, error, origin, response_id, message_type, on_error).await;
         if let Some(failure) = on_failure
@@ -1527,52 +1430,21 @@ async fn send_response(
     payload: Bytes,
     on_failure: DispatchFailure,
 ) -> Result<()> {
-    send_response_with_hook(
-        backend,
-        origin,
-        strict,
-        response_id,
-        headers,
-        payload,
-        ReplyDelivery {
-            on_failure: Some(on_failure),
-            on_undelivered: None,
-        },
-    )
-    .await
-}
-
-async fn send_response_with_hook(
-    backend: Arc<VeloBackend>,
-    origin: Option<TransportOrigin>,
-    strict: bool,
-    response_id: ResponseId,
-    headers: Option<std::collections::HashMap<String, String>>,
-    payload: Bytes,
-    delivery: ReplyDelivery,
-) -> Result<()> {
-    let header = match encode_response_header(response_id, Outcome::Ok, headers) {
-        Ok(header) => header,
-        Err(e) => {
-            if let Some(hook) = delivery.on_undelivered {
-                hook();
-            }
-            return Err(anyhow::anyhow!("Failed to encode response header: {}", e));
-        }
-    };
+    let header = encode_response_header(response_id, Outcome::Ok, headers)
+        .map_err(|e| anyhow::anyhow!("Failed to encode response header: {}", e))?;
     let frame = OutboundFrame {
         header,
         payload,
         message_type: MessageType::Response,
     };
-    send_reply_inner(
+    send_reply(
         &backend,
         origin,
         strict,
         response_id,
         frame,
         get_response_error_handler,
-        delivery,
+        Some(on_failure),
     )
     .await
 }
@@ -1787,7 +1659,6 @@ pub struct TypedUnaryHandlerBuilder<E, I, O> {
     ordered: Option<OrderedConfig>,
     reads_origin: bool,
     strict_reply: bool,
-    on_reply_failed: Option<ReplyFailureHook<O>>,
     _phantom: PhantomData<fn(I) -> O>,
 }
 
@@ -1804,7 +1675,6 @@ where
             ordered: None,
             reads_origin: false,
             strict_reply: false,
-            on_reply_failed: None,
             _phantom: PhantomData,
         }
     }
@@ -1823,19 +1693,12 @@ where
         self
     }
 
-    /// Run `hook` with the handler's output if its reply cannot be delivered.
-    pub(crate) fn on_reply_failed(mut self, hook: impl Fn(&O) + Send + Sync + 'static) -> Self {
-        self.on_reply_failed = Some(Arc::new(hook));
-        self
-    }
-
     pub fn build(self) -> Handler {
         let adapter = TypedUnaryExecutorAdapter::new(
             self.executor,
             self.name,
             self.reads_origin,
             self.strict_reply,
-            self.on_reply_failed,
         );
         let dispatcher = make_dispatcher(adapter, self.ordered);
         Handler { dispatcher }

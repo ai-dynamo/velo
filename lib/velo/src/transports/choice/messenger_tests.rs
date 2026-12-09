@@ -768,22 +768,6 @@ fn sync_request_from(peer: InstanceId, handler: &str) -> (ResponseId, (Bytes, By
     (id, (header, payload))
 }
 
-/// A JSON-encoded unary or sync request from `peer` for handler `handler`.
-fn typed_request_from(peer: InstanceId, handler: &str, json: &[u8], unary: bool) -> (Bytes, Bytes) {
-    let id = ResponseId::from_u128(u128::from(peer.worker_id().as_u64()) | (3u128 << 64));
-    let metadata = if unary {
-        MessageMetadata::new_unary(id, handler.to_string(), None)
-    } else {
-        MessageMetadata::new_sync(id, handler.to_string(), None)
-    };
-    let message = ActiveMessage {
-        metadata,
-        payload: Bytes::copy_from_slice(json),
-    };
-    let (header, payload, _) = crate::messenger::client::encode_outbound(message, None).unwrap();
-    (header, payload)
-}
-
 /// The id `request_from` puts on its request.
 fn unary_id(peer: InstanceId) -> ResponseId {
     ResponseId::from_u128(u128::from(peer.worker_id().as_u64()) | (1u128 << 64))
@@ -1714,96 +1698,6 @@ async fn a_strict_reply_with_an_unknown_origin_fails_without_panicking() {
     assert_eq!(node.narrow.sent_count(), 0);
 }
 
-/// Invariant I1: a typed unary handler's `on_reply_failed` hook runs once on
-/// each definite refusal (serialization failure, `ReplyTooLarge`, `AckNack`)
-/// and never on a delivered reply.
-#[tokio::test]
-async fn a_typed_reply_failure_hook_runs_once_per_definite_refusal() {
-    struct BadSerialize;
-    impl serde::Serialize for BadSerialize {
-        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
-            Err(serde::ser::Error::custom("no"))
-        }
-    }
-
-    // Control: small output on wide -> count 0.
-    let n = node(&["wide", "narrow"]).await;
-    let count = Arc::new(AtomicUsize::new(0));
-    let c = Arc::clone(&count);
-    n.messenger
-        .register_handler(
-            Handler::typed_unary("typed", |_: crate::TypedContext<u32>| Ok("ok".to_string()))
-                .on_reply_failed(move |_| {
-                    c.fetch_add(1, Ordering::SeqCst);
-                })
-                .build(),
-        )
-        .unwrap();
-    n.wide
-        .deliver(typed_request_from(n.peer, "typed", b"1", true));
-    reaches(|| n.wide.sent_count(), 1).await;
-    assert_eq!(count.load(Ordering::SeqCst), 0);
-
-    // Case a: serialization fails -> count 1.
-    let n = node(&["wide", "narrow"]).await;
-    let count = Arc::new(AtomicUsize::new(0));
-    let c = Arc::clone(&count);
-    n.messenger
-        .register_handler(
-            Handler::typed_unary("typed", |_: crate::TypedContext<u32>| Ok(BadSerialize))
-                .on_reply_failed(move |_| {
-                    c.fetch_add(1, Ordering::SeqCst);
-                })
-                .build(),
-        )
-        .unwrap();
-    n.wide
-        .deliver(typed_request_from(n.peer, "typed", b"1", true));
-    reaches(|| count.load(Ordering::SeqCst), 1).await;
-    reaches(|| n.wide.sent_count(), 1).await;
-    assert_eq!(count.load(Ordering::SeqCst), 1);
-
-    // Case c: ReplyTooLarge on narrow -> count 1.
-    let n = node(&["wide", "narrow"]).await;
-    let count = Arc::new(AtomicUsize::new(0));
-    let c = Arc::clone(&count);
-    n.messenger
-        .register_handler(
-            Handler::typed_unary("typed", |_: crate::TypedContext<u32>| {
-                Ok("x".repeat(NARROW + 1))
-            })
-            .on_reply_failed(move |_| {
-                c.fetch_add(1, Ordering::SeqCst);
-            })
-            .build(),
-        )
-        .unwrap();
-    n.narrow
-        .deliver(typed_request_from(n.peer, "typed", b"1", true));
-    reaches(|| count.load(Ordering::SeqCst), 1).await;
-    reaches(|| n.narrow.sent_count(), 1).await;
-    assert_eq!(count.load(Ordering::SeqCst), 1);
-
-    // Case f: AckNack request carries no output -> count 1.
-    let n = node(&["wide", "narrow"]).await;
-    let count = Arc::new(AtomicUsize::new(0));
-    let c = Arc::clone(&count);
-    n.messenger
-        .register_handler(
-            Handler::typed_unary("typed", |_: crate::TypedContext<u32>| Ok("ok".to_string()))
-                .on_reply_failed(move |_| {
-                    c.fetch_add(1, Ordering::SeqCst);
-                })
-                .build(),
-        )
-        .unwrap();
-    n.wide
-        .deliver(typed_request_from(n.peer, "typed", b"1", false));
-    reaches(|| count.load(Ordering::SeqCst), 1).await;
-    reaches(|| n.wide.sent_count(), 1).await;
-    assert_eq!(count.load(Ordering::SeqCst), 1);
-}
-
 /// Invariant I3: `end_lease_remote` retries once unrouted over the primary
 /// when its pinned route is refused locally with `NotServedByPeer`, and does
 /// not retry when the pinned route is served.
@@ -2364,66 +2258,6 @@ async fn send_message_refuses_a_named_hello_before_staging() {
         "expected WouldStage on narrow, got {err:#}"
     );
     assert_eq!(n.narrow.sent_count(), 0);
-}
-
-/// Invariant I10: a typed unary handler with no reply-failure hook keeps no
-/// extra copy of its output across the reply's `await`.
-///
-/// Measured with `cargo test --all-features -p velo --lib a_typed_reply_future_holds_no_extra_copy_of_its_output -- --nocapture`:
-/// - base `d8721e6`: 8 KiB = 33,512 bytes, 16 KiB = 66,280 bytes (4 copies)
-/// - unboxed hook (`1f440c1`): 8 KiB = 42,592 bytes, 16 KiB = 83,552 bytes (5 copies)
-/// - boxed hook: 8 KiB = 33,528 bytes, 16 KiB = 66,296 bytes (4 copies)
-#[tokio::test]
-async fn a_typed_reply_future_holds_no_extra_copy_of_its_output() {
-    use crate::messenger::handlers::{FUTURE_SIZE_PROBE, future_size};
-
-    struct Inline<const N: usize>([u8; N]);
-    impl<const N: usize> serde::Serialize for Inline<N> {
-        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            s.serialize_u8(self.0[0])
-        }
-    }
-
-    let name_8k = format!("{FUTURE_SIZE_PROBE}8k");
-    let name_16k = format!("{FUTURE_SIZE_PROBE}16k");
-
-    let n = node(&["wide"]).await;
-    n.messenger
-        .register_handler(
-            crate::Handler::typed_unary(name_8k.clone(), |_: crate::TypedContext<u32>| {
-                Ok(Inline([3; 8192]))
-            })
-            .build(),
-        )
-        .unwrap();
-    n.messenger
-        .register_handler(
-            crate::Handler::typed_unary(name_16k.clone(), |_: crate::TypedContext<u32>| {
-                Ok(Inline([3; 16384]))
-            })
-            .build(),
-        )
-        .unwrap();
-
-    n.wide
-        .deliver(typed_request_from(n.peer, &name_8k, b"1", true));
-    n.wide
-        .deliver(typed_request_from(n.peer, &name_16k, b"1", true));
-    reaches(|| n.wide.sent_count(), 2).await;
-
-    let size_8k = future_size(&name_8k).expect("8k future size recorded");
-    let size_16k = future_size(&name_16k).expect("16k future size recorded");
-    eprintln!(
-        "future_size_probe: 8k={size_8k} bytes, 16k={size_16k} bytes, delta={}",
-        size_16k - size_8k
-    );
-    assert!(
-        size_16k - size_8k <= 4 * 8192,
-        "typed unary handler future holds an extra copy of its output: \
-         8k={size_8k}, 16k={size_16k}, delta={} (expected <= {})",
-        size_16k - size_8k,
-        4 * 8192
-    );
 }
 
 /// Invariant I6: `LargePayloadStager::discard` is best effort and does not

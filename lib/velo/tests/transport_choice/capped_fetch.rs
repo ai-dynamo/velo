@@ -22,8 +22,6 @@ pub(super) struct CappedUds {
     pub(super) capacity: AtomicUsize,
     pub(super) rejected_bytes: AtomicUsize,
     pub(super) rejected: Notify,
-    pub(super) capture_report: std::sync::atomic::AtomicBool,
-    pub(super) report: Mutex<Option<Hook>>,
     pub(super) before_response: Mutex<Option<Hook>>,
     pub(super) on_max_message_size: Mutex<Option<Hook>>,
     pub(super) before_message: Mutex<Option<(usize, Hook)>>,
@@ -43,8 +41,6 @@ impl CappedUds {
             capacity: AtomicUsize::new(capacity),
             rejected_bytes: AtomicUsize::new(0),
             rejected: Notify::new(),
-            capture_report: std::sync::atomic::AtomicBool::new(false),
-            report: Mutex::new(None),
             before_response: Mutex::new(None),
             on_max_message_size: Mutex::new(None),
             before_message: Mutex::new(None),
@@ -122,12 +118,6 @@ impl Transport for CappedUds {
             }
         }
         if message_type == MessageType::Response {
-            if self.capture_report.swap(false, Ordering::SeqCst) {
-                let (h, p, cb) = (header.clone(), payload.clone(), on_error.clone());
-                *self.report.lock() = Some(Box::new(move || {
-                    cb.on_error(h, p, "partial batch write".into())
-                }));
-            }
             let action = self.before_response.lock().take();
             if let Some(action) = action {
                 action();
