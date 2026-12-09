@@ -1466,6 +1466,23 @@ async fn an_application_rv_route_header_passes_through() {
     let dir = tempfile::tempdir().unwrap();
     let (owner, receiver) = pair(&dir, &[Kind::Tcp, Kind::Uds], &[Kind::Tcp, Kind::Uds]).await;
     let id = receiver.velo.instance_id();
+    // Answers with the `_rv_route` header it was given and the payload's
+    // length, so the test sees both what the handler got and what was fetched.
+    receiver
+        .velo
+        .register_handler(
+            Handler::unary_handler("rv_route_and_len", |c| {
+                let route = c
+                    .headers
+                    .as_ref()
+                    .and_then(|headers| headers.get("_rv_route"))
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(Some(Bytes::from(format!("{route}:{}", c.payload.len()))))
+            })
+            .build(),
+        )
+        .unwrap();
     owner.velo.available_handlers(id).await.unwrap();
     let info = owner.velo.peer_info();
     let plain: BTreeMap<_, _> = ["tcp", "uds"]
@@ -1487,17 +1504,14 @@ async fn an_application_rv_route_header_passes_through() {
     ]);
     let response = owner
         .velo
-        .unary("echo_len")
+        .unary("rv_route_and_len")
         .unwrap()
         .headers(hdr)
         .instance(id)
         .timeout(DEADLINE)
         .send()
         .await;
-    assert_eq!(
-        response.unwrap(),
-        Bytes::copy_from_slice(&len.to_le_bytes())
-    );
+    assert_eq!(response.unwrap(), Bytes::from(format!("app-value:{len}")));
     shutdown([&owner, &receiver]).await;
 }
 
