@@ -1768,6 +1768,11 @@ impl HeldReports {
     /// handler that panics does not lose the reports behind it: a lost report
     /// can leave its caller waiting for a response. Returns the first panic.
     /// Only one panic can propagate, so a later one is logged and dropped.
+    ///
+    /// Out of line, because most sends carry no report. Inlined into the
+    /// send, this loop costs an admitted send 6 instructions.
+    #[cold]
+    #[inline(never)]
     fn deliver(self) -> Option<Box<dyn std::any::Any + Send>> {
         let Self { inline, overflow } = self;
         let mut first = None;
