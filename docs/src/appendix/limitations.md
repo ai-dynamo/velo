@@ -197,7 +197,14 @@ These cases are left out:
   transports for a state that only a dead runtime or a panic leaves.
 - **Several handlers that panic in one send.** Every report still runs. The
   first panic propagates after the last report. Each later panic is logged at
-  `error` and dropped, because only one panic can propagate.
+  `error` and dropped, because only one panic can propagate. A handler whose
+  drop panics counts as a handler that panics.
+- **A frame whose drop panics while its handler unwinds.** A handler owns the
+  header and payload that it is given. When the handler panics, and one of
+  them panics as it drops during that unwind, Rust aborts the process. The
+  hold keeps only the handler itself out of that unwind, and only for a
+  report that it holds. A report that a transport makes outside a send is
+  not held, and runs in the transport's own frame.
 - **`panic = "abort"` builds.** A panic ends the process, so the panic cases
   do not arise.
 - **Three or more reports in one send.** Two reports wait on the stack, and
