@@ -1477,39 +1477,31 @@ async fn a_downgrade_in_progress_refuses_a_staged_named_send() {
         .await
         .unwrap()
         .unwrap();
-    let sending = a.velo.clone();
-    let sending = tokio::spawn(async move {
-        sending
+    // The registration is paused inside UDS `register`, after the endpoint
+    // changed. The send ends now: a refused send stages nothing, and no send
+    // waits for a registration.
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        a.velo
             .am_send("note")
             .unwrap()
             .transport("uds")
             .raw_payload(Bytes::from(vec![9; 300 * 1024]))
             .instance(peer)
-            .send()
-            .await
-    });
-    let reached_unmarked_endpoint = tokio::time::timeout(Duration::from_secs(1), async {
-        while !super::frames(&replacement.reg)
-            .iter()
-            .any(|((t, d, m), n)| t == "uds" && d == "inbound" && m == "message" && *n > 0)
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .is_ok();
+            .send(),
+    )
+    .await;
+    let reached_unmarked_endpoint = super::frames(&replacement.reg)
+        .iter()
+        .any(|((t, d, m), n)| t == "uds" && d == "inbound" && m == "message" && *n > 0);
     resume.send(()).unwrap();
     change.await.unwrap().unwrap();
-    let result = sending.await.unwrap();
     shutdown([&a, &old_address]).await;
     replacement
         .velo
         .shutdown(super::ShutdownPolicy::Timeout(Duration::from_secs(2)))
         .await;
-    assert!(
-        !reached_unmarked_endpoint,
-        "staged frame reached the replacement UDS endpoint before its missing capability was published: {result:?}"
-    );
+    let result = result.expect("the named send did not end while the registration was paused");
     assert!(
         result.as_ref().is_err_and(|e| matches!(
             e.downcast_ref::<velo::TransportChoiceError>(),
@@ -1517,6 +1509,10 @@ async fn a_downgrade_in_progress_refuses_a_staged_named_send() {
                 if transport.as_str() == "uds"
         )),
         "expected WouldStage on uds, got {result:?}"
+    );
+    assert!(
+        !reached_unmarked_endpoint,
+        "staged frame reached the replacement UDS endpoint before its missing capability was published"
     );
 }
 
@@ -1870,37 +1866,23 @@ async fn a_completed_downgrade_is_not_undone_by_an_earlier_registration() {
     resume.send(()).unwrap();
     change.await.unwrap().unwrap();
     downgrade.await.unwrap().unwrap();
-    let sending = a.velo.clone();
-    let sending = tokio::spawn(async move {
-        sending
-            .am_send("note")
-            .unwrap()
-            .transport("uds")
-            .raw_payload(Bytes::from(vec![9; 300 * 1024]))
-            .instance(peer)
-            .send()
-            .await
-    });
-    let reached_unmarked_endpoint = tokio::time::timeout(Duration::from_secs(1), async {
-        while !super::frames(&replacement.reg)
-            .iter()
-            .any(|((t, d, m), n)| t == "uds" && d == "inbound" && m == "message" && *n > 0)
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .is_ok();
-    let result = sending.await.unwrap();
+    let result = a
+        .velo
+        .am_send("note")
+        .unwrap()
+        .transport("uds")
+        .raw_payload(Bytes::from(vec![9; 300 * 1024]))
+        .instance(peer)
+        .send()
+        .await;
+    let reached_unmarked_endpoint = super::frames(&replacement.reg)
+        .iter()
+        .any(|((t, d, m), n)| t == "uds" && d == "inbound" && m == "message" && *n > 0);
     shutdown([&a, &old_address]).await;
     replacement
         .velo
         .shutdown(super::ShutdownPolicy::Timeout(Duration::from_secs(2)))
         .await;
-    assert!(
-        !reached_unmarked_endpoint,
-        "staged frame reached the replacement UDS endpoint after its downgrade completed: {result:?}"
-    );
     assert!(
         result.as_ref().is_err_and(|e| matches!(
             e.downcast_ref::<velo::TransportChoiceError>(),
@@ -1908,5 +1890,9 @@ async fn a_completed_downgrade_is_not_undone_by_an_earlier_registration() {
                 if transport.as_str() == "uds"
         )),
         "expected WouldStage on uds, got {result:?}"
+    );
+    assert!(
+        !reached_unmarked_endpoint,
+        "staged frame reached the replacement UDS endpoint after its downgrade completed"
     );
 }
