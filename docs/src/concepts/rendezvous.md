@@ -104,7 +104,7 @@ The consumer builds its offer from three local facts. It asks the owner nothing.
 - The kill switch on this instance is off.
 - For an unnamed fetch, the owner is registered on the transport that owns the RDMA registry. For a named fetch, the named transport is that exact transport. Any other named transport records `no_offer` and pulls chunks over the named transport.
 
-The GET uses this consumer's own UCX endpoint to the owner. Comparing against the transport that owns the RDMA registry rather than the literal `"ucx"` backend key keeps a plain messaging UCX transport separate from an `add_ucx_transport` instance under a custom key. For unnamed fetches, that transport does not have to be the primary transport. The expected deployment is a TCP control plane with UCX beside it.
+The GET uses this consumer's own UCX endpoint to the owner. Comparing against the transport that owns the RDMA registry rather than the literal `"ucx"` backend key keeps a plain messaging UCX transport separate from an `add_ucx_transport` instance under a custom key. For unnamed fetches, that transport does not have to be the primary transport. The expected deployment is a TCP control plane with UCX beside it. The owner checks the backend kind of an offer (check 6 above), not the transport that the acquire came in on. So on nodes with more than one UCX transport, both peers must give the RDMA registry to the transport with the same key: a descriptor is valid only on an endpoint to the UCX transport that made it.
 
 An unnamed fetch looks up an owner it does not know through discovery before it builds its offer, so the first `get` can take the RDMA path. Without discovery, a `get` to an unknown owner fails, as any send to it does.
 
