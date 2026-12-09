@@ -145,7 +145,9 @@ A time-to-live comes only from a call's `.timeout`, and a chunked lease gets a
 deadline only when a fetch with a bound asks for one.
 
 **Workaround.** Give large calls a `.timeout`. It gives their payloads a
-time-to-live.
+time-to-live. A fire-and-forget send has no response to time out, so a
+timeout on it gives its payload no time-to-live. Send a large payload that
+must not stay staged as a call with a `.timeout`.
 
 **Lifted by.** Not scheduled. A default time-to-live for transparently staged
 payloads would lift it, but it would also fail a fetch that is slower than
@@ -230,7 +232,7 @@ outside a contract or costs more to cover than it is worth.
 
 ## Re-registering an instance ID does not move live connections
 
-**What happens.** Re-registering an existing `InstanceId` with a new endpoint updates the transport's peer map, but already-open TCP, UDS, QUIC, and gRPC connections keep their original endpoint, and ZMQ and UCX dial lazily on first use. A staged named frame admitted while `fetches_on_route` is true can therefore still reach an older endpoint if the same `InstanceId` was reused across mixed-version records.
+**What happens.** Re-registering an existing `InstanceId` with a new endpoint updates the transport's peer map, but already-open TCP, UDS, QUIC, and gRPC connections keep their original endpoint, and ZMQ and UCX dial lazily on first use. A staged named frame admitted while `fetches_on_route` is true can therefore still reach an older endpoint if the same `InstanceId` was reused across mixed-version records. The reverse happens on UCX: its worker looks the endpoint up when it takes a frame from its queue, so a frame queued before the new record arrived goes to the new record's endpoint.
 
 **When.** One `InstanceId` is registered with two different records, one of them from a velo release before routed-fetch support. Normal operation assigns a fresh `InstanceId` to every process.
 
