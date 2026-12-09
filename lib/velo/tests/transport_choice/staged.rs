@@ -881,6 +881,97 @@ async fn an_acquire_reply_failed_through_on_error_after_a_miss_keeps_its_lease()
         .await;
 }
 
+/// Invariant I1 case e, with discovery: when the acquire reply misses the peer
+/// table and discovery does not find the consumer either, the reply never
+/// left and the owner ends the lease.
+///
+/// Such a reply is finished on the messenger's tracker (`finish_reply_miss`),
+/// not in the handler, and that path has a cleanup call of its own. Without
+/// discovery a miss fails in the handler, which is the path of the test
+/// below. With the tracker's cleanup call removed, every other test passed.
+///
+/// The test waits for the lookup, which runs after the lease was given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acquire_lease_is_ended_when_its_reply_misses_and_discovery_fails() {
+    use velo::ext::discovery::PeerDiscovery;
+
+    /// A discovery that knows nobody, and tells the test that it was asked.
+    struct KnowsNobody(Arc<tokio::sync::Notify>);
+    impl PeerDiscovery for KnowsNobody {
+        fn discover_by_worker_id(
+            &self,
+            worker: velo::WorkerId,
+        ) -> BoxFuture<'_, anyhow::Result<PeerInfo>> {
+            self.0.notify_one();
+            Box::pin(async move { anyhow::bail!("worker {worker:?} is not known") })
+        }
+
+        fn discover_by_instance_id(
+            &self,
+            _: InstanceId,
+        ) -> BoxFuture<'_, anyhow::Result<PeerInfo>> {
+            unreachable!("reply discovery resolves by worker id")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let consumer = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
+    let consumer_id = consumer.velo.instance_id();
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let uds = Arc::new(FailingResponseTransport {
+        inner: transport(Kind::Uds, &dir),
+        failed: Arc::new(tokio::sync::Notify::new()),
+        fail_admission: false,
+        on_max_message_size: parking_lot::Mutex::new(None),
+    });
+    let owner = Velo::builder()
+        .mux_only()
+        .add_transport(transport(Kind::Tcp, &dir))
+        .add_transport(uds.clone())
+        .discovery(Arc::new(KnowsNobody(Arc::clone(&asked))))
+        .build()
+        .await
+        .unwrap();
+    owner.register_peer(consumer.velo.peer_info()).unwrap();
+    consumer.velo.register_peer(owner.peer_info()).unwrap();
+
+    // Unregister the consumer inside `max_message_size`, so the handler gives
+    // the lease and its reply then misses the table.
+    let owner_for_hook = owner.clone();
+    *uds.on_max_message_size.lock() = Some(Box::new(move || {
+        owner_for_hook.unregister_peer(consumer_id);
+    }));
+
+    let len = 300 * 1024;
+    let handle = owner.register_data(Bytes::from(vec![0x66; len]));
+    let get_task = tokio::spawn({
+        let consumer_velo = consumer.velo.clone();
+        async move { consumer_velo.get(handle).await }
+    });
+    tokio::time::timeout(DEADLINE, asked.notified())
+        .await
+        .expect("the reply's miss never asked discovery");
+    get_task.abort();
+
+    assert!(owner.unregister_data(handle));
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while owner.metadata(handle).await.is_ok() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "slot stayed alive after unregister_data: the lease of a reply that discovery \
+             could not deliver was not ended"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    owner
+        .shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(2)))
+        .await;
+    consumer
+        .velo
+        .shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(2)))
+        .await;
+}
+
 /// Invariant I1 case e: when the acquire reply misses the peer table and
 /// cannot be resolved (no discovery), the reply definitely never left and the
 /// owner ends the lease.
