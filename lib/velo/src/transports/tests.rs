@@ -2874,17 +2874,23 @@ mod route_guard {
     }
 
     /// A reply too large for its transport is refused, and its payload drops
-    /// after the reply's route is free. Its drop can run caller code: here a
-    /// send whose handler checks the shard. The payload dropped at the early
-    /// return, under the route guard.
+    /// after the reply's route is free. Its drop can run caller code: here it
+    /// checks the shard, then sends a frame whose handler checks the route.
+    /// The payload dropped at the early return, under the route guard. The
+    /// drop checks the shard itself, because the handler cannot tell: the
+    /// reply's report hold keeps the handler until the guard is gone, wherever
+    /// the payload dropped.
     #[tokio::test]
     async fn an_oversized_reply_drops_its_payload_outside_the_route() {
         let (b, id) = backend(fail).await;
-        let (tx, rx) = flume::bounded(1);
+        let (tx, rx) = flume::bounded(2);
+        let (c, reported) = (b.clone(), tx.clone());
+        let cb = callback(move || reported.send(("report", route_is_free(&c, id))).unwrap());
         let c = b.clone();
-        let cb = callback(move || tx.send(route_is_free(&c, id)).unwrap());
-        let c = b.clone();
-        let owner = OnDrop(Some(move || send(&c, id, cb)));
+        let owner = OnDrop(Some(move || {
+            tx.send(("drop", shard_is_free(&c, id))).unwrap();
+            send(&c, id, cb)
+        }));
         let outcome = b.send_routed(
             id,
             Route::Reply(None),
@@ -2897,9 +2903,10 @@ mod route_guard {
             SendErrorHandler::new(Arc::new(NoopErrorHandler)),
         );
         assert!(outcome.is_err());
-        assert!(
-            rx.try_recv().expect("the payload's send never reported"),
-            "inner send's callback has the rejected reply's shard"
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [("drop", true), ("report", true)],
+            "(event, the rejected reply's shard free); a missing event never ran"
         );
     }
 
