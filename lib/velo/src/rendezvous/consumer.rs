@@ -1092,6 +1092,12 @@ where
 }
 
 /// Renew `guard`'s lease every `period`, until dropped.
+///
+/// No panic leaves a renewal: it is logged, and the loop goes on. This runs
+/// in the task that owns the GET's destination and its lease guard. A panic
+/// that left that task would drop both while UCX can still write into the
+/// destination and read the source. A lost renewal is harmless: the standing
+/// deadline still applies.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 async fn renew_every(
     guard: &super::LeaseGuard,
@@ -1099,7 +1105,17 @@ async fn renew_every(
 ) -> std::convert::Infallible {
     loop {
         tokio::time::sleep(period).await;
-        guard.renew().await;
+        // `AssertUnwindSafe`: a renewal only reads the guard.
+        let renewal = std::panic::AssertUnwindSafe(guard.renew());
+        if let Err(panic) = futures::FutureExt::catch_unwind(renewal).await {
+            tracing::error!(
+                lease = guard.lease_id,
+                panic = crate::transports::panic_message(&*panic),
+                "rendezvous: a lease renewal panicked; the GET goes on and the standing \
+                 deadline still applies"
+            );
+            crate::transports::drop_panic(panic);
+        }
     }
 }
 

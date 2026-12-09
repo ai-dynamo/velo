@@ -1779,15 +1779,21 @@ impl HeldReports {
 
 /// Log and drop a send error handler's panic that cannot propagate, because
 /// an earlier panic does. No panic leaves this function, so the reports behind
-/// this one still run and the earlier panic still propagates. A payload's drop
-/// can panic, so it runs in `catch_unwind`. That panic's own payload is leaked:
-/// its drop could panic as well.
+/// this one still run and the earlier panic still propagates.
 #[cold]
 fn discard_panic(panic: Box<dyn std::any::Any + Send>) {
     tracing::error!(
         error = panic_message(&*panic),
         "A send error handler panicked after an earlier panic; this one is dropped"
     );
+    drop_panic(panic);
+}
+
+/// Drop a caught panic's payload. No panic leaves this function: a payload's
+/// drop can panic, so it runs in `catch_unwind`. That panic's own payload is
+/// leaked, because its drop could panic as well.
+#[cold]
+pub(crate) fn drop_panic(panic: Box<dyn std::any::Any + Send>) {
     let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(panic)));
     if let Err(second) = dropped {
         std::mem::forget(second);
@@ -1795,7 +1801,7 @@ fn discard_panic(panic: Box<dyn std::any::Any + Send>) {
 }
 
 /// The text of a panic's payload, for a log line.
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
     panic
         .downcast_ref::<String>()
         .map(String::as_str)

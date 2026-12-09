@@ -4665,3 +4665,86 @@ async fn a_cancelled_get_releases_its_destination_while_its_renewal_waits() {
 async fn a_waiting_caller_gets_its_data_while_its_renewal_waits() {
     a_finished_get_ends_while_its_renewal_waits(GetCaller::Waits).await;
 }
+
+/// A lease renewal whose send panics does not end the GET's task.
+///
+/// The task that runs an RDMA GET also renews the lease, and it owns the
+/// destination's reservation (`TransferHold`) and the lease guard. A panic
+/// in the renewal's send once unwound that task. That dropped the
+/// reservation while UCX still wrote into the destination, so the next
+/// allocation could get memory that a GET was still filling. It also
+/// detached the lease while the NIC still read the source. Dropping the
+/// GET's future does not stop UCX: it only drops the completion receiver.
+///
+/// The consumer's messenger transport panics in `send_message` for every
+/// `_rv_lease_renew` frame. The owner's progress thread is held, so the GET
+/// cannot finish before a renewal is sent. See [`renewal_rig`] for the lease
+/// timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_that_panics_keeps_the_destination_of_a_running_get() {
+    use crate::ShutdownPolicy;
+
+    let panicked = Arc::new(tokio::sync::Notify::new());
+    let faulty = Arc::new(RenewalTrap {
+        tcp: loopback_tcp(),
+        renewal: {
+            let panicked = panicked.clone();
+            move |_: RenewalFrame| -> SendOutcome {
+                panicked.notify_one();
+                panic!("a transport that panics in a lease renewal's send");
+            }
+        },
+    });
+    let RenewalRig {
+        owner,
+        consumer,
+        src,
+        dst,
+        handle,
+    } = renewal_rig(faulty).await;
+    let owner_hold = hold_at(
+        &src.shared.progress_hold,
+        &src.shared.progress_held,
+        "owner",
+    )
+    .await;
+    let v = consumer.clone();
+    let mut getter = tokio::spawn(async move { v.get_pinned(handle).await });
+    assert!(
+        wait_until(T, || dst.live_rkeys() > 0).await,
+        "GET must be posted"
+    );
+    tokio::time::timeout(Duration::from_secs(12), panicked.notified())
+        .await
+        .expect("no renewal was sent");
+    // The renewal's send has panicked, and the owner is still held, so UCX
+    // still runs the GET. Its destination must stay reserved.
+    let released = wait_until(Duration::from_secs(1), || {
+        consumer.rdma_in_flight_transfers() == 0
+    })
+    .await;
+    let posted = dst.live_rkeys() > 0;
+    drop(owner_hold);
+    assert!(
+        wait_until(T, || dst.live_rkeys() == 0).await,
+        "UCX never finished the GET"
+    );
+    let got = tokio::time::timeout(T, &mut getter).await;
+    if let Ok(Ok(Ok((_, id)))) = &got {
+        // Best effort: on the broken path this lease is a second, chunked one.
+        let _ = consumer.detach(handle, *id).await;
+    }
+    assert!(wait_until(T, || consumer.rdma_in_flight_transfers() == 0).await);
+    consumer.shutdown(ShutdownPolicy::Timeout(T)).await;
+    owner.shutdown(ShutdownPolicy::Timeout(T)).await;
+    assert!(posted, "the test did not hold the GET in flight");
+    assert!(
+        !released,
+        "a renewal's panic released the destination while UCX still ran the GET"
+    );
+    let (data, _) = got
+        .expect("the GET did not end")
+        .expect("the GET's caller panicked")
+        .expect("the GET failed");
+    assert_eq!(data[0], 17);
+}
