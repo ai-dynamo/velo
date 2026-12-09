@@ -2195,8 +2195,14 @@ impl Velo {
     /// Exposed for tests only. A test that wants to act *while* a transfer is
     /// in flight has to be able to see that it started; timing the caller's
     /// future instead races the acquire round trip, and a cancelled future
-    /// looks identical whether the transfer began or never did.
-    #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+    /// looks identical whether the transfer began or never did. The UCX unit
+    /// tests read it too, so it is also there in a test build of the library
+    /// without `test-helpers`.
+    #[cfg(all(
+        target_os = "linux",
+        feature = "ucx",
+        any(test, feature = "test-helpers")
+    ))]
     #[doc(hidden)]
     pub fn rdma_in_flight_transfers(&self) -> usize {
         self.inner
