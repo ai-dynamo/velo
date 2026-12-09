@@ -198,6 +198,12 @@ peer record under that mutex: a record's drop can register the same peer.
   whole side loop (`renew_every` in `rendezvous/consumer.rs`):
   `a_cancelled_get_releases_its_destination_while_its_renewal_waits`
   (`lib/velo/src/transports/ucx/tests.rs`).
+- Such a task must also keep a panic of its side work to itself. A panic in
+  a renewal's send, for example from a transport's `send_message`, unwound
+  the GET's task. That dropped the destination's reservation while UCX still
+  ran the GET. Catch the side work's panic where the loop calls it:
+  `a_renewal_that_panics_keeps_the_destination_of_a_running_get` (same
+  file).
 
 **Failure.** A peer-table mutex around route writes deadlocked. An unregister
 held it and waited for the shard that a failing send held, and the send's error
