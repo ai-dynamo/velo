@@ -563,9 +563,33 @@ pub(crate) enum LeaseEndKind {
     Release,
 }
 
-/// End a lease on its owner. A route refused here, before anything was sent,
-/// is tried once more with no route: the frame carries no payload, and a lost
-/// route must not strand a lease that has no deadline.
+/// Send a lease frame: a renewal or a lease end. It carries no payload.
+///
+/// The frame goes on the transfer's pinned route first. If that send fails,
+/// `rerouted` gets the error and the frame goes once more with no route. A
+/// lease must not depend on one route. The GET of an unnamed fetch does not
+/// run on the pinned route and can outlast it, and the owner reaps a lease
+/// that is not renewed while that GET still reads the slot. A lease with no
+/// deadline stays on the owner when its end is lost.
+///
+/// The second frame is safe when the first one arrived after all: the owner
+/// ends a lease id once and never gives the id out again.
+pub(crate) async fn send_lease_frame(
+    route: Option<TransferRoute>,
+    build: impl Fn(Option<TransferRoute>) -> Result<AmSendBuilder>,
+    rerouted: impl FnOnce(&anyhow::Error),
+) -> Result<()> {
+    let first = build(route)?.send().await;
+    match first {
+        Err(error) if route.is_some() => {
+            rerouted(&error);
+            build(None)?.send().await
+        }
+        other => other,
+    }
+}
+
+/// End a lease on its owner, as [`send_lease_frame`] sends it.
 pub(crate) async fn end_lease_remote(
     client: &Arc<ActiveMessageClient>,
     handle: DataHandle,
@@ -573,32 +597,22 @@ pub(crate) async fn end_lease_remote(
     route: Option<TransferRoute>,
     kind: LeaseEndKind,
 ) -> Result<()> {
-    let build = |r| match kind {
-        LeaseEndKind::Detach => Consumer::detach_request(client, handle, lease_id, r),
-        LeaseEndKind::Release => Consumer::release_request(client, handle, lease_id, r),
-    };
-    let first = build(route)?.send().await;
-    match first {
-        Err(ref e)
-            if route.is_some()
-                && matches!(
-                    e.downcast_ref::<crate::TransportChoiceError>(),
-                    Some(
-                        crate::TransportChoiceError::NotServedByPeer { .. }
-                            | crate::TransportChoiceError::PeerNotRegistered { .. }
-                    )
-                ) =>
-        {
+    send_lease_frame(
+        route,
+        |route| match kind {
+            LeaseEndKind::Detach => Consumer::detach_request(client, handle, lease_id, route),
+            LeaseEndKind::Release => Consumer::release_request(client, handle, lease_id, route),
+        },
+        |error| {
             tracing::warn!(
                 %handle,
                 lease = lease_id,
-                error = %e,
-                "rendezvous: pinned route refused lease end; retrying unrouted"
-            );
-            build(None)?.send().await
-        }
-        other => other,
-    }
+                %error,
+                "rendezvous: lease end failed on its pinned route; sending it with no route"
+            )
+        },
+    )
+    .await
 }
 
 /// Detach a lease through the client alone.

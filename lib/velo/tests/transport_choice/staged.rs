@@ -588,6 +588,59 @@ async fn a_named_get_whose_strict_reply_is_refused_fails_and_ends_its_lease() {
     shutdown([&owner, &consumer]).await;
 }
 
+/// A lease end that fails on its pinned route is sent once more with no route.
+///
+/// The receiver of a named staged send fetches the payload over the named
+/// transport, UDS, and releases its lease there. Here UDS fails the admission
+/// of that release. With no second try, the receiver dropped a payload that
+/// it had fetched in full, and the caller got an error. The sender kept the
+/// staged payload until the caller's time bound, and without a bound it kept
+/// the payload for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_refused_at_admission_on_the_named_route_is_sent_over_the_primary() {
+    let dir = tempfile::tempdir().unwrap();
+    let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
+    let receiver = node_with_transports(vec![transport(Kind::Tcp, &dir), uds.clone()]).await;
+    let sender = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
+    sender
+        .velo
+        .register_peer(receiver.velo.peer_info())
+        .unwrap();
+    receiver
+        .velo
+        .register_peer(sender.velo.peer_info())
+        .unwrap();
+    *uds.refuse_admission_of.lock() = Some(b"_rv_release");
+
+    let len = 300 * 1024;
+    let reply = sender
+        .velo
+        .unary("echo_len")
+        .unwrap()
+        .transport("uds")
+        .raw_payload(Bytes::from(vec![0x3c; len]))
+        .instance(receiver.velo.instance_id())
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await;
+    assert!(
+        uds.refuse_admission_of.lock().is_none(),
+        "the release never went to UDS, so this test refused nothing"
+    );
+    let reply = reply.expect("the receiver dropped a payload that it had fetched");
+    assert_eq!(&reply[..], &len.to_le_bytes());
+    // The second release frees the payload long before the caller's bound.
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while active_slots(&sender.reg) != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the sender kept the staged payload: no release reached it"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    shutdown([&sender, &receiver]).await;
+}
+
 /// Transport wrapper with unknown frame capacity (`max_message_size() == None`)
 /// that rejects `MessageType::Response` frames via `on_error` while still
 /// returning `SendOutcome::Admitted`, or fails admission via a closed

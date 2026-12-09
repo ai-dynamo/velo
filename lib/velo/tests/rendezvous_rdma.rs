@@ -2465,3 +2465,127 @@ async fn a_waiting_caller_renews_its_lease_while_the_get_runs() {
     assert!(running > 0, "test did not hold GET open");
     assert_eq!(reaped, 0, "lease reaped with {running} GET still in flight");
 }
+
+/// A lease renewal leaves its pinned route when the owner is no longer on it.
+///
+/// An unnamed GET pins the consumer's primary, TCP, and reads over UCX. The
+/// consumer then registers the owner again with its UCX endpoint alone. UCX
+/// keeps the endpoint that the GET uses, and TCP no longer serves the owner.
+/// A renewal that stayed on TCP was refused before it was sent. The owner
+/// reaped the lease after one timeout, with the GET still running, and a
+/// reaped lease lets the owner free the slot that the GET reads.
+///
+/// While the GET waits at its gate, the consumer sends the owner nothing but
+/// renewals. So the test waits for five `Message` frames on the owner's UCX
+/// transport: they span two lease timeouts. It waits for a reap too, so a
+/// build without the retry fails at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_renewal_leaves_a_pinned_route_that_the_owner_lost() {
+    let owner = Node::start_split_with(Some(RdmaConfig {
+        rendezvous: RdmaRendezvousConfig {
+            lease_timeout: Duration::from_millis(500),
+            ..Default::default()
+        },
+        ..Default::default()
+    }))
+    .await;
+    let consumer = Node::start_split().await;
+    connect(&owner, &consumer).await;
+    let pair = Pair { owner, consumer };
+    let owner_id = pair.owner.velo.instance_id();
+    let payload = pattern(512 * 1024);
+    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    let gate = RdmaGetGate::default();
+    arm_rdma_hook(&pair.consumer.velo, RdmaTestHook::HoldGet(gate.clone()));
+
+    let consumer = pair.consumer.velo.clone();
+    let getter = tokio::spawn(async move { consumer.get_pinned(handle).await });
+    wait_until(
+        "the RDMA GET is in flight",
+        || async { pair.consumer.velo.rdma_in_flight_transfers() > 0 },
+        || {
+            format!(
+                "in_flight={}",
+                pair.consumer.velo.rdma_in_flight_transfers()
+            )
+        },
+    )
+    .await;
+
+    let renewals_over_ucx = || -> u64 {
+        pair.owner
+            .registry
+            .gather()
+            .iter()
+            .filter(|family| family.name() == "velo_transport_frames_total")
+            .flat_map(|family| family.get_metric())
+            .filter(|metric| {
+                [
+                    ("transport", "ucx"),
+                    ("direction", "inbound"),
+                    ("message_type", "message"),
+                ]
+                .into_iter()
+                .all(|(name, value)| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .any(|label| label.name() == name && label.value() == value)
+                })
+            })
+            .map(|metric| metric.get_counter().value() as u64)
+            .sum()
+    };
+    let reaped = || {
+        pair.owner
+            .counter("velo_rendezvous_rdma_leases_reaped_total")
+    };
+
+    // The owner again, with its UCX endpoint alone.
+    let record = pair.owner.velo.peer_info();
+    let ucx = record.worker_address().get_entry("ucx").unwrap().unwrap();
+    let ucx_alone = WorkerAddress::from_encoded(Bytes::from(
+        rmp_serde::to_vec(&std::collections::BTreeMap::from([("ucx", ucx)])).unwrap(),
+    ));
+    let before = renewals_over_ucx();
+    pair.consumer
+        .velo
+        .register_peer(record.with_worker_address(ucx_alone))
+        .unwrap();
+    let routes = pair.consumer.velo.peer_transports(owner_id).unwrap();
+    assert_eq!(
+        routes.iter().map(|key| key.as_str()).collect::<Vec<_>>(),
+        ["ucx"],
+        "the owner must be on UCX alone for this test"
+    );
+
+    wait_until(
+        "five renewals reach the owner over UCX, or the owner reaps the lease",
+        || async { renewals_over_ucx() >= before + 5 || reaped() > 0 },
+        || {
+            format!(
+                "renewals={}, reaped={}",
+                renewals_over_ucx() - before,
+                reaped()
+            )
+        },
+    )
+    .await;
+    let running = pair.consumer.velo.rdma_in_flight_transfers();
+    let reaped_mid = reaped();
+
+    gate.open();
+    let (data, lease) = tokio::time::timeout(T, getter)
+        .await
+        .expect("the GET did not finish")
+        .unwrap()
+        .unwrap();
+    assert_pattern(&data, payload.len());
+    pair.consumer.velo.release(handle, lease).await.unwrap();
+    shutdown(pair).await;
+    assert!(running > 0, "test did not hold GET open");
+    assert_eq!(
+        reaped_mid, 0,
+        "the owner reaped the lease of a GET that was still running"
+    );
+}

@@ -1319,7 +1319,8 @@ impl LeaseGuard {
     }
 
     /// Fire one `_rv_lease_renew` keepalive from the guard's own client so
-    /// renewal does not keep the `Messenger` alive.
+    /// renewal does not keep the `Messenger` alive. It goes as
+    /// [`consumer::send_lease_frame`] sends it.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub(crate) async fn renew(&self) {
         let (client, route) = match &self.lease {
@@ -1337,26 +1338,33 @@ impl LeaseGuard {
                 return;
             }
         };
-        let payload = match serde_json::to_vec(&protocol::RvLeaseRenewRequest {
-            handle: protocol::RvHandleWire::from_handle(self.handle),
-            lease_id: self.lease_id,
-        }) {
-            Ok(payload) => payload,
-            Err(e) => {
-                tracing::debug!(error = %e, "rendezvous: could not encode a lease renewal");
-                return;
-            }
-        };
-        let builder = crate::messenger::client::builders::AmSendBuilder::new_unchecked(
-            Arc::clone(client),
-            "_rv_lease_renew",
+        let sent = consumer::send_lease_frame(
+            route,
+            |route| {
+                let payload = serde_json::to_vec(&protocol::RvLeaseRenewRequest {
+                    handle: protocol::RvHandleWire::from_handle(self.handle),
+                    lease_id: self.lease_id,
+                })?;
+                let builder = crate::messenger::client::builders::AmSendBuilder::new_unchecked(
+                    Arc::clone(client),
+                    "_rv_lease_renew",
+                )
+                .raw_payload(Bytes::from(payload))
+                .worker(self.handle.worker_id());
+                Ok(match route {
+                    Some(route) => builder.route(route.route),
+                    None => builder,
+                })
+            },
+            |error| {
+                tracing::debug!(
+                    lease = self.lease_id,
+                    %error,
+                    "rendezvous: lease renewal failed on its pinned route; sending it with no route"
+                )
+            },
         )
-        .raw_payload(Bytes::from(payload))
-        .worker(self.handle.worker_id());
-        let sent = match route {
-            Some(route) => builder.route(route.route).send().await,
-            None => builder.send().await,
-        };
+        .await;
         if let Err(e) = sent {
             tracing::debug!(
                 lease = self.lease_id,

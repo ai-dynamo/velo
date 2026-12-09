@@ -30,6 +30,9 @@ pub(super) struct CappedUds {
     pub(super) after_register: Mutex<Option<Hook>>,
     pub(super) hold_chunk: Mutex<Option<Hook>>,
     pub(super) hold_first_response: Mutex<Option<Hook>>,
+    /// Fail the admission of the next `Message` frame whose header holds
+    /// these bytes, such as a handler name.
+    pub(super) refuse_admission_of: Mutex<Option<&'static [u8]>>,
     outbound_messages: AtomicUsize,
 }
 
@@ -48,6 +51,7 @@ impl CappedUds {
             after_register: Mutex::new(None),
             hold_chunk: Mutex::new(None),
             hold_first_response: Mutex::new(None),
+            refuse_admission_of: Mutex::new(None),
             outbound_messages: AtomicUsize::new(0),
         })
     }
@@ -152,6 +156,24 @@ impl Transport for CappedUds {
             };
             if let Some(action) = action {
                 action();
+            }
+            let refused = {
+                let mut wanted = self.refuse_admission_of.lock();
+                let hit =
+                    wanted.is_some_and(|name| header.windows(name.len()).any(|part| part == name));
+                if hit {
+                    *wanted = None;
+                }
+                hit
+            };
+            if refused {
+                // A full gate whose receiver goes away: the admission fails.
+                let (tx, rx) = flume::bounded::<()>(1);
+                tx.try_send(()).unwrap();
+                let gate = velo::ext::AdmissionGate::new(tx, tokio::runtime::Handle::current());
+                let outcome = gate.send(());
+                drop(rx);
+                return outcome;
             }
         }
         self.inner
