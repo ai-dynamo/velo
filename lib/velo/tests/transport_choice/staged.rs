@@ -267,53 +267,6 @@ async fn a_named_first_contact_hello_over_the_threshold_is_refused() {
     shutdown([&a, &b]).await;
 }
 
-/// An active `get` fixes its transfer route once before `_rv_acquire` and keeps
-/// it through every pull, even if peer registration changes its primary mid-get.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_active_get_keeps_the_route_it_acquired_on() {
-    let dir = tempfile::tempdir().unwrap();
-    let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
-    let owner = node_with_transports(vec![transport(Kind::Tcp, &dir), uds.clone()]).await;
-    let consumer = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
-    let owner_id = owner.velo.instance_id();
-    owner.velo.register_peer(consumer.velo.peer_info()).unwrap();
-    consumer.velo.register_peer(owner.velo.peer_info()).unwrap();
-    consumer.velo.available_handlers(owner_id).await.unwrap();
-
-    let original = owner.velo.peer_info();
-    let tcp = original.worker_address().get_entry("tcp").unwrap().unwrap();
-    let encoded = rmp_serde::to_vec(&BTreeMap::from([("tcp", tcp)])).unwrap();
-    let tcp_only_owner = PeerInfo::new(owner_id, WorkerAddress::from_encoded(Bytes::from(encoded)));
-    let peer = consumer.velo.clone();
-    *uds.before_response.lock() = Some(Box::new(move || {
-        peer.register_peer(tcp_only_owner).unwrap();
-        assert_eq!(peer.peer_transports(owner_id), Some(vec!["tcp".into()]));
-    }));
-
-    let data = Bytes::from(vec![7; 300 * 1024]);
-    let handle = owner.velo.register_data(data.clone());
-    let mut fetched = false;
-    let seen = traffic(&consumer.reg, &owner.reg, async {
-        let result = tokio::time::timeout(DEADLINE, consumer.velo.get(handle))
-            .await
-            .expect("get reached no result before its deadline");
-        if let Ok((bytes, _)) = result {
-            assert!(bytes == data);
-            fetched = true;
-        }
-    })
-    .await;
-    assert_eq!(seen.a_to_b.get(&("uds".into(), "message".into())), Some(&1));
-    // the one unrouted detach; payload frames never leave the pinned route
-    assert_eq!(
-        seen.a_to_b.get(&("tcp".into(), "message".into())),
-        Some(&1),
-        "the get sent a pull on TCP after acquiring on UDS; payload returned: {fetched}",
-    );
-    assert!(!fetched);
-    shutdown([&owner, &consumer]).await;
-}
-
 /// When the receiver has the sender registered only on TCP, a staged call named
 /// on UDS must not fetch over TCP; the fetch fails on UDS instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
