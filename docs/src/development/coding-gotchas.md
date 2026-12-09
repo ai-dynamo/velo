@@ -204,6 +204,18 @@ peer record under that mutex: a record's drop can register the same peer.
   ran the GET. Catch the side work's panic where the loop calls it:
   `a_renewal_that_panics_keeps_the_destination_of_a_running_get` (same
   file).
+- A log line is a call out too: it runs the subscriber, which is the
+  application's code and can panic. On a path that must not unwind, run the
+  line in `contain_panic`. The line for a renewal's panic ran outside it, and
+  a subscriber's panic unwound the GET's task as the renewal's panic had:
+  `a_subscriber_that_panics_on_a_renewals_panic_keeps_the_destination_of_a_running_get`
+  (same file).
+- A value that can run caller code when it drops must not drop while its
+  thread unwinds. A drop that panics there aborts the process. Keep the
+  value outside the `catch_unwind` closure, and drop it in a `catch_unwind`
+  of its own. A held report's handler dropped inside the closure that called
+  it: `a_handler_that_panics_and_panics_on_drop_does_not_abort_the_process`
+  (`lib/velo/src/transports/tests.rs`).
 
 **Failure.** A peer-table mutex around route writes deadlocked. An unregister
 held it and waited for the shard that a failing send held, and the send's error
@@ -253,7 +265,11 @@ when the callback waits for its lock: the backend's `registration_contentions`
 count has risen, which counts only a registration that found the lock held.
 Cover each way a transport reports during a send. Wait on a channel each thread
 sends to when it finishes, then join it, so a deadlock fails the test in time
-and a panic fails it too. A runtime's drop waits for its blocking tasks, so a
+and a panic fails it too. A drop that reports to the test can run while its
+thread unwinds. It must not panic when the test has gone: ignore a closed
+channel there, or the test binary aborts. Run a test whose failure is an
+abort, or which needs a subscriber that panics, again in a child process
+(`passed_in_child`). A runtime's drop waits for its blocking tasks, so a
 deadlocked `spawn_blocking` hangs the test instead. For a task that waits on a
 side effect, hold the side effect at a gate whose channel nobody reads, let
 the work finish, and check that the task releases within 1 s. To check where a
