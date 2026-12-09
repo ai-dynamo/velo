@@ -1769,14 +1769,7 @@ impl HeldReports {
             if let Err(panic) = ran {
                 match first {
                     None => first = Some(panic),
-                    Some(_) => {
-                        log_dropped_panic(&panic);
-                        // A payload's drop can panic too. Keep it inside the
-                        // loop, so the reports behind it still run.
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                            drop(panic)
-                        }));
-                    }
+                    Some(_) => discard_panic(panic),
                 }
             }
         }
@@ -1784,14 +1777,21 @@ impl HeldReports {
     }
 }
 
-/// Log a send error handler's panic that cannot propagate, because an earlier
-/// panic does.
+/// Log and drop a send error handler's panic that cannot propagate, because
+/// an earlier panic does. No panic leaves this function, so the reports behind
+/// this one still run and the earlier panic still propagates. A payload's drop
+/// can panic, so it runs in `catch_unwind`. That panic's own payload is leaked:
+/// its drop could panic as well.
 #[cold]
-fn log_dropped_panic(panic: &(dyn std::any::Any + Send)) {
+fn discard_panic(panic: Box<dyn std::any::Any + Send>) {
     tracing::error!(
-        error = panic_message(panic),
+        error = panic_message(&*panic),
         "A send error handler panicked after an earlier panic; this one is dropped"
     );
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(panic)));
+    if let Err(second) = dropped {
+        std::mem::forget(second);
+    }
 }
 
 /// The text of a panic's payload, for a log line.
@@ -1845,7 +1845,7 @@ fn with_report_hold<R>(f: impl FnOnce() -> R) -> R {
         Ok(value) => value,
         Err(send_panic) => {
             if let Some(panic) = handler_panic {
-                log_dropped_panic(&panic);
+                discard_panic(panic);
             }
             std::panic::resume_unwind(send_panic);
         }

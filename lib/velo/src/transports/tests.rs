@@ -2693,6 +2693,26 @@ mod route_guard {
         )
     }
 
+    /// A panic payload whose drop panics, unless its thread unwinds already.
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                panic!("the payload's drop panics");
+            }
+        }
+    }
+
+    /// A panic payload whose drop panics with a [`Bomb`].
+    struct BombOfBombs;
+    impl Drop for BombOfBombs {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                std::panic::panic_any(Bomb);
+            }
+        }
+    }
+
     struct OnDrop<T: FnOnce()>(Option<T>);
     impl<T: FnOnce()> Drop for OnDrop<T> {
         fn drop(&mut self) {
@@ -3274,6 +3294,44 @@ mod route_guard {
             1,
             "earlier failure lost"
         );
+    }
+
+    /// A send that panics after it kept a report whose handler panics too.
+    /// The send's panic is the one that propagates, also when the handler's
+    /// payload panics as it drops. The hold dropped that payload outside a
+    /// `catch_unwind`, so the payload's panic replaced the send's.
+    #[tokio::test]
+    async fn a_dropped_handler_panic_that_panics_on_drop_does_not_replace_the_sends_panic() {
+        let kept = parking_lot::Mutex::new(None);
+        let (b, id) = backend(move |frame| {
+            let previous = kept.lock().replace(frame);
+            if let Some(previous) = previous {
+                fail(previous);
+                panic!("the send panics");
+            }
+        })
+        .await;
+        let (tx, rx) = flume::unbounded();
+        send(
+            &b,
+            id,
+            callback(move || {
+                tx.send(()).unwrap();
+                std::panic::panic_any(Bomb)
+            }),
+        );
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            send(&b, id, Arc::new(NoopErrorHandler))
+        }))
+        .expect_err("a panic must propagate");
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"the send panics"),
+            "the send's panic propagates, not the dropped payload's"
+        );
+        assert_eq!(rx.try_iter().count(), 1, "the earlier report runs once");
+        assert!(route_is_free(&b, id));
+        assert_no_hold_is_left_open("a dropped handler panic panics on drop");
     }
 
     /// A send from a thread-local destructor, as the thread exits, holds its
@@ -3897,14 +3955,19 @@ mod route_guard {
     /// never ran.
     #[tokio::test]
     async fn a_panic_payload_that_panics_on_drop_does_not_lose_the_reports_behind_it() {
-        struct Bomb;
-        impl Drop for Bomb {
-            fn drop(&mut self) {
-                if !std::thread::panicking() {
-                    panic!("the payload's drop panics");
-                }
-            }
-        }
+        reports_run_behind_a_payload_that_panics_on_drop(false).await;
+    }
+
+    /// The same, when the drop's own panic carries a payload whose drop
+    /// panics too. `catch_unwind` hands that second payload back, and
+    /// `deliver` leaks it. Dropped there, outside any `catch_unwind`, its
+    /// panic left the delivery loop as the first one did.
+    #[tokio::test]
+    async fn a_panic_payload_whose_drop_panics_twice_does_not_lose_the_reports_behind_it() {
+        reports_run_behind_a_payload_that_panics_on_drop(true).await;
+    }
+
+    async fn reports_run_behind_a_payload_that_panics_on_drop(twice: bool) {
         let n = 4;
         let kept = parking_lot::Mutex::new(Vec::new());
         let (b, id) = backend(move |frame| {
@@ -3931,6 +3994,7 @@ mod route_guard {
                     tx.send(i).unwrap();
                     match i {
                         0 => panic!("the first handler panics"),
+                        1 if twice => std::panic::panic_any(BombOfBombs),
                         1 => std::panic::panic_any(Bomb),
                         _ => {}
                     }
