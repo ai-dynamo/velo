@@ -3679,7 +3679,20 @@ mod route_guard {
         }))
         .unwrap();
         calls.lock().clear();
-        b.unregister_peer(id);
+        // On a thread of its own, with a bound: a record that drops under the
+        // route's entry registers its peer there, and waits for ever for the
+        // shard that its own thread holds.
+        let (done, finished) = flume::bounded(1);
+        let c = b.clone();
+        let unregister = std::thread::spawn(move || {
+            c.unregister_peer(id);
+            let _ = done.send(());
+        });
+        if let Err(flume::RecvTimeoutError::Timeout) = finished.recv_timeout(Duration::from_secs(2))
+        {
+            panic!("the unregister waits: its removed record dropped under the route's entry");
+        }
+        unregister.join().expect("the unregister panicked");
         assert_eq!(
             *calls.lock(),
             ["unregister", "register"],
