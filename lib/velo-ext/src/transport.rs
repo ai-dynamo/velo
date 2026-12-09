@@ -584,9 +584,10 @@ pub trait Transport: Send + Sync {
 /// keeps such a failure and runs the handler later, on the same thread, after
 /// the method returns and the runtime has let go of the route. The runtime
 /// never runs a handler while it holds a route, and it runs each failure's
-/// handler exactly once, also when another handler panics. For the same
-/// reason, `send_message` must not wait for another thread that runs a
-/// handler: the runtime holds the route until it returns.
+/// handler exactly once, also when another handler panics. A call made on
+/// another thread is not kept: its handler can run at once, on that thread.
+/// So none of these three methods may wait for another thread that runs a
+/// handler: the runtime holds the route until the method returns.
 pub trait TransportErrorHandler: Send + Sync {
     /// Called when message delivery fails. Receives the original data and error description.
     fn on_error(&self, header: Bytes, payload: Bytes, error: String);
