@@ -3617,7 +3617,9 @@ mod route_guard {
         let (done, finished) = flume::bounded(1);
         let c = b.clone();
         let record = record_that_runs(id, encoded, move || {
-            done.send(c.register_peer(again).is_ok()).unwrap()
+            // This drop runs while the thread unwinds, so a panic here aborts
+            // the test binary. A test that timed out has dropped the receiver.
+            let _ = done.send(c.register_peer(again).is_ok());
         });
         let c = b.clone();
         let outer = std::thread::spawn(move || {
