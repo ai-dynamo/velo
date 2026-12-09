@@ -1108,12 +1108,15 @@ async fn renew_every(
         // `AssertUnwindSafe`: a renewal only reads the guard.
         let renewal = std::panic::AssertUnwindSafe(guard.renew());
         if let Err(panic) = futures::FutureExt::catch_unwind(renewal).await {
-            tracing::error!(
-                lease = guard.lease_id,
-                panic = crate::transports::panic_message(&*panic),
-                "rendezvous: a lease renewal panicked; the GET goes on and the standing \
-                 deadline still applies"
-            );
+            // The line runs a subscriber, which can panic too.
+            crate::transports::contain_panic(|| {
+                tracing::error!(
+                    lease = guard.lease_id,
+                    panic = crate::transports::panic_message(&*panic),
+                    "rendezvous: a lease renewal panicked; the GET goes on and the standing \
+                     deadline still applies"
+                )
+            });
             crate::transports::drop_panic(panic);
         }
     }

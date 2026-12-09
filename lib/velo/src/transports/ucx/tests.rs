@@ -4682,6 +4682,41 @@ async fn a_waiting_caller_gets_its_data_while_its_renewal_waits() {
 /// timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_renewal_that_panics_keeps_the_destination_of_a_running_get() {
+    a_get_outlives_a_renewal_that_panics().await;
+}
+
+/// The same, when the log line for the renewal's panic panics too. A
+/// subscriber is the application's code. The line ran outside any
+/// `catch_unwind`, so the subscriber's panic unwound the GET's task as the
+/// renewal's panic once did. The test runs in a child process, which sets the
+/// process's global subscriber (gotcha 11).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscriber_that_panics_on_a_renewals_panic_keeps_the_destination_of_a_running_get() {
+    const NAME: &str =
+        "a_subscriber_that_panics_on_a_renewals_panic_keeps_the_destination_of_a_running_get";
+    if std::env::var_os(CHILD_TEST).is_none() {
+        let (status, output) = run_child_test(NAME, &[]);
+        assert!(
+            status.success() && output.contains("1 passed"),
+            "the child test failed ({status}):\n{output}"
+        );
+        return;
+    }
+    let seen = Arc::new(AtomicUsize::new(0));
+    tracing::subscriber::set_global_default(crate::transports::tests::PanicsOn {
+        text: "a lease renewal panicked",
+        seen: seen.clone(),
+    })
+    .expect("the child process sets the only global subscriber");
+    a_get_outlives_a_renewal_that_panics().await;
+    assert!(
+        seen.load(Ordering::SeqCst) > 0,
+        "the subscriber never saw the line for the renewal's panic"
+    );
+}
+
+/// The body of the two tests above.
+async fn a_get_outlives_a_renewal_that_panics() {
     use crate::ShutdownPolicy;
 
     let panicked = Arc::new(tokio::sync::Notify::new());
