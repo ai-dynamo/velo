@@ -49,9 +49,13 @@ A file that is not compiled (docs, CI, scripts) has no tier. Check for
 - `lib/velo/src/transports.rs`: `VeloBackend::try_send_routed`,
   `send_under_route`, `with_report_hold`, `HeldErrorHandler::on_error`,
   `instrument_transport_error_handler`, `finalize_send_outcome`. A send
-  clones its caller's `SendErrorHandler`; it builds none
-  (`a_send_without_metrics_allocates_nothing`). Its report list keeps two
-  reports in place (`a_send_that_carries_two_reports_allocates_nothing`).
+  clones its caller's `SendErrorHandler`; it builds none. Without metrics
+  an admitted send allocates nothing
+  (`a_send_without_metrics_allocates_nothing`). With metrics it allocates
+  one counting handler
+  (`a_send_with_metrics_allocates_only_its_counting_handler`). Its report
+  list keeps two reports in place
+  (`a_send_that_carries_two_reports_allocates_nothing`).
 - `lib/velo/src/transports/{tcp,quic}/transport.rs`:
   `send_message_on_lane`, `admit`. `transports/uds/transport.rs`:
   `send_message`, `admit`.
@@ -164,8 +168,8 @@ mux harnesses install them, so these are T1 when metrics are on.
 - `coalesce/mod.rs`: `EgressLog` and `EgressMetrics` take an `Instant::now`
   and one observe per frame. That cost is accepted in
   response-plane-performance.md, "Instrumentation cost".
-- The `distributed-tracing` span in `VeloBackend::send_message_on_lane` is
-  T1 when that feature is on.
+- The `distributed-tracing` span in `VeloBackend::send_under_route` is T1
+  when that feature is on. It is entered under the route guard.
 
 ## Measured defaults: a change to one is a T1 change
 
