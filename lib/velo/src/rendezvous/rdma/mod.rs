@@ -124,9 +124,11 @@ pub struct RdmaRendezvousConfig {
     /// The backstop for a consumer that crashed mid-transfer (D8). An RDMA GET
     /// is issued by the consumer's NIC, so the owner cannot see the transfer
     /// finish, cannot see it fail, and would otherwise hold the read lock and
-    /// the refcount forever. The reaper scans every half of this, so the worst
-    /// case a slot is held past its deadline is one and a half times this
-    /// value.
+    /// the refcount forever. The reaper ends a silent lease no earlier than
+    /// one timeout after its last renewal, and normally within one timeout
+    /// plus one reaper period. The period is half of this value, but at least
+    /// 10 ms, and shorter when the arena sweep needs it. A busy runtime can
+    /// delay a sweep further, so this is not a hard bound.
     ///
     /// It can stay tight because a live transfer renews: the consumer tickets
     /// a keepalive every half-deadline for as long as its GET is running, so

@@ -538,9 +538,13 @@ impl RendezvousManager {
         let mut config = config;
         config.lease_timeout = normalize_lease_timeout(config.lease_timeout);
 
-        // Half the deadline, so a lease is force-released between one and one
-        // and a half timeouts after its last renewal. The floor keeps a tiny
-        // timeout from turning the reaper into a spin.
+        // Half the deadline. The floor keeps a tiny timeout from turning the
+        // reaper into a spin. A lease is reaped no earlier than one timeout
+        // after its last renewal, and normally within one timeout plus one
+        // reaper period. The period is half the timeout, but at least 10 ms,
+        // and shorter when the arena sweep below needs it. A busy runtime can
+        // delay a sweep further, so this is not a hard bound. For a 1 ms lease
+        // the normal bound is 11 ms.
         let lease_period = (config.lease_timeout / 2).max(std::time::Duration::from_millis(10));
         // The same task also sweeps the arena pool, so it ticks at
         // whichever of the two duties needs it sooner. One task rather than two
@@ -1224,8 +1228,11 @@ fn normalize_lease_timeout(configured: std::time::Duration) -> std::time::Durati
 ///
 /// - An RDMA lease has a deadline. An RDMA GET whose caller was cancelled
 ///   drops this guard holding one when the GET ends. If the detach does not
-///   land, the owner's reaper ends the lease one to one and a half timeouts
-///   after its last renewal.
+///   land, the owner's reaper ends the lease no earlier than one timeout
+///   after its last renewal, and normally within one timeout plus one reaper
+///   period. The period is half the timeout, but at least 10 ms, and shorter
+///   when the arena sweep needs it. A busy runtime can delay a sweep further,
+///   so this is not a hard bound. For a 1 ms lease the normal bound is 11 ms.
 /// - A chunked lease, taken by the fallback or by a `Ready` answer, has a
 ///   deadline only when its fetch had a bound (`_rv_lease_ms`). Without one,
 ///   the reaper never sees it, and it stays on the owner for the life of the
