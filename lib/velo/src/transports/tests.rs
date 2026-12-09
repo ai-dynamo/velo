@@ -2655,6 +2655,36 @@ mod route_guard {
         }
     }
 
+    /// A record of `id` whose address bytes run `on_drop` when their last
+    /// reference drops.
+    fn record_that_runs(
+        id: InstanceId,
+        encoded: Bytes,
+        on_drop: impl FnOnce() + Send + 'static,
+    ) -> PeerInfo {
+        struct Owner<F: FnOnce()> {
+            encoded: Bytes,
+            on_drop: Option<F>,
+        }
+        impl<F: FnOnce()> AsRef<[u8]> for Owner<F> {
+            fn as_ref(&self) -> &[u8] {
+                &self.encoded
+            }
+        }
+        impl<F: FnOnce()> Drop for Owner<F> {
+            fn drop(&mut self) {
+                (self.on_drop.take().unwrap())()
+            }
+        }
+        PeerInfo::new(
+            id,
+            WorkerAddress::from_encoded(Bytes::from_owner(Owner {
+                encoded,
+                on_drop: Some(on_drop),
+            })),
+        )
+    }
+
     struct OnDrop<T: FnOnce()>(Option<T>);
     impl<T: FnOnce()> Drop for OnDrop<T> {
         fn drop(&mut self) {
@@ -3367,6 +3397,98 @@ mod route_guard {
             [("removed", true), ("replaced", true)],
             "(record, shard free when dropped); a missing record never dropped"
         );
+    }
+
+    /// A peer record whose drop registers the record's own peer. A
+    /// registration drops two records: the one it replaces, and its own when
+    /// every transport refuses it or one panics. Each drops after the
+    /// registration gave up the peer's registration lock. Each dropped inside
+    /// the lock, and the registration from its drop waited for the lock that
+    /// its own thread held. The three tests below bound that wait at 2 s.
+    /// This one replaces the record.
+    #[tokio::test]
+    async fn a_replaced_peer_record_can_register_its_peer_when_it_drops() {
+        let (b, id) = backend(fail).await;
+        let encoded = make_peer_info(&["guard"]).worker_address().to_bytes();
+        let plain = PeerInfo::new(id, WorkerAddress::from_encoded(encoded.clone()));
+        let (done, finished) = flume::bounded(1);
+        let (c, again) = (b.clone(), plain.clone());
+        b.register_peer(record_that_runs(id, encoded, move || {
+            done.send(c.register_peer(again).is_ok()).unwrap()
+        }))
+        .unwrap();
+        let c = b.clone();
+        let outer = std::thread::spawn(move || c.register_peer(plain).is_ok());
+        assert!(
+            finished
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the record's registration waits for its own thread"),
+            "the record's registration"
+        );
+        assert!(outer.join().unwrap(), "the registration that replaced it");
+        assert!(b.is_registered(id));
+        assert_eq!(b.registration_locks_len(), 0, "a lock entry stayed");
+    }
+
+    /// Every transport refuses the record, so the registration drops it.
+    #[tokio::test]
+    async fn a_refused_peer_record_can_register_its_peer_when_it_drops() {
+        let (b, _streams) = VeloBackend::new(vec![MockTransport::new("b", false)], None)
+            .await
+            .unwrap();
+        let b = Arc::new(b);
+        let refused = make_peer_info(&["b"]);
+        let (id, encoded) = (refused.instance_id(), refused.worker_address().to_bytes());
+        let (done, finished) = flume::bounded(1);
+        let c = b.clone();
+        let record = record_that_runs(id, encoded, move || {
+            done.send(c.register_peer(refused).is_err()).unwrap()
+        });
+        let c = b.clone();
+        let outer = std::thread::spawn(move || c.register_peer(record).is_err());
+        assert!(
+            finished
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the record's registration waits for its own thread"),
+            "the record's registration is refused too"
+        );
+        assert!(outer.join().unwrap(), "the registration that was refused");
+        assert_eq!(b.registration_locks_len(), 0, "a lock entry stayed");
+    }
+
+    /// A transport panics in `register`, so the registration drops the
+    /// record as it unwinds.
+    #[tokio::test]
+    async fn a_peer_record_can_register_its_peer_when_its_registration_unwinds() {
+        let transport = InlineFailTransport::new(InlineReport::InSend);
+        let (b, _streams) = VeloBackend::new(vec![transport.clone()], None)
+            .await
+            .unwrap();
+        let b = Arc::new(b);
+        *transport.on_register.lock() = Some(Box::new(|| panic!("register panics")));
+        let id = InstanceId::new_v4();
+        let encoded = transport.address().to_bytes();
+        let again = PeerInfo::new(id, WorkerAddress::from_encoded(encoded.clone()));
+        let (done, finished) = flume::bounded(1);
+        let c = b.clone();
+        let record = record_that_runs(id, encoded, move || {
+            done.send(c.register_peer(again).is_ok()).unwrap()
+        });
+        let c = b.clone();
+        let outer = std::thread::spawn(move || {
+            catch_unwind(AssertUnwindSafe(|| c.register_peer(record))).is_err()
+        });
+        assert!(
+            finished
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the record's registration waits for its own thread"),
+            "the record's registration"
+        );
+        assert!(
+            outer.join().unwrap(),
+            "the transport's panic must propagate"
+        );
+        assert!(b.is_registered(id));
     }
 
     /// `route_capacity` and `reply_capacity` ask the transport after they

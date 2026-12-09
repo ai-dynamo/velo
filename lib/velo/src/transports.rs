@@ -1310,6 +1310,12 @@ impl VeloBackend {
     /// can accept the peer's address.
     pub fn register_peer(&self, peer: PeerInfo) -> Result<(), VeloBackendError> {
         let instance_id = peer.instance_id();
+        // The record this registration replaces. A record's bytes can run
+        // caller code when they drop, and that code can register this peer.
+        // So this record and `peer` drop after the registration lock, also
+        // on unwind: this local is declared before the lock, and a parameter
+        // drops after every local.
+        let mut replaced = None;
         // Registrations of one peer run one at a time, so the flag a send
         // reads is the one the last registration published (I9). The map's
         // shard guard ends with this statement: never wait for the lock
@@ -1326,7 +1332,7 @@ impl VeloBackend {
                 lock.lock()
             }
         };
-        let result = self.register_peer_locked(peer);
+        let result = self.register_peer_locked(&peer, &mut replaced);
         drop(turn);
         drop(lock);
         // The last registration of this peer removes the entry. A caller that
@@ -1336,7 +1342,14 @@ impl VeloBackend {
         result
     }
 
-    fn register_peer_locked(&self, peer: PeerInfo) -> Result<(), VeloBackendError> {
+    /// The part of a registration that runs under the peer's registration
+    /// lock. It drops no record: `peer` stays the caller's, and the record
+    /// this one replaces goes to the caller's `replaced`.
+    fn register_peer_locked(
+        &self,
+        peer: &PeerInfo,
+        replaced: &mut Option<PeerInfo>,
+    ) -> Result<(), VeloBackendError> {
         let instance_id = peer.instance_id();
         let supports = peer.capabilities().contains(choice::ROUTED_FETCH);
         let found = (!supports).then(|| {
@@ -1391,22 +1404,19 @@ impl VeloBackend {
         // The route's entry orders this against an unregister of the same
         // peer, so the observer's table ends as the route does. No lock of
         // the backend's own: a send's error handler can register a peer.
-        // The record this one replaces is declared before the entry, so it
-        // drops after it, also on unwind: a record's bytes can run caller
-        // code when they drop.
-        let replaced: Option<PeerInfo>;
+        // The record this one replaces goes to the caller's slot, which
+        // outlives the entry and the registration lock.
         let route = self.primary_transport.entry(instance_id).insert(PeerRoute {
             primary: primary_transport.clone(),
             primary_origin: self.index_of[&primary_transport_key],
             served,
             fetches_on_route: supports,
         });
-        replaced = self.peers.insert(instance_id, peer.clone());
+        *replaced = self.peers.insert(instance_id, peer.clone());
         if let Some(observer) = self.peer_observer.get() {
-            observer.registered(&peer);
+            observer.registered(peer);
         }
         drop(route);
-        drop(replaced);
         self.alternative_transports
             .insert(instance_id, alternative_transport_keys);
         self.workers.insert(instance_id.worker_id(), instance_id);
