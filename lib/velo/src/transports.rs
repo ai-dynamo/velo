@@ -157,6 +157,11 @@ pub(crate) struct VeloBackend {
     /// Per-peer mutex serializing `register_peer` calls so registrations of one
     /// peer run one at a time (invariant I9).
     registration_locks: DashMap<InstanceId, Arc<parking_lot::Mutex<()>>>,
+    /// Registrations, of any peer, that found the peer's registration lock
+    /// held. Tests wait for this to rise, not for the lock's `Arc` count: a
+    /// count of the `Arc` shows a clone, not a lock attempt (gotcha 8).
+    #[cfg(any(test, feature = "test-helpers"))]
+    registration_contentions: std::sync::atomic::AtomicUsize,
     alternative_transports: DashMap<InstanceId, Vec<TransportKey>>,
     workers: DashMap<WorkerId, InstanceId>,
     shutdown_state: ShutdownState,
@@ -428,6 +433,8 @@ impl VeloBackend {
                 priorities: Mutex::new(priorities),
                 primary_transport: DashMap::new(),
                 registration_locks: DashMap::new(),
+                #[cfg(any(test, feature = "test-helpers"))]
+                registration_contentions: std::sync::atomic::AtomicUsize::new(0),
                 alternative_transports: DashMap::new(),
                 workers: DashMap::new(),
                 lookup_cancel: shutdown_state.teardown_token().child_token(),
@@ -1287,14 +1294,13 @@ impl VeloBackend {
         self.registration_locks.len()
     }
 
-    /// Strong count of `peer`'s registration lock entry, or `0` if absent.
-    /// A count of `3` means one registration holds the lock and one waiter is
-    /// queued behind it (plus the map's own `Arc`).
+    /// How many registrations, of any peer, found that peer's registration
+    /// lock held and waited for it. A test that checks that a registration
+    /// waits reads this first, then waits until it rises.
     #[cfg(any(test, feature = "test-helpers"))]
-    pub(crate) fn registration_lock_strong_count(&self, peer: InstanceId) -> usize {
-        self.registration_locks
-            .get(&peer)
-            .map_or(0, |entry| Arc::strong_count(entry.value()))
+    pub(crate) fn registration_contentions(&self) -> usize {
+        self.registration_contentions
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Register a remote peer with all compatible transports.
@@ -1309,7 +1315,17 @@ impl VeloBackend {
         // shard guard ends with this statement: never wait for the lock
         // while holding it.
         let lock = Arc::clone(&self.registration_locks.entry(instance_id).or_default());
-        let turn = lock.lock();
+        let turn = match lock.try_lock() {
+            Some(turn) => turn,
+            None => {
+                // A contender that found the lock held. The tests wait for
+                // this, not for the Arc's count (gotcha 8).
+                #[cfg(any(test, feature = "test-helpers"))]
+                self.registration_contentions
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                lock.lock()
+            }
+        };
         let result = self.register_peer_locked(peer);
         drop(turn);
         drop(lock);

@@ -1729,8 +1729,10 @@ fn peer_beside(
 /// The test checks both layers of the result, that each thread finished in
 /// time and then what it returned, so a thread that panicked fails it. It
 /// releases the paused registration only after the handler has queued on
-/// Q's lock: the lock's count is then 3, for the map, the paused
-/// registration and the handler.
+/// Q's lock: the backend's contention count has then risen by one. It
+/// counts only a registration that found the lock held, so it rises only
+/// once the handler has tried Q's lock while the paused registration holds
+/// it.
 async fn error_handler_registers_during_a_registration(
     report: InlineReport,
     record: HandlerRecord,
@@ -1799,6 +1801,9 @@ async fn error_handler_registers_during_a_registration(
         .recv_timeout(Duration::from_secs(5))
         .expect("the registration of Q never reached the transport");
 
+    // The paused registration took Q's lock without contention. The
+    // handler's registration of Q is the one that finds it held.
+    let contentions = backend.registration_contentions();
     let sending = {
         let backend = Arc::clone(&backend);
         std::thread::spawn(move || {
@@ -1820,10 +1825,10 @@ async fn error_handler_registers_during_a_registration(
         .recv_timeout(Duration::from_secs(2))
         .expect("the send's error handler never ran");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while backend.registration_lock_strong_count(q) != 3 {
+    while backend.registration_contentions() == contentions {
         assert!(
             std::time::Instant::now() < deadline,
-            "the error handler never reached the registration lock of Q"
+            "the error handler never found the registration lock of Q held"
         );
         std::thread::sleep(Duration::from_millis(1));
     }

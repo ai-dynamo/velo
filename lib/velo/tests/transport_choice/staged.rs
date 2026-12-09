@@ -1927,10 +1927,11 @@ async fn a_get_cancelled_before_its_acquire_answer_keeps_the_lease() {
 /// named `uds` message and assert `WouldStage` with nothing reaching the
 /// replacement endpoint.
 ///
-/// The downgrade has reached the lock when the lock's count reads 3: the map,
-/// the paused registration, and the downgrade. A fixed sleep instead let a
-/// slow worker thread start the downgrade after the check, and the test then
-/// passed with the lock removed.
+/// The downgrade has reached the lock when the instance's registration
+/// contention count has risen by one: it counts only a registration that
+/// found the lock held. A count of the lock's `Arc` shows a clone, not a lock
+/// attempt. A fixed sleep instead let a slow worker thread start the
+/// downgrade after the check, and the test then passed with the lock removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_completed_downgrade_is_not_undone_by_an_earlier_registration() {
     let dir = tempfile::tempdir().unwrap();
@@ -1969,13 +1970,13 @@ async fn a_completed_downgrade_is_not_undone_by_an_earlier_registration() {
         .unwrap()
         .unwrap();
     let client2 = a.velo.clone();
+    let before = a.velo.registration_contentions();
     let downgrade = tokio::task::spawn_blocking(move || client2.register_peer(new_peer));
-    let deadline = tokio::time::Instant::now() + DEADLINE;
-    while a.velo.registration_lock_count(peer) != 3 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while a.velo.registration_contentions() == before {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the downgrade never reached the registration lock: count {}",
-            a.velo.registration_lock_count(peer)
+            "the downgrade never found the registration lock held"
         );
         tokio::time::sleep(Duration::from_millis(1)).await;
     }

@@ -2175,23 +2175,26 @@ async fn an_endpoint_named_like_a_capability_is_not_support() {
     );
 }
 
-/// Wait until a second registration of `peer` waits for the registration
-/// lock. The lock's count is then 3: the map, the registration that runs, and
-/// the one that waits. A fixed sleep instead passes or fails with the speed
-/// of the worker thread that starts the second registration.
-async fn wait_for_a_waiting_registration(
-    backend: &crate::transports::VeloBackend,
-    peer: InstanceId,
-) {
+/// Wait until a second registration waits for the registration lock: the
+/// backend's contention count has risen by one from `before`, which the test
+/// reads before it starts the second registration. The count rises only when
+/// a registration finds the lock held. A fixed sleep instead passes or fails
+/// with the speed of the worker thread that starts the second registration,
+/// and a count of the lock's `Arc` shows a clone, not a lock attempt.
+async fn wait_for_a_waiting_registration(backend: &crate::transports::VeloBackend, before: usize) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while backend.registration_lock_strong_count(peer) != 3 {
+    while backend.registration_contentions() == before {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the second registration never reached the registration lock: count {}",
-            backend.registration_lock_strong_count(peer)
+            "the second registration never found the registration lock held"
         );
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+    assert_eq!(
+        backend.registration_contentions(),
+        before + 1,
+        "more than one registration found the registration lock held"
+    );
 }
 
 /// Check for 200 ms that `waiting`, which has reached the registration lock,
@@ -2237,10 +2240,11 @@ async fn a_registration_waits_for_the_running_one() {
 
     // A supported registration of the same peer waits behind the downgrade.
     let messenger2 = Arc::clone(&n.messenger);
+    let before = backend.registration_contentions();
     let supported = tokio::task::spawn_blocking(move || {
         messenger2.register_peer(routed(PeerInfo::new(peer, address(&["wide", "narrow"]))))
     });
-    wait_for_a_waiting_registration(backend, peer).await;
+    wait_for_a_waiting_registration(backend, before).await;
     assert_it_waits(
         &supported,
         "supported registration must wait for the running downgrade",
@@ -2555,8 +2559,9 @@ async fn a_second_downgrade_waits_for_the_first() {
 
     // 3. Start downgrade D2; it waits behind D1.
     let c2 = n.messenger.clone();
+    let before = backend.registration_contentions();
     let d2 = tokio::task::spawn_blocking(move || c2.register_peer(downgrade_info()));
-    wait_for_a_waiting_registration(backend, peer).await;
+    wait_for_a_waiting_registration(backend, before).await;
     assert_it_waits(&d2, "second downgrade must wait for the first").await;
 
     // 4. Arm H2 (H1 is spent), release D1, join D1, wait for D2 to hit H2.
@@ -2572,8 +2577,9 @@ async fn a_second_downgrade_waits_for_the_first() {
 
     // 5. Start supported registration S; it waits behind D2 and flag stays down.
     let c3 = n.messenger.clone();
+    let before = backend.registration_contentions();
     let s = tokio::task::spawn_blocking(move || c3.register_peer(supported()));
-    wait_for_a_waiting_registration(backend, peer).await;
+    wait_for_a_waiting_registration(backend, before).await;
     assert_it_waits(&s, "supported registration must wait for D2").await;
     let check = backend.check_named_stage(peer, origin, 17, 16);
     assert!(

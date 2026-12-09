@@ -223,8 +223,9 @@ last client. For a vacant entry, find a peer on the same shard with
 map's guard, put the second peer on the guarded shard: hold the first peer's
 entry, and take a candidate for which `try_get_mut` returns `Locked`. Pause the
 second peer's registration inside `Transport::register`, and release it only
-when the callback waits for its lock: the lock's strong count is then 3. Cover
-each way a transport reports during a send. Wait on a channel each thread
+when the callback waits for its lock: the backend's `registration_contentions`
+count has risen, which counts only a registration that found the lock held.
+Cover each way a transport reports during a send. Wait on a channel each thread
 sends to when it finishes, then join it, so a deadlock fails the test in time
 and a panic fails it too. A runtime's drop waits for its blocking tasks, so a
 deadlocked `spawn_blocking` hangs the test instead. For a task that waits on a
@@ -426,10 +427,12 @@ work, a short timeout, or an arranged wake.
   a while that it does not finish. A sleep and one check prove nothing: a
   thread that has not started has not finished either, so on a loaded host
   the check passes with the lock removed. A second registration of a peer has
-  reached the per-peer lock when the lock's strong count reads 3
-  (`Velo::registration_lock_count`, `test-helpers`):
+  reached the per-peer lock when the registration contention count has risen
+  by one (`Velo::registration_contentions`, `test-helpers`):
   `a_completed_downgrade_is_not_undone_by_an_earlier_registration`
-  (`lib/velo/tests/transport_choice/staged.rs`).
+  (`lib/velo/tests/transport_choice/staged.rs`). The count rises only when a
+  registration finds the lock held. A count of the lock's `Arc` shows a
+  clone, not a lock attempt.
 
 **Failure.** The UCX reaper test sent 64 MiB over the tcp lane to keep GETs in
 flight through a 10 ms idle window. Under load the transfer finished first. A
