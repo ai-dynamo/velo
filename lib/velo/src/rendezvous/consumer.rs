@@ -572,6 +572,10 @@ pub(crate) enum LeaseEndKind {
 /// that is not renewed while that GET still reads the slot. A lease with no
 /// deadline stays on the owner when its end is lost.
 ///
+/// Only a failure that the first send reports starts the second one. A frame
+/// that waits for admission keeps waiting. The send looks for a failure once,
+/// at admission, and a later one does not reach this call.
+///
 /// The second frame is safe when the first one arrived after all: the owner
 /// ends a lease id once and never gives the id out again.
 pub(crate) async fn send_lease_frame(

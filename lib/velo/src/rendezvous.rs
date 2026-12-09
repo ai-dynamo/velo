@@ -775,8 +775,9 @@ impl RendezvousManager {
     ///
     /// A named transfer resolves the named transport key on this node. An
     /// unnamed transfer resolves the owner's current primary transport once
-    /// (discovering the worker first when discovery is configured) so every
-    /// frame of the transfer stays on that route.
+    /// (discovering the worker first when discovery is configured) so the
+    /// acquire and every pull stay on that route. A lease frame goes on it
+    /// first and can leave it: see [`consumer::send_lease_frame`].
     pub(crate) async fn transfer_route(
         &self,
         worker: WorkerId,
