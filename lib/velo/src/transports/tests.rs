@@ -3564,6 +3564,24 @@ mod route_guard {
         assert!(b.is_registered(id));
     }
 
+    /// A registration that unwinds removes the peer's lock entry, as one
+    /// that returns does. The entry stayed: one for each peer whose
+    /// registration panicked, until that peer registered again. The test
+    /// above cannot show it, because its record registers the peer again, and
+    /// that registration removes the entry.
+    #[tokio::test]
+    async fn a_registration_that_unwinds_leaves_no_lock_entry() {
+        let transport = InlineFailTransport::new(InlineReport::InSend);
+        let (b, _streams) = VeloBackend::new(vec![transport.clone()], None)
+            .await
+            .unwrap();
+        *transport.on_register.lock() = Some(Box::new(|| panic!("register panics")));
+        let peer = PeerInfo::new(InstanceId::new_v4(), transport.address());
+        let unwound = catch_unwind(AssertUnwindSafe(|| b.register_peer(peer)));
+        assert!(unwound.is_err(), "the transport's panic must propagate");
+        assert_eq!(b.registration_locks_len(), 0, "a lock entry stayed");
+    }
+
     /// An unregister drops the removed record after every transport forgot
     /// the peer. A record's drop can register the same peer. The record
     /// dropped before the transports were told, so the unregister took the

@@ -327,6 +327,22 @@ impl Drop for StartupTransports {
     }
 }
 
+/// Removes a peer's entry from `registration_locks` when it drops, unless
+/// another registration of that peer still has the lock's `Arc`. A caller
+/// that cloned the `Arc` holds a second count, so the entry is never removed
+/// under it.
+struct IdleLockRemoval<'a> {
+    locks: &'a DashMap<InstanceId, Arc<parking_lot::Mutex<()>>>,
+    peer: InstanceId,
+}
+
+impl Drop for IdleLockRemoval<'_> {
+    fn drop(&mut self) {
+        self.locks
+            .remove_if(&self.peer, |_, lock| Arc::strong_count(lock) == 1);
+    }
+}
+
 impl VeloBackend {
     /// Create a new backend from a list of transports.
     ///
@@ -1316,12 +1332,19 @@ impl VeloBackend {
         // on unwind: this local is declared before the lock, and a parameter
         // drops after every local.
         let mut replaced = None;
+        // The last registration of this peer removes the peer's lock entry,
+        // also when it unwinds. This local is declared before the lock, so it
+        // drops after the turn and after this call's count of the lock.
+        let _entry = IdleLockRemoval {
+            locks: &self.registration_locks,
+            peer: instance_id,
+        };
         // Registrations of one peer run one at a time, so the flag a send
         // reads is the one the last registration published (I9). The map's
         // shard guard ends with this statement: never wait for the lock
         // while holding it.
         let lock = Arc::clone(&self.registration_locks.entry(instance_id).or_default());
-        let turn = match lock.try_lock() {
+        let _turn = match lock.try_lock() {
             Some(turn) => turn,
             None => {
                 // A contender that found the lock held. The tests wait for
@@ -1332,14 +1355,7 @@ impl VeloBackend {
                 lock.lock()
             }
         };
-        let result = self.register_peer_locked(&peer, &mut replaced);
-        drop(turn);
-        drop(lock);
-        // The last registration of this peer removes the entry. A caller that
-        // cloned the Arc holds a second count, so it is never removed under it.
-        self.registration_locks
-            .remove_if(&instance_id, |_, lock| Arc::strong_count(lock) == 1);
-        result
+        self.register_peer_locked(&peer, &mut replaced)
     }
 
     /// The part of a registration that runs under the peer's registration
