@@ -4384,6 +4384,160 @@ async fn bench_am_send() {
     }
 }
 
+/// A `_rv_lease_renew` frame, as a transport's `send_message` gets it.
+type RenewalFrame = (
+    InstanceId,
+    Bytes,
+    Bytes,
+    MessageType,
+    Arc<dyn TransportErrorHandler>,
+);
+
+/// The messenger transport of a lease renewal test's consumer: TCP, with
+/// every `_rv_lease_renew` frame given to `renewal` in place of TCP's send.
+struct RenewalTrap<F> {
+    tcp: Arc<dyn Transport>,
+    renewal: F,
+}
+
+impl<F> Transport for RenewalTrap<F>
+where
+    F: Fn(RenewalFrame) -> SendOutcome + Send + Sync + 'static,
+{
+    fn key(&self) -> crate::ext::TransportKey {
+        self.tcp.key()
+    }
+    fn address(&self) -> crate::WorkerAddress {
+        self.tcp.address()
+    }
+    fn register(&self, peer: PeerInfo) -> Result<(), crate::ext::TransportError> {
+        self.tcp.register(peer)
+    }
+    fn unregister(&self, id: InstanceId) {
+        self.tcp.unregister(id);
+    }
+    fn send_message(
+        &self,
+        id: InstanceId,
+        h: Bytes,
+        p: Bytes,
+        ty: MessageType,
+        err: Arc<dyn TransportErrorHandler>,
+    ) -> SendOutcome {
+        if ty == MessageType::Message
+            && h.windows(b"_rv_lease_renew".len())
+                .any(|w| w == b"_rv_lease_renew")
+        {
+            return (self.renewal)((id, h, p, ty, err));
+        }
+        self.tcp.send_message(id, h, p, ty, err)
+    }
+    fn start(
+        &self,
+        id: InstanceId,
+        a: crate::ext::TransportAdapter,
+        rt: tokio::runtime::Handle,
+    ) -> futures::future::BoxFuture<'_, anyhow::Result<()>> {
+        self.tcp.start(id, a, rt)
+    }
+    fn check_health(
+        &self,
+        id: InstanceId,
+        t: Duration,
+    ) -> futures::future::BoxFuture<'_, Result<(), HealthCheckError>> {
+        self.tcp.check_health(id, t)
+    }
+    fn closed(&self) -> futures::future::BoxFuture<'_, ()> {
+        self.tcp.closed()
+    }
+    fn shutdown(&self) {
+        self.tcp.shutdown();
+    }
+}
+
+/// A TCP transport on a free loopback port.
+fn loopback_tcp() -> Arc<dyn Transport> {
+    Arc::new(
+        crate::transports::tcp::TcpTransportBuilder::new()
+            .from_listener(std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .unwrap()
+            .build()
+            .unwrap(),
+    )
+}
+
+/// The two ends of a lease renewal test.
+struct RenewalRig {
+    owner: crate::Velo,
+    consumer: crate::Velo,
+    /// The owner's UCX transport. Its progress hold keeps a GET in flight.
+    src: Arc<UcxTransport>,
+    /// The consumer's UCX transport.
+    dst: Arc<UcxTransport>,
+    /// A pinned payload on the owner. Each of its bytes is 17.
+    handle: crate::DataHandle,
+}
+
+/// An owner with a pinned payload, and a consumer that sends its messages on
+/// `messenger_transport`. Both have a UCX transport for the GET.
+///
+/// The owner's 10 s lease timeout puts the first renewal 5 s in, and keeps
+/// its reaper out of the test. One GET has run when this returns: it wires up
+/// UCX, so the next GET is only a GET, and it ends long before a renewal is
+/// due.
+async fn renewal_rig(messenger_transport: Arc<dyn Transport>) -> RenewalRig {
+    use crate::rendezvous::rdma::{RdmaConfig, RdmaRendezvousConfig};
+
+    let make_ucx = || {
+        Arc::new(
+            UcxTransportBuilder::new()
+                .tls("tcp")
+                .allow_software_rma(true)
+                .build()
+                .unwrap(),
+        )
+    };
+    let src = make_ucx();
+    let dst = make_ucx();
+    let owner = crate::Velo::builder()
+        .add_transport(loopback_tcp())
+        .add_ucx_transport(src.clone())
+        .rdma_config(RdmaConfig {
+            rendezvous: RdmaRendezvousConfig {
+                lease_timeout: Duration::from_secs(10),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    let consumer = crate::Velo::builder()
+        .add_transport(messenger_transport)
+        .add_ucx_transport(dst.clone())
+        .build()
+        .await
+        .unwrap();
+    consumer.register_peer(owner.peer_info()).unwrap();
+    owner.register_peer(consumer.peer_info()).unwrap();
+    consumer
+        .wait_for_handler(owner.instance_id(), "_rv_lease_renew")
+        .await
+        .unwrap();
+    let handle = owner.register_data_pinned(&vec![17; 512 * 1024]).await;
+    let (warm, id) = consumer.get_pinned(handle).await.unwrap();
+    assert_eq!(warm[0], 17);
+    consumer.detach(handle, id).await.unwrap();
+    drop(warm);
+    RenewalRig {
+        owner,
+        consumer,
+        src,
+        dst,
+        handle,
+    }
+}
+
 /// What the caller of [`a_finished_get_ends_while_its_renewal_waits`] does.
 #[derive(Clone, Copy, Debug)]
 enum GetCaller {
@@ -4405,143 +4559,35 @@ enum GetCaller {
 ///
 /// The consumer's messenger transport holds every `_rv_lease_renew` frame at
 /// a gate whose channel nobody reads. The owner's progress thread is held, so
-/// the GET cannot finish before a renewal waits. The owner's 10 s lease
-/// timeout puts the first renewal 5 s in, and keeps its reaper out of the
-/// test.
+/// the GET cannot finish before a renewal waits. See [`renewal_rig`] for the
+/// lease timeout.
 async fn a_finished_get_ends_while_its_renewal_waits(caller: GetCaller) {
-    use crate::ext::{
-        AdmissionGate, HealthCheckError, MessageType, SendOutcome, Transport, TransportAdapter,
-        TransportError, TransportErrorHandler, TransportKey,
-    };
-    use crate::rendezvous::rdma::{RdmaConfig, RdmaRendezvousConfig};
-    use crate::{ShutdownPolicy, Velo, WorkerAddress};
-    use futures::future::BoxFuture;
+    use crate::ShutdownPolicy;
+    use crate::ext::AdmissionGate;
 
-    type Frame = (
-        InstanceId,
-        Bytes,
-        Bytes,
-        MessageType,
-        Arc<dyn TransportErrorHandler>,
-    );
-    /// TCP, with every `_rv_lease_renew` frame held at `gate`.
-    struct DelayedRenewal {
-        tcp: Arc<dyn Transport>,
-        gate: AdmissionGate<Frame>,
-        waiting: tokio::sync::Notify,
-    }
-    impl Transport for DelayedRenewal {
-        fn key(&self) -> TransportKey {
-            self.tcp.key()
-        }
-        fn address(&self) -> WorkerAddress {
-            self.tcp.address()
-        }
-        fn register(&self, peer: PeerInfo) -> Result<(), TransportError> {
-            self.tcp.register(peer)
-        }
-        fn unregister(&self, id: InstanceId) {
-            self.tcp.unregister(id);
-        }
-        fn send_message(
-            &self,
-            id: InstanceId,
-            h: Bytes,
-            p: Bytes,
-            ty: MessageType,
-            err: Arc<dyn TransportErrorHandler>,
-        ) -> SendOutcome {
-            if ty == MessageType::Message
-                && h.windows(b"_rv_lease_renew".len())
-                    .any(|w| w == b"_rv_lease_renew")
-            {
-                let outcome = self.gate.send((id, h, p, ty, err));
-                assert!(matches!(outcome, SendOutcome::Pending(_)));
-                self.waiting.notify_one();
-                return outcome;
-            }
-            self.tcp.send_message(id, h, p, ty, err)
-        }
-        fn start(
-            &self,
-            id: InstanceId,
-            a: TransportAdapter,
-            rt: tokio::runtime::Handle,
-        ) -> BoxFuture<'_, anyhow::Result<()>> {
-            self.tcp.start(id, a, rt)
-        }
-        fn check_health(
-            &self,
-            id: InstanceId,
-            t: Duration,
-        ) -> BoxFuture<'_, Result<(), HealthCheckError>> {
-            self.tcp.check_health(id, t)
-        }
-        fn closed(&self) -> BoxFuture<'_, ()> {
-            self.tcp.closed()
-        }
-        fn shutdown(&self) {
-            self.tcp.shutdown();
-        }
-    }
-
-    fn tcp() -> Arc<dyn Transport> {
-        Arc::new(
-            crate::transports::tcp::TcpTransportBuilder::new()
-                .from_listener(std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-                .unwrap()
-                .build()
-                .unwrap(),
-        )
-    }
     let (tx, rx) = flume::bounded(0);
-    let slow = Arc::new(DelayedRenewal {
-        tcp: tcp(),
-        gate: AdmissionGate::new(tx, tokio::runtime::Handle::current()),
-        waiting: Default::default(),
+    let gate = AdmissionGate::new(tx, tokio::runtime::Handle::current());
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let tcp = loopback_tcp();
+    let slow = Arc::new(RenewalTrap {
+        tcp: tcp.clone(),
+        renewal: {
+            let waiting = waiting.clone();
+            move |frame: RenewalFrame| {
+                let outcome = gate.send(frame);
+                assert!(matches!(outcome, SendOutcome::Pending(_)));
+                waiting.notify_one();
+                outcome
+            }
+        },
     });
-    let make_ucx = || {
-        Arc::new(
-            UcxTransportBuilder::new()
-                .tls("tcp")
-                .allow_software_rma(true)
-                .build()
-                .unwrap(),
-        )
-    };
-    let src = make_ucx();
-    let dst = make_ucx();
-    let owner = Velo::builder()
-        .add_transport(tcp())
-        .add_ucx_transport(src.clone())
-        .rdma_config(RdmaConfig {
-            rendezvous: RdmaRendezvousConfig {
-                lease_timeout: Duration::from_secs(10),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .build()
-        .await
-        .unwrap();
-    let consumer = Velo::builder()
-        .add_transport(slow.clone())
-        .add_ucx_transport(dst.clone())
-        .build()
-        .await
-        .unwrap();
-    consumer.register_peer(owner.peer_info()).unwrap();
-    owner.register_peer(consumer.peer_info()).unwrap();
-    consumer
-        .wait_for_handler(owner.instance_id(), "_rv_lease_renew")
-        .await
-        .unwrap();
-    let handle = owner.register_data_pinned(&vec![17; 512 * 1024]).await;
-    // The first GET wires up UCX, so the held one below is only a GET.
-    let (warm, id) = consumer.get_pinned(handle).await.unwrap();
-    assert_eq!(warm[0], 17);
-    consumer.detach(handle, id).await.unwrap();
-    drop(warm);
+    let RenewalRig {
+        owner,
+        consumer,
+        src,
+        dst,
+        handle,
+    } = renewal_rig(slow).await;
     let owner_hold = hold_at(
         &src.shared.progress_hold,
         &src.shared.progress_held,
@@ -4554,7 +4600,7 @@ async fn a_finished_get_ends_while_its_renewal_waits(caller: GetCaller) {
         wait_until(T, || dst.live_rkeys() > 0).await,
         "GET must be posted"
     );
-    tokio::time::timeout(Duration::from_secs(12), slow.waiting.notified())
+    tokio::time::timeout(Duration::from_secs(12), waiting.notified())
         .await
         .expect("no renewal reached the gate");
     if let GetCaller::Cancels = caller {
@@ -4580,7 +4626,7 @@ async fn a_finished_get_ends_while_its_renewal_waits(caller: GetCaller) {
     if let Ok(Ok((id, h, p, ty, err))) =
         tokio::time::timeout(Duration::from_millis(100), rx.recv_async()).await
     {
-        let _ = slow.tcp.send_message(id, h, p, ty, err);
+        let _ = tcp.send_message(id, h, p, ty, err);
     }
     let got = match ended {
         Some(Ok(joined)) => Some(joined.expect("the GET's caller panicked")),
