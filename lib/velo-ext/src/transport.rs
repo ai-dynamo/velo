@@ -295,6 +295,14 @@ pub enum ShutdownPolicy {
 /// — implementors only need to override it if they want to integrate with
 /// the runtime's metrics handle, which arrives as an
 /// `Arc<dyn TransportObservability>`.
+///
+/// The runtime calls [`send_message`](Transport::send_message),
+/// [`send_message_on_lane`](Transport::send_message_on_lane) and, for a reply,
+/// [`max_message_size`](Transport::max_message_size) while it holds the
+/// peer's route. So these, and [`lanes`](Transport::lanes), must not call back
+/// into the runtime to send, register or unregister a peer. Report a failure
+/// through the [`TransportErrorHandler`] the send was given instead: the
+/// runtime runs it after it lets go of the route.
 pub trait Transport: Send + Sync {
     /// Unique key identifying this transport (e.g. `"tcp"`, `"grpc"`).
     fn key(&self) -> TransportKey;
@@ -566,12 +574,17 @@ pub trait Transport: Send + Sync {
 /// A handler can call back into the runtime, for example to register a peer,
 /// and a registration of that peer can be running inside this transport's
 /// `register`. So a transport calls `on_error` with no lock or map entry of
-/// its own held. One call is safe either way: a call made inside
-/// `send_message` or `send_message_on_lane`, on the thread that called it, for
-/// that send or another one. The runtime keeps that failure and runs the
-/// handler after the send returns and the runtime has let go of the peer's
-/// route. For the same reason, `send_message` must not wait for another
-/// thread that runs a handler: the runtime holds the route until it returns.
+/// its own held.
+///
+/// A call made while the runtime holds the peer's route is safe as well: one
+/// made inside `send_message`, `send_message_on_lane` or `max_message_size`,
+/// on the thread that called it, for that send or another one. The runtime
+/// keeps such a failure and runs the handler later, on the same thread, after
+/// the method returns and the runtime has let go of the route. The runtime
+/// never runs a handler while it holds a route, and it runs each failure's
+/// handler exactly once, also when another handler panics. For the same
+/// reason, `send_message` must not wait for another thread that runs a
+/// handler: the runtime holds the route until it returns.
 pub trait TransportErrorHandler: Send + Sync {
     /// Called when message delivery fails. Receives the original data and error description.
     fn on_error(&self, header: Bytes, payload: Bytes, error: String);

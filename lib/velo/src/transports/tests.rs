@@ -1960,7 +1960,7 @@ async fn send_allocations(metrics: Option<Arc<VeloMetrics>>) -> u64 {
             )
             .unwrap()
     };
-    // The first send on a thread sets up the thread's report list.
+    // A first send warms the path.
     send();
     // Another test can install a global subscriber. That turns the send's
     // span on, and a span allocates.
@@ -2330,4 +2330,1114 @@ async fn an_absent_route_does_not_block_a_queued_send_error_handler() {
         "the second unregister keeps its vacant route guard across TCP's error callback; route locked in callback: {}",
         errors.route_locked.load(Ordering::Relaxed),
     );
+}
+
+/// A send's failure reports and caller values, against the route guards it
+/// takes.
+///
+/// The rules these tests hold the backend to:
+///
+/// - No send error handler runs on a thread while that thread holds a route
+///   guard (a guard on `primary_transport`).
+/// - Each report is delivered exactly once, also when a handler panics, when
+///   the send panics after an earlier report was kept, and when the thread is
+///   exiting.
+/// - No caller value (a frame's header or payload, a caller's handler, a peer
+///   record) loses its last reference under a route guard. Its drop can run
+///   the caller's code, which can send or register a peer.
+/// - No transport method runs under a route guard outside the report hold,
+///   except `Transport::key`.
+/// - A send without metrics that carries up to two reports allocates nothing.
+///
+/// Each fix before these rules covered one path, and the next review found
+/// another, so each path where a guard is held has a test here.
+mod route_guard {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    /// What a [`TestTransport`] does in each call a test varies.
+    struct Hooks {
+        /// `send_message`: gets the frame, returns the send's outcome.
+        send: Box<dyn Fn(KeptSend) -> SendOutcome + Send + Sync>,
+        /// `max_message_size`.
+        capacity: Box<dyn Fn() -> Option<usize> + Send + Sync>,
+        /// `lanes` and `check_health`.
+        query: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl Default for Hooks {
+        fn default() -> Self {
+            Self {
+                send: Box::new(|frame| {
+                    fail(frame);
+                    SendOutcome::Admitted
+                }),
+                capacity: Box::new(|| Some(1)),
+                query: Box::new(|| {}),
+            }
+        }
+    }
+
+    /// Runs a test's [`Hooks`]. It holds no lock of its own while it reports
+    /// a failure.
+    struct TestTransport {
+        key: TransportKey,
+        hooks: Hooks,
+    }
+
+    impl Transport for TestTransport {
+        fn key(&self) -> TransportKey {
+            self.key.clone()
+        }
+        fn address(&self) -> WorkerAddress {
+            make_peer_info(&["guard"]).worker_address().clone()
+        }
+        fn register(&self, _: PeerInfo) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn send_message(
+            &self,
+            _: InstanceId,
+            h: Bytes,
+            p: Bytes,
+            _: MessageType,
+            cb: Arc<dyn TransportErrorHandler>,
+        ) -> SendOutcome {
+            (self.hooks.send)((h, p, cb))
+        }
+        fn lanes(&self, _: InstanceId) -> std::num::NonZeroU16 {
+            (self.hooks.query)();
+            std::num::NonZeroU16::MIN
+        }
+        fn max_message_size(&self, _: InstanceId) -> Option<usize> {
+            (self.hooks.capacity)()
+        }
+        fn start(
+            &self,
+            _: InstanceId,
+            _: TransportAdapter,
+            _: tokio::runtime::Handle,
+        ) -> BoxFuture<'_, anyhow::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn shutdown(&self) {}
+        fn check_health(
+            &self,
+            _: InstanceId,
+            _: Duration,
+        ) -> BoxFuture<'_, Result<(), HealthCheckError>> {
+            (self.hooks.query)();
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A backend on one [`TestTransport`], and a peer registered on it.
+    async fn backend_with(hooks: Hooks) -> (Arc<VeloBackend>, InstanceId) {
+        let transport = TestTransport {
+            key: TransportKey::from("guard"),
+            hooks,
+        };
+        let (b, _streams) = VeloBackend::new(vec![Arc::new(transport)], None)
+            .await
+            .unwrap();
+        let peer = make_peer_info(&["guard"]);
+        let id = peer.instance_id();
+        b.register_peer(peer).unwrap();
+        (Arc::new(b), id)
+    }
+
+    /// A backend whose transport gives each frame to `send` and admits it.
+    async fn backend(
+        send: impl Fn(KeptSend) + Send + Sync + 'static,
+    ) -> (Arc<VeloBackend>, InstanceId) {
+        backend_with(Hooks {
+            send: Box::new(move |frame| {
+                send(frame);
+                SendOutcome::Admitted
+            }),
+            ..Hooks::default()
+        })
+        .await
+    }
+
+    async fn backend_with_capacity(
+        send: impl Fn(KeptSend) + Send + Sync + 'static,
+        capacity: impl Fn() -> Option<usize> + Send + Sync + 'static,
+    ) -> (Arc<VeloBackend>, InstanceId) {
+        backend_with(Hooks {
+            send: Box::new(move |frame| {
+                send(frame);
+                SendOutcome::Admitted
+            }),
+            capacity: Box::new(capacity),
+            ..Hooks::default()
+        })
+        .await
+    }
+
+    /// Hooks whose transport keeps each frame, and fails the kept frame from
+    /// `max_message_size` (`capacity`) or from `lanes` and `check_health`
+    /// (`query`): checking a replaced connection reveals that its queued frame
+    /// failed.
+    fn keep_and_fail_from(capacity: bool, query: bool) -> Hooks {
+        let kept = Arc::new(parking_lot::Mutex::new(None::<KeptSend>));
+        let keep = Arc::clone(&kept);
+        let fail_kept = Arc::new(move || {
+            let frame = kept.lock().take();
+            if let Some(frame) = frame {
+                fail(frame);
+            }
+        });
+        let from_capacity = Arc::clone(&fail_kept);
+        Hooks {
+            send: Box::new(move |frame| {
+                *keep.lock() = Some(frame);
+                SendOutcome::Admitted
+            }),
+            capacity: Box::new(move || {
+                if capacity {
+                    from_capacity();
+                }
+                Some(10)
+            }),
+            query: Box::new(move || {
+                if query {
+                    fail_kept();
+                }
+            }),
+        }
+    }
+
+    fn fail((h, p, cb): KeptSend) {
+        cb.on_error(h, p, "undelivered".into());
+    }
+
+    fn send(b: &VeloBackend, id: InstanceId, handler: Arc<dyn TransportErrorHandler>) {
+        drop(
+            b.send_message(
+                id,
+                Bytes::new(),
+                Bytes::new(),
+                MessageType::Message,
+                handler,
+            )
+            .unwrap(),
+        );
+    }
+
+    struct Callback(Box<dyn Fn() + Send + Sync>);
+    impl TransportErrorHandler for Callback {
+        fn on_error(&self, _: Bytes, _: Bytes, _: String) {
+            (self.0)()
+        }
+    }
+    fn callback(f: impl Fn() + Send + Sync + 'static) -> Arc<dyn TransportErrorHandler> {
+        Arc::new(Callback(Box::new(f)))
+    }
+
+    /// `id`'s route is in the table, and no guard holds its shard.
+    fn route_is_free(b: &VeloBackend, id: InstanceId) -> bool {
+        matches!(
+            b.primary_transport.try_get_mut(&id),
+            dashmap::try_result::TryResult::Present(_)
+        )
+    }
+
+    /// No guard holds `id`'s shard, whether or not its route is there.
+    fn shard_is_free(b: &VeloBackend, id: InstanceId) -> bool {
+        !matches!(
+            b.primary_transport.try_get_mut(&id),
+            dashmap::try_result::TryResult::Locked
+        )
+    }
+
+    /// Says, when it drops, whether `id`'s shard was free. A test checks that
+    /// each of its probes ran: a probe that never dropped proves nothing.
+    struct Probe {
+        what: &'static str,
+        backend: std::sync::Weak<VeloBackend>,
+        id: InstanceId,
+        seen: flume::Sender<(&'static str, bool)>,
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            // No backend, no guard on its routes.
+            let free = self
+                .backend
+                .upgrade()
+                .is_none_or(|b| shard_is_free(&b, self.id));
+            let _ = self.seen.send((self.what, free));
+        }
+    }
+
+    /// A caller's handler whose last drop runs its probe.
+    struct ProbedHandler {
+        _probe: Probe,
+    }
+
+    impl TransportErrorHandler for ProbedHandler {
+        fn on_error(&self, _: Bytes, _: Bytes, _: String) {}
+    }
+
+    /// Caller values that each own a [`Probe`] for `id`'s shard.
+    struct Probes {
+        backend: std::sync::Weak<VeloBackend>,
+        id: InstanceId,
+        tx: flume::Sender<(&'static str, bool)>,
+        rx: flume::Receiver<(&'static str, bool)>,
+    }
+
+    impl Probes {
+        fn new(b: &Arc<VeloBackend>, id: InstanceId) -> Self {
+            let (tx, rx) = flume::unbounded();
+            Self {
+                backend: Arc::downgrade(b),
+                id,
+                tx,
+                rx,
+            }
+        }
+
+        fn probe(&self, what: &'static str) -> Probe {
+            Probe {
+                what,
+                backend: self.backend.clone(),
+                id: self.id,
+                seen: self.tx.clone(),
+            }
+        }
+
+        /// Bytes of `content` whose last reference runs a probe when it drops.
+        fn bytes(&self, what: &'static str, content: Bytes) -> Bytes {
+            struct Owner {
+                content: Bytes,
+                _probe: Probe,
+            }
+            impl AsRef<[u8]> for Owner {
+                fn as_ref(&self) -> &[u8] {
+                    &self.content
+                }
+            }
+            Bytes::from_owner(Owner {
+                content,
+                _probe: self.probe(what),
+            })
+        }
+
+        /// A frame whose header and payload each own a probe.
+        fn frame(&self) -> OutboundFrame {
+            OutboundFrame {
+                header: self.bytes("header", Bytes::from_static(b"header")),
+                payload: self.bytes("payload", Bytes::from_static(b"payload")),
+                message_type: MessageType::Message,
+            }
+        }
+
+        /// A caller's handler that owns a probe. The test keeps no copy, so
+        /// the backend's drop is the last.
+        fn handler(&self) -> SendErrorHandler {
+            SendErrorHandler::new(Arc::new(ProbedHandler {
+                _probe: self.probe("handler"),
+            }))
+        }
+
+        /// The probes that have run since the last call, sorted by name.
+        fn seen(&self) -> Vec<(&'static str, bool)> {
+            let mut seen: Vec<_> = self.rx.try_iter().collect();
+            seen.sort();
+            seen
+        }
+    }
+
+    struct OnDrop<T: FnOnce()>(Option<T>);
+    impl<T: FnOnce()> Drop for OnDrop<T> {
+        fn drop(&mut self) {
+            (self.0.take().unwrap())()
+        }
+    }
+    impl<T: FnOnce()> AsRef<[u8]> for OnDrop<T> {
+        fn as_ref(&self) -> &[u8] {
+            b"too large"
+        }
+    }
+
+    /// An admitted send that also reports an earlier frame's failure
+    /// allocates nothing, with metrics off. A thread-local `Vec` for the held
+    /// reports allocated on the first push of each send, so every such send
+    /// paid one allocation; TCP reports a dead connection's queued frames from
+    /// the next send.
+    #[tokio::test]
+    async fn an_admitted_send_that_reports_an_earlier_failure_allocates_nothing() {
+        let kept = parking_lot::Mutex::new(None);
+        let (b, id) = backend(move |frame| {
+            let earlier = kept.lock().take();
+            if let Some((h, p, cb)) = earlier {
+                let cb: Arc<dyn TransportErrorHandler> = cb;
+                cb.on_error(h, p, String::new());
+            } else {
+                *kept.lock() = Some(frame);
+            }
+        })
+        .await;
+        let calls = Arc::new(CountingErrorHandler::default());
+        let cb = SendErrorHandler::new(calls.clone());
+        let go = || {
+            b.send_routed(
+                id,
+                Route::Primary,
+                0,
+                OutboundFrame {
+                    header: Bytes::new(),
+                    payload: Bytes::new(),
+                    message_type: MessageType::Message,
+                },
+                cb.clone(),
+            )
+            .unwrap()
+        };
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            drop(go());
+            drop(go()); // warm both paths
+            let (_, plain) = crate::test_alloc::allocations_in(go);
+            let (own, reporting) = crate::test_alloc::allocations_in(go);
+            assert!(matches!(own, SendOutcome::Admitted));
+            assert_eq!(calls.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(plain, 0);
+            assert_eq!(
+                reporting, plain,
+                "extra allocations to report the earlier frame"
+            );
+        });
+    }
+
+    /// A send that carries two reports, an earlier frame's and its own,
+    /// allocates nothing, with metrics off. The held list keeps two reports
+    /// in place; only a third goes to the heap.
+    #[tokio::test]
+    async fn a_send_that_carries_two_reports_allocates_nothing() {
+        let kept = parking_lot::Mutex::new(None::<KeptSend>);
+        let (b, id) = backend(move |frame| {
+            let earlier = kept.lock().take();
+            match earlier {
+                Some((h, p, cb)) => {
+                    cb.on_error(h, p, String::new());
+                    let (h, p, cb) = frame;
+                    cb.on_error(h, p, String::new());
+                }
+                None => *kept.lock() = Some(frame),
+            }
+        })
+        .await;
+        let calls = Arc::new(CountingErrorHandler::default());
+        let cb = SendErrorHandler::new(calls.clone());
+        let go = || {
+            b.send_routed(
+                id,
+                Route::Primary,
+                0,
+                OutboundFrame {
+                    header: Bytes::new(),
+                    payload: Bytes::new(),
+                    message_type: MessageType::Message,
+                },
+                cb.clone(),
+            )
+            .unwrap()
+        };
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            drop(go());
+            drop(go()); // warm both paths
+            let (_, plain) = crate::test_alloc::allocations_in(go);
+            let (own, reporting) = crate::test_alloc::allocations_in(go);
+            assert!(matches!(own, SendOutcome::Admitted));
+            assert_eq!(
+                calls.calls.load(Ordering::SeqCst),
+                4,
+                "each report is delivered once"
+            );
+            assert_eq!(plain, 0, "a plain send allocated");
+            assert_eq!(reporting, 0, "a send that carries two reports allocated");
+        });
+    }
+
+    /// A reply's capacity query can report an earlier frame's failure, and
+    /// that report waits until the reply's route is free. The query ran
+    /// before the report hold opened, under the reply's route guard, so the
+    /// handler ran with the shard held.
+    #[tokio::test]
+    async fn a_capacity_query_report_waits_for_the_route() {
+        let kept = Arc::new(parking_lot::Mutex::new(None));
+        let queued = kept.clone();
+        let (b, id) = backend_with_capacity(
+            move |frame| {
+                *queued.lock() = Some(frame);
+            },
+            move || {
+                // Checking a replaced connection reveals that its queued frame failed.
+                let frame = kept.lock().take();
+                if let Some(frame) = frame {
+                    fail(frame);
+                }
+                Some(10)
+            },
+        )
+        .await;
+        let (tx, rx) = flume::bounded(1);
+        let c = b.clone();
+        send(
+            &b,
+            id,
+            callback(move || tx.send(route_is_free(&c, id)).unwrap()),
+        );
+        drop(
+            b.send_routed(
+                id,
+                Route::Reply(None),
+                0,
+                OutboundFrame {
+                    header: Bytes::new(),
+                    payload: Bytes::new(),
+                    message_type: MessageType::Response,
+                },
+                SendErrorHandler::new(Arc::new(NoopErrorHandler)),
+            )
+            .unwrap(),
+        );
+        assert!(
+            rx.try_recv().expect("the earlier frame was never reported"),
+            "reply capacity query ran an earlier handler under the shard"
+        );
+    }
+
+    /// A reply too large for its transport is refused, and its payload drops
+    /// after the reply's route is free. Its drop can run caller code: here a
+    /// send whose handler checks the shard. The payload dropped at the early
+    /// return, under the route guard.
+    #[tokio::test]
+    async fn an_oversized_reply_drops_its_payload_outside_the_route() {
+        let (b, id) = backend(fail).await;
+        let (tx, rx) = flume::bounded(1);
+        let c = b.clone();
+        let cb = callback(move || tx.send(route_is_free(&c, id)).unwrap());
+        let c = b.clone();
+        let owner = OnDrop(Some(move || send(&c, id, cb)));
+        let outcome = b.send_routed(
+            id,
+            Route::Reply(None),
+            0,
+            OutboundFrame {
+                header: Bytes::new(),
+                payload: Bytes::from_owner(owner),
+                message_type: MessageType::Response,
+            },
+            SendErrorHandler::new(Arc::new(NoopErrorHandler)),
+        );
+        assert!(outcome.is_err());
+        assert!(
+            rx.try_recv().expect("the payload's send never reported"),
+            "inner send's callback has the rejected reply's shard"
+        );
+    }
+
+    /// The same drop as above, with a handler that registers the reply's own
+    /// peer. A registration needs that shard's write guard, so a handler run
+    /// under the reply's guard waits for its own thread forever. The test
+    /// bounds each wait at 2 s.
+    #[tokio::test]
+    async fn a_destructor_send_from_an_oversized_reply_can_register_the_same_peer() {
+        let (b, id) = backend(fail).await;
+        let (tx, rx) = flume::bounded(1);
+        let (done, finished) = flume::bounded(1);
+        let c = b.clone();
+        let cb = callback(move || {
+            tx.send(()).unwrap();
+            c.register_peer(PeerInfo::new(
+                id,
+                make_peer_info(&["guard"]).worker_address().clone(),
+            ))
+            .unwrap();
+        });
+        let worker = std::thread::spawn(move || {
+            let c = b.clone();
+            let owner = OnDrop(Some(move || send(&c, id, cb)));
+            let reply = b.send_routed(
+                id,
+                Route::Reply(None),
+                0,
+                OutboundFrame {
+                    header: Bytes::new(),
+                    payload: Bytes::from_owner(owner),
+                    message_type: MessageType::Response,
+                },
+                SendErrorHandler::new(Arc::new(NoopErrorHandler)),
+            );
+            done.send(reply.is_err()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("callback did not start");
+        assert!(
+            finished
+                .recv_timeout(Duration::from_secs(2))
+                .expect("nested registration stuck")
+        );
+        worker.join().unwrap();
+    }
+
+    /// Each route the backend refuses under the route guard drops the frame
+    /// and the caller's handler after the guard: a named route the peer is not
+    /// on, the same for a staged named route, a staged route to a peer that
+    /// cannot fetch on it, and a strict reply the peer is not on. The frame
+    /// was a local of the guarded function and dropped at its early return,
+    /// under the guard.
+    #[tokio::test]
+    async fn every_refused_route_drops_its_frame_outside_the_route() {
+        // The peer is on "a" only: "b" refuses every record.
+        let (b, _streams) = VeloBackend::new(
+            vec![
+                MockTransport::new("a", true),
+                MockTransport::new("b", false),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        let b = Arc::new(b);
+        let peer = make_peer_info(&["a", "b"]);
+        let id = peer.instance_id();
+        b.register_peer(peer).unwrap();
+        let (served, unserved) = (TransportOrigin::new(0), TransportOrigin::new(1));
+        let probes = Probes::new(&b, id);
+        let mut found = Vec::new();
+        for (case, route) in [
+            ("named", Route::Named(unserved)),
+            ("staged", Route::NamedStaged(unserved)),
+            ("staged without routed fetch", Route::NamedStaged(served)),
+            ("strict reply", Route::StrictReply(unserved)),
+        ] {
+            let error = match b.send_routed(id, route, 0, probes.frame(), probes.handler()) {
+                Ok(_) => panic!("{case}: the route was not refused"),
+                Err(error) => error,
+            };
+            let refused_as_expected = match case {
+                "staged without routed fetch" => {
+                    error.downcast_ref::<choice::RoutedFetchRefused>().is_some()
+                }
+                _ => matches!(
+                    error.downcast_ref::<TransportChoiceError>(),
+                    Some(TransportChoiceError::NotServedByPeer { .. })
+                ),
+            };
+            assert!(refused_as_expected, "{case}: refused with {error:#}");
+            for (what, free) in probes.seen() {
+                found.push((case, what, free));
+            }
+        }
+        let expected: Vec<_> = found
+            .iter()
+            .map(|(case, what, _)| (*case, *what, true))
+            .collect();
+        assert_eq!(found.len(), 12, "a probe never ran: {found:?}");
+        assert_eq!(found, expected, "(route, value, shard free when dropped)");
+    }
+
+    /// A transport that drops its copy of an admitted frame at once leaves the
+    /// backend's copy as the last one, and the backend drops that copy after
+    /// the route guard. It dropped it in the admission bookkeeping, under the
+    /// guard.
+    #[tokio::test]
+    async fn an_admitted_frame_the_transport_drops_is_freed_outside_the_route() {
+        let (b, id) = backend(drop).await;
+        let probes = Probes::new(&b, id);
+        let sent = b
+            .send_routed(id, Route::Primary, 0, probes.frame(), probes.handler())
+            .unwrap();
+        assert!(matches!(sent, SendOutcome::Admitted));
+        assert_eq!(
+            probes.seen(),
+            [("handler", true), ("header", true), ("payload", true)],
+            "(value, shard free when dropped); a missing value never dropped"
+        );
+    }
+
+    /// An admission that resolved `Ok` before the backend adds its
+    /// bookkeeping hook runs that hook at once, on the sending thread. The
+    /// hook's copies of the frame and of the handler are then the last ones,
+    /// when the channel's reader has already taken the frame, and they drop
+    /// after the route guard. The hook ran under the guard, so they dropped
+    /// there.
+    ///
+    /// The transport forces that order with gates, not timing: its channel
+    /// is full, so the frame waits in the gate; it frees the channel so the
+    /// gate's driver admits the frame; it adds hooks until one runs inline,
+    /// which proves the ticket resolved and ran its hooks; then it takes the
+    /// frame back off the channel and drops it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_admission_resolved_before_its_hook_drops_its_frame_outside_the_route() {
+        let (tx, rx) = flume::bounded::<KeptSend>(1);
+        let gate = AdmissionGate::new(tx, tokio::runtime::Handle::current());
+        // Fill the one slot, so the next frame waits in the gate.
+        assert!(
+            gate.send((Bytes::new(), Bytes::new(), Arc::new(NoopErrorHandler)))
+                .is_admitted()
+        );
+        let (b, id) = backend_with(Hooks {
+            send: Box::new(move |frame| {
+                let Some(mut admission) = gate.send(frame).into_pending() else {
+                    panic!("the frame did not wait in the gate");
+                };
+                drop(rx.try_recv().expect("the filler is on the channel"));
+                let me = std::thread::current().id();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let inline = Arc::new(AtomicBool::new(false));
+                    let ran = Arc::clone(&inline);
+                    admission = admission.on_resolved(move |result| {
+                        assert!(result.is_ok());
+                        ran.store(std::thread::current().id() == me, Ordering::SeqCst);
+                    });
+                    if inline.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the gate's driver never admitted the frame"
+                    );
+                    std::thread::yield_now();
+                }
+                drop(rx.try_recv().expect("the admitted frame is on the channel"));
+                SendOutcome::Pending(admission)
+            }),
+            ..Hooks::default()
+        })
+        .await;
+        let probes = Probes::new(&b, id);
+        let sent = b
+            .send_routed(id, Route::Primary, 0, probes.frame(), probes.handler())
+            .unwrap();
+        let admission = sent
+            .into_pending()
+            .expect("the send returned its admission");
+        assert_eq!(admission.state(), AdmissionState::Admitted);
+        drop(admission);
+        assert_eq!(
+            probes.seen(),
+            [("handler", true), ("header", true), ("payload", true)],
+            "(value, shard free when dropped); a missing value never dropped"
+        );
+    }
+
+    /// An admission that failed before the send returned it hands its frame to
+    /// the caller's handler, and every copy of the frame and the handler drops
+    /// after the route guard. The handler's report keeps the frame until it
+    /// runs, so this held before the backend's bookkeeping moved after the
+    /// guard too; it pins that.
+    #[tokio::test]
+    async fn a_failed_pending_admission_drops_its_frame_outside_the_route() {
+        // A gate whose channel is closed, so each admission fails before
+        // `send_message` returns it.
+        let (tx, rx) = flume::bounded(1);
+        drop(rx);
+        let closed = AdmissionGate::new(tx, tokio::runtime::Handle::current());
+        let (b, id) = backend_with(Hooks {
+            send: Box::new(move |frame| {
+                drop(frame);
+                closed.send(())
+            }),
+            ..Hooks::default()
+        })
+        .await;
+        let probes = Probes::new(&b, id);
+        let sent = b
+            .send_routed(id, Route::Primary, 0, probes.frame(), probes.handler())
+            .unwrap();
+        let admission = sent
+            .into_pending()
+            .expect("a closed gate returns a pending admission");
+        assert_eq!(admission.state(), AdmissionState::Failed);
+        drop(admission);
+        assert_eq!(
+            probes.seen(),
+            [("handler", true), ("header", true), ("payload", true)],
+            "(value, shard free when dropped); a missing value never dropped"
+        );
+    }
+
+    /// A failed admission counts one `send_error` rejection and runs the
+    /// caller's handler once, with metrics on. The backend counts it as it
+    /// reports the failure. The wrapper that counts the transport's own
+    /// reports is not in that path, so the failure is not counted twice.
+    #[tokio::test]
+    async fn a_failed_admission_counts_one_rejection() {
+        let registry = prometheus::Registry::new();
+        let metrics = Arc::new(VeloMetrics::register(&registry).unwrap());
+        // A gate whose channel is closed, so each admission fails before
+        // `send_message` returns it.
+        let (tx, rx) = flume::bounded(1);
+        drop(rx);
+        let closed = AdmissionGate::new(tx, tokio::runtime::Handle::current());
+        let transport = TestTransport {
+            key: TransportKey::from("guard"),
+            hooks: Hooks {
+                send: Box::new(move |frame| {
+                    drop(frame);
+                    closed.send(())
+                }),
+                ..Hooks::default()
+            },
+        };
+        let (b, _streams) = VeloBackend::new(vec![Arc::new(transport)], Some(metrics))
+            .await
+            .unwrap();
+        let peer = make_peer_info(&["guard"]);
+        let id = peer.instance_id();
+        b.register_peer(peer).unwrap();
+        let calls = Arc::new(CountingErrorHandler::default());
+        let sent = b
+            .send_routed(
+                id,
+                Route::Primary,
+                0,
+                OutboundFrame {
+                    header: Bytes::new(),
+                    payload: Bytes::new(),
+                    message_type: MessageType::Message,
+                },
+                SendErrorHandler::new(calls.clone()),
+            )
+            .unwrap();
+        let admission = sent
+            .into_pending()
+            .expect("a closed gate returns a pending admission");
+        assert_eq!(admission.state(), AdmissionState::Failed);
+        assert_eq!(
+            calls.calls.load(Ordering::SeqCst),
+            1,
+            "the handler runs once"
+        );
+        assert_eq!(
+            crate::observability::test_helpers::MetricSnapshot::from_registry(&registry).counter(
+                "velo_transport_rejections_total",
+                &[("transport", "guard"), ("reason", "send_error")],
+            ),
+            1.0,
+            "one failed admission, one rejection"
+        );
+    }
+
+    /// A handler that sends while reports are being delivered gets its own
+    /// send's report too: both run once, each with the shard free.
+    #[tokio::test]
+    async fn a_send_from_a_handler_delivers_both_reports_once_outside_the_route() {
+        let (b, id) = backend(fail).await;
+        let (tx, rx) = flume::unbounded();
+        let c = b.clone();
+        let tx2 = tx.clone();
+        let child = callback(move || tx2.send((2, route_is_free(&c, id))).unwrap());
+        let c = b.clone();
+        let parent = callback(move || {
+            tx.send((1, route_is_free(&c, id))).unwrap();
+            send(&c, id, child.clone());
+        });
+        send(&b, id, parent);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            vec![(1, true), (2, true)]
+        );
+    }
+
+    /// A handler that panics while reports are delivered does not lose the
+    /// reports behind it. Here two handlers panic and a third counts: every
+    /// report is delivered, and the first panic is the one that propagates.
+    /// The held list was dropped as the first panic unwound, so the handlers
+    /// behind it never ran, and their callers waited for responses that no
+    /// report would complete.
+    #[tokio::test]
+    async fn a_panicking_handler_does_not_lose_the_other_reports() {
+        let waiting = parking_lot::Mutex::new(Vec::new());
+        let (b, id) = backend(move |frame| {
+            let mut queue = waiting.lock();
+            if queue.len() < 3 {
+                queue.push(frame);
+                return;
+            }
+            let previous = std::mem::take(&mut *queue);
+            drop(queue);
+            for frame in previous {
+                // A transport may isolate each report so that one handler
+                // cannot strand another caller. A held report panics later.
+                let _ = catch_unwind(AssertUnwindSafe(|| fail(frame)));
+            }
+        })
+        .await;
+        let second_ran = Arc::new(AtomicUsize::new(0));
+        let third = Arc::new(CountingErrorHandler::default());
+        send(&b, id, callback(|| panic!("first handler panics")));
+        let ran = second_ran.clone();
+        send(
+            &b,
+            id,
+            callback(move || {
+                ran.fetch_add(1, Ordering::SeqCst);
+                panic!("second handler panics")
+            }),
+        );
+        send(&b, id, third.clone());
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            send(&b, id, Arc::new(NoopErrorHandler))
+        }))
+        .expect_err("the handlers' panic did not propagate");
+        assert!(route_is_free(&b, id));
+        assert_eq!(
+            second_ran.load(Ordering::SeqCst),
+            1,
+            "a report behind a panicking handler was lost"
+        );
+        assert_eq!(
+            third.calls.load(Ordering::SeqCst),
+            1,
+            "a report behind two panicking handlers was lost"
+        );
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"first handler panics"),
+            "the first panic must propagate"
+        );
+    }
+
+    /// A send that panics after the transport reported an earlier frame's
+    /// failure still delivers that report, once, with the route free. The
+    /// held list was dropped as the send unwound.
+    #[tokio::test]
+    async fn an_earlier_report_is_delivered_when_a_later_send_panics() {
+        let kept = parking_lot::Mutex::new(None);
+        let (b, id) = backend(move |frame| {
+            let previous = kept.lock().replace(frame);
+            if let Some(previous) = previous {
+                fail(previous);
+                panic!("later transport unwinds after reporting earlier frame");
+            }
+        })
+        .await;
+        let first = Arc::new(CountingErrorHandler::default());
+        send(&b, id, first.clone());
+        let later = catch_unwind(AssertUnwindSafe(|| {
+            send(&b, id, Arc::new(NoopErrorHandler))
+        }));
+        assert!(later.is_err());
+        assert!(route_is_free(&b, id));
+        assert_eq!(
+            first.calls.load(Ordering::SeqCst),
+            1,
+            "earlier failure lost"
+        );
+    }
+
+    /// A send from a thread-local destructor, as the thread exits, holds its
+    /// report until its route is free. A thread-local list with a destructor
+    /// was gone by then, so the report ran at once, under the guard.
+    #[tokio::test]
+    async fn a_send_at_thread_exit_delivers_its_report_outside_the_route() {
+        type AtExit = OnDrop<Box<dyn FnOnce()>>;
+        thread_local! {
+            static EXIT_SEND: std::cell::RefCell<Option<AtExit>> = const { std::cell::RefCell::new(None) };
+        }
+        let (b, id) = backend(fail).await;
+        let (tx, rx) = flume::bounded(1);
+        let c = b.clone();
+        let cb = callback(move || tx.send(route_is_free(&c, id)).unwrap());
+        std::thread::spawn(move || {
+            // The user's flush-at-exit guard is installed before this thread's
+            // first send. Drop order then tears down later thread-locals first.
+            let c = b.clone();
+            EXIT_SEND.with(|slot| {
+                *slot.borrow_mut() = Some(OnDrop(Some(Box::new(move || send(&c, id, cb)))));
+            });
+            send(&b, id, Arc::new(NoopErrorHandler));
+        })
+        .join()
+        .unwrap();
+        assert!(
+            rx.try_recv().expect("the exit send never reported"),
+            "thread exit handler has the send's shard"
+        );
+    }
+
+    /// A task that sends, moves to another worker thread, and sends again
+    /// gets each report once, on the thread that sent it, with the route
+    /// free. A send holds its reports only inside one synchronous call, never
+    /// across an `.await`.
+    #[tokio::test]
+    async fn a_task_that_moves_threads_delivers_each_report_once() {
+        use std::future::{Future, poll_fn};
+        use std::task::{Context, Poll};
+
+        let (b, id) = backend(fail).await;
+        let (tx, rx) = flume::unbounded();
+        let c = b.clone();
+        let cb = callback(move || {
+            tx.send((std::thread::current().id(), route_is_free(&c, id)))
+                .unwrap();
+        });
+        let mut move_once = true;
+        let task = Box::pin(async move {
+            send(&b, id, cb.clone());
+            poll_fn(|cx| {
+                if std::mem::take(&mut move_once) {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+            send(&b, id, cb);
+        });
+        let task = std::thread::spawn(move || {
+            let mut task = task;
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+            task
+        })
+        .join()
+        .unwrap();
+        std::thread::spawn(move || {
+            let mut task = task;
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            assert!(task.as_mut().poll(&mut cx).is_ready());
+        })
+        .join()
+        .unwrap();
+        let reported: Vec<_> = rx.try_iter().collect();
+        assert_eq!(reported.len(), 2);
+        assert_ne!(reported[0].0, reported[1].0);
+        assert!(reported.iter().all(|r| r.1));
+    }
+
+    /// `VeloBackend::lanes` asks the transport after it drops the route
+    /// guard, so a report the transport makes there runs with the shard free.
+    #[tokio::test]
+    async fn a_lanes_query_runs_outside_the_route() {
+        let (b, id) = backend_with(keep_and_fail_from(false, true)).await;
+        let (tx, rx) = flume::unbounded();
+        let c = b.clone();
+        send(
+            &b,
+            id,
+            callback(move || tx.send(route_is_free(&c, id)).unwrap()),
+        );
+        assert_eq!(b.lanes(id).unwrap(), std::num::NonZeroU16::MIN);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [true],
+            "the lanes query ran the earlier frame's handler under its route"
+        );
+    }
+
+    /// A peer record that a registration replaces, or an unregister removes,
+    /// drops after the route entry. A record can own caller code: here its
+    /// address bytes run a probe when they drop. The record dropped where
+    /// `peers` gave it back, under the route's write entry.
+    #[tokio::test]
+    async fn a_replaced_peer_record_is_dropped_outside_the_route() {
+        let (b, id) = backend(fail).await;
+        let probes = Probes::new(&b, id);
+        let encoded = make_peer_info(&["guard"]).worker_address().to_bytes();
+        let record = |what| {
+            PeerInfo::new(
+                id,
+                WorkerAddress::from_encoded(probes.bytes(what, encoded.clone())),
+            )
+        };
+        b.register_peer(record("replaced")).unwrap();
+        b.register_peer(PeerInfo::new(
+            id,
+            WorkerAddress::from_encoded(encoded.clone()),
+        ))
+        .unwrap();
+        b.register_peer(record("removed")).unwrap();
+        b.unregister_peer(id);
+        assert_eq!(
+            probes.seen(),
+            [("removed", true), ("replaced", true)],
+            "(record, shard free when dropped); a missing record never dropped"
+        );
+    }
+
+    /// `route_capacity` and `reply_capacity` ask the transport after they
+    /// drop the route guard, so a report the transport makes there runs with
+    /// the shard free.
+    #[tokio::test]
+    async fn the_route_and_reply_capacity_queries_run_outside_the_route() {
+        let (b, id) = backend_with(keep_and_fail_from(true, false)).await;
+        let (tx, rx) = flume::unbounded();
+        let handler = |query: &'static str| {
+            let c = b.clone();
+            let tx = tx.clone();
+            callback(move || tx.send((query, route_is_free(&c, id))).unwrap())
+        };
+        send(&b, id, handler("route"));
+        let route = b.transport_route(&TransportKey::from("guard")).unwrap();
+        assert_eq!(b.route_capacity(id, route).unwrap(), Some(10));
+        send(&b, id, handler("reply"));
+        let (_, capacity) = b.reply_capacity(id.worker_id(), None, false).unwrap();
+        assert_eq!(capacity, Some(10));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [("route", true), ("reply", true)],
+            "(query, route free when its report ran)"
+        );
+    }
+
+    /// `VeloBackend::max_message_size` on the primary route, which the
+    /// messenger reads to size each send, asks the transport after it drops
+    /// the route guard. It asked under the guard, outside any report hold, so
+    /// a report the transport made there ran with the shard held.
+    #[tokio::test]
+    async fn the_send_capacity_query_runs_outside_the_route() {
+        let (b, id) = backend_with(keep_and_fail_from(true, false)).await;
+        let (tx, rx) = flume::unbounded();
+        let handler = |route: &'static str| {
+            let c = b.clone();
+            let tx = tx.clone();
+            callback(move || tx.send((route, route_is_free(&c, id))).unwrap())
+        };
+        send(&b, id, handler("primary"));
+        assert_eq!(b.max_message_size(id, Route::Primary), Some(10));
+        send(&b, id, handler("reply"));
+        assert_eq!(b.max_message_size(id, Route::Reply(None)), Some(10));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [("primary", true), ("reply", true)],
+            "(route, route free when its report ran)"
+        );
+    }
+
+    /// `check_peer_health` and `probe_peer` ask the transport after they drop
+    /// the route guard, so a report the transport makes there runs with the
+    /// shard free.
+    #[tokio::test]
+    async fn a_health_probe_runs_outside_the_route() {
+        let (b, id) = backend_with(keep_and_fail_from(false, true)).await;
+        let (tx, rx) = flume::unbounded();
+        let handler = |probe: &'static str| {
+            let c = b.clone();
+            let tx = tx.clone();
+            callback(move || tx.send((probe, route_is_free(&c, id))).unwrap())
+        };
+        send(&b, id, handler("health"));
+        b.check_peer_health(id, Duration::from_secs(1))
+            .await
+            .unwrap();
+        send(&b, id, handler("probe"));
+        let route = b.transport_route(&TransportKey::from("guard")).unwrap();
+        b.probe_peer(id, route, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [("health", true), ("probe", true)],
+            "(probe, route free when its report ran)"
+        );
+    }
 }

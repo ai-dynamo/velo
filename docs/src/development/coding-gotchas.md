@@ -126,22 +126,42 @@ Test: `an_update_beside_a_registration_reaches_the_new_member`
 ## 3. Hold no lock, map entry, or guard across a call out
 
 **Rule.** Release every lock, `DashMap` entry, and watch guard of your own
-before a call that can block or run another party's code. The exceptions: the
-`primary_transport` entry a send runs under (safe because no error handler runs
-under it, see the first point), the per-peer `registration_locks` mutex held
-across `Transport::register` (safe because `Transport::register` must not call
-back to register or unregister peers, and `unregister_peer` does not take it),
-and a callee that must not block or call back (rule 2).
+before a call that can block or run another party's code. A send keeps its
+peer's `primary_transport` entry (the route guard) across the transport's
+`send_message`, so that a registration which changes the route waits for it.
+Three rules make that guard safe:
 
-- A transport can report a send's failure while the send runs: in
-  `send_message`, through an admission that has already failed, or for an
-  earlier send, as TCP fails a dead connection's queued frames when a send
-  reaps it. The send holds the route's `primary_transport` shard, and a
-  registration needs that shard to publish its route. So the backend keeps
-  each failure reported on the sending thread, and runs its handler after the
-  send drops the entry (`SendErrorHandler`). A handler can then register any
-  peer. Build a `SendErrorHandler` once per handler: a wrapper per send is an
-  allocation per message.
+1. No send error handler runs on a thread while that thread holds a route
+   guard.
+2. Each failure report runs exactly once: also when a handler panics, when
+   the send panics after an earlier report was kept, and when the thread is
+   exiting.
+3. No caller value (a frame's header or payload, a caller's handler, a peer
+   record) loses its last reference under a route guard. Its drop can run the
+   caller's code, which can send or register a peer.
+
+The other exceptions: the per-peer `registration_locks` mutex held across
+`Transport::register` (safe because `Transport::register` must not call back
+to register or unregister peers, and `unregister_peer` does not take it), and
+a callee that must not block or call back (rule 2).
+
+- A transport can report a failure while a send holds the route guard: in
+  `send_message`, in `max_message_size` for a reply, through an admission
+  that has already failed, or for an earlier send, as TCP fails a dead
+  connection's queued frames when a send reaps it. So the whole send runs in
+  a report hold (`with_report_hold`). Each failure reported on that thread
+  waits in a list on the send's stack, and runs after the guard drops. The
+  thread-local that points at the list has no destructor, so it still works
+  while the thread's other thread-locals are torn down. Each report runs in
+  its own `catch_unwind`. Build a `SendErrorHandler` once per handler: a
+  wrapper per send is an allocation per message.
+- The send takes copies of the frame and the handler before the guard, and
+  drops them after it. A refusal hands the frame back instead of dropping it,
+  and the admission bookkeeping runs after the guard too. A replaced or
+  removed peer record is bound to a local declared before the route entry.
+- Ask the transport anything else (`max_message_size`, `lanes`,
+  `check_health`) after the guard drops: read the origin or clone the
+  transport under it.
 - Anywhere else, a handler runs at once. So call one, or anything that can
   run one, with no lock or entry of your own held: `Transport::unregister`
   fails queued sends and runs their handlers, and the backend calls it under
@@ -184,6 +204,18 @@ publishes nothing, but it waits for the lock
 earlier send's failure that a later send reported
 (`an_earlier_sends_failure_reported_by_a_later_send_waits_for_its_route`).
 
+The report hold that fixed this covered only the transport's `send_message`,
+and two paths went around it. A reply too large for its transport dropped its
+payload at an early return, under the guard. The payload's destructor sent a
+frame whose handler registered the same peer, and waited for the shard its
+own thread held
+(`a_destructor_send_from_an_oversized_reply_can_register_the_same_peer`). And
+a thread-local report list was gone when a thread-local destructor sent at
+thread exit, so the report ran at once, under the guard
+(`a_send_at_thread_exit_delivers_its_report_outside_the_route`). The same
+list dropped the reports it held when the send or a handler panicked, so their
+callers waited for responses that never came.
+
 **Test.** From inside the call out, wait with a 1 s to 2 s bound for another
 thread's work that needs the lock, such as registering a peer or dropping the
 last client. For a vacant entry, find a peer on the same shard with
@@ -197,10 +229,15 @@ sends to when it finishes, then join it, so a deadlock fails the test in time
 and a panic fails it too. A runtime's drop waits for its blocking tasks, so a
 deadlocked `spawn_blocking` hangs the test instead. For a task that waits on a
 side effect, hold the side effect at a gate whose channel nobody reads, let
-the work finish, and check that the task releases within 1 s.
+the work finish, and check that the task releases within 1 s. To check where a
+caller value drops, build it from `Bytes::from_owner` with an owner whose drop
+records whether `try_get_mut` finds the shard `Locked`, and check that the
+owner did drop. For thread exit, set a thread-local with a destructor before
+the thread's first send, and send from that destructor.
 
-Test: `transports::tests::unregister_does_not_block_registration_from_an_active_send_error_handler`
-and `transports::tests::a_send_error_handler_can_register_a_peer_whose_registration_runs`
+Test: `transports::tests::unregister_does_not_block_registration_from_an_active_send_error_handler`,
+`transports::tests::a_send_error_handler_can_register_a_peer_whose_registration_runs`,
+and one test per path in `transports::tests::route_guard`
 (`lib/velo/src/transports/tests.rs`).
 
 ## 4. Tear down in the order of what depends on what

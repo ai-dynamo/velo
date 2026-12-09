@@ -163,6 +163,45 @@ that time.
 
 **Lifted by.** Not scheduled. A typed size refusal from the transport to the runtime would lift all three cases: the runtime could then send the short error reply that it sends today for a reply over a reported limit.
 
+## A send's failure report: cases the route guard rules leave out
+
+**What happens.** A send keeps its peer's route guard across the transport's
+`send_message`. Its failure reports wait until the guard drops, each runs
+once, and no caller value drops under the guard (rule 3 in
+[Coding gotchas](../development/coding-gotchas.md#3-hold-no-lock-map-entry-or-guard-across-a-call-out)).
+These cases are left out:
+
+- **Tracing.** With `distributed-tracing`, the send enters its span under the
+  guard, so a `tracing` subscriber runs there. A subscriber that sends
+  through velo is outside the `tracing` layer contract. Not tested.
+- **The peer-table observer.** It runs under the route entry, so it must not
+  block or call back into the runtime.
+- **A transport that calls the runtime itself** from `send_message`,
+  `max_message_size` or `lanes`, instead of reporting through the handler it
+  was given. The `Transport` docs forbid it.
+- **Several handlers that panic in one send.** Every report still runs. The
+  first panic propagates after the last report. Each later panic is logged at
+  `error` and dropped, because only one panic can propagate.
+- **`panic = "abort"` builds.** A panic ends the process, so the panic cases
+  do not arise.
+- **Three or more reports in one send.** Two reports wait on the stack, and
+  the rest go to a `Vec`. It allocates when the third report arrives, and
+  grows the way a `Vec` does after that. TCP can report that many
+  when it fails a dead connection's queued frames. That path already
+  allocates an error string for each report.
+- **Checked by reading, not by a test.** The other places that take a route
+  guard read the route's fields or call `Transport::key` only. A route that a
+  registration replaces or an unregister removes holds only transports that
+  the backend keeps alive, so its drop runs no caller code. Installing the
+  observer walks the peer records, not the routes.
+
+**Why.** A send must hold the guard across `send_message`: a registration
+that changes the route waits for every send that read the old one. The rules
+make that guard safe for the paths a send takes. Each case above is either
+outside a contract or costs more to cover than it is worth.
+
+**Lifted by.** Not scheduled.
+
 ## A task that holds its worker thread stalls velo's tasks
 
 **What happens.** An application task wakes a parked velo task, then holds its tokio worker thread without yielding. The velo task can then not run until the thread is free. For a stream over the mux, no record and no heartbeat leaves on that peer's lane, from this stream or any other (with the default single lane, that is every mux stream to the peer). While the sender holds data credit, the consumer's watchdog then ends the stream with `Dropped` after three to four heartbeat intervals of silence, though the producer is alive. For a unary or typed call, later messages to that peer on the same connection wait for the hold. A handler that returns its response and then holds its thread delays that connection's writer the same way. A consumer that reads items and then holds its thread delays the node-wide credit sweep, so credit returns that wait for the sweep are late for every peer; a batch that arrives can still return credit on its own.

@@ -201,6 +201,26 @@ struct Unsent {
     on_error: SendErrorHandler,
 }
 
+/// A frame [`VeloBackend::send_under_route`] handed to its transport.
+struct Routed<'a> {
+    outcome: SendOutcome,
+    /// The metrics of the transport that took the frame. Borrowed from the
+    /// backend, not from the route.
+    metrics: Option<&'a Arc<crate::observability::TransportMetricsHandle>>,
+}
+
+/// Why [`VeloBackend::send_under_route`] did not hand the frame over. Each
+/// case gives the frame back, so that it drops after the route guard.
+enum Refused {
+    /// `target` has no route. Nothing was sent.
+    NoRoute(Unsent),
+    /// The route refused the frame, for the reason in `error`.
+    Route {
+        error: anyhow::Error,
+        unsent: Unsent,
+    },
+}
+
 /// A reply that [`VeloBackend::try_send_reply_to_worker`] found no route for,
 /// while discovery may find its worker. Nothing was sent.
 pub(crate) struct ReplyMiss {
@@ -594,22 +614,26 @@ impl VeloBackend {
     /// [`Route::Primary`] reads the peer's primary transport, and a named or
     /// reply route the transport it names.
     pub(crate) fn max_message_size(&self, target: InstanceId, route: Route) -> Option<usize> {
-        match route {
-            Route::Primary | Route::Reply(None) => self
-                .primary_transport
-                .get(&target)
-                .and_then(|peer| peer.value().primary.max_message_size(target)),
+        let origin = match route {
+            // Only the origin is read under the route guard, which drops at
+            // the end of this statement: a transport can report a failure from
+            // `max_message_size`, and a report must not run under the guard.
+            // `by_index` holds the primary at `primary_origin`, and needs no
+            // reference count.
+            Route::Primary | Route::Reply(None) => {
+                self.primary_transport.get(&target)?.primary_origin
+            }
             // The transport the send will use: no peer lookup, so the named
             // path reads an index. A send to a peer not registered on it
             // fails at the send, not here.
             Route::Named(origin)
             | Route::NamedStaged(origin)
             | Route::Reply(Some(origin))
-            | Route::StrictReply(origin) => self
-                .by_index
-                .get(origin_slot(origin))
-                .and_then(|transport| transport.max_message_size(target)),
-        }
+            | Route::StrictReply(origin) => origin,
+        };
+        self.by_index
+            .get(origin_slot(origin))
+            .and_then(|transport| transport.max_message_size(target))
     }
 
     /// Returns the ordered list of alternative [`TransportKey`]s for `target`,
@@ -649,11 +673,14 @@ impl VeloBackend {
     /// Returns [`VeloBackendError::InstanceNotRegistered`] if the peer has not
     /// been registered.
     pub fn lanes(&self, target: InstanceId) -> anyhow::Result<std::num::NonZeroU16> {
-        let transport = self
+        // The transport is asked after the route guard drops, as in
+        // `max_message_size`.
+        let origin = self
             .primary_transport
             .get(&target)
+            .map(|peer| peer.primary_origin)
             .ok_or(VeloBackendError::InstanceNotRegistered(target))?;
-        Ok(transport.value().primary.lanes(target))
+        Ok(self.by_index[origin_slot(origin)].lanes(target))
     }
 
     /// The most lanes any installed transport keeps, for a choice made before
@@ -721,7 +748,9 @@ impl VeloBackend {
     ///
     /// A failure reported while the send runs reaches its handler after the
     /// send has dropped the peer's route, before this returns. So a handler
-    /// may register a peer, also one whose registration is running.
+    /// may register a peer, also one whose registration is running. Each
+    /// such report runs once. If a handler panics, the reports behind it
+    /// still run, and then the first panic propagates.
     pub(crate) fn send_routed(
         &self,
         target: InstanceId,
@@ -748,6 +777,9 @@ impl VeloBackend {
     /// `target` has no route. Nothing was sent then, so a caller that can
     /// find the peer again may send it once more. Every other failure is the
     /// inner error.
+    ///
+    /// Synchronous on purpose: the report hold it runs in must never span an
+    /// `.await` (see [`with_report_hold`]).
     fn try_send_routed(
         &self,
         target: InstanceId,
@@ -756,41 +788,110 @@ impl VeloBackend {
         frame: OutboundFrame,
         on_error: SendErrorHandler,
     ) -> Result<anyhow::Result<SendOutcome>, Unsent> {
-        let Some(entry) = self.primary_transport.get(&target) else {
-            return Err(Unsent { frame, on_error });
-        };
+        with_report_hold(|| {
+            // Copies that outlive the route guard, so the frame and the
+            // handler never lose their last reference under it: their drop can
+            // run the caller's code. The transport may drop its own copies at
+            // once, or panic.
+            let header = frame.header.clone();
+            let payload = frame.payload.clone();
+            let handler = on_error.clone();
+            let message_type = frame.message_type;
+            let sent = self.send_under_route(target, route, lane, frame, on_error);
+            // The route guard is gone. The frame, the copies, a refusal's
+            // error and the admission hook below all drop or run after it.
+            match sent {
+                Ok(Routed { outcome, metrics }) => Ok(Ok(finalize_send_outcome(
+                    outcome,
+                    SendReport {
+                        metrics,
+                        on_error: handler,
+                        message_type,
+                        header,
+                        payload,
+                    },
+                ))),
+                Err(Refused::NoRoute(unsent)) => Err(unsent),
+                Err(Refused::Route { error, unsent }) => {
+                    drop(unsent);
+                    Ok(Err(error))
+                }
+            }
+        })
+    }
+
+    /// The part of a send that runs under `target`'s route guard: pick the
+    /// transport, check the frame, and hand it over.
+    ///
+    /// The guard stays across the transport's `send_message`, because a
+    /// registration that turns routed fetch off takes the route's write entry
+    /// to wait for every send that read the old flag. Every caller value is
+    /// declared before the guard, so the guard drops first, also on unwind. A
+    /// refusal hands the frame back, and nothing here drops a caller value.
+    /// The transport runs inside the caller's report hold.
+    fn send_under_route(
+        &self,
+        target: InstanceId,
+        route: Route,
+        lane: u16,
+        frame: OutboundFrame,
+        on_error: SendErrorHandler,
+    ) -> Result<Routed<'_>, Refused> {
         let OutboundFrame {
             header,
             payload,
             message_type,
         } = frame;
+        let Some(entry) = self.primary_transport.get(&target) else {
+            return Err(Refused::NoRoute(Unsent {
+                frame: OutboundFrame {
+                    header,
+                    payload,
+                    message_type,
+                },
+                on_error,
+            }));
+        };
+        let refuse = |error: anyhow::Error, header, payload, on_error| {
+            Err(Refused::Route {
+                error,
+                unsent: Unsent {
+                    frame: OutboundFrame {
+                        header,
+                        payload,
+                        message_type,
+                    },
+                    on_error,
+                },
+            })
+        };
         let peer = entry.value();
         let mut rerouted = None;
         let transport: &Arc<dyn Transport> = match route {
             Route::Primary => &peer.primary,
             Route::Named(origin) if peer.serves(origin) => &self.by_index[origin_slot(origin)],
             Route::Named(origin) => {
-                return Ok(Err(TransportChoiceError::NotServedByPeer {
+                let error = TransportChoiceError::NotServedByPeer {
                     peer: target,
                     transport: self.key_of(origin),
-                }
-                .into()));
+                };
+                return refuse(error.into(), header, payload, on_error);
             }
             Route::NamedStaged(origin) if peer.serves(origin) && peer.fetches_on_route => {
                 &self.by_index[origin_slot(origin)]
             }
             Route::NamedStaged(origin) if !peer.serves(origin) => {
-                return Ok(Err(TransportChoiceError::NotServedByPeer {
+                let error = TransportChoiceError::NotServedByPeer {
                     peer: target,
                     transport: self.key_of(origin),
-                }
-                .into()));
+                };
+                return refuse(error.into(), header, payload, on_error);
             }
             Route::NamedStaged(origin) => {
-                return Ok(Err(choice::RoutedFetchRefused {
+                let error = choice::RoutedFetchRefused {
                     transport: self.key_of(origin),
-                }
-                .into()));
+                };
+                return refuse(error.into(), header, payload, on_error);
             }
             Route::Reply(Some(origin)) if peer.serves(origin) => {
                 &self.by_index[origin_slot(origin)]
@@ -804,7 +905,8 @@ impl VeloBackend {
                 &self.by_index[origin_slot(origin)]
             }
             Route::StrictReply(origin) => {
-                return Ok(Err(self.unserved_strict_origin(target, origin).into()));
+                let error = self.unserved_strict_origin(target, origin);
+                return refuse(error.into(), header, payload, on_error);
             }
         };
         if matches!(route, Route::Reply(_) | Route::StrictReply(_)) {
@@ -812,12 +914,12 @@ impl VeloBackend {
             if let Some(capacity) = transport.max_message_size(target)
                 && len > capacity
             {
-                return Ok(Err(ReplyTooLarge {
+                let error = ReplyTooLarge {
                     transport: transport.key(),
                     len,
                     capacity,
-                }
-                .into()));
+                };
+                return refuse(error.into(), header, payload, on_error);
             }
             // Counted once the reply will be sent, so that a reply refused
             // above counts only its error reply.
@@ -831,19 +933,7 @@ impl VeloBackend {
         #[cfg(feature = "distributed-tracing")]
         let bytes = header.len() + payload.len();
         let metrics = self.transport_metrics.get(&transport_key);
-
         let error_handler = instrument_transport_error_handler(metrics.cloned(), on_error);
-        let report = SendReport {
-            metrics: metrics.cloned(),
-            on_error: error_handler.clone(),
-            message_type,
-            header: header.clone(),
-            payload: payload.clone(),
-        };
-
-        // From here until `release`, a failure reported on this thread waits:
-        // the transport and the admission hook below run under `entry`.
-        let hold = ReportHold::begin();
 
         #[cfg(feature = "distributed-tracing")]
         let outcome = {
@@ -874,10 +964,7 @@ impl VeloBackend {
             error_handler,
         );
 
-        let outcome = finalize_send_outcome(outcome, report);
-        drop(entry);
-        hold.release();
-        Ok(Ok(outcome))
+        Ok(Routed { outcome, metrics })
     }
 
     /// Send a reply to a worker, over the transport its request came in on,
@@ -1288,17 +1375,22 @@ impl VeloBackend {
         // The route's entry orders this against an unregister of the same
         // peer, so the observer's table ends as the route does. No lock of
         // the backend's own: a send's error handler can register a peer.
+        // The record this one replaces is declared before the entry, so it
+        // drops after it, also on unwind: a record's bytes can run caller
+        // code when they drop.
+        let replaced: Option<PeerInfo>;
         let route = self.primary_transport.entry(instance_id).insert(PeerRoute {
             primary: primary_transport.clone(),
             primary_origin: self.index_of[&primary_transport_key],
             served,
             fetches_on_route: supports,
         });
-        self.peers.insert(instance_id, peer.clone());
+        replaced = self.peers.insert(instance_id, peer.clone());
         if let Some(observer) = self.peer_observer.get() {
             observer.registered(&peer);
         }
         drop(route);
+        drop(replaced);
         self.alternative_transports
             .insert(instance_id, alternative_transport_keys);
         self.workers.insert(instance_id.worker_id(), instance_id);
@@ -1314,9 +1406,11 @@ impl VeloBackend {
     pub fn unregister_peer(&self, instance_id: InstanceId) {
         // Routes first, so a new send fails here and does not reach a
         // transport that is closing the peer's connections. The observer is
-        // told under the route's entry, as `register_peer` tells it.
+        // told under the route's entry, as `register_peer` tells it. The
+        // removed record drops after the entry, as in `register_peer`.
+        let removed: Option<(InstanceId, PeerInfo)>;
         let route = self.primary_transport.entry(instance_id);
-        self.peers.remove(&instance_id);
+        removed = self.peers.remove(&instance_id);
         if let Some(observer) = self.peer_observer.get() {
             observer.unregistered(instance_id);
         }
@@ -1325,6 +1419,7 @@ impl VeloBackend {
             dashmap::Entry::Occupied(route) => drop(route.remove()),
             dashmap::Entry::Vacant(route) => drop(route),
         }
+        drop(removed);
         self.alternative_transports.remove(&instance_id);
         self.workers
             .remove_if(&instance_id.worker_id(), |_, id| *id == instance_id);
@@ -1502,18 +1597,17 @@ pub(crate) fn message_type_label(message_type: MessageType) -> &'static str {
 }
 
 /// The error handler of a send's caller, made to wait while a send on this
-/// thread holds a peer's route. Build one per handler, not per send: a send
-/// clones it.
+/// thread holds a peer's route guard. Build one per handler, not per send: a
+/// send clones it.
 ///
 /// A send runs under its peer's `primary_transport` entry, and a transport
-/// can report a failure while that send runs: from `send_message`, or from an
-/// admission hook it resolves there. That can be another send's failure: TCP
-/// fails a dead connection's queued frames when a send reaps it. A handler can
-/// register a peer, and a running registration of that peer can wait for this
-/// shard to publish its route while the handler waits for the peer's
-/// registration lock. So a failure reported on a thread inside a
-/// [`ReportHold`] waits there, and runs when the send has dropped its entry.
-/// A failure reported anywhere else runs at once.
+/// can report a failure while that send runs: from `send_message`, from
+/// `max_message_size`, or from an admission hook it resolves there. That can
+/// be another send's failure: TCP fails a dead connection's queued frames when
+/// a send reaps it. A handler can register a peer, and a registration needs
+/// the route's shard. So a failure reported on a thread inside
+/// [`with_report_hold`] waits there, and runs once the send has dropped its
+/// guard. A failure reported anywhere else runs at once.
 #[derive(Clone)]
 pub(crate) struct SendErrorHandler(Arc<dyn TransportErrorHandler>);
 
@@ -1530,9 +1624,31 @@ struct HeldErrorHandler {
 
 impl TransportErrorHandler for HeldErrorHandler {
     fn on_error(&self, header: Bytes, payload: Bytes, error: String) {
-        if let Some((header, payload, error)) = hold_report(&self.inner, header, payload, error) {
+        let held = HOLD.get();
+        if held.is_null() {
             self.inner.on_error(header, payload, error);
+            return;
         }
+        let report = HeldReport {
+            handler: Arc::clone(&self.inner),
+            header,
+            payload,
+            error,
+        };
+        // SAFETY: `held` points at the list on the stack of the outermost
+        // `with_report_hold` running on this thread. The push relies on three
+        // rules, which `with_report_hold` keeps:
+        // 1. The list outlives the pointer. The pointer is set only while the
+        //    list lives, and is cleared once `catch_unwind` returns, which it
+        //    does on a panic too, before the list is read, moved or dropped.
+        // 2. Only this thread reads the pointer: `HOLD` is thread-local, and
+        //    the list does not move while the pointer is set.
+        // 3. No other reference to the list is alive. `with_report_hold` does
+        //    not touch the list while the pointer is set, and an inner hold
+        //    only reads the pointer. This push runs no code that could reach
+        //    the list again: it moves owned values into it, and only a third
+        //    report grows the overflow `Vec`, which calls the allocator.
+        unsafe { (*held).push(report) };
     }
 }
 
@@ -1548,8 +1664,9 @@ impl TransportErrorHandler for InstrumentedTransportErrorHandler {
     }
 }
 
-/// The handler a send gives its transport. It counts a failure when the
-/// transport reports it, also when the caller's handler waits for the send.
+/// The handler a send gives its transport. It counts each failure the
+/// transport reports, also one whose caller's handler waits for the send. A
+/// failed admission is counted by `finalize_send_outcome` instead.
 fn instrument_transport_error_handler(
     metrics: Option<Arc<crate::observability::TransportMetricsHandle>>,
     inner: SendErrorHandler,
@@ -1563,7 +1680,7 @@ fn instrument_transport_error_handler(
     }
 }
 
-/// A failure reported inside a [`ReportHold`], and the handler it is for.
+/// A failure reported inside [`with_report_hold`], and the handler it is for.
 struct HeldReport {
     handler: Arc<dyn TransportErrorHandler>,
     header: Bytes,
@@ -1571,91 +1688,137 @@ struct HeldReport {
     error: String,
 }
 
-thread_local! {
-    /// The failures reported on this thread inside a [`ReportHold`], in
-    /// order. `None` outside one.
-    static HELD_REPORTS: std::cell::RefCell<Option<Vec<HeldReport>>> =
-        const { std::cell::RefCell::new(None) };
+/// The failures reported during one outermost send, in the order they were
+/// reported. Two fit in place, so a send that reports its own frame and an
+/// earlier one allocates nothing. A third and later ones go to `overflow`,
+/// which allocates at the third and grows the way a `Vec` does after that.
+struct HeldReports {
+    inline: [Option<HeldReport>; 2],
+    overflow: Vec<HeldReport>,
 }
 
-/// Keep the report when this thread is inside a [`ReportHold`]. Otherwise
-/// hand it back, to run now.
-fn hold_report(
-    handler: &Arc<dyn TransportErrorHandler>,
-    header: Bytes,
-    payload: Bytes,
-    error: String,
-) -> Option<(Bytes, Bytes, String)> {
-    let mut report = Some((header, payload, error));
-    // A thread that is exiting has no list, and runs the report.
-    let _ = HELD_REPORTS.try_with(|held| {
-        if let Some(held) = held.borrow_mut().as_mut()
-            && let Some((header, payload, error)) = report.take()
-        {
-            held.push(HeldReport {
-                handler: Arc::clone(handler),
+impl HeldReports {
+    fn new() -> Self {
+        Self {
+            inline: [None, None],
+            overflow: Vec::new(),
+        }
+    }
+
+    /// Keep `report`. The inline slots fill first and are not emptied while
+    /// reports are kept, so the order of the reports is the order of the
+    /// calls.
+    fn push(&mut self, report: HeldReport) {
+        match self.inline.iter_mut().find(|slot| slot.is_none()) {
+            Some(slot) => *slot = Some(report),
+            None => self.overflow.push(report),
+        }
+    }
+
+    /// True when no report was kept: the first inline slot fills first.
+    fn is_empty(&self) -> bool {
+        self.inline[0].is_none()
+    }
+
+    /// Run each report once, in order, each in its own `catch_unwind`, so a
+    /// handler that panics does not lose the reports behind it: a lost report
+    /// can leave its caller waiting for a response. Returns the first panic.
+    /// Only one panic can propagate, so a later one is logged and dropped.
+    fn deliver(self) -> Option<Box<dyn std::any::Any + Send>> {
+        let Self { inline, overflow } = self;
+        let mut first = None;
+        for report in inline.into_iter().flatten().chain(overflow) {
+            let HeldReport {
+                handler,
                 header,
                 payload,
                 error,
-            });
-        }
-    });
-    report
-}
-
-/// The span of a send that holds its peer's route entry, on this thread.
-/// [`SendErrorHandler`] keeps each failure reported in it until
-/// [`release`](Self::release), which the send calls after it drops the entry.
-struct ReportHold {
-    /// False inside an outer hold on this thread. The reports then wait for
-    /// the outer hold, whose send still holds an entry.
-    outermost: bool,
-}
-
-impl ReportHold {
-    fn begin() -> Self {
-        let outermost = HELD_REPORTS
-            .try_with(|held| {
-                let mut held = held.borrow_mut();
-                let outermost = held.is_none();
-                if outermost {
-                    *held = Some(Vec::new());
+            } = report;
+            // The handler moves into the closure, so its drop is caught too.
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                handler.on_error(header, payload, error)
+            }));
+            if let Err(panic) = ran {
+                match first {
+                    None => first = Some(panic),
+                    Some(_) => log_dropped_panic(&panic),
                 }
-                outermost
-            })
-            .unwrap_or(false);
-        Self { outermost }
-    }
-
-    /// Run the reports kept since `begin`, in order. Call it only after the
-    /// route entry is dropped.
-    fn release(mut self) {
-        for report in self.end() {
-            report
-                .handler
-                .on_error(report.header, report.payload, report.error);
+            }
         }
-    }
-
-    fn end(&mut self) -> Vec<HeldReport> {
-        if !std::mem::take(&mut self.outermost) {
-            return Vec::new();
-        }
-        HELD_REPORTS
-            .try_with(|held| held.borrow_mut().take())
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+        first
     }
 }
 
-impl Drop for ReportHold {
-    /// Reached without `release` only when the send panicked. The thread must
-    /// not stay inside the hold. Its reports are dropped, not run, while the
-    /// panic unwinds.
-    fn drop(&mut self) {
-        drop(self.end());
+/// Log a send error handler's panic that cannot propagate, because an earlier
+/// panic does.
+#[cold]
+fn log_dropped_panic(panic: &(dyn std::any::Any + Send)) {
+    tracing::error!(
+        error = panic_message(panic),
+        "A send error handler panicked after an earlier panic; this one is dropped"
+    );
+}
+
+/// The text of a panic's payload, for a log line.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("non-string panic payload")
+}
+
+thread_local! {
+    /// The report list of the outermost send running on this thread, or null.
+    /// A raw pointer in a `Cell` has no destructor, so the slot stays usable
+    /// while the thread's other thread-locals are torn down at its exit: a
+    /// send from one of their destructors still holds its reports.
+    static HOLD: std::cell::Cell<*mut HeldReports> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// Run `f`, a send that takes a route guard, and deliver each failure
+/// reported on this thread during `f` after `f` returns, when no guard of the
+/// send is held. Inside another send's hold, `f`'s reports join that hold's
+/// list, and that hold delivers them.
+///
+/// Each report runs exactly once, also when `f` or a handler panics: `f` runs
+/// in `catch_unwind`, every report is delivered, and then the first panic
+/// propagates, `f`'s before a handler's.
+///
+/// The hold must never span an `.await`, so `f` and every caller of this are
+/// synchronous. The list lives on this stack frame and the pointer to it in
+/// this thread's slot; a task that moved to another thread at an `.await`
+/// would leave both behind.
+fn with_report_hold<R>(f: impl FnOnce() -> R) -> R {
+    if !HOLD.get().is_null() {
+        return f();
     }
+    let mut held = HeldReports::new();
+    HOLD.set(&mut held);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    // Cleared before the list is read, so a handler that sends opens a hold
+    // of its own.
+    HOLD.set(std::ptr::null_mut());
+    // Most sends report nothing; they skip the delivery loop.
+    let handler_panic = if held.is_empty() {
+        None
+    } else {
+        held.deliver()
+    };
+    let value = match result {
+        Ok(value) => value,
+        Err(send_panic) => {
+            if let Some(panic) = handler_panic {
+                log_dropped_panic(&panic);
+            }
+            std::panic::resume_unwind(send_panic);
+        }
+    };
+    if let Some(panic) = handler_panic {
+        std::panic::resume_unwind(panic);
+    }
+    value
 }
 
 /// One frame to send: what [`VeloBackend::send_routed`] hands the transport.
@@ -1673,18 +1836,20 @@ fn origin_slot(origin: TransportOrigin) -> usize {
 
 /// What [`finalize_send_outcome`] needs to close the loop on one send.
 ///
-/// The frame handles are `Bytes` clones taken before the transport consumed
-/// them — two refcount bumps, so that an admission that fails can still hand
-/// the original frame to `on_error` the way a wire failure does.
-struct SendReport {
-    metrics: Option<Arc<crate::observability::TransportMetricsHandle>>,
-    on_error: Arc<dyn TransportErrorHandler>,
+/// The frame handles are `Bytes` clones taken before the route guard: two
+/// reference counts, so that the frame's last reference never drops under
+/// the guard, and an admission that fails can still hand the original frame
+/// to `on_error` the way a wire failure does.
+struct SendReport<'a> {
+    metrics: Option<&'a Arc<crate::observability::TransportMetricsHandle>>,
+    on_error: SendErrorHandler,
     message_type: MessageType,
     header: Bytes,
     payload: Bytes,
 }
 
-/// Attach the backend's bookkeeping to a transport's [`SendOutcome`].
+/// Attach the backend's bookkeeping to a transport's [`SendOutcome`]. Runs
+/// after the send's route guard drops.
 ///
 /// The outbound-frame metric must count frames that reached the send channel,
 /// not frames that were offered, so:
@@ -1694,12 +1859,14 @@ struct SendReport {
 /// - [`SendOutcome::Pending`] records from a completion hook, and only if the
 ///   admission resolves `Ok`. A hook rather than a wrapper future because
 ///   fire-and-forget senders drop the admission unpolled; the frame is still
-///   delivered, so the metric still has to fire.
+///   delivered, so the metric still has to fire. An admission that resolved
+///   before the hook is added runs it here, at once.
 ///
 /// A failed admission is a frame that never reached the wire, which is what
-/// `on_error` reports, so it is routed there — through the same instrumented
-/// handler the transport was given, so the rejection counter sees it too.
-fn finalize_send_outcome(outcome: SendOutcome, report: SendReport) -> SendOutcome {
+/// `on_error` reports, so it goes to the caller's handler. It is counted as a
+/// rejection here, once: the handler the transport was given counts only the
+/// failures the transport reports itself.
+fn finalize_send_outcome(outcome: SendOutcome, report: SendReport<'_>) -> SendOutcome {
     let SendReport {
         metrics,
         on_error,
@@ -1718,6 +1885,7 @@ fn finalize_send_outcome(outcome: SendOutcome, report: SendReport) -> SendOutcom
             SendOutcome::Admitted
         }
         SendOutcome::Pending(admission) => {
+            let metrics = metrics.cloned();
             SendOutcome::Pending(admission.on_resolved(move |result| match result {
                 Ok(()) => {
                     if let Some(metrics) = metrics {
@@ -1725,7 +1893,12 @@ fn finalize_send_outcome(outcome: SendOutcome, report: SendReport) -> SendOutcom
                     }
                 }
                 Err(error) => {
-                    on_error.on_error(header, payload, format!("Send not admitted: {error}"));
+                    if let Some(metrics) = metrics {
+                        metrics.record_rejection(TransportRejection::SendError);
+                    }
+                    on_error
+                        .0
+                        .on_error(header, payload, format!("Send not admitted: {error}"));
                 }
             }))
         }
