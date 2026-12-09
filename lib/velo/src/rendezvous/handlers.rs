@@ -95,11 +95,7 @@ pub fn create_rv_acquire_handler(store: Arc<DataStore>) -> crate::Handler {
     .reads_origin()
     .strict_reply_when_marked()
     .on_reply_failed(move |response: &AcquireResponse| {
-        let lease_id = match response {
-            AcquireResponse::Ready { lease_id, .. } | AcquireResponse::Rdma { lease_id, .. } => {
-                *lease_id
-            }
-        };
+        let lease_id = response.lease_id();
         if let Some(local_id) = cleanup_store.lease_slot(lease_id) {
             cleanup_store.end_lease(lease_id, local_id, LeaseEnd::Detach);
         }
