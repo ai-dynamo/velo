@@ -691,7 +691,8 @@ async fn a_timed_out_named_send_waiting_for_a_slot_stays_unsent() {
 
 /// A named send whose payload the stager would take is refused before it
 /// takes a slot when the peer did not advertise routed-fetch support (the
-/// older-receiver case: `node()`'s peer address omits `_velo_routed_fetch`).
+/// older-receiver case: the record of `node()`'s peer has no
+/// `velo.routed-fetch/1` capability).
 /// Staging without receiver support would move the payload's bytes in a fetch
 /// the call does not route, possibly by RDMA. One byte under the threshold
 /// goes out on the named transport; the unnamed send of the same large payload
