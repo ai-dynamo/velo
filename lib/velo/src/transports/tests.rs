@@ -2337,6 +2337,45 @@ async fn an_absent_route_does_not_block_a_queued_send_error_handler() {
     );
 }
 
+/// A subscriber that panics on each event whose message contains `text`, and
+/// counts those events first. A subscriber is the application's code, so a
+/// log line can panic. A test sets it as the global subscriber of a child
+/// process (gotcha 11), and checks the count: a test whose line never came
+/// would prove nothing.
+pub(crate) struct PanicsOn {
+    pub(crate) text: &'static str,
+    pub(crate) seen: Arc<AtomicUsize>,
+}
+
+impl tracing::Subscriber for PanicsOn {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        if message.0.contains(self.text) {
+            self.seen.fetch_add(1, Ordering::SeqCst);
+            panic!("the subscriber panics");
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 /// A send's failure reports and caller values, against the route guards it
 /// takes.
 ///
@@ -4144,6 +4183,72 @@ mod route_guard {
             "every report runs once"
         );
         assert_no_hold_is_left_open("handler drop panics");
+    }
+
+    /// The log line for a handler's panic that is dropped, with a subscriber
+    /// that panics on it. A subscriber is the application's code. The line
+    /// ran outside any `catch_unwind`, so the subscriber's panic left the
+    /// delivery loop: the reports behind it never ran, and it replaced the
+    /// panic that was to propagate. The test runs in a child process, which
+    /// sets the process's global subscriber (gotcha 11).
+    #[tokio::test]
+    async fn a_subscriber_that_panics_on_a_dropped_handler_panic_loses_no_report() {
+        if passed_in_child("a_subscriber_that_panics_on_a_dropped_handler_panic_loses_no_report") {
+            return;
+        }
+        let seen = Arc::new(AtomicUsize::new(0));
+        tracing::subscriber::set_global_default(PanicsOn {
+            text: "this one is dropped",
+            seen: seen.clone(),
+        })
+        .expect("the child process sets the only global subscriber");
+        // Handlers 0 and 1 panic. Without a panic of the send, the hold
+        // drops the panic of handler 1. With one, it drops both.
+        for (send_panics, dropped, survivor) in [
+            (false, 1, "the first handler panics"),
+            (true, 2, "send panics"),
+        ] {
+            let case = format!("send_panics={send_panics}");
+            let n = 4;
+            let (b, id) = backend_that_keeps(n, send_panics).await;
+            let (tx, rx) = flume::unbounded();
+            for i in 0..n {
+                let tx = tx.clone();
+                send(
+                    &b,
+                    id,
+                    callback(move || {
+                        tx.send(i).unwrap();
+                        match i {
+                            0 => panic!("the first handler panics"),
+                            1 => std::panic::panic_any(i),
+                            _ => {}
+                        }
+                    }),
+                );
+            }
+            seen.store(0, Ordering::SeqCst);
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                send(&b, id, Arc::new(NoopErrorHandler))
+            }));
+            let panic = outcome.expect_err("a panic must propagate");
+            assert_eq!(
+                seen.load(Ordering::SeqCst),
+                dropped,
+                "{case}: lines for a dropped panic that reached the subscriber"
+            );
+            assert_eq!(
+                panic.downcast_ref::<&str>(),
+                Some(&survivor),
+                "{case}: the subscriber's panic must not replace this one"
+            );
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                [0, 1, 2, 3],
+                "{case}: every report runs once"
+            );
+            assert_no_hold_is_left_open(&case);
+        }
     }
 
     /// A nested send whose transport reports its frame and then panics. It

@@ -1803,11 +1803,23 @@ impl HeldReports {
 /// this one still run and the earlier panic still propagates.
 #[cold]
 fn discard_panic(panic: Box<dyn std::any::Any + Send>) {
-    tracing::error!(
-        error = panic_message(&*panic),
-        "A send error handler panicked after an earlier panic; this one is dropped"
-    );
+    contain_panic(|| {
+        tracing::error!(
+            error = panic_message(&*panic),
+            "A send error handler panicked after an earlier panic; this one is dropped"
+        )
+    });
     drop_panic(panic);
+}
+
+/// Run `f`, and drop a panic that it raises. No panic leaves this function.
+/// For a log line on a path that must not unwind: the line runs a subscriber,
+/// which is the application's code and can panic.
+#[cold]
+pub(crate) fn contain_panic(f: impl FnOnce()) {
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        drop_panic(panic);
+    }
 }
 
 /// Drop a caught panic's payload. No panic leaves this function: a payload's
