@@ -15,6 +15,7 @@ use velo::ext::{
     TransportError, TransportErrorHandler, TransportKey, WorkerAddress,
 };
 use velo::observability::VeloMetrics;
+use velo::observability::test_helpers::MetricSnapshot;
 use velo::{Handler, Velo};
 
 fn reply_reroutes(reg: &Registry) -> u64 {
@@ -54,6 +55,15 @@ fn response_bytes(reg: &Registry, transport: &str) -> u64 {
                 .sum::<u64>()
         })
         .unwrap_or(0)
+}
+
+/// The replies of typed unary handlers that the node of `reg` counted as not
+/// sent. The count rises after the handler has run and its reply has failed.
+fn failed_typed_replies(reg: &Registry) -> f64 {
+    MetricSnapshot::from_registry(reg).counter(
+        "velo_messenger_dispatch_failures_total",
+        &[("stage", "response_send"), ("reason", "typed_unary")],
+    )
 }
 
 async fn node_with_transports(transports: Vec<Arc<dyn Transport>>) -> Node {
@@ -928,10 +938,16 @@ async fn an_acquire_lease_is_ended_when_its_reply_misses_and_discovery_fails() {
 /// Invariant I1 case e: when the acquire reply misses the peer table and
 /// cannot be resolved (no discovery), the reply definitely never left and the
 /// owner ends the lease.
+///
+/// The owner drops its reference only after it has counted the failed reply.
+/// The handler gives the lease before it sends the reply, so the lease exists
+/// by then, and only its end frees the slot. A signal from `max_message_size`
+/// comes before the lease. A test that waited for that signal dropped the
+/// reference first when the handler was slow: the acquire then found no slot,
+/// and the test passed with the cleanup of the lease removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_acquire_lease_is_ended_when_its_reply_misses_and_the_lookup_fails() {
     let dir = tempfile::tempdir().unwrap();
-    let unregistered = Arc::new(tokio::sync::Notify::new());
     let failing_uds = Arc::new(FailingResponseTransport {
         inner: transport(Kind::Uds, &dir),
         failed: Arc::new(tokio::sync::Notify::new()),
@@ -945,21 +961,25 @@ async fn an_acquire_lease_is_ended_when_its_reply_misses_and_the_lookup_fails() 
     consumer.velo.register_peer(owner.velo.peer_info()).unwrap();
 
     let owner_velo = owner.velo.clone();
-    let notify = Arc::clone(&unregistered);
     *failing_uds.on_max_message_size.lock() = Some(Box::new(move || {
         owner_velo.unregister_peer(consumer_id);
-        notify.notify_one();
     }));
 
     let len = 300 * 1024;
     let handle = owner.velo.register_data(Bytes::from(vec![0x55; len]));
+    let before = failed_typed_replies(&owner.reg);
     let get_task = tokio::spawn({
         let consumer_velo = consumer.velo.clone();
         async move { consumer_velo.get(handle).await }
     });
-    tokio::time::timeout(DEADLINE, unregistered.notified())
-        .await
-        .expect("acquire handler never ran");
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while failed_typed_replies(&owner.reg) == before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the owner never counted the failed acquire reply"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     get_task.abort();
 
     assert!(owner.velo.unregister_data(handle));
