@@ -741,7 +741,7 @@ impl RendezvousManager {
         }
         let instance = match backend.try_translate_worker_id(worker) {
             Ok(instance) => instance,
-            Err(miss) if backend.has_peer_discovery() => {
+            Err(_) if backend.has_peer_discovery() => {
                 backend
                     .resolve_peer(
                         crate::transports::PeerKey::Worker(worker),
