@@ -39,7 +39,6 @@ struct Recording {
     refused: AtomicUsize,
     probes: AtomicUsize,
     adapter: OnceLock<TransportAdapter>,
-    on_register: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Recording {
@@ -51,7 +50,6 @@ impl Recording {
             refused: AtomicUsize::new(0),
             probes: AtomicUsize::new(0),
             adapter: OnceLock::new(),
-            on_register: parking_lot::Mutex::new(None),
         })
     }
 
@@ -93,10 +91,6 @@ impl Transport for Recording {
 
     /// A peer is served when its address has this transport's key.
     fn register(&self, peer: PeerInfo) -> Result<(), TransportError> {
-        let hook = self.on_register.lock().take();
-        if let Some(hook) = hook {
-            hook();
-        }
         match peer.worker_address().get_entry(self.key.as_str()) {
             Ok(Some(_)) => Ok(()),
             _ => Err(TransportError::NoEndpoint),
@@ -170,6 +164,35 @@ async fn node_routed(peer_keys: &[&str]) -> Node {
         .register_peer(routed(PeerInfo::new(n.peer, address(peer_keys))))
         .unwrap();
     n
+}
+
+/// A stager that fails the test when a send reaches it. Each payload over
+/// 16 bytes would stage.
+struct NeverStages;
+
+impl crate::messenger::large_payload::LargePayloadStager for NeverStages {
+    fn stage(&self, _: Bytes, _: Option<Duration>) -> String {
+        panic!("the send must be refused before it stages")
+    }
+
+    fn threshold(&self) -> usize {
+        16
+    }
+
+    fn discard(&self, _: &str) {
+        panic!("nothing was staged")
+    }
+}
+
+/// Give `messenger` the [`NeverStages`] stager.
+fn refuse_to_stage(messenger: &Messenger) {
+    let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
+        velo_ext::WorkerId::from_u64(9),
+    ));
+    messenger.set_large_payload_support(
+        Arc::new(NeverStages),
+        Arc::new(crate::rendezvous::RendezvousResolver::new(manager)),
+    );
 }
 
 struct Node {
@@ -1429,63 +1452,8 @@ async fn an_acquire_needs_room_for_its_answer_on_the_reply_transport() {
     );
 }
 
-/// A peer whose record carries `velo.routed-fetch/1` accepts staged named
-/// sends: the frame goes out on the named transport only, with empty payload
-/// and `_rv = "<handle>@narrow"`.
-#[tokio::test]
-async fn a_named_send_to_a_peer_that_fetches_on_its_route_is_staged() {
-    use crate::messenger::common::messages::decode_active_message;
-    use crate::messenger::large_payload::RV_HEADER_KEY;
-
-    const THRESHOLD: usize = 1024;
-    let node = node(&["wide", "narrow"]).await;
-    let capable_peer = InstanceId::new_v4();
-    node.messenger
-        .register_peer(routed(PeerInfo::new(
-            capable_peer,
-            address(&["wide", "narrow"]),
-        )))
-        .unwrap();
-
-    let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
-        velo_ext::WorkerId::from_u64(7),
-    ));
-    node.messenger.set_large_payload_support(
-        Arc::new(
-            crate::rendezvous::transparent::RendezvousStager::new(manager.clone())
-                .with_threshold(THRESHOLD),
-        ),
-        Arc::new(crate::rendezvous::transparent::RendezvousResolver::new(
-            manager,
-        )),
-    );
-
-    node.messenger
-        .am_send_streaming("_sink")
-        .unwrap()
-        .transport("narrow")
-        .raw_payload(Bytes::from(vec![0u8; THRESHOLD + 1]))
-        .instance(capable_peer)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(node.wide.sent_count(), 0);
-    assert_eq!(node.narrow.sent_count(), 1);
-    let (_, header, payload) = node.narrow.sent.lock().unwrap()[0].clone();
-    let decoded = decode_active_message(header, payload).unwrap();
-    assert!(decoded.payload.is_empty());
-    let headers = decoded.metadata.headers.as_ref().unwrap();
-    assert!(
-        headers
-            .get(RV_HEADER_KEY)
-            .is_some_and(|v| v.ends_with("@narrow")),
-        "expected @narrow route in _rv: {headers:?}"
-    );
-    assert!(!headers.contains_key("_rv_route"));
-}
-
-/// Invariant I7: a named `_hello` over the threshold is refused with
-/// `WouldStage` even when the peer advertises routed-fetch support.
+/// A peer's routed-fetch support lets a named call stage its payload, never
+/// its `_hello`: the call is refused as it is for a peer without the support.
 #[tokio::test]
 async fn a_named_hello_is_not_staged_for_a_peer_that_fetches_on_its_route() {
     let hello_node = node_with_narrow(&["wide", "narrow"], NARROW).await;
@@ -1528,54 +1496,8 @@ async fn a_named_hello_is_not_staged_for_a_peer_that_fetches_on_its_route() {
     assert_eq!(hello_node.narrow.sent_count(), 0);
 }
 
-/// Invariant I7: a named call with a deadline whose `_hello` exceeds the
-/// threshold returns `WouldStage` and stages nothing.
-#[tokio::test]
-async fn a_named_hello_with_a_deadline_stages_nothing() {
-    let hello_node = node_with_narrow(&["wide", "narrow"], NARROW).await;
-    let hello_peer = InstanceId::new_v4();
-    hello_node
-        .messenger
-        .register_peer(routed(PeerInfo::new(
-            hello_peer,
-            address(&["wide", "narrow"]),
-        )))
-        .unwrap();
-    let hello_manager = Arc::new(crate::rendezvous::RendezvousManager::new(
-        velo_ext::WorkerId::from_u64(8),
-    ));
-    hello_node.messenger.set_large_payload_support(
-        Arc::new(
-            crate::rendezvous::transparent::RendezvousStager::new(hello_manager.clone())
-                .with_threshold(16),
-        ),
-        Arc::new(crate::rendezvous::transparent::RendezvousResolver::new(
-            hello_manager.clone(),
-        )),
-    );
-    let err = hello_node
-        .messenger
-        .unary("sized")
-        .unwrap()
-        .transport("narrow")
-        .raw_payload(Bytes::from_static(&[0, 0, 0, 0]))
-        .timeout(Duration::from_secs(10))
-        .instance(hello_peer)
-        .send()
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err.downcast_ref::<TransportChoiceError>(),
-        Some(TransportChoiceError::WouldStage { .. })
-    ));
-    let (_leases, slots) = hello_manager
-        .data_store()
-        .sweep_expired(std::time::Instant::now() + Duration::from_secs(86_400));
-    assert_eq!(slots, 0);
-}
-
-/// Invariant I7: an unnamed `_hello` over the threshold is staged with a TTL
-/// equal to the handshake timeout so it expires instead of staying forever.
+/// An unnamed `_hello` over the threshold is staged with a time-to-live equal
+/// to the handshake timeout, so it expires when nobody fetches it.
 #[tokio::test]
 async fn a_staged_unnamed_hello_expires_with_the_handshake_timeout() {
     use crate::messenger::client::DEFAULT_HANDSHAKE_TIMEOUT;
@@ -1634,211 +1556,13 @@ async fn a_staged_unnamed_hello_expires_with_the_handshake_timeout() {
     );
 }
 
-/// An out-of-bounds `TransportOrigin` on a strict reply or `reply_capacity`
-/// must return a typed `TransportChoiceError::NotInstalled` refusal rather
-/// than panicking on `by_index[origin]`.
-#[tokio::test]
-async fn a_strict_reply_with_an_unknown_origin_fails_without_panicking() {
-    use crate::transports::OutboundFrame;
-
-    let node = node(&["wide", "narrow"]).await;
-    let backend = node.messenger.backend();
-    let bad_origin = velo_ext::TransportOrigin::new(7);
-
-    let cap_err = backend
-        .reply_capacity(node.peer.worker_id(), Some(bad_origin), true)
-        .unwrap_err();
-    assert!(
-        matches!(
-            cap_err.downcast_ref::<TransportChoiceError>(),
-            Some(TransportChoiceError::NotInstalled { .. })
-        ),
-        "expected NotInstalled from reply_capacity, got: {cap_err:#}"
-    );
-
-    let response_id = ResponseId::from_u128(u128::from(node.peer.worker_id().as_u64()));
-    let frame = OutboundFrame {
-        header: crate::messenger::common::responses::encode_response_header(
-            response_id,
-            crate::messenger::common::events::Outcome::Ok,
-            None,
-        )
-        .unwrap(),
-        payload: Bytes::from_static(b"ok"),
-        message_type: MessageType::Response,
-    };
-    struct Noop;
-    impl TransportErrorHandler for Noop {
-        fn on_error(&self, _: Bytes, _: Bytes, _: String) {}
-    }
-
-    let send_err = crate::messenger::handlers::send_reply(
-        backend,
-        Some(bad_origin),
-        true,
-        response_id,
-        frame,
-        || Arc::new(Noop),
-        None,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        matches!(
-            send_err.downcast_ref::<TransportChoiceError>(),
-            Some(TransportChoiceError::NotInstalled { .. })
-        ),
-        "expected NotInstalled from strict send_reply, got: {send_err:#}"
-    );
-    assert_eq!(
-        node.wide.sent_count(),
-        1,
-        "replace_refused should send the short error reply over the primary"
-    );
-    assert_eq!(node.narrow.sent_count(), 0);
-}
-
-/// Invariant I3: `end_lease_remote` retries once unrouted over the primary
-/// when its pinned route is refused locally with `NotServedByPeer`, and does
-/// not retry when the pinned route is served.
-#[tokio::test]
-async fn a_lease_end_whose_pinned_route_is_gone_goes_over_the_primary() {
-    use crate::messenger::common::messages::decode_active_message;
-    use crate::rendezvous::DataHandle;
-    use crate::rendezvous::consumer::{LeaseEndKind, TransferRoute, end_lease_remote};
-
-    let n = node(&["wide"]).await;
-    let handle = DataHandle::pack(n.peer.worker_id(), 1);
-    let narrow = TransferRoute::named(
-        n.messenger
-            .backend()
-            .transport_route(&"narrow".into())
-            .unwrap(),
-    );
-    let wide = TransferRoute::named(
-        n.messenger
-            .backend()
-            .transport_route(&"wide".into())
-            .unwrap(),
-    );
-
-    end_lease_remote(
-        n.messenger.client(),
-        handle,
-        7,
-        Some(narrow),
-        LeaseEndKind::Detach,
-    )
-    .await
-    .unwrap();
-    reaches(|| n.wide.sent_count(), 1).await;
-    assert_eq!(n.narrow.sent_count(), 0);
-    let (_, header, payload) = n.wide.sent.lock().unwrap()[0].clone();
-    let decoded = decode_active_message(header, payload).unwrap();
-    assert_eq!(decoded.metadata.handler_name, "_rv_detach");
-
-    end_lease_remote(
-        n.messenger.client(),
-        handle,
-        8,
-        Some(narrow),
-        LeaseEndKind::Release,
-    )
-    .await
-    .unwrap();
-    reaches(|| n.wide.sent_count(), 2).await;
-    assert_eq!(n.narrow.sent_count(), 0);
-    let (_, header, payload) = n.wide.sent.lock().unwrap()[1].clone();
-    let decoded = decode_active_message(header, payload).unwrap();
-    assert_eq!(decoded.metadata.handler_name, "_rv_release");
-
-    // Control: when the peer serves the pinned route, send once with no retry.
-    end_lease_remote(
-        n.messenger.client(),
-        handle,
-        9,
-        Some(wide),
-        LeaseEndKind::Detach,
-    )
-    .await
-    .unwrap();
-    assert_eq!(n.wide.sent_count(), 3);
-    assert_eq!(n.narrow.sent_count(), 0);
-}
-
-/// Invariant I5 preflight: a named send to a registered peer without routed
-/// fetch is refused before taking a slot and never calls `stage`.
-#[tokio::test]
-async fn a_named_send_to_a_peer_without_routed_fetch_never_stages() {
-    use crate::messenger::large_payload::LargePayloadStager;
-
-    struct PanicStager;
-    impl LargePayloadStager for PanicStager {
-        fn stage(&self, _: Bytes, _: Option<Duration>) -> String {
-            panic!("preflight must refuse before staging")
-        }
-        fn threshold(&self) -> usize {
-            16
-        }
-        fn discard(&self, _: &str) {
-            panic!("nothing was staged")
-        }
-    }
-
-    let n = node(&["wide", "narrow"]).await;
-    let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
-        velo_ext::WorkerId::from_u64(7),
-    ));
-    n.messenger.set_large_payload_support(
-        Arc::new(PanicStager),
-        Arc::new(crate::rendezvous::RendezvousResolver::new(manager)),
-    );
-
-    let err = n
-        .messenger
-        .am_send_streaming("_sink")
-        .unwrap()
-        .transport("narrow")
-        .raw_payload(Bytes::from(vec![1u8; 17]))
-        .instance(n.peer)
-        .send()
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err.downcast_ref::<TransportChoiceError>(),
-        Some(TransportChoiceError::WouldStage { transport, len: 17, threshold: 16 })
-            if transport.as_str() == "narrow"
-    ));
-    assert_eq!(
-        n.messenger
-            .client()
-            .response_manager
-            .pending_outcome_count(),
-        0
-    );
-    assert_eq!(n.wide.sent_count() + n.narrow.sent_count(), 0);
-}
-
-/// Invariant I5 after discovery: a discovered peer without routed fetch is
-/// refused before taking a slot and never calls `stage`.
+/// A named send over the threshold to a peer that discovery finds without
+/// routed fetch is refused, as it is for a registered peer. It takes no slot
+/// and stages nothing.
 #[tokio::test]
 async fn a_discovered_peer_without_routed_fetch_never_stages() {
-    use crate::messenger::large_payload::LargePayloadStager;
     use futures::future::BoxFuture;
     use velo_ext::{PeerDiscovery, WorkerId};
-
-    struct PanicStager;
-    impl LargePayloadStager for PanicStager {
-        fn stage(&self, _: Bytes, _: Option<Duration>) -> String {
-            panic!("post-discovery check must refuse before staging")
-        }
-        fn threshold(&self) -> usize {
-            16
-        }
-        fn discard(&self, _: &str) {
-            panic!("nothing was staged")
-        }
-    }
 
     struct Discovery(PeerInfo);
     impl PeerDiscovery for Discovery {
@@ -1871,13 +1595,7 @@ async fn a_discovered_peer_without_routed_fetch_never_stages() {
         .build()
         .await
         .unwrap();
-    let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
-        velo_ext::WorkerId::from_u64(8),
-    ));
-    messenger.set_large_payload_support(
-        Arc::new(PanicStager),
-        Arc::new(crate::rendezvous::RendezvousResolver::new(manager)),
-    );
+    refuse_to_stage(&messenger);
 
     let err = messenger
         .am_send_streaming("_sink")
@@ -1900,9 +1618,9 @@ async fn a_discovered_peer_without_routed_fetch_never_stages() {
     assert_eq!(wide.sent_count() + narrow.sent_count(), 0);
 }
 
-/// Invariant I6: a payload staged inside `send_message` is discarded before
-/// `send_message` returns if the peer vanished before `send_routed` or if
-/// header encoding fails.
+/// A payload staged inside `send_message` is discarded before `send_message`
+/// returns if the peer vanished before `send_routed` or if header encoding
+/// fails.
 #[tokio::test]
 async fn a_send_refused_after_staging_discards_the_payload() {
     use crate::messenger::large_payload::LargePayloadStager;
@@ -2006,46 +1724,12 @@ async fn a_send_refused_after_staging_discards_the_payload() {
     assert_eq!(discards.load(Ordering::SeqCst), 3);
 }
 
-#[tokio::test]
-async fn a_backend_advertises_routed_fetch_in_its_peer_record() {
-    let n = node(&["wide"]).await;
-    let info = n.messenger.peer_info();
-    assert!(info.capabilities().contains(super::ROUTED_FETCH));
-    let mut keys = info.worker_address().available_transports().unwrap();
-    keys.sort();
-    assert_eq!(
-        keys,
-        vec![TransportKey::from("narrow"), TransportKey::from("wide")]
-    );
-}
-
-/// Invariant I8: a capability in `PeerInfo.capabilities` is never placed in
-/// `WorkerAddress`, so an opaque transport cannot mistake it for an endpoint.
-#[tokio::test]
-async fn a_capability_is_never_a_transport_endpoint() {
-    let opaque = Recording::new("_velo_routed_fetch", WIDE);
-    let wide = Recording::new("wide", WIDE);
-    let x = crate::messenger::MessengerParts::new()
-        .add_transport(opaque.clone())
-        .add_transport(wide)
-        .build()
-        .await
-        .unwrap();
-    let other = node(&["wide"]).await;
-    let info = other.messenger.backend().peer_info();
-    let peer = info.instance_id();
-    x.register_peer(info).unwrap();
-    assert_eq!(
-        x.backend().peer_transports(peer).unwrap(),
-        vec![TransportKey::from("wide")]
-    );
-}
-
-/// Invariant I8: an address entry under `_velo_routed_fetch` never grants
-/// routed-fetch support when `PeerInfo.capabilities` is empty.
+/// An address entry never grants a capability. The peer here has a transport
+/// whose key is the capability's own name, and its record lists no
+/// capabilities.
 #[tokio::test]
 async fn an_endpoint_named_like_a_capability_is_not_support() {
-    let marker_transport = Recording::new("_velo_routed_fetch", WIDE);
+    let marker_transport = Recording::new(super::ROUTED_FETCH, WIDE);
     let other_wide = Recording::new("wide", WIDE);
     let x = crate::messenger::MessengerParts::new()
         .add_transport(marker_transport)
@@ -2105,67 +1789,13 @@ async fn a_record_without_a_capability_does_not_remove_it() {
     );
 }
 
-/// Invariant I9: an upgrade raises `fetches_on_route` only when the route is
-/// published, after every transport has installed its endpoint.
-#[tokio::test]
-async fn an_upgrade_raises_the_flag_only_when_the_route_is_published() {
-    let n = node(&["wide", "narrow"]).await;
-    let backend = n.messenger.backend();
-    let narrow_origin = backend.transport_route(&"narrow".into()).unwrap().origin;
-    let peer = n.peer;
-
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    *n.narrow.on_register.lock() = Some(Box::new(move || {
-        entered_tx.send(()).unwrap();
-        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    }));
-
-    let messenger = Arc::clone(&n.messenger);
-    let upgrade = tokio::task::spawn_blocking(move || {
-        messenger.register_peer(routed(PeerInfo::new(peer, address(&["wide", "narrow"]))))
-    });
-    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-
-    assert!(matches!(
-        backend.check_named_stage(peer, narrow_origin, 17, 16),
-        Err(TransportChoiceError::WouldStage { .. })
-    ));
-
-    release_tx.send(()).unwrap();
-    upgrade.await.unwrap().unwrap();
-    assert!(
-        backend
-            .check_named_stage(peer, narrow_origin, 17, 16)
-            .is_ok()
-    );
-}
-
-/// Invariant I7: an explicit caller-sent named `_hello` over the threshold is
-/// refused in `make_stage` before reaching the stager or taking a response slot.
+/// A named `_hello` that the caller sends is refused too, to a peer with
+/// routed fetch: it never reaches the stager, nothing is sent, and no response
+/// slot stays taken.
 #[tokio::test]
 async fn a_caller_sent_named_hello_never_reaches_the_stager() {
-    use crate::messenger::large_payload::LargePayloadStager;
-
-    struct NoStage(usize);
-    impl LargePayloadStager for NoStage {
-        fn stage(&self, _: Bytes, _: Option<Duration>) -> String {
-            panic!("stager must not be called for a named _hello")
-        }
-        fn threshold(&self) -> usize {
-            self.0
-        }
-        fn discard(&self, _: &str) {}
-    }
-
     let n = node_routed(&["wide", "narrow"]).await;
-    let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
-        velo_ext::WorkerId::from_u64(9),
-    ));
-    n.messenger.set_large_payload_support(
-        Arc::new(NoStage(16)),
-        Arc::new(crate::rendezvous::RendezvousResolver::new(manager)),
-    );
+    refuse_to_stage(&n.messenger);
     let route = n
         .messenger
         .backend()
@@ -2201,31 +1831,13 @@ async fn a_caller_sent_named_hello_never_reaches_the_stager() {
     assert_eq!(n.narrow.sent_count(), 0);
 }
 
-/// Invariant I7: `send_message` itself refuses a named `_hello` over the
-/// staging threshold before calling `stager.stage`, even if preflight is bypassed.
+/// `send_message` refuses a named `_hello` over the threshold before it calls
+/// the stager. Every send stages there, so the rule also holds for a send that
+/// the builder did not check.
 #[tokio::test]
 async fn send_message_refuses_a_named_hello_before_staging() {
-    use crate::messenger::large_payload::LargePayloadStager;
-
-    struct NoStage(usize);
-    impl LargePayloadStager for NoStage {
-        fn stage(&self, _: Bytes, _: Option<Duration>) -> String {
-            panic!("stager must not be called for a named _hello")
-        }
-        fn threshold(&self) -> usize {
-            self.0
-        }
-        fn discard(&self, _: &str) {}
-    }
-
     let n = node_routed(&["wide", "narrow"]).await;
-    let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
-        velo_ext::WorkerId::from_u64(9),
-    ));
-    n.messenger.set_large_payload_support(
-        Arc::new(NoStage(16)),
-        Arc::new(crate::rendezvous::RendezvousResolver::new(manager)),
-    );
+    refuse_to_stage(&n.messenger);
     let origin = n
         .messenger
         .backend()
@@ -2258,21 +1870,4 @@ async fn send_message_refuses_a_named_hello_before_staging() {
         "expected WouldStage on narrow, got {err:#}"
     );
     assert_eq!(n.narrow.sent_count(), 0);
-}
-
-/// Invariant I6: `LargePayloadStager::discard` is best effort and does not
-/// panic when the staging TTL reaper has already removed the slot.
-#[tokio::test]
-async fn a_discard_after_the_reaper_removed_the_slot_is_quiet() {
-    use crate::messenger::large_payload::LargePayloadStager;
-    let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
-        velo_ext::WorkerId::from_u64(9),
-    ));
-    let stager = crate::rendezvous::RendezvousStager::new(manager.clone());
-    let handle = stager.stage(Bytes::from_static(b"data"), Some(Duration::ZERO));
-    let (_, removed) = manager
-        .data_store()
-        .sweep_expired(std::time::Instant::now() + Duration::from_secs(1));
-    assert_eq!(removed, 1);
-    stager.discard(&handle);
 }

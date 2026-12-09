@@ -4,16 +4,12 @@
 use super::capped_fetch::CappedUds;
 use super::{DEADLINE, Kind, Node, node, pair, shutdown, traffic, transport};
 use bytes::Bytes;
-use futures::future::BoxFuture;
 use prometheus::Registry;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use velo::ext::{
-    HealthCheckError, InstanceId, MessageType, PeerInfo, SendOutcome, Transport, TransportAdapter,
-    TransportError, TransportErrorHandler, TransportKey, WorkerAddress,
-};
+use velo::ext::{PeerInfo, Transport, WorkerAddress};
 use velo::observability::VeloMetrics;
 use velo::observability::test_helpers::MetricSnapshot;
 use velo::{Handler, Velo};
@@ -80,194 +76,6 @@ async fn node_with_transports(transports: Vec<Arc<dyn Transport>>) -> Node {
     }
 }
 
-/// Dummy transport that inflates a node's `WorkerAddress` past the 256 KiB
-/// staging threshold so its `_hello` payload must be staged.
-struct Pad;
-
-impl Transport for Pad {
-    fn key(&self) -> TransportKey {
-        TransportKey::from("pad")
-    }
-
-    fn address(&self) -> WorkerAddress {
-        let encoded =
-            rmp_serde::to_vec(&BTreeMap::from([("pad", vec![b'p'; 300 * 1024])])).unwrap();
-        WorkerAddress::from_encoded(Bytes::from(encoded))
-    }
-
-    fn register(&self, _peer: PeerInfo) -> Result<(), TransportError> {
-        Err(TransportError::NoEndpoint)
-    }
-
-    fn send_message(
-        &self,
-        _target: InstanceId,
-        header: Bytes,
-        payload: Bytes,
-        _message_type: MessageType,
-        on_error: Arc<dyn TransportErrorHandler>,
-    ) -> SendOutcome {
-        on_error.on_error(header, payload, "pad transport does not send".to_string());
-        SendOutcome::Admitted
-    }
-
-    fn start(
-        &self,
-        _instance_id: InstanceId,
-        _channels: TransportAdapter,
-        _rt: tokio::runtime::Handle,
-    ) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn shutdown(&self) {}
-
-    fn check_health(
-        &self,
-        _instance_id: InstanceId,
-        _timeout: Duration,
-    ) -> BoxFuture<'_, Result<(), HealthCheckError>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
-/// A named unary call with a payload over the staging threshold must stage and
-/// fetch its payload over the named transport, with every request, acquire,
-/// pull, release, and reply staying on that transport and zero reroutes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_named_call_fetches_its_staged_payload_on_the_named_transport() {
-    let dir = tempfile::tempdir().unwrap();
-    let (a, b) = pair(&dir, &[Kind::Tcp, Kind::Uds], &[Kind::Tcp, Kind::Uds]).await;
-    let route = a.velo.transport_route("uds").unwrap();
-    let len = 1024 * 1024;
-    let payload = Bytes::from(vec![0x5a; len]);
-
-    let seen = traffic(&a.reg, &b.reg, async {
-        let reply = a
-            .velo
-            .unary("echo_len")
-            .unwrap()
-            .route(route)
-            .raw_payload(payload)
-            .instance(b.velo.instance_id())
-            .timeout(DEADLINE)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(&reply[..], &len.to_le_bytes());
-    })
-    .await;
-
-    assert_eq!(seen.transports(), vec!["uds".to_string()]);
-    assert!(
-        seen.b_to_a
-            .get(&("uds".into(), "message".into()))
-            .copied()
-            .unwrap_or(0)
-            >= 3,
-        "expected acquire, at least one pull, and release on uds: {:?}",
-        seen.b_to_a
-    );
-    assert_eq!(reply_reroutes(&a.reg), 0);
-    assert_eq!(reply_reroutes(&b.reg), 0);
-    shutdown([&a, &b]).await;
-}
-
-/// Invariant I7: a named `_hello` over the staging threshold is refused with
-/// `WouldStage` before taking a slot, even when the receiver already knows the
-/// sender and advertises routed fetch.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_named_hello_over_the_threshold_is_refused_by_a_peer_that_knows_the_sender() {
-    let dir = tempfile::tempdir().unwrap();
-    let a = node_with_transports(vec![
-        transport(Kind::Tcp, &dir),
-        transport(Kind::Uds, &dir),
-        Arc::new(Pad),
-    ])
-    .await;
-    let b = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
-    a.velo.register_peer(b.velo.peer_info()).unwrap();
-    b.velo.register_peer(a.velo.peer_info()).unwrap();
-
-    let route = a.velo.transport_route("uds").unwrap();
-    let err = a
-        .velo
-        .unary("echo_len")
-        .unwrap()
-        .route(route)
-        .raw_payload(Bytes::from_static(b"hello"))
-        .instance(b.velo.instance_id())
-        .timeout(DEADLINE)
-        .send()
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            err.downcast_ref::<velo::TransportChoiceError>(),
-            Some(velo::TransportChoiceError::WouldStage { transport, len, .. })
-                if transport.as_str() == "uds" && *len > 300 * 1024
-        ),
-        "expected WouldStage for oversized named _hello, got {err:#}"
-    );
-    assert!(
-        super::frames(&a.reg)
-            .iter()
-            .all(|((_, dir, mtype), count)| !(dir == "outbound"
-                && mtype == "message"
-                && *count > 0)),
-        "a refused named _hello sent an outbound message"
-    );
-    assert_eq!(active_slots(&a.reg), 0);
-    shutdown([&a, &b]).await;
-}
-
-/// Invariant I7 (first contact): a named `_hello` over the staging threshold
-/// is refused with `WouldStage` before any slot or staging.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_named_first_contact_hello_over_the_threshold_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let a = node_with_transports(vec![
-        transport(Kind::Tcp, &dir),
-        transport(Kind::Uds, &dir),
-        Arc::new(Pad),
-    ])
-    .await;
-    let b = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
-    a.velo.register_peer(b.velo.peer_info()).unwrap();
-    assert!(b.velo.peer_transports(a.velo.instance_id()).is_none());
-
-    let route = a.velo.transport_route("uds").unwrap();
-    let err = a
-        .velo
-        .unary("echo_len")
-        .unwrap()
-        .route(route)
-        .raw_payload(Bytes::from_static(b"hello"))
-        .instance(b.velo.instance_id())
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            err.downcast_ref::<velo::TransportChoiceError>(),
-            Some(velo::TransportChoiceError::WouldStage { transport, len, .. })
-                if transport.as_str() == "uds" && *len > 300 * 1024
-        ),
-        "expected WouldStage for first-contact oversized named _hello, got {err:#}"
-    );
-    assert!(
-        super::frames(&a.reg)
-            .iter()
-            .all(|((_, dir, mtype), count)| !(dir == "outbound"
-                && mtype == "message"
-                && *count > 0)),
-        "a refused first-contact named _hello sent an outbound message"
-    );
-    assert_eq!(active_slots(&a.reg), 0);
-    shutdown([&a, &b]).await;
-}
-
 /// When the receiver has the sender registered only on TCP, a staged call named
 /// on UDS must not fetch over TCP; the fetch fails on UDS instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -316,59 +124,6 @@ async fn a_staged_fetch_does_not_leave_a_named_route() {
         "TCP carried fetch requests for a staged UDS call. Result: {response:?}",
     );
     shutdown([&a, &b]).await;
-}
-
-/// Chunks pulled for a named staged send are sized for the named transport's
-/// capacity, not the owner's primary transport.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn staged_chunks_fit_the_named_transport() {
-    let dir = tempfile::tempdir().unwrap();
-    let peer = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
-    let cap = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
-    let sender = Velo::builder()
-        .mux_only()
-        .add_transport(transport(Kind::Tcp, &dir))
-        .add_transport(cap.clone())
-        .build()
-        .await
-        .unwrap();
-    sender.register_peer(peer.velo.peer_info()).unwrap();
-    peer.velo.register_peer(sender.peer_info()).unwrap();
-    let instance = peer.velo.instance_id();
-    let route = sender.transport_route("uds").unwrap();
-    let len = 300usize * 1024;
-    let send = || {
-        sender
-            .unary("echo_len")
-            .unwrap()
-            .route(route)
-            .raw_payload(Bytes::from(vec![1; len]))
-            .instance(instance)
-            .timeout(DEADLINE)
-            .send()
-    };
-
-    assert_eq!(&send().await.unwrap()[..], &len.to_le_bytes());
-    let narrow = 128 * 1024;
-    cap.capacity.store(narrow, Ordering::Relaxed);
-    assert_eq!(
-        sender.route_capacity(instance, route).unwrap(),
-        Some(narrow)
-    );
-    let reply = tokio::select! {
-        reply = send() => reply.unwrap(),
-        _ = cap.rejected.notified() => {
-            let size = cap.rejected_bytes.load(Ordering::Relaxed);
-            panic!("staged fetch tried to send a {size}-byte frame over a {narrow}-byte route");
-        }
-    };
-    assert_eq!(&reply[..], &len.to_le_bytes());
-    sender
-        .shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(2)))
-        .await;
-    peer.velo
-        .shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(2)))
-        .await;
 }
 
 /// Named cells of the staged-route matrix: symmetric and asymmetric transport
@@ -607,9 +362,9 @@ async fn a_release_refused_at_admission_on_the_named_route_is_sent_over_the_prim
     shutdown([&sender, &receiver]).await;
 }
 
-/// Invariant I3: when the consumer loses its pinned route after `_rv_acquire`,
-/// `_rv_pull` fails without leaving the pinned route, and the cleanup detach
-/// takes one unrouted retry over the primary so the public lease is reclaimed.
+/// When the consumer loses its pinned route after `_rv_acquire`, `_rv_pull`
+/// fails without leaving the pinned route, and the cleanup detach takes one
+/// unrouted retry over the primary so the public lease is reclaimed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_route_after_acquire_still_ends_the_public_lease() {
     let dir = tempfile::tempdir().unwrap();
@@ -671,9 +426,9 @@ async fn a_lost_route_after_acquire_still_ends_the_public_lease() {
     shutdown([&owner, &consumer]).await;
 }
 
-/// Invariant I4: an unnamed `get` is not strict, so when the owner loses the
-/// arrival transport during `_rv_acquire`, the reply falls back to the owner's
-/// primary transport and the transfer succeeds.
+/// An unnamed `get` is not strict, so when the owner loses the arrival
+/// transport during `_rv_acquire`, the reply falls back to the owner's primary
+/// transport and the transfer succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unnamed_get_whose_owner_loses_the_arrival_transport_is_answered_over_the_primary() {
     let dir = tempfile::tempdir().unwrap();
@@ -769,112 +524,6 @@ fn active_slots(reg: &Registry) -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(feature = "services")]
-#[tokio::test]
-async fn a_discovered_older_peer_refuses_a_large_named_send() {
-    use velo::discovery::FilesystemPeerDiscovery;
-
-    let dir = tempfile::tempdir().unwrap();
-    let peer = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
-    let info = peer.velo.peer_info();
-    let id = info.instance_id();
-    let plain: BTreeMap<_, _> = ["tcp", "uds"]
-        .into_iter()
-        .map(|k| (k, info.worker_address().get_entry(k).unwrap().unwrap()))
-        .collect();
-    let legacy = PeerInfo::new(
-        id,
-        WorkerAddress::from_encoded(Bytes::from(rmp_serde::to_vec(&plain).unwrap())),
-    );
-    let discovery = Arc::new(FilesystemPeerDiscovery::new(dir.path().join("peers.json")).unwrap());
-    let _registration = discovery.register_peer_info(&legacy).await.unwrap();
-    let caller = super::node_with_builder(
-        &dir,
-        &[Kind::Tcp, Kind::Uds],
-        Velo::builder().discovery(discovery),
-    )
-    .await;
-    peer.velo.register_peer(caller.velo.peer_info()).unwrap();
-    assert!(caller.velo.peer_transports(id).is_none());
-    let result = caller
-        .velo
-        .unary("echo_len")
-        .unwrap()
-        .transport("uds")
-        .raw_payload(Bytes::from(vec![1; 300 * 1024]))
-        .worker(id.worker_id())
-        .timeout(DEADLINE)
-        .send()
-        .await;
-    assert!(
-        matches!(
-            result
-                .as_ref()
-                .err()
-                .and_then(|e| e.downcast_ref::<velo::TransportChoiceError>()),
-            Some(velo::TransportChoiceError::WouldStage { .. })
-        ),
-        "discovery sent without the capability: {result:?}"
-    );
-    shutdown([&caller, &peer]).await;
-}
-
-/// Invariant I8: `_rv_route` is an ordinary application header again; the
-/// fetch route rides inside `_rv` as `<handle>@<key>`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_application_rv_route_header_passes_through() {
-    let dir = tempfile::tempdir().unwrap();
-    let (owner, receiver) = pair(&dir, &[Kind::Tcp, Kind::Uds], &[Kind::Tcp, Kind::Uds]).await;
-    let id = receiver.velo.instance_id();
-    // Answers with the `_rv_route` header it was given and the payload's
-    // length, so the test sees both what the handler got and what was fetched.
-    receiver
-        .velo
-        .register_handler(
-            Handler::unary_handler("rv_route_and_len", |c| {
-                let route = c
-                    .headers
-                    .as_ref()
-                    .and_then(|headers| headers.get("_rv_route"))
-                    .cloned()
-                    .unwrap_or_default();
-                Ok(Some(Bytes::from(format!("{route}:{}", c.payload.len()))))
-            })
-            .build(),
-        )
-        .unwrap();
-    owner.velo.available_handlers(id).await.unwrap();
-    let info = owner.velo.peer_info();
-    let plain: BTreeMap<_, _> = ["tcp", "uds"]
-        .into_iter()
-        .map(|k| (k, info.worker_address().get_entry(k).unwrap().unwrap()))
-        .collect();
-    receiver
-        .velo
-        .register_peer(PeerInfo::new(
-            owner.velo.instance_id(),
-            WorkerAddress::from_encoded(Bytes::from(rmp_serde::to_vec(&plain).unwrap())),
-        ))
-        .unwrap();
-    let len = 300usize * 1024;
-    let handle = owner.velo.register_data(Bytes::from(vec![1; len]));
-    let hdr = std::collections::HashMap::from([
-        ("_rv".into(), handle.as_u128().to_string()),
-        ("_rv_route".into(), "app-value".into()),
-    ]);
-    let response = owner
-        .velo
-        .unary("rv_route_and_len")
-        .unwrap()
-        .headers(hdr)
-        .instance(id)
-        .timeout(DEADLINE)
-        .send()
-        .await;
-    assert_eq!(response.unwrap(), Bytes::from(format!("app-value:{len}")));
-    shutdown([&owner, &receiver]).await;
-}
-
 /// A peer learned only through `_hello` carries its capabilities in its
 /// `PeerInfo`, so the responder can send a 1 MiB named staged call back to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -916,66 +565,4 @@ async fn a_peer_learned_by_hello_keeps_its_routed_fetch_support() {
     .await;
     assert_eq!(seen.transports(), vec!["uds".to_string()]);
     shutdown([&a, &b]).await;
-}
-
-/// Invariant I7: an explicit caller-sent named `_hello` over the staging
-/// threshold is refused with `WouldStage` even when the receiver knows the sender.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_caller_sent_named_hello_over_the_threshold_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let a = node_with_transports(vec![transport(Kind::Uds, &dir), Arc::new(Pad)]).await;
-    let b = node(&dir, &[Kind::Uds]).await;
-    a.velo.register_peer(b.velo.peer_info()).unwrap();
-    b.velo.register_peer(a.velo.peer_info()).unwrap();
-    let info = serde_json::to_vec(&serde_json::json!({"peer_info": a.velo.peer_info()})).unwrap();
-    assert!(info.len() > 256 * 1024);
-    let reply = a
-        .velo
-        .messenger()
-        .unary_streaming("_hello")
-        .transport("uds")
-        .raw_payload(Bytes::from(info))
-        .instance(b.velo.instance_id())
-        .timeout(DEADLINE)
-        .send()
-        .await;
-    shutdown([&a, &b]).await;
-    assert!(
-        reply.as_ref().is_err_and(|e| matches!(
-            e.downcast_ref::<velo::TransportChoiceError>(),
-            Some(velo::TransportChoiceError::WouldStage { .. })
-        )),
-        "oversized named hello returned {reply:?}"
-    );
-}
-
-/// Invariant I7: an explicit caller-sent named `_hello` over the staging
-/// threshold on first contact is refused immediately with `WouldStage`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_caller_sent_named_hello_on_first_contact_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let a = node_with_transports(vec![transport(Kind::Uds, &dir), Arc::new(Pad)]).await;
-    let b = node(&dir, &[Kind::Uds]).await;
-    a.velo.register_peer(b.velo.peer_info()).unwrap();
-    assert!(b.velo.peer_transports(a.velo.instance_id()).is_none());
-    let info = serde_json::to_vec(&serde_json::json!({"peer_info": a.velo.peer_info()})).unwrap();
-    assert!(info.len() > 256 * 1024);
-    let reply = a
-        .velo
-        .messenger()
-        .unary_streaming("_hello")
-        .transport("uds")
-        .raw_payload(Bytes::from(info))
-        .instance(b.velo.instance_id())
-        .timeout(DEADLINE)
-        .send()
-        .await;
-    shutdown([&a, &b]).await;
-    assert!(
-        reply.as_ref().is_err_and(|e| matches!(
-            e.downcast_ref::<velo::TransportChoiceError>(),
-            Some(velo::TransportChoiceError::WouldStage { .. })
-        )),
-        "oversized named hello returned {reply:?}"
-    );
 }

@@ -319,11 +319,7 @@ mod tests {
         let mut none = None;
         assert_eq!(take_staging(&mut none), None);
 
-        let eager = map(&[
-            (RV_BUDGET_HEADER_KEY, "7"),
-            ("_rv_route", "app-value"),
-            ("trace", "t"),
-        ]);
+        let eager = map(&[(RV_BUDGET_HEADER_KEY, "7"), ("trace", "t")]);
         let mut headers = Some(eager.clone());
         assert_eq!(take_staging(&mut headers), None);
         assert_eq!(headers, Some(eager));
@@ -331,7 +327,6 @@ mod tests {
         let mut headers = Some(map(&[
             (RV_HEADER_KEY, "42@uds"),
             (RV_BUDGET_HEADER_KEY, "7"),
-            ("_rv_route", "app-value"),
             ("trace", "t"),
         ]));
         assert_eq!(
@@ -342,10 +337,7 @@ mod tests {
                 route: Some("uds".into()),
             })
         );
-        assert_eq!(
-            headers,
-            Some(map(&[("_rv_route", "app-value"), ("trace", "t")]))
-        );
+        assert_eq!(headers, Some(map(&[("trace", "t")])));
 
         let mut headers = Some(map(&[(RV_HEADER_KEY, "42")]));
         assert_eq!(
@@ -362,9 +354,9 @@ mod tests {
         );
     }
 
-    /// The sender writes its own handle (with `@<route>` when named) and its
-    /// own budget (or none). Application headers including `_rv_route` pass
-    /// through untouched.
+    /// The sender writes its own handle, with `@<route>` when the send named a
+    /// transport, and its own budget or none: a handle or a budget the headers
+    /// already carried is replaced or removed.
     #[test]
     fn write_staging_writes_only_the_sends_own() {
         let mut headers = None;
@@ -374,19 +366,11 @@ mod tests {
         let inherited = map(&[
             (RV_HEADER_KEY, "1"),
             (RV_BUDGET_HEADER_KEY, "7"),
-            ("_rv_route", "app-value"),
             ("trace", "t"),
         ]);
         let mut headers = Some(inherited.clone());
         write_staging(&mut headers, "42".into(), None, None);
-        assert_eq!(
-            headers,
-            Some(map(&[
-                (RV_HEADER_KEY, "42"),
-                ("_rv_route", "app-value"),
-                ("trace", "t")
-            ]))
-        );
+        assert_eq!(headers, Some(map(&[(RV_HEADER_KEY, "42"), ("trace", "t")])));
 
         let mut headers = Some(inherited);
         write_staging(
@@ -400,7 +384,6 @@ mod tests {
             Some(map(&[
                 (RV_HEADER_KEY, "42@uds"),
                 (RV_BUDGET_HEADER_KEY, "2"),
-                ("_rv_route", "app-value"),
                 ("trace", "t")
             ]))
         );

@@ -2150,8 +2150,8 @@ async fn an_rdma_answer_to_an_acquire_without_an_offer_is_not_fetched_by_rdma() 
     shutdown(pair).await;
 }
 
-/// Invariant I4: `_rv_lease_renew` keepalives during a slow RDMA GET on a
-/// named UCX route stay on UCX and never go over the TCP primary.
+/// The `_rv_lease_renew` frames of a slow RDMA GET on a named UCX route stay
+/// on UCX and never go over the TCP primary.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_named_fetch_renews_its_lease_on_the_named_transport() {
     let owner_cfg = RdmaConfig {
