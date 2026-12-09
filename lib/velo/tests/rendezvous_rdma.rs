@@ -1685,14 +1685,20 @@ async fn a_cancelled_rdma_get_keeps_the_owner_slot_until_the_get_finishes() {
     // Owner drops its own reference while the GET is still held.
     assert!(pair.owner.velo.unregister_data(handle));
     // A detach that the cancel sent frees the slot well inside this time.
+    // The clock is read before each check, so the last check starts at or
+    // after `end`, however late this thread runs.
     let end = tokio::time::Instant::now() + Duration::from_millis(200);
-    while tokio::time::Instant::now() < end {
+    loop {
+        let waited = tokio::time::Instant::now() >= end;
         let running = pair.consumer.velo.rdma_in_flight_transfers() > 0;
         let freed_early = slot_is_gone(&pair.owner, handle).await;
         assert!(
             running && !freed_early,
             "owner freed pinned slot while RDMA GET was still running (running={running}, freed_early={freed_early})"
         );
+        if waited {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
