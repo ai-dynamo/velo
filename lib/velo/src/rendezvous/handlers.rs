@@ -55,6 +55,15 @@ pub fn create_rv_metadata_handler(store: Arc<DataStore>) -> crate::Handler {
 /// admission (`SendOutcome::Pending` resolving to `Err`), a failed discovery
 /// miss, and a request whose response type carries no output.
 ///
+/// A failed admission is exact for every frame but one per gate. A gate that
+/// fails while its driver waits to put a frame in the channel can report
+/// `Err` for a frame that the channel took at that moment. It is the window
+/// that `SendAdmission::cancel` documents. The frame reaches the consumer
+/// only if the connection's writer still writes it, as TCP's does at
+/// shutdown. The consumer then holds a lease that the owner has ended: its
+/// pulls fail, and its RDMA GET runs as on an expired lease (see
+/// `DataStore::end_lease`).
+///
 /// Any `TransportErrorHandler::on_error` after the transport took the frame
 /// is ambiguous, because a partial batch write can report a frame that already
 /// reached the peer. The owner keeps the lease in that case so it never
