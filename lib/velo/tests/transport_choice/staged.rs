@@ -1011,10 +1011,16 @@ async fn a_lost_route_after_acquire_still_ends_the_public_lease() {
     );
     assert!(!fetched);
     assert!(owner.velo.unregister_data(handle));
-    assert!(
-        owner.velo.metadata(handle).await.is_err(),
-        "undeliverable detach left a live slot after unregister_data"
-    );
+    // `traffic` returns when the owner has counted the detach frame in, and
+    // that is before `_rv_detach` runs. So wait for the slot to go.
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while owner.velo.metadata(handle).await.is_ok() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "undeliverable detach left a live slot after unregister_data"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     shutdown([&owner, &consumer]).await;
 }
 
