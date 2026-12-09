@@ -748,8 +748,8 @@ fn with_descriptor_hook(manager: &RendezvousManager, descriptor: Vec<u8>) -> Vec
 enum TransferHook {
     /// Report the transfer as failed without issuing it.
     Fail,
-    /// Issue it, but not yet.
-    Delay(std::time::Duration),
+    /// Issue it, but only when this future ends.
+    After(futures::future::BoxFuture<'static, ()>),
 }
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -757,11 +757,19 @@ fn take_transfer_hook(manager: &RendezvousManager) -> Option<TransferHook> {
     #[cfg(feature = "test-helpers")]
     {
         use crate::rendezvous::RdmaTestHook;
-        match manager.take_get_hook() {
-            Some(RdmaTestHook::FailGet) => Some(TransferHook::Fail),
-            Some(RdmaTestHook::SlowGet(delay)) => Some(TransferHook::Delay(delay)),
-            _ => None,
-        }
+        let wait: futures::future::BoxFuture<'static, ()> = match manager.take_get_hook()? {
+            RdmaTestHook::FailGet => return Some(TransferHook::Fail),
+            // The sleep is made on the first poll, so the delay starts when
+            // the transfer task does.
+            RdmaTestHook::SlowGet(delay) => Box::pin(async move {
+                tokio::time::sleep(delay).await;
+            }),
+            RdmaTestHook::HoldGet(gate) => Box::pin(async move {
+                gate.opened().await;
+            }),
+            _ => return None,
+        };
+        Some(TransferHook::After(wait))
     }
     #[cfg(not(feature = "test-helpers"))]
     {
@@ -984,14 +992,14 @@ async fn run_get(
         len: desc.len,
     };
 
-    let delay = match take_transfer_hook(manager) {
+    let wait = match take_transfer_hook(manager) {
         Some(TransferHook::Fail) => {
             return Err(RdmaFallback::new(
                 RdmaPathReason::GetFailed,
                 "injected transfer failure",
             ));
         }
-        Some(TransferHook::Delay(delay)) => Some(delay),
+        Some(TransferHook::After(wait)) => Some(wait),
         None => None,
     };
 
@@ -1009,8 +1017,8 @@ async fn run_get(
     let registry = Arc::clone(&ctx.registry);
     let transfer = ctx.registry.runtime().spawn(async move {
         let outcome = with_lease_renewal(&lease_guard, lease_timeout_ms, async {
-            if let Some(delay) = delay {
-                tokio::time::sleep(delay).await;
+            if let Some(wait) = wait {
+                wait.await;
             }
             registry.get(req).await
         })

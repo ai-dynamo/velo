@@ -176,10 +176,56 @@ pub enum RdmaTestHook {
     /// deadline is the condition the renewal ticker exists for, and over
     /// `UCX_TLS=tcp` on a loopback there is no honest way to produce one.
     SlowGet(std::time::Duration),
+    /// Hold the transfer until the test opens the gate.
+    ///
+    /// **Not a failure**, and not a delay. A test that checks what holds while
+    /// a transfer runs must not race the transfer's end. A delay of any
+    /// length can end before a slow test thread makes its check.
+    HoldGet(RdmaGetGate),
     /// Owner-side fault: answer the next `_rv_acquire` with an RDMA descriptor
     /// even when the consumer sent no offer.
     AnswerWithoutOffer,
 }
+
+/// The gate of [`RdmaTestHook::HoldGet`]. A clone is the same gate.
+#[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct RdmaGetGate(Arc<tokio::sync::Semaphore>);
+
+#[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+impl RdmaGetGate {
+    /// Let the held transfer run. The gate stays open.
+    pub fn open(&self) {
+        self.0.close();
+    }
+
+    /// Wait until the gate is open.
+    pub(crate) async fn opened(&self) {
+        // The semaphore has no permit, so this ends only when `open` closes
+        // it.
+        let _ = self.0.acquire().await;
+    }
+}
+
+/// A closed gate.
+#[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+impl Default for RdmaGetGate {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(0)))
+    }
+}
+
+/// Two gates are equal when they are one gate.
+#[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+impl PartialEq for RdmaGetGate {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+impl Eq for RdmaGetGate {}
 
 #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
 impl RdmaTestHook {
@@ -218,7 +264,7 @@ impl RdmaTestHook {
                     descriptor[at..at + 2].copy_from_slice(&u16::MAX.to_le_bytes());
                 }
             }
-            Self::FailGet | Self::SlowGet(_) | Self::AnswerWithoutOffer => {}
+            Self::FailGet | Self::SlowGet(_) | Self::HoldGet(_) | Self::AnswerWithoutOffer => {}
         }
         descriptor
     }

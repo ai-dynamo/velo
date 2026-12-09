@@ -54,10 +54,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use prometheus::Registry;
 use velo::observability::VeloMetrics;
-use velo::rendezvous::RdmaTestHook;
 use velo::rendezvous::rdma::{
     Deregistered, RdmaConfig, RdmaError, RdmaPoolConfig, RdmaRendezvousConfig,
 };
+use velo::rendezvous::{RdmaGetGate, RdmaTestHook};
 use velo::test_helpers::AcquireResponse;
 use velo::transports::ucx::UcxTransportBuilder;
 use velo::*;
@@ -1652,15 +1652,18 @@ async fn a_cancelled_transfer_does_not_release_its_destination() {
 /// detach the owner's lease until the GET has finished (cancel before drop):
 /// the owner's pinned slot stays live while `rdma_in_flight_transfers() > 0`,
 /// and is freed once the GET completes and drops its lease guard.
+///
+/// The GET waits at a gate, and the test opens the gate after its check. A
+/// GET that only waits a fixed time can end before the check: with a 700 ms
+/// delay, a test thread that ran 550 ms late found the GET finished and the
+/// slot freed, and the test failed though nothing was wrong.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_rdma_get_keeps_the_owner_slot_until_the_get_finishes() {
     let pair = Pair::new().await;
     let payload = pattern(512 * 1024);
     let handle = pair.owner.velo.register_data_pinned(&payload).await;
-    arm_rdma_hook(
-        &pair.consumer.velo,
-        RdmaTestHook::SlowGet(Duration::from_millis(700)),
-    );
+    let gate = RdmaGetGate::default();
+    arm_rdma_hook(&pair.consumer.velo, RdmaTestHook::HoldGet(gate.clone()));
 
     let consumer = pair.consumer.velo.clone();
     let getter = tokio::spawn(async move { consumer.get_pinned(handle).await });
@@ -1679,17 +1682,22 @@ async fn a_cancelled_rdma_get_keeps_the_owner_slot_until_the_get_finishes() {
     getter.abort();
     assert!(getter.await.unwrap_err().is_cancelled());
 
-    // Owner drops its own reference while the GET is still running.
+    // Owner drops its own reference while the GET is still held.
     assert!(pair.owner.velo.unregister_data(handle));
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let running = pair.consumer.velo.rdma_in_flight_transfers() > 0;
-    let freed_early = pair.owner.velo.metadata(handle).await.is_err();
-    assert!(
-        running && !freed_early,
-        "owner freed pinned slot while RDMA GET was still running (running={running}, freed_early={freed_early})"
-    );
+    // A detach that the cancel sent frees the slot well inside this time.
+    let end = tokio::time::Instant::now() + Duration::from_millis(200);
+    while tokio::time::Instant::now() < end {
+        let running = pair.consumer.velo.rdma_in_flight_transfers() > 0;
+        let freed_early = slot_is_gone(&pair.owner, handle).await;
+        assert!(
+            running && !freed_early,
+            "owner freed pinned slot while RDMA GET was still running (running={running}, freed_early={freed_early})"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // Once the GET finishes, the lease guard drops and the owner frees the slot.
+    gate.open();
     wait_until(
         "the owner frees the slot after the cancelled GET completes",
         || async {
