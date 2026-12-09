@@ -2155,6 +2155,7 @@ async fn an_rdma_answer_to_an_acquire_without_an_offer_is_not_fetched_by_rdma() 
         .velo
         .arm_rdma_hook(RdmaTestHook::AnswerWithoutOffer);
     let before = pair.consumer.path_count("ok");
+    let detached = pair.owner.velo.rendezvous_detached_leases();
     let len = 600 * 1024;
     let reply = pair
         .owner
@@ -2174,6 +2175,20 @@ async fn an_rdma_answer_to_an_acquire_without_an_offer_is_not_fetched_by_rdma() 
         0,
         "consumer ran an RDMA GET despite making no offer"
     );
+    // The owner counts the detach as it takes it. The slot count below cannot
+    // show the detach: the staged slot's time-to-live is this call's `T`, and
+    // its expiry frees the slot with the lease still on it, inside that wait.
+    wait_until(
+        "the owner took the detach of the lease it gave without an offer",
+        || async { pair.owner.velo.rendezvous_detached_leases() == detached + 1 },
+        || {
+            format!(
+                "detached={}",
+                pair.owner.velo.rendezvous_detached_leases() - detached
+            )
+        },
+    )
+    .await;
     let active_slots = || -> u64 {
         pair.owner
             .registry
