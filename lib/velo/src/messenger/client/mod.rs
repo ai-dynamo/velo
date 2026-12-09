@@ -19,9 +19,7 @@ use crate::messenger::common::{ActiveMessage, responses::ResponseManager};
 
 use crate::observability::{ClientResolution, VeloMetrics};
 use crate::transports::choice::{Route, TransportChoiceError};
-use crate::transports::{
-    OutboundFrame, SendErrorHandler, SendOutcome, TransportErrorHandler, VeloBackend,
-};
+use crate::transports::{OutboundFrame, SendOutcome, TransportErrorHandler, VeloBackend};
 use peer_registry::PeerRegistry;
 use velo_ext::InstanceId;
 
@@ -129,8 +127,7 @@ pub(crate) fn encode_outbound(
 pub(crate) struct ActiveMessageClient {
     pub(crate) response_manager: ResponseManager,
     pub(crate) backend: Arc<VeloBackend>,
-    /// Built once: a send clones it.
-    error_handler: SendErrorHandler,
+    error_handler: Arc<dyn TransportErrorHandler>,
     peer_registry: Arc<PeerRegistry>,
     handshake_timeout: Duration,
     observability: Option<Arc<VeloMetrics>>,
@@ -152,7 +149,7 @@ impl ActiveMessageClient {
         Self {
             response_manager,
             backend,
-            error_handler: SendErrorHandler::new(error_handler),
+            error_handler,
             peer_registry: Arc::new(PeerRegistry::new()),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             observability,

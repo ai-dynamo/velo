@@ -1135,17 +1135,50 @@ async fn renew_every(
         let renewal = std::panic::AssertUnwindSafe(guard.renew());
         if let Err(panic) = futures::FutureExt::catch_unwind(renewal).await {
             // The line runs a subscriber, which can panic too.
-            crate::transports::contain_panic(|| {
+            contain_panic(|| {
                 tracing::error!(
                     lease = guard.lease_id,
-                    panic = crate::transports::panic_message(&*panic),
+                    panic = panic_message(&*panic),
                     "rendezvous: a lease renewal panicked; the GET goes on and the standing \
                      deadline still applies"
                 )
             });
-            crate::transports::drop_panic(panic);
+            drop_panic(panic);
         }
     }
+}
+
+/// Run `f`, and drop a panic that it raises. No panic leaves this function.
+/// For a log line on a path that must not unwind: the line runs a subscriber,
+/// which is the application's code and can panic.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cold]
+fn contain_panic(f: impl FnOnce()) {
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        drop_panic(panic);
+    }
+}
+
+/// Drop a caught panic's payload. No panic leaves this function: a payload's
+/// drop can panic, so it runs in `catch_unwind`. That panic's own payload is
+/// leaked, because its drop could panic as well.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cold]
+fn drop_panic(panic: Box<dyn std::any::Any + Send>) {
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(panic)));
+    if let Err(second) = dropped {
+        std::mem::forget(second);
+    }
+}
+
+/// The text of a panic's payload, for a log line.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("non-string panic payload")
 }
 
 struct FetchLimits {

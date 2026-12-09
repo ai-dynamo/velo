@@ -8,9 +8,7 @@
 //! that transport or fails with [`TransportChoiceError`]. A reply goes back
 //! over the transport its request came in on.
 
-use std::sync::Arc;
-
-use velo_ext::{InstanceId, Transport, TransportKey, TransportOrigin};
+use velo_ext::{InstanceId, TransportKey, TransportOrigin};
 
 /// The most transports one node can have: a peer's route keeps one bit per
 /// transport in a `u32`.
@@ -164,12 +162,12 @@ pub(crate) fn request_origin() -> Option<TransportOrigin> {
     REQUEST_ORIGIN.try_with(|origin| *origin).ok().flatten()
 }
 
-/// How a node reaches one registered peer.
+/// How a node reaches one registered peer. A reader copies it out of the
+/// peer table, so it calls a transport with no lock on the table held.
+#[derive(Clone, Copy)]
 pub(crate) struct PeerRoute {
-    /// The first transport, in this node's priority order, that accepted the
-    /// peer. Every send that names no transport uses it.
-    pub(crate) primary: Arc<dyn Transport>,
-    /// `primary`'s index.
+    /// The index of the first transport, in this node's priority order, that
+    /// accepted the peer. Every send that names no transport uses it.
     pub(crate) primary_origin: TransportOrigin,
     /// One bit per transport index that accepted the peer.
     pub(crate) served: u32,

@@ -37,6 +37,14 @@ again after the call that can change it.
   remove of its entry on a fenced store and reports Ok. When the remove itself
   finds the fence, the stop reads the fence again and reports Ok, not "the etcd
   store is fenced". A remove that fails unfenced is an error.
+- A check made before a map entry is taken does not cover the insert. A send
+  can reach a transport after `unregister` of its peer (rule 3). ZMQ made the
+  peer's admission gate again for such a send. NATS and UCX checked the
+  registration and made their state in a second step, so an `unregister`
+  between the two left a gate, or a connection with its task. Nothing removes
+  the state of a peer that is not registered. Check the registration under
+  the entry of the state (`peer_state::for_registered`). In `unregister`,
+  remove the registration first and the state second.
 - A read before a slow wait is stale when the wait fails. A reply's lookup read
   the peer table once, then asked discovery for its caller. While discovery
   hung, the caller's `_hello` registered it again. The lookup ran out and
@@ -59,7 +67,12 @@ and check its peer ID. Or fence inside the remove with
 lookup is running, register the caller with the callee, then let it fail: the
 caller must get the answer
 (`peer_miss_tests::a_reply_whose_lookup_ran_out_uses_a_route_that_came_back`,
-`peer_miss_tests::a_refused_reply_lookup_uses_a_route_that_came_back`).
+`peer_miss_tests::a_refused_reply_lookup_uses_a_route_that_came_back`). For a
+check that must run under a map entry, try the entry from inside the check:
+`try_entry` returns `None` while a guard holds the shard
+(`transports::peer_state::tests::the_registration_check_runs_under_the_entry`).
+Then send after an unregister, and count the state that is left
+(`a_send_after_unregister_leaves_no_gate`, ZMQ).
 
 Test: `rendezvous::reclaim_tests::an_owner_and_its_last_reader_leaving_together_free_the_slot`
 (`lib/velo/src/rendezvous/reclaim_tests.rs`).
@@ -119,56 +132,20 @@ Test: `an_update_beside_a_registration_reaches_the_new_member`
 ## 3. Hold no lock, map entry, or guard across a call out
 
 **Rule.** Release every lock, `DashMap` entry, and watch guard of your own
-before a call that can block or run another party's code. A send keeps its
-peer's `primary_transport` entry (the route guard) across the transport's
-`send_message`, so that a registration which changes the route waits for it.
-Three rules make that guard safe:
+before a call that can block or run another party's code. The exception: a
+callee that must not block or call back (rule 2).
 
-1. No send error handler runs on a thread while that thread holds a route
-   guard.
-2. Each failure report runs exactly once: also when a handler panics, when
-   the send panics after an earlier report was kept, and when the thread is
-   exiting.
-3. No caller value (a frame's header or payload, a caller's handler, a peer
-   record) loses its last reference under a route guard. Its drop can run the
-   caller's code, which can send or register a peer. This covers a frame from
-   an earlier send that the transport gives up inside a later send only if
-   the transport reports it. A frame freed without a report drops under the
-   later send's guard. The
-   [limitations](../appendix/limitations.md#a-sends-failure-report-cases-the-route-guard-rules-leave-out)
-   chapter says when the in-tree transports do that.
-
-The other exceptions: the per-peer `registration_locks` mutex held across
-`Transport::register` (safe because `Transport::register` must not call back
-to register or unregister peers, and `unregister_peer` does not take it), and
-a callee that must not block or call back (rule 2). A registration drops no
-peer record under that mutex: a record's drop can register the same peer.
-
-- A transport can report a failure while a send holds the route guard: in
-  `send_message`, in `max_message_size` for a reply, through an admission
-  that has already failed, or for an earlier send, as TCP fails the frames
-  that wait in a dead connection's admission gate when a send reaps it. So
-  the whole send runs in a report hold (`with_report_hold`). Each failure
-  reported on that thread waits in a list on the send's stack, and runs
-  after the guard drops. The thread-local that points at the list has no
-  destructor, so it still works while the thread's other thread-locals are
-  torn down. Each report runs in its own `catch_unwind`. Build a
-  `SendErrorHandler` once per handler: a wrapper per send is an allocation
-  per message.
-- The send takes copies of the frame and the handler before the guard, and
-  drops them after it. A refusal hands the frame back instead of dropping it,
-  and the admission bookkeeping runs after the guard too.
-- A registration hands the record it replaces back to `register_peer`, which
-  drops it, and its own record, after the peer's registration mutex. An
-  unregister drops the removed record last, after every transport forgot the
-  peer.
-- Ask the transport anything else (`max_message_size`, `lanes`,
-  `check_health`) after the guard drops: read the origin or clone the
-  transport under it.
-- Anywhere else, a handler runs at once. So call one, or anything that can
-  run one, with no lock or entry of your own held: `Transport::unregister`
-  fails queued sends and runs their handlers, and the backend calls it under
-  no entry. Add no backend lock of its own around route writes.
+- A transport runs a send's `TransportErrorHandler` inline: in a send that
+  fails at once, in a send that drops a dead connection with frames queued,
+  and in `Transport::unregister` for queued sends. A handler can call back
+  into the backend, for example to register a peer. So `VeloBackend` copies
+  a peer's route out of `primary_transport` (`route_of`), and calls a
+  transport with no entry held. Add no backend lock of its own around route
+  writes, and hold no lock or entry across `Transport::register`,
+  `Transport::unregister`, or a send.
+- A copied route can be stale. An unregister of the peer can run whole
+  between the copy and the transport's send. The transport fails that send
+  and keeps no state for the peer (rule 1).
 - `DashMap::entry` write-locks the shard for a vacant entry too.
   `if let Entry::Occupied(entry) = entry { entry.remove(); }` keeps a vacant
   entry to the end of the scope. Drop it in every arm.
@@ -203,81 +180,30 @@ peer record under that mutex: a record's drop can register the same peer.
   a subscriber's panic unwound the GET's task as the renewal's panic had:
   `a_subscriber_that_panics_on_a_renewals_panic_keeps_the_destination_of_a_running_get`
   (same file).
-- A value that can run caller code when it drops must not drop while its
-  thread unwinds. A drop that panics there aborts the process. Keep the
-  value outside the `catch_unwind` closure, and drop it in a `catch_unwind`
-  of its own. A held report's handler dropped inside the closure that called
-  it: `a_handler_that_panics_and_panics_on_drop_does_not_abort_the_process`
-  (`lib/velo/src/transports/tests.rs`).
 
 **Failure.** A peer-table mutex around route writes deadlocked. An unregister
 held it and waited for the shard that a failing send held, and the send's error
 handler waited for the mutex to register a peer.
 
-Another failure: a callback ran while its caller held a shared map's guard, and
-a lock's holder waited for that map. A send's error handler ran inline and
-registered peer Q, on the send's own shard, while a registration of Q ran. The
-handler waited for Q's registration lock. The registration held that lock and
-waited for the shard, to publish Q's route. The send held the shard until its
-handler returned. A record that every transport refuses deadlocked too: it
-publishes nothing, but it waits for the lock
-(`a_refused_registration_can_return_to_an_inline_error_handler`). So did an
-earlier send's failure that a later send reported
-(`an_earlier_sends_failure_reported_by_a_later_send_waits_for_its_route`).
-
-The report hold that fixed this covered only the transport's `send_message`,
-and two paths went around it. A reply too large for its transport dropped its
-payload at an early return, under the guard. The payload's destructor sent a
-frame whose handler registered the same peer, and waited for the shard its
-own thread held
-(`a_destructor_send_from_an_oversized_reply_can_register_the_same_peer`). And
-a thread-local report list was gone when a thread-local destructor sent at
-thread exit, so the report ran at once, under the guard
-(`a_send_at_thread_exit_delivers_its_report_outside_the_route`). The same
-list dropped the reports it held when the send or a handler panicked, so their
-callers waited for responses that never came.
-
-A peer record dropped under a lock too. A registration dropped the record it
-replaced, and a record that every transport refused, while it held the peer's
-registration mutex. The record's drop registered the same peer, and waited for
-the mutex its own thread held
-(`a_replaced_peer_record_can_register_its_peer_when_it_drops`). An unregister
-dropped the removed record before it told the transports. The record's drop
-registered the peer again, and the unregister then removed that registration's
-transport state and left its route
-(`a_removed_peer_record_can_register_its_peer_when_it_drops`).
+Another failure: a send held its peer's route entry across the transport's
+send. An unregister of the peer waited until the send's error handler
+returned. A handler that registered a peer on the same shard waited for the
+entry that its own thread held.
 
 **Test.** From inside the call out, wait with a 1 s to 2 s bound for another
 thread's work that needs the lock, such as registering a peer or dropping the
 last client. For a vacant entry, find a peer on the same shard with
-`try_get_mut`, and unregister the first peer twice. For a callback under a
-map's guard, put the second peer on the guarded shard: hold the first peer's
-entry, and take a candidate for which `try_get_mut` returns `Locked`. Pause the
-second peer's registration inside `Transport::register`, and release it only
-when the callback waits for its lock: the backend's `registration_contentions`
-count has risen, which counts only a registration that found the lock held.
-Cover each way a transport reports during a send. Wait on a channel each thread
-sends to when it finishes, then join it, so a deadlock fails the test in time
-and a panic fails it too. A drop that reports to the test can run while its
-thread unwinds. It must not panic when the test has gone: ignore a closed
-channel there, or the test binary aborts. Run a test whose failure is an
-abort, or which needs a subscriber that panics, again in a child process
-(`passed_in_child`). A runtime's drop waits for its blocking tasks, so a
-deadlocked `spawn_blocking` hangs the test instead. For a task that waits on a
-side effect, hold the side effect at a gate whose channel nobody reads, let
-the work finish, and check that the task releases within 1 s. To check where a
-caller value drops, build it from `Bytes::from_owner` with an owner whose drop
-records whether `try_get_mut` finds the shard `Locked`, and check that the
-owner did drop. Check it in the drop itself, not only in the handler of a send
-that the drop makes: inside a report hold, that handler waits for the guard
-wherever the value dropped. For a lock that the drop could need, make the drop
-take it: register the record's own peer from the drop. For thread exit, set a
-thread-local with a destructor before the thread's first send, and send from
-that destructor.
+`try_get_mut`, and unregister the first peer twice. To show that a call out
+runs under no entry, look from inside the callee: `try_get_mut` returns
+`Locked` for a shard that any guard holds, also a guard of the calling
+thread. Check that each callee ran, or a path that the test never took
+passes it. For a task that waits on a side effect, hold the side effect at a
+gate whose channel nobody reads, let the work finish, and check that the task
+releases within 1 s. Run a test that needs a subscriber that panics again in
+a child process (`run_child_test`).
 
-Test: `transports::tests::unregister_does_not_block_registration_from_an_active_send_error_handler`,
-`transports::tests::a_send_error_handler_can_register_a_peer_whose_registration_runs`,
-and one test per path in `transports::tests::route_guard`
+Test: `transports::tests::unregister_does_not_block_registration_from_an_active_send_error_handler`
+and `transports::tests::no_transport_call_runs_under_the_route`
 (`lib/velo/src/transports/tests.rs`).
 
 ## 4. Tear down in the order of what depends on what

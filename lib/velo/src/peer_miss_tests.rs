@@ -15,9 +15,7 @@
 use super::*;
 use crate::transports::choice::Route;
 use crate::transports::{LookupFor, PeerKey};
-use crate::transports::{
-    MessageType, OutboundFrame, SendErrorHandler, TransportErrorHandler, VeloBackend,
-};
+use crate::transports::{MessageType, OutboundFrame, TransportErrorHandler, VeloBackend};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -657,7 +655,7 @@ async fn a_reply_whose_route_went_after_its_worker_hit_resolves_again() {
                 payload: Bytes::new(),
                 message_type: MessageType::Response,
             },
-            SendErrorHandler::new(Arc::new(NoopErrorHandler)),
+            Arc::new(NoopErrorHandler),
         )
         .await
         .expect("the reply resolves the peer whose route went");
@@ -710,7 +708,7 @@ async fn a_reply_hit_costs_what_its_send_costs() {
     let peer = node(None).await;
     node_a.register_peer(peer.peer_info()).unwrap();
     let backend = backend(&node_a);
-    let handler = SendErrorHandler::new(Arc::new(NoopErrorHandler));
+    let handler = Arc::new(NoopErrorHandler);
     let send = || {
         backend
             .send_routed(
@@ -806,7 +804,7 @@ async fn a_reply_lookup_gives_up_at_the_builder_bound() {
                 payload: Bytes::new(),
                 message_type: MessageType::Response,
             },
-            SendErrorHandler::new(Arc::new(NoopErrorHandler)),
+            Arc::new(NoopErrorHandler),
         )
         .await;
     let waited = started.elapsed();
@@ -1060,7 +1058,7 @@ async fn a_reply_bound_too_large_to_add_falls_back() {
                 payload: Bytes::new(),
                 message_type: MessageType::Response,
             },
-            SendErrorHandler::new(Arc::new(NoopErrorHandler)),
+            Arc::new(NoopErrorHandler),
         )
         .await
         .expect("the reply resolves its peer");
@@ -1122,7 +1120,7 @@ async fn a_reply_lookup_answer_for_another_worker_is_refused() {
                 payload: Bytes::new(),
                 message_type: MessageType::Response,
             },
-            SendErrorHandler::new(Arc::new(NoopErrorHandler)),
+            Arc::new(NoopErrorHandler),
         )
         .await
         .expect_err("discovery answered with another worker");
@@ -1192,7 +1190,7 @@ async fn a_reply_miss_trusts_discovery_for_its_worker_id() {
                 payload: Bytes::new(),
                 message_type: MessageType::Response,
             },
-            SendErrorHandler::new(Arc::new(NoopErrorHandler)),
+            Arc::new(NoopErrorHandler),
         )
         .await
         .expect("the reply goes to the instance discovery names");

@@ -46,24 +46,14 @@ A file that is not compiled (docs, CI, scripts) has no tier. Check for
 - `lib/velo/src/messenger/common/responses.rs`: `try_register_outcome`,
   `register_outcome`, `SlotArena`, `try_acquire`, `complete_outcome`.
 - `lib/velo/src/messenger/common/messages.rs`: `encode_active_message`.
-- `lib/velo/src/transports.rs`: `VeloBackend::try_send_routed`,
-  `send_under_route`, `with_report_hold`, `HeldErrorHandler::on_error`,
+- `lib/velo/src/transports.rs`: `VeloBackend::try_send_routed`, `route_of`,
   `instrument_transport_error_handler`, `finalize_send_outcome`. A send
-  clones its caller's `SendErrorHandler`; it builds none. Without metrics
-  an admitted send allocates nothing
+  copies its peer's route, and holds no lock on it while it calls the
+  transport (`no_transport_call_runs_under_the_route`). Without metrics an
+  admitted send allocates nothing
   (`a_send_without_metrics_allocates_nothing`). With metrics it allocates
   one counting handler
-  (`a_send_with_metrics_allocates_only_its_counting_handler`). Its report
-  list keeps two reports in place
-  (`a_send_that_carries_two_reports_allocates_nothing`). The hold costs
-  128 instructions per admitted send: cachegrind, aarch64, a release
-  build without metrics, a transport that admits at once, counted
-  against the same build with the hold compiled out
-  (`with_report_hold` only calls its closure). About 102 are in the
-  frame around the send, which `catch_unwind` keeps out of line. The
-  other 26 drop the empty report list. `HeldReports::deliver` stays cold
-  and out of line: inlined into the send, it adds 6 instructions to each
-  admitted send.
+  (`a_send_with_metrics_allocates_only_its_counting_handler`).
 - `lib/velo/src/transports/{tcp,quic}/transport.rs`:
   `send_message_on_lane`, `admit`. `transports/uds/transport.rs`:
   `send_message`, `admit`.
@@ -176,8 +166,8 @@ mux harnesses install them, so these are T1 when metrics are on.
 - `coalesce/mod.rs`: `EgressLog` and `EgressMetrics` take an `Instant::now`
   and one observe per frame. That cost is accepted in
   response-plane-performance.md, "Instrumentation cost".
-- The `distributed-tracing` span in `VeloBackend::send_under_route` is T1
-  when that feature is on. It is entered under the route guard.
+- The `distributed-tracing` span in `VeloBackend::try_send_routed` is T1
+  when that feature is on.
 
 ## Measured defaults: a change to one is a T1 change
 

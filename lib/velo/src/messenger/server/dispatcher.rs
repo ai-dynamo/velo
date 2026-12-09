@@ -687,8 +687,9 @@ impl DispatcherHub {
             }
         }
 
-        static ERROR_HANDLER: std::sync::OnceLock<crate::transports::SendErrorHandler> =
-            std::sync::OnceLock::new();
+        static ERROR_HANDLER: std::sync::OnceLock<
+            Arc<dyn crate::transports::TransportErrorHandler>,
+        > = std::sync::OnceLock::new();
         // The path a handler's replies take, so that an error over the
         // transport's frame limit is replaced by a short one here too.
         crate::messenger::handlers::send_reply(
@@ -703,9 +704,7 @@ impl DispatcherHub {
             },
             || {
                 ERROR_HANDLER
-                    .get_or_init(|| {
-                        crate::transports::SendErrorHandler::new(Arc::new(DispatcherErrorHandler))
-                    })
+                    .get_or_init(|| Arc::new(DispatcherErrorHandler))
                     .clone()
             },
             // Not a handler's reply: no counter takes a failure. The caller

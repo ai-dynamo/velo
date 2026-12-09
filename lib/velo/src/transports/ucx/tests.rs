@@ -4685,6 +4685,45 @@ async fn a_renewal_that_panics_keeps_the_destination_of_a_running_get() {
     a_get_outlives_a_renewal_that_panics().await;
 }
 
+/// A subscriber that panics on each event whose message contains `text`, and
+/// counts those events first. A subscriber is the application's code, so a
+/// log line can panic. A test sets it as the global subscriber of a child
+/// process (gotcha 11), and checks the count: a test whose line never came
+/// would prove nothing.
+struct PanicsOn {
+    text: &'static str,
+    seen: Arc<AtomicUsize>,
+}
+
+impl tracing::Subscriber for PanicsOn {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        if message.0.contains(self.text) {
+            self.seen.fetch_add(1, Ordering::SeqCst);
+            panic!("the subscriber panics");
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 /// The same, when the log line for the renewal's panic panics too. A
 /// subscriber is the application's code. The line ran outside any
 /// `catch_unwind`, so the subscriber's panic unwound the GET's task as the
@@ -4703,7 +4742,7 @@ async fn a_subscriber_that_panics_on_a_renewals_panic_keeps_the_destination_of_a
         return;
     }
     let seen = Arc::new(AtomicUsize::new(0));
-    tracing::subscriber::set_global_default(crate::transports::tests::PanicsOn {
+    tracing::subscriber::set_global_default(PanicsOn {
         text: "a lease renewal panicked",
         seen: seen.clone(),
     })

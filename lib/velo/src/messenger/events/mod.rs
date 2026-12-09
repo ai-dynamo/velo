@@ -984,20 +984,22 @@ impl crate::transports::TransportErrorHandler for EventNackErrorHandler {
     }
 }
 
-static EVENT_ACK_ERROR_HANDLER: std::sync::OnceLock<crate::transports::SendErrorHandler> =
-    std::sync::OnceLock::new();
-static EVENT_NACK_ERROR_HANDLER: std::sync::OnceLock<crate::transports::SendErrorHandler> =
-    std::sync::OnceLock::new();
+static EVENT_ACK_ERROR_HANDLER: std::sync::OnceLock<
+    Arc<dyn crate::transports::TransportErrorHandler>,
+> = std::sync::OnceLock::new();
+static EVENT_NACK_ERROR_HANDLER: std::sync::OnceLock<
+    Arc<dyn crate::transports::TransportErrorHandler>,
+> = std::sync::OnceLock::new();
 
-fn get_event_ack_error_handler() -> crate::transports::SendErrorHandler {
+fn get_event_ack_error_handler() -> Arc<dyn crate::transports::TransportErrorHandler> {
     EVENT_ACK_ERROR_HANDLER
-        .get_or_init(|| crate::transports::SendErrorHandler::new(Arc::new(EventAckErrorHandler)))
+        .get_or_init(|| Arc::new(EventAckErrorHandler))
         .clone()
 }
 
-fn get_event_nack_error_handler() -> crate::transports::SendErrorHandler {
+fn get_event_nack_error_handler() -> Arc<dyn crate::transports::TransportErrorHandler> {
     EVENT_NACK_ERROR_HANDLER
-        .get_or_init(|| crate::transports::SendErrorHandler::new(Arc::new(EventNackErrorHandler)))
+        .get_or_init(|| Arc::new(EventNackErrorHandler))
         .clone()
 }
 

@@ -1694,7 +1694,7 @@ async fn a_strict_reply_with_an_unknown_origin_fails_without_panicking() {
         true,
         response_id,
         frame,
-        || crate::transports::SendErrorHandler::new(Arc::new(Noop)),
+        || Arc::new(Noop),
         None,
     )
     .await
