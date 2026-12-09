@@ -2725,6 +2725,39 @@ mod route_guard {
         }
     }
 
+    /// Marks the child process that [`passed_in_child`] starts.
+    const CHILD: &str = "VELO_ROUTE_GUARD_TEST_CHILD";
+
+    /// Runs the test `name` of this module again, alone, in a child process.
+    /// Returns true in the parent once the child has passed: the test is
+    /// done. Returns false in the child, where the test runs its body.
+    ///
+    /// For a body that can abort the process, or that sets the process's
+    /// global subscriber: either would reach every other test of this binary.
+    fn passed_in_child(name: &str) -> bool {
+        if std::env::var_os(CHILD).is_some() {
+            return false;
+        }
+        let test = format!("transports::tests::route_guard::{name}");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the test in a child process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{name} failed in its child process ({}):\n{stdout}\n{stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "the child process ran no test named {test}:\n{stdout}"
+        );
+        true
+    }
+
     /// An admitted send that also reports an earlier frame's failure
     /// allocates nothing, with metrics off. A thread-local `Vec` for the held
     /// reports allocated on the first push of each send, so every such send
@@ -4036,6 +4069,81 @@ mod route_guard {
             "every report runs once"
         );
         assert_no_hold_is_left_open("payload drop panics");
+    }
+
+    /// A backend whose transport keeps the first `n` frames. The send after
+    /// them fails all `n` inside its `send_message`, in order, so that send's
+    /// hold delivers their reports. That send then panics, if `send_panics`.
+    async fn backend_that_keeps(n: usize, send_panics: bool) -> (Arc<VeloBackend>, InstanceId) {
+        let kept = parking_lot::Mutex::new(Vec::new());
+        backend(move |frame| {
+            let mut queue = kept.lock();
+            if queue.len() < n {
+                queue.push(frame);
+                return;
+            }
+            let previous = std::mem::take(&mut *queue);
+            drop(queue);
+            for frame in previous {
+                fail(frame);
+            }
+            drop(frame);
+            if send_panics {
+                panic!("send panics");
+            }
+        })
+        .await
+    }
+
+    /// A handler that panics in `on_error`, and whose drop panics too. The
+    /// held report owns its last reference. The call ran in a closure that
+    /// owned the handler, so the handler dropped while the thread unwound
+    /// from the handler's own panic. A drop that panics there aborts the
+    /// process, and no report behind it runs. The handler now stays outside
+    /// the call, and `deliver` catches its drop on its own.
+    ///
+    /// The test runs in a child process, because the failure is an abort.
+    #[tokio::test]
+    async fn a_handler_that_panics_and_panics_on_drop_does_not_abort_the_process() {
+        if passed_in_child("a_handler_that_panics_and_panics_on_drop_does_not_abort_the_process") {
+            return;
+        }
+        struct PanicsTwice(flume::Sender<usize>);
+        impl TransportErrorHandler for PanicsTwice {
+            fn on_error(&self, _: Bytes, _: Bytes, _: String) {
+                self.0.send(0).unwrap();
+                panic!("the first handler panics");
+            }
+        }
+        impl Drop for PanicsTwice {
+            fn drop(&mut self) {
+                panic!("the handler's drop panics");
+            }
+        }
+        let n = 3;
+        let (b, id) = backend_that_keeps(n, false).await;
+        let (tx, rx) = flume::unbounded();
+        // The test keeps no copy of this handler: the report's is the last.
+        send(&b, id, Arc::new(PanicsTwice(tx.clone())));
+        for i in 1..n {
+            let tx = tx.clone();
+            send(&b, id, callback(move || tx.send(i).unwrap()));
+        }
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            send(&b, id, Arc::new(NoopErrorHandler))
+        }));
+        let panic = outcome.expect_err("the handler's panic must propagate");
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"the first handler panics"),
+            "the call's panic must propagate, not the drop's"
+        );
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [0, 1, 2],
+            "every report runs once"
+        );
+        assert_no_hold_is_left_open("handler drop panics");
     }
 
     /// A nested send whose transport reports its frame and then panics. It

@@ -1778,11 +1778,16 @@ impl HeldReports {
                 payload,
                 error,
             } = report;
-            // The handler moves into the closure, so its drop is caught too.
-            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            // The handler stays outside the call, because this can be its
+            // last reference. A handler that panics must not drop while its
+            // thread unwinds: a drop that panics there aborts the process.
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 handler.on_error(header, payload, error)
             }));
-            if let Err(panic) = ran {
+            // Its drop is caught on its own. The call's panic comes first.
+            let dropped =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(handler)));
+            for panic in [ran.err(), dropped.err()].into_iter().flatten() {
                 match first {
                     None => first = Some(panic),
                     Some(_) => discard_panic(panic),
