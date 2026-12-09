@@ -390,6 +390,13 @@ ends by itself.
   the batch, so a read when the batch reached the capture gave 0. The consumer
   counts a slot closed in `velo_streaming_mux_live_slots` after it hands the
   reader the terminal, so a read when the reader's channel closed gave 1.
+- To show that a send gave no frame to a transport, count where the frame
+  leaves the sender. The receiver's inbound count rises only when the frame
+  arrives. Two downgrade tests read that count when the refused send
+  returned, and passed with a frame on its way. They now read
+  `CappedUds::outbound_messages` before and after the send:
+  `a_downgrade_in_progress_refuses_a_staged_named_send`
+  (`lib/velo/tests/transport_choice/staged.rs`).
 - A barrier proves an event was handled only if the event brings the loop
   there. An event dropped early, or handled in a wake past the barrier, leaves
   the loop to arrive at some later wake.
@@ -479,6 +486,15 @@ work, a short timeout, or an arranged wake.
   (`lib/velo/tests/transport_choice/staged.rs`). The count rises only when a
   registration finds the lock held. A count of the lock's `Arc` shows a
   clone, not a lock attempt.
+- A watch for an event that must not happen makes its last check at or
+  after its deadline. A `while now < end` loop makes no check when the
+  thread runs late after it set `end`. A test of a cancelled GET watched the
+  owner's slot for 200 ms in such a loop. With the thread held for 250 ms it
+  opened its gate unchecked, and passed with a detach that the cancel had
+  sent. Read the clock, check, and leave only after a check that started at
+  or after `end`:
+  `a_cancelled_rdma_get_keeps_the_owner_slot_until_the_get_finishes`
+  (`lib/velo/tests/rendezvous_rdma.rs`).
 
 **Failure.** The UCX reaper test sent 64 MiB over the tcp lane to keep GETs in
 flight through a 10 ms idle window. Under load the transfer finished first. A
