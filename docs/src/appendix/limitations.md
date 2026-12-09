@@ -134,10 +134,7 @@ down when nobody fetches and releases it, and nothing gives it a deadline.
 **When.** The message of a send without a `.timeout` never reaches a
 receiver (including a send whose `SendOutcome::Pending` admission later
 fails), or the receiver stops before it releases the payload. Also a fetch
-that gives up against a sender from before the `_rv_lease_ms` header, a
-consumer whose `get` is cancelled after it sent `_rv_acquire` and before the
-answer arrived, or an RDMA backend GET with no timeout of its own (which
-keeps renewing its lease while the GET task runs).
+that gives up against a sender from before the `_rv_lease_ms` header.
 
 An `_rv_acquire` whose answer does not reach the consumer also leaves its
 lease: the owner gave a lease that nobody ends. A named fetch adds one such

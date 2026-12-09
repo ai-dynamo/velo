@@ -25,8 +25,6 @@ pub(super) struct CappedUds {
     pub(super) before_response: Mutex<Option<Hook>>,
     pub(super) on_max_message_size: Mutex<Option<Hook>>,
     pub(super) before_message: Mutex<Option<(usize, Hook)>>,
-    pub(super) hold_chunk: Mutex<Option<Hook>>,
-    pub(super) hold_first_response: Mutex<Option<Hook>>,
     /// Fail the admission of the first `Message` frame whose header holds
     /// these bytes, such as a handler name. The number counts every such
     /// frame that the runtime gave this transport.
@@ -44,8 +42,6 @@ impl CappedUds {
             before_response: Mutex::new(None),
             on_max_message_size: Mutex::new(None),
             before_message: Mutex::new(None),
-            hold_chunk: Mutex::new(None),
-            hold_first_response: Mutex::new(None),
             refuse_first: Mutex::new(None),
             outbound_messages: AtomicUsize::new(0),
         })
@@ -104,18 +100,6 @@ impl Transport for CappedUds {
                 format!("frame of {size} exceeds {capacity}"),
             );
             return SendOutcome::Admitted;
-        }
-        if message_type == MessageType::Response {
-            let hook = self.hold_first_response.lock().take();
-            if let Some(hook) = hook {
-                hook();
-            }
-            if payload.len() > 1024 {
-                let hook = self.hold_chunk.lock().take();
-                if let Some(hook) = hook {
-                    hook();
-                }
-            }
         }
         if message_type == MessageType::Response {
             let action = self.before_response.lock().take();

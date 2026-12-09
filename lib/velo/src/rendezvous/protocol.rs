@@ -211,14 +211,6 @@ pub enum AcquireResponse {
     },
 }
 
-impl AcquireResponse {
-    pub(crate) fn lease_id(&self) -> u64 {
-        match *self {
-            Self::Ready { lease_id, .. } | Self::Rdma { lease_id, .. } => lease_id,
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Pull (individual chunk retrieval)
 // ---------------------------------------------------------------------------
