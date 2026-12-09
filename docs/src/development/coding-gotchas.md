@@ -148,7 +148,8 @@ Three rules make that guard safe:
 The other exceptions: the per-peer `registration_locks` mutex held across
 `Transport::register` (safe because `Transport::register` must not call back
 to register or unregister peers, and `unregister_peer` does not take it), and
-a callee that must not block or call back (rule 2).
+a callee that must not block or call back (rule 2). A registration drops no
+peer record under that mutex: a record's drop can register the same peer.
 
 - A transport can report a failure while a send holds the route guard: in
   `send_message`, in `max_message_size` for a reply, through an admission
@@ -163,8 +164,11 @@ a callee that must not block or call back (rule 2).
   per message.
 - The send takes copies of the frame and the handler before the guard, and
   drops them after it. A refusal hands the frame back instead of dropping it,
-  and the admission bookkeeping runs after the guard too. A replaced or
-  removed peer record is bound to a local declared before the route entry.
+  and the admission bookkeeping runs after the guard too.
+- A registration hands the record it replaces back to `register_peer`, which
+  drops it, and its own record, after the peer's registration mutex. An
+  unregister drops the removed record last, after every transport forgot the
+  peer.
 - Ask the transport anything else (`max_message_size`, `lanes`,
   `check_health`) after the guard drops: read the origin or clone the
   transport under it.
@@ -222,6 +226,16 @@ thread exit, so the report ran at once, under the guard
 list dropped the reports it held when the send or a handler panicked, so their
 callers waited for responses that never came.
 
+A peer record dropped under a lock too. A registration dropped the record it
+replaced, and a record that every transport refused, while it held the peer's
+registration mutex. The record's drop registered the same peer, and waited for
+the mutex its own thread held
+(`a_replaced_peer_record_can_register_its_peer_when_it_drops`). An unregister
+dropped the removed record before it told the transports. The record's drop
+registered the peer again, and the unregister then removed that registration's
+transport state and left its route
+(`a_removed_peer_record_can_register_its_peer_when_it_drops`).
+
 **Test.** From inside the call out, wait with a 1 s to 2 s bound for another
 thread's work that needs the lock, such as registering a peer or dropping the
 last client. For a vacant entry, find a peer on the same shard with
@@ -239,8 +253,12 @@ side effect, hold the side effect at a gate whose channel nobody reads, let
 the work finish, and check that the task releases within 1 s. To check where a
 caller value drops, build it from `Bytes::from_owner` with an owner whose drop
 records whether `try_get_mut` finds the shard `Locked`, and check that the
-owner did drop. For thread exit, set a thread-local with a destructor before
-the thread's first send, and send from that destructor.
+owner did drop. Check it in the drop itself, not only in the handler of a send
+that the drop makes: inside a report hold, that handler waits for the guard
+wherever the value dropped. For a lock that the drop could need, make the drop
+take it: register the record's own peer from the drop. For thread exit, set a
+thread-local with a destructor before the thread's first send, and send from
+that destructor.
 
 Test: `transports::tests::unregister_does_not_block_registration_from_an_active_send_error_handler`,
 `transports::tests::a_send_error_handler_can_register_a_peer_whose_registration_runs`,
