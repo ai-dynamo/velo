@@ -39,7 +39,7 @@ struct Recording {
     refused: AtomicUsize,
     probes: AtomicUsize,
     adapter: OnceLock<TransportAdapter>,
-    on_register: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_register: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Recording {
@@ -51,7 +51,7 @@ impl Recording {
             refused: AtomicUsize::new(0),
             probes: AtomicUsize::new(0),
             adapter: OnceLock::new(),
-            on_register: Mutex::new(None),
+            on_register: parking_lot::Mutex::new(None),
         })
     }
 
@@ -93,7 +93,7 @@ impl Transport for Recording {
 
     /// A peer is served when its address has this transport's key.
     fn register(&self, peer: PeerInfo) -> Result<(), TransportError> {
-        let hook = self.on_register.lock().unwrap().take();
+        let hook = self.on_register.lock().take();
         if let Some(hook) = hook {
             hook();
         }
@@ -2221,7 +2221,7 @@ async fn a_registration_waits_for_the_running_one() {
 
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
-    *n.narrow.on_register.lock().unwrap() = Some(Box::new(move || {
+    *n.narrow.on_register.lock() = Some(Box::new(move || {
         entered_tx.send(()).unwrap();
         release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }));
@@ -2288,7 +2288,7 @@ async fn an_upgrade_raises_the_flag_only_when_the_route_is_published() {
 
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
-    *n.narrow.on_register.lock().unwrap() = Some(Box::new(move || {
+    *n.narrow.on_register.lock() = Some(Box::new(move || {
         entered_tx.send(()).unwrap();
         release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }));
@@ -2549,7 +2549,7 @@ async fn a_second_downgrade_waits_for_the_first() {
     // 2. Arm H1 and start downgrade D1.
     let (h1_tx, h1_rx) = std::sync::mpsc::channel();
     let (r1_tx, r1_rx) = std::sync::mpsc::channel();
-    *n.narrow.on_register.lock().unwrap() = Some(Box::new(move || {
+    *n.narrow.on_register.lock() = Some(Box::new(move || {
         h1_tx.send(()).unwrap();
         r1_rx.recv_timeout(Duration::from_secs(8)).unwrap();
     }));
@@ -2567,7 +2567,7 @@ async fn a_second_downgrade_waits_for_the_first() {
     // 4. Arm H2 (H1 is spent), release D1, join D1, wait for D2 to hit H2.
     let (h2_tx, h2_rx) = std::sync::mpsc::channel();
     let (r2_tx, r2_rx) = std::sync::mpsc::channel();
-    *n.narrow.on_register.lock().unwrap() = Some(Box::new(move || {
+    *n.narrow.on_register.lock() = Some(Box::new(move || {
         h2_tx.send(()).unwrap();
         r2_rx.recv_timeout(Duration::from_secs(8)).unwrap();
     }));
@@ -2609,7 +2609,7 @@ async fn a_rejected_registration_after_an_unregister_brings_nothing_back() {
 
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
-    *n.narrow.on_register.lock().unwrap() = Some(Box::new(move || {
+    *n.narrow.on_register.lock() = Some(Box::new(move || {
         entered_tx.send(()).unwrap();
         release_rx.recv_timeout(Duration::from_secs(8)).unwrap();
     }));

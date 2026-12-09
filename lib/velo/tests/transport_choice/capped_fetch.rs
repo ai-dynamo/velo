@@ -4,8 +4,9 @@
 use super::{DEADLINE, Kind, node, transport};
 use bytes::Bytes;
 use futures::future::BoxFuture;
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 use velo::Velo;
@@ -63,7 +64,7 @@ impl Transport for CappedUds {
 
     fn register(&self, peer: PeerInfo) -> Result<(), TransportError> {
         self.inner.register(peer)?;
-        let hook = self.after_register.lock().unwrap().take();
+        let hook = self.after_register.lock().take();
         if let Some(hook) = hook {
             hook();
         }
@@ -83,7 +84,7 @@ impl Transport for CappedUds {
     }
 
     fn max_message_size(&self, _: InstanceId) -> Option<usize> {
-        let action = self.on_max_message_size.lock().unwrap().take();
+        let action = self.on_max_message_size.lock().take();
         if let Some(action) = action {
             action();
         }
@@ -111,12 +112,12 @@ impl Transport for CappedUds {
             return SendOutcome::Admitted;
         }
         if message_type == MessageType::Response {
-            let hook = self.hold_first_response.lock().unwrap().take();
+            let hook = self.hold_first_response.lock().take();
             if let Some(hook) = hook {
                 hook();
             }
             if payload.len() > 1024 {
-                let hook = self.hold_chunk.lock().unwrap().take();
+                let hook = self.hold_chunk.lock().take();
                 if let Some(hook) = hook {
                     hook();
                 }
@@ -125,11 +126,11 @@ impl Transport for CappedUds {
         if message_type == MessageType::Response {
             if self.capture_report.swap(false, Ordering::SeqCst) {
                 let (h, p, cb) = (header.clone(), payload.clone(), on_error.clone());
-                *self.report.lock().unwrap() = Some(Box::new(move || {
+                *self.report.lock() = Some(Box::new(move || {
                     cb.on_error(h, p, "partial batch write".into())
                 }));
             }
-            let action = self.before_response.lock().unwrap().take();
+            let action = self.before_response.lock().take();
             if let Some(action) = action {
                 action();
             }
@@ -137,7 +138,7 @@ impl Transport for CappedUds {
         if message_type == MessageType::Message {
             let n = self.outbound_messages.fetch_add(1, Ordering::Relaxed) + 1;
             let action = {
-                let mut guard = self.before_message.lock().unwrap();
+                let mut guard = self.before_message.lock();
                 if guard.as_ref().is_some_and(|(at, _)| *at == n) {
                     guard.take().map(|(_, f)| f)
                 } else {

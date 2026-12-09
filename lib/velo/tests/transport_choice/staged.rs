@@ -285,7 +285,7 @@ async fn an_active_get_keeps_the_route_it_acquired_on() {
     let encoded = rmp_serde::to_vec(&BTreeMap::from([("tcp", tcp)])).unwrap();
     let tcp_only_owner = PeerInfo::new(owner_id, WorkerAddress::from_encoded(Bytes::from(encoded)));
     let peer = consumer.velo.clone();
-    *uds.before_response.lock().unwrap() = Some(Box::new(move || {
+    *uds.before_response.lock() = Some(Box::new(move || {
         peer.register_peer(tcp_only_owner).unwrap();
         assert_eq!(peer.peer_transports(owner_id), Some(vec!["tcp".into()]));
     }));
@@ -523,7 +523,7 @@ async fn staged_bytes_do_not_reroute_after_the_owner_loses_the_named_route() {
     // before `_rv_pull` leaves the consumer so only `_rv_pull`'s strict reply
     // keeps the 300 KiB chunk off TCP.
     let owner_velo = owner.velo.clone();
-    *consumer_uds.before_message.lock().unwrap() = Some((
+    *consumer_uds.before_message.lock() = Some((
         2,
         Box::new(move || {
             owner_velo.register_peer(filtered_peer).unwrap();
@@ -598,7 +598,7 @@ async fn a_named_get_whose_strict_reply_is_refused_fails_and_ends_its_lease() {
     // `reply_capacity` drops its DashMap read guard before calling
     // `max_message_size`. Dropping UDS here lets `serve_acquire` grant the
     // lease and then makes the strict reply fail with `NotServedByPeer`.
-    *uds.on_max_message_size.lock().unwrap() = Some(Box::new(move || {
+    *uds.on_max_message_size.lock() = Some(Box::new(move || {
         owner_velo.register_peer(tcp_only_consumer).unwrap();
         assert_eq!(
             owner_velo.peer_transports(consumer_id),
@@ -633,7 +633,7 @@ struct FailingResponseTransport {
     inner: Arc<dyn Transport>,
     failed: Arc<tokio::sync::Notify>,
     fail_admission: bool,
-    on_max_message_size: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_max_message_size: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Transport for FailingResponseTransport {
@@ -662,7 +662,7 @@ impl Transport for FailingResponseTransport {
     }
 
     fn max_message_size(&self, _: InstanceId) -> Option<usize> {
-        let action = self.on_max_message_size.lock().unwrap().take();
+        let action = self.on_max_message_size.lock().take();
         if let Some(action) = action {
             action();
         }
@@ -734,7 +734,7 @@ async fn an_acquire_reply_failed_through_on_error_keeps_its_lease() {
         inner: transport(Kind::Uds, &dir),
         failed: Arc::clone(&failed),
         fail_admission: false,
-        on_max_message_size: std::sync::Mutex::new(None),
+        on_max_message_size: parking_lot::Mutex::new(None),
     });
     let owner = node_with_transports(vec![transport(Kind::Tcp, &dir), failing_uds]).await;
     let consumer = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
@@ -771,7 +771,7 @@ async fn an_orphaned_acquire_lease_is_released_when_admission_fails() {
         inner: transport(Kind::Uds, &dir),
         failed: Arc::clone(&failed),
         fail_admission: true,
-        on_max_message_size: std::sync::Mutex::new(None),
+        on_max_message_size: parking_lot::Mutex::new(None),
     });
     let owner = node_with_transports(vec![transport(Kind::Tcp, &dir), failing_uds]).await;
     let consumer = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
@@ -835,7 +835,7 @@ async fn an_acquire_reply_failed_through_on_error_after_a_miss_keeps_its_lease()
         inner: transport(Kind::Uds, &dir),
         failed: Arc::clone(&failed),
         fail_admission: false,
-        on_max_message_size: std::sync::Mutex::new(None),
+        on_max_message_size: parking_lot::Mutex::new(None),
     });
     let owner = Velo::builder()
         .mux_only()
@@ -852,7 +852,7 @@ async fn an_acquire_reply_failed_through_on_error_after_a_miss_keeps_its_lease()
     // and then `try_send_reply_to_worker` misses the table and spawns
     // `finish_reply_miss`, which re-discovers consumer and hits `on_error`.
     let owner_for_hook = owner.clone();
-    *failing_uds.on_max_message_size.lock().unwrap() = Some(Box::new(move || {
+    *failing_uds.on_max_message_size.lock() = Some(Box::new(move || {
         owner_for_hook.unregister_peer(consumer_id);
     }));
 
@@ -892,7 +892,7 @@ async fn an_acquire_lease_is_ended_when_its_reply_misses_and_the_lookup_fails() 
         inner: transport(Kind::Uds, &dir),
         failed: Arc::new(tokio::sync::Notify::new()),
         fail_admission: false,
-        on_max_message_size: std::sync::Mutex::new(None),
+        on_max_message_size: parking_lot::Mutex::new(None),
     });
     let owner = node_with_transports(vec![transport(Kind::Tcp, &dir), failing_uds.clone()]).await;
     let consumer = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
@@ -902,7 +902,7 @@ async fn an_acquire_lease_is_ended_when_its_reply_misses_and_the_lookup_fails() 
 
     let owner_velo = owner.velo.clone();
     let notify = Arc::clone(&unregistered);
-    *failing_uds.on_max_message_size.lock().unwrap() = Some(Box::new(move || {
+    *failing_uds.on_max_message_size.lock() = Some(Box::new(move || {
         owner_velo.unregister_peer(consumer_id);
         notify.notify_one();
     }));
@@ -949,7 +949,6 @@ async fn a_failure_reported_after_the_acquire_reply_was_written_keeps_the_lease(
     assert!(owner.velo.metadata(handle).await.is_ok());
     uds.report
         .lock()
-        .unwrap()
         .take()
         .expect("acquire reply error handler")();
     assert!(
@@ -979,7 +978,7 @@ async fn a_lost_route_after_acquire_still_ends_the_public_lease() {
     let encoded = rmp_serde::to_vec(&BTreeMap::from([("tcp", tcp)])).unwrap();
     let tcp_only_owner = PeerInfo::new(owner_id, WorkerAddress::from_encoded(Bytes::from(encoded)));
     let peer = consumer.velo.clone();
-    *uds.before_response.lock().unwrap() = Some(Box::new(move || {
+    *uds.before_response.lock() = Some(Box::new(move || {
         peer.register_peer(tcp_only_owner).unwrap();
         assert_eq!(peer.peer_transports(owner_id), Some(vec!["tcp".into()]));
     }));
@@ -1045,7 +1044,7 @@ async fn an_unnamed_get_whose_owner_loses_the_arrival_transport_is_answered_over
         WorkerAddress::from_encoded(Bytes::from(filtered)),
     );
     let owner_velo = owner.velo.clone();
-    *uds.on_max_message_size.lock().unwrap() = Some(Box::new(move || {
+    *uds.on_max_message_size.lock() = Some(Box::new(move || {
         owner_velo.register_peer(tcp_only_consumer).unwrap();
         assert_eq!(
             owner_velo.peer_transports(consumer_id),
@@ -1093,7 +1092,7 @@ async fn a_refused_acquire_reply_is_answered_within_a_small_fallback() {
         WorkerAddress::from_encoded(Bytes::from(filtered)),
     );
     let owner_velo = owner.velo.clone();
-    *uds.on_max_message_size.lock().unwrap() = Some(Box::new(move || {
+    *uds.on_max_message_size.lock() = Some(Box::new(move || {
         owner_velo.register_peer(tcp_only_consumer).unwrap();
         assert_eq!(
             owner_velo.peer_transports(consumer_id),
@@ -1141,7 +1140,7 @@ async fn a_strict_refusal_is_answered_within_a_small_fallback() {
         WorkerAddress::from_encoded(Bytes::from(filtered)),
     );
     let owner_velo = owner.velo.clone();
-    *uds.on_max_message_size.lock().unwrap() = Some(Box::new(move || {
+    *uds.on_max_message_size.lock() = Some(Box::new(move || {
         owner_velo.register_peer(tcp_only_consumer).unwrap();
         assert_eq!(
             owner_velo.peer_transports(consumer_id),
@@ -1199,7 +1198,7 @@ async fn a_capability_lost_before_dispatch_refuses_and_discards_the_staged_paylo
     let av = a.velo.clone();
     let ran = Arc::new(AtomicU64::new(0));
     let nr = ran.clone();
-    *uds.before_response.lock().unwrap() = Some(Box::new(move || {
+    *uds.before_response.lock() = Some(Box::new(move || {
         av.register_peer(old).unwrap();
         nr.fetch_add(1, Ordering::SeqCst);
     }));
@@ -1596,7 +1595,7 @@ async fn a_downgrade_in_progress_refuses_a_staged_named_send() {
     );
     let (reached, started) = tokio::sync::oneshot::channel();
     let (resume, pause) = std::sync::mpsc::channel();
-    *uds.after_register.lock().unwrap() = Some(Box::new(move || {
+    *uds.after_register.lock() = Some(Box::new(move || {
         reached.send(()).unwrap();
         pause.recv_timeout(Duration::from_secs(8)).unwrap();
     }));
@@ -1813,7 +1812,7 @@ async fn a_get_cancelled_during_a_pull_ends_its_lease() {
     let handle = owner.velo.register_data(Bytes::from(vec![1; 300 * 1024]));
     let (reached, started) = tokio::sync::oneshot::channel();
     let (resume, pause) = std::sync::mpsc::channel();
-    *uds.hold_chunk.lock().unwrap() = Some(Box::new(move || {
+    *uds.hold_chunk.lock() = Some(Box::new(move || {
         reached.send(()).unwrap();
         pause.recv_timeout(Duration::from_secs(8)).unwrap();
     }));
@@ -1855,7 +1854,7 @@ async fn a_get_into_cancelled_during_a_pull_ends_its_lease() {
     let handle = owner.velo.register_data(Bytes::from(vec![1; 300 * 1024]));
     let (reached, started) = tokio::sync::oneshot::channel();
     let (resume, pause) = std::sync::mpsc::channel();
-    *uds.hold_chunk.lock().unwrap() = Some(Box::new(move || {
+    *uds.hold_chunk.lock() = Some(Box::new(move || {
         reached.send(()).unwrap();
         pause.recv_timeout(Duration::from_secs(8)).unwrap();
     }));
@@ -1901,7 +1900,7 @@ async fn a_get_cancelled_before_its_acquire_answer_keeps_the_lease() {
     let handle = owner.velo.register_data(Bytes::from(vec![1; 300 * 1024]));
     let (reached, started) = tokio::sync::oneshot::channel();
     let (resume, pause) = std::sync::mpsc::channel();
-    *uds.hold_first_response.lock().unwrap() = Some(Box::new(move || {
+    *uds.hold_first_response.lock() = Some(Box::new(move || {
         reached.send(()).unwrap();
         pause.recv_timeout(Duration::from_secs(8)).unwrap();
     }));
@@ -1964,7 +1963,7 @@ async fn a_completed_downgrade_is_not_undone_by_an_earlier_registration() {
     );
     let (reached, started) = tokio::sync::oneshot::channel();
     let (resume, pause) = std::sync::mpsc::channel();
-    *uds.after_register.lock().unwrap() = Some(Box::new(move || {
+    *uds.after_register.lock() = Some(Box::new(move || {
         reached.send(()).unwrap();
         pause.recv_timeout(Duration::from_secs(8)).unwrap();
     }));
