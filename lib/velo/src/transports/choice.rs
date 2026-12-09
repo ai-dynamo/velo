@@ -60,13 +60,16 @@ pub enum TransportChoiceError {
     /// cannot fetch on the named route or it is any named `_hello` over the
     /// threshold, from the handshake or from a caller.
     #[error(
-        "a payload of {len} bytes is over the staging threshold of {threshold} bytes; \
-         the receiver cannot fetch staged payloads on transport {transport}"
+        "a payload of {len} bytes is over the staging threshold of {threshold} bytes, and the \
+         send named on transport {transport} cannot stage it: the receiver's record does not \
+         list `velo.routed-fetch/1`, or the payload is a `_hello`, which a named send never \
+         stages"
     )]
     WouldStage {
         /// The transport the send named.
         transport: TransportKey,
-        /// The payload's length.
+        /// The length of the refused payload: the send's own, or the
+        /// `_hello`'s when the handshake before the send was refused.
         len: usize,
         /// The staging threshold.
         threshold: usize,
@@ -209,6 +212,25 @@ mod messenger_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `WouldStage` has two causes: a receiver without routed fetch, and a
+    /// named `_hello` over the threshold, which is refused whatever the
+    /// receiver supports. Its text names both. It named the receiver only,
+    /// so a caller refused for a `_hello` looked at the receiver's
+    /// capabilities for a fault that was not there.
+    #[test]
+    fn would_stage_names_both_causes() {
+        let text = TransportChoiceError::WouldStage {
+            transport: TransportKey::from("uds"),
+            len: 2,
+            threshold: 1,
+        }
+        .to_string();
+        assert!(
+            text.contains(ROUTED_FETCH) && text.contains("`_hello`"),
+            "{text}"
+        );
+    }
 
     /// Every index in range reads its own bit, and an index past the mask is
     /// not served rather than a panic on the shift.
