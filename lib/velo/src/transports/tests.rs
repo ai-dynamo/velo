@@ -2368,6 +2368,8 @@ mod route_guard {
         capacity: Box<dyn Fn() -> Option<usize> + Send + Sync>,
         /// `lanes` and `check_health`.
         query: Box<dyn Fn() + Send + Sync>,
+        /// `register` and `unregister`: gets the call's name.
+        peer: Box<dyn Fn(&'static str) + Send + Sync>,
     }
 
     impl Default for Hooks {
@@ -2379,6 +2381,7 @@ mod route_guard {
                 }),
                 capacity: Box::new(|| Some(1)),
                 query: Box::new(|| {}),
+                peer: Box::new(|_| {}),
             }
         }
     }
@@ -2398,7 +2401,11 @@ mod route_guard {
             make_peer_info(&["guard"]).worker_address().clone()
         }
         fn register(&self, _: PeerInfo) -> Result<(), TransportError> {
+            (self.hooks.peer)("register");
             Ok(())
+        }
+        fn unregister(&self, _: InstanceId) {
+            (self.hooks.peer)("unregister");
         }
         fn send_message(
             &self,
@@ -2510,6 +2517,7 @@ mod route_guard {
                     fail_kept();
                 }
             }),
+            ..Hooks::default()
         }
     }
 
@@ -3489,6 +3497,43 @@ mod route_guard {
             "the transport's panic must propagate"
         );
         assert!(b.is_registered(id));
+    }
+
+    /// An unregister drops the removed record after every transport forgot
+    /// the peer. A record's drop can register the same peer. The record
+    /// dropped before the transports were told, so the unregister took the
+    /// worker entry and the transport state of the new registration, and left
+    /// its route: a send passed the route to a transport that no longer knew
+    /// the peer.
+    #[tokio::test]
+    async fn a_removed_peer_record_can_register_its_peer_when_it_drops() {
+        let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let (b, id) = backend_with(Hooks {
+            peer: Box::new(move |call| log.lock().push(call)),
+            ..Hooks::default()
+        })
+        .await;
+        let encoded = make_peer_info(&["guard"]).worker_address().to_bytes();
+        let again = PeerInfo::new(id, WorkerAddress::from_encoded(encoded.clone()));
+        let c = b.clone();
+        b.register_peer(record_that_runs(id, encoded, move || {
+            c.register_peer(again).unwrap()
+        }))
+        .unwrap();
+        calls.lock().clear();
+        b.unregister_peer(id);
+        assert_eq!(
+            *calls.lock(),
+            ["unregister", "register"],
+            "the transport's calls for the peer, in order"
+        );
+        assert!(b.is_registered(id), "the route of the drop's registration");
+        assert_eq!(
+            b.try_translate_worker_id(id.worker_id()).ok(),
+            Some(id),
+            "the worker entry of the drop's registration"
+        );
     }
 
     /// `route_capacity` and `reply_capacity` ask the transport after they

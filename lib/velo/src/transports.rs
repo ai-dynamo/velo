@@ -1433,7 +1433,9 @@ impl VeloBackend {
         // Routes first, so a new send fails here and does not reach a
         // transport that is closing the peer's connections. The observer is
         // told under the route's entry, as `register_peer` tells it. The
-        // removed record drops after the entry, as in `register_peer`.
+        // removed record drops last, after every transport forgot the peer:
+        // its bytes can run caller code when they drop, and a registration
+        // of this peer from there must not lose its state to this call.
         let removed: Option<(InstanceId, PeerInfo)>;
         let route = self.primary_transport.entry(instance_id);
         removed = self.peers.remove(&instance_id);
@@ -1445,7 +1447,6 @@ impl VeloBackend {
             dashmap::Entry::Occupied(route) => drop(route.remove()),
             dashmap::Entry::Vacant(route) => drop(route),
         }
-        drop(removed);
         self.alternative_transports.remove(&instance_id);
         self.workers
             .remove_if(&instance_id.worker_id(), |_, id| *id == instance_id);
@@ -1458,6 +1459,7 @@ impl VeloBackend {
             transport.unregister(instance_id);
         }
         tracing::debug!(peer = %instance_id, "Unregistered peer");
+        drop(removed);
     }
 
     /// `unregister_peer` stopped after its first step: the route is gone and
