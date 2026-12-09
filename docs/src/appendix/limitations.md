@@ -179,6 +179,20 @@ These cases are left out:
 - **A transport that calls the runtime itself** from `send_message`,
   `max_message_size` or `lanes`, instead of reporting through the handler it
   was given. The `Transport` docs forbid it.
+- **A frame that a transport frees inside a later send without a report.**
+  Its header, payload and handler drop under that send's route guard. A drop
+  that registers that peer waits for the guard that its own thread holds.
+  TCP, UDS, gRPC, QUIC and UCX can do this when a send drops a dead
+  connection. They report the frames that wait in its admission gate. The
+  connection's task fails the frames already in its channel, outside the
+  send. When that task ended without doing so, because its runtime shut
+  down or it panicked, the send frees those frames without a report. velo
+  builds no payload that runs caller code when it drops: `Bytes::from_owner`
+  is used only in tests. The `Transport` docs require a report, and
+  `an_earlier_frame_the_transport_reports_in_a_later_send_drops_outside_the_route`
+  shows that a report is enough. A transport could keep such a connection
+  until `shutdown` or `unregister` frees it. None does: that changes five
+  transports for a state that only a dead runtime or a panic leaves.
 - **Several handlers that panic in one send.** Every report still runs. The
   first panic propagates after the last report. Each later panic is logged at
   `error` and dropped, because only one panic can propagate.
@@ -186,9 +200,9 @@ These cases are left out:
   do not arise.
 - **Three or more reports in one send.** Two reports wait on the stack, and
   the rest go to a `Vec`. It allocates when the third report arrives, and
-  grows the way a `Vec` does after that. TCP can report that many
-  when it fails a dead connection's queued frames. That path already
-  allocates an error string for each report.
+  grows the way a `Vec` does after that. TCP can report that many when it
+  fails the frames that wait in a dead connection's admission gate. That
+  path already allocates an error string for each report.
 - **Checked by reading, not by a test.** The other places that take a route
   guard read the route's fields or call `Transport::key` only. A route that a
   registration replaces or an unregister removes holds only transports that

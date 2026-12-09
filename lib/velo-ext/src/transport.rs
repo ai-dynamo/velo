@@ -302,7 +302,9 @@ pub enum ShutdownPolicy {
 /// peer's route. So these, and [`lanes`](Transport::lanes), must not call back
 /// into the runtime to send, register or unregister a peer. Report a failure
 /// through the [`TransportErrorHandler`] the send was given instead: the
-/// runtime runs it after it lets go of the route.
+/// runtime runs it after it lets go of the route. If one of these methods
+/// gives up a frame from an earlier send, report that frame through its own
+/// handler too, because a frame dropped there drops under the route.
 pub trait Transport: Send + Sync {
     /// Unique key identifying this transport (e.g. `"tcp"`, `"grpc"`).
     fn key(&self) -> TransportKey;

@@ -3445,4 +3445,477 @@ mod route_guard {
             "(probe, route free when its report ran)"
         );
     }
+
+    /// A caller's handler that says whether the shard was free when it
+    /// ran, and owns a drop probe.
+    struct Reporting {
+        ran: flume::Sender<(&'static str, bool)>,
+        backend: std::sync::Weak<VeloBackend>,
+        id: InstanceId,
+        _probe: Probe,
+    }
+
+    impl TransportErrorHandler for Reporting {
+        fn on_error(&self, _: Bytes, _: Bytes, _: String) {
+            let free = self
+                .backend
+                .upgrade()
+                .is_none_or(|b| shard_is_free(&b, self.id));
+            let _ = self.ran.send(("report", free));
+        }
+    }
+
+    fn plain_frame() -> OutboundFrame {
+        OutboundFrame {
+            header: Bytes::new(),
+            payload: Bytes::new(),
+            message_type: MessageType::Message,
+        }
+    }
+
+    /// A report made outside any send runs at once: the thread's hold
+    /// slot is empty.
+    fn assert_no_hold_is_left_open(case: &str) {
+        let probe = Arc::new(CountingErrorHandler::default());
+        SendErrorHandler::new(probe.clone())
+            .0
+            .on_error(Bytes::new(), Bytes::new(), String::new());
+        assert_eq!(
+            probe.calls.load(Ordering::SeqCst),
+            1,
+            "{case}: a hold was left open on this thread"
+        );
+    }
+
+    /// A later send fails an earlier send's pending admission, as TCP's
+    /// reap of a dead connection does (`gate.fail_all`). The earlier
+    /// frame's report runs once with the shard free, and its frame and
+    /// handler drop with the shard free.
+    async fn a_later_send_fails_an_earlier_pending_admission(metrics: Option<Arc<VeloMetrics>>) {
+        let (tx, rx) = flume::bounded::<KeptSend>(1);
+        let gate = AdmissionGate::new(tx, tokio::runtime::Handle::current());
+        // Fill the one slot, so the next frame waits in the gate.
+        assert!(
+            gate.send((Bytes::new(), Bytes::new(), Arc::new(NoopErrorHandler)))
+                .is_admitted()
+        );
+        let sends = AtomicUsize::new(0);
+        let transport = TestTransport {
+            key: TransportKey::from("guard"),
+            hooks: Hooks {
+                send: Box::new(move |frame| {
+                    // The channel stays open and full.
+                    let _open = &rx;
+                    if sends.fetch_add(1, Ordering::SeqCst) == 0 {
+                        gate.send(frame)
+                    } else {
+                        gate.fail_all(AdmissionError::ConnectionReplaced);
+                        drop(frame);
+                        SendOutcome::Admitted
+                    }
+                }),
+                ..Hooks::default()
+            },
+        };
+        let (b, _streams) = VeloBackend::new(vec![Arc::new(transport)], metrics)
+            .await
+            .unwrap();
+        let b = Arc::new(b);
+        let peer = make_peer_info(&["guard"]);
+        let id = peer.instance_id();
+        b.register_peer(peer).unwrap();
+
+        let probes = Probes::new(&b, id);
+        let (ran_tx, ran) = flume::unbounded();
+        let handler = SendErrorHandler::new(Arc::new(Reporting {
+            ran: ran_tx,
+            backend: Arc::downgrade(&b),
+            id,
+            _probe: probes.probe("handler"),
+        }));
+        let first = b
+            .send_routed(id, Route::Primary, 0, probes.frame(), handler)
+            .unwrap();
+        let admission = first.into_pending().expect("the frame waits in the gate");
+        assert_eq!(admission.state(), AdmissionState::Pending);
+        drop(admission);
+        assert!(probes.seen().is_empty(), "the queued frame dropped early");
+
+        let second = b
+            .send_routed(
+                id,
+                Route::Primary,
+                0,
+                plain_frame(),
+                SendErrorHandler::new(Arc::new(NoopErrorHandler)),
+            )
+            .unwrap();
+        assert!(matches!(second, SendOutcome::Admitted));
+        assert_eq!(
+            ran.try_iter().collect::<Vec<_>>(),
+            [("report", true)],
+            "the earlier frame's report: once, with the shard free"
+        );
+        assert_eq!(
+            probes.seen(),
+            [("handler", true), ("header", true), ("payload", true)],
+            "(value, shard free when dropped)"
+        );
+        assert_no_hold_is_left_open("later send fails earlier admission");
+    }
+
+    #[tokio::test]
+    async fn a_later_send_that_fails_an_earlier_pending_admission_keeps_it_past_the_route() {
+        a_later_send_fails_an_earlier_pending_admission(None).await;
+    }
+
+    /// The same, with metrics on: the failed admission counts one rejection.
+    #[tokio::test]
+    async fn a_later_send_that_fails_an_earlier_pending_admission_counts_one_rejection() {
+        let registry = prometheus::Registry::new();
+        let metrics = Arc::new(VeloMetrics::register(&registry).unwrap());
+        a_later_send_fails_an_earlier_pending_admission(Some(metrics)).await;
+        assert_eq!(
+            crate::observability::test_helpers::MetricSnapshot::from_registry(&registry).counter(
+                "velo_transport_rejections_total",
+                &[("transport", "guard"), ("reason", "send_error")],
+            ),
+            1.0,
+            "one failed admission, one rejection"
+        );
+    }
+
+    /// With metrics on, a transport that drops its copies at once still
+    /// leaves the backend's copies as the last ones, past the guard.
+    #[tokio::test]
+    async fn with_metrics_an_admitted_frame_the_transport_drops_is_freed_outside_the_route() {
+        let registry = prometheus::Registry::new();
+        let metrics = Arc::new(VeloMetrics::register(&registry).unwrap());
+        let transport = TestTransport {
+            key: TransportKey::from("guard"),
+            hooks: Hooks {
+                send: Box::new(|frame| {
+                    drop(frame);
+                    SendOutcome::Admitted
+                }),
+                ..Hooks::default()
+            },
+        };
+        let (b, _streams) = VeloBackend::new(vec![Arc::new(transport)], Some(metrics))
+            .await
+            .unwrap();
+        let b = Arc::new(b);
+        let peer = make_peer_info(&["guard"]);
+        let id = peer.instance_id();
+        b.register_peer(peer).unwrap();
+        let probes = Probes::new(&b, id);
+        for route in [Route::Primary, Route::Reply(None)] {
+            // Within the test transport's capacity of 1.
+            let frame = OutboundFrame {
+                header: probes.bytes("header", Bytes::new()),
+                payload: probes.bytes("payload", Bytes::from_static(b"p")),
+                message_type: MessageType::Message,
+            };
+            let sent = b
+                .send_routed(id, route, 0, frame, probes.handler())
+                .unwrap();
+            assert!(matches!(sent, SendOutcome::Admitted));
+            assert_eq!(
+                probes.seen(),
+                [("handler", true), ("header", true), ("payload", true)],
+                "{route:?}: (value, shard free when dropped)"
+            );
+        }
+    }
+
+    /// Every arrangement of kept reports, panicking handlers and a
+    /// panicking send: each report runs once, in order, with the route
+    /// free; the send's panic propagates before a handler's, and the
+    /// first handler's before a later one's; no hold stays open.
+    #[tokio::test]
+    async fn every_report_runs_once_whatever_panics() {
+        let mut cases = 0usize;
+        for n in 0..=7usize {
+            let masks: Vec<u32> = if n <= 3 {
+                (0..(1u32 << n)).collect()
+            } else {
+                let all = (1u32 << n) - 1;
+                vec![
+                    0,
+                    1,
+                    1 << (n - 1),
+                    all,
+                    0b101 & all,
+                    1 << 2,
+                    (1 << 2) | (1 << (n - 1)),
+                ]
+            };
+            for mask in masks {
+                for send_panics in [false, true] {
+                    cases += 1;
+                    let case = format!("n={n} mask={mask:#b} send_panics={send_panics}");
+                    let kept = parking_lot::Mutex::new(Vec::new());
+                    let (b, id) = backend(move |frame| {
+                        let mut queue = kept.lock();
+                        if queue.len() < n {
+                            queue.push(frame);
+                            return;
+                        }
+                        let previous = std::mem::take(&mut *queue);
+                        drop(queue);
+                        for frame in previous {
+                            fail(frame);
+                        }
+                        drop(frame);
+                        if send_panics {
+                            panic!("send panics");
+                        }
+                    })
+                    .await;
+                    let (tx, rx) = flume::unbounded();
+                    for i in 0..n {
+                        let c = b.clone();
+                        let tx = tx.clone();
+                        send(
+                            &b,
+                            id,
+                            callback(move || {
+                                tx.send((i, route_is_free(&c, id))).unwrap();
+                                if mask & (1 << i) != 0 {
+                                    std::panic::panic_any(i);
+                                }
+                            }),
+                        );
+                    }
+                    assert!(
+                        rx.try_recv().is_err(),
+                        "{case}: a kept frame was reported early"
+                    );
+                    let outcome = catch_unwind(AssertUnwindSafe(|| {
+                        send(&b, id, Arc::new(NoopErrorHandler))
+                    }));
+                    let ran: Vec<_> = rx.try_iter().collect();
+                    let expected: Vec<_> = (0..n).map(|i| (i, true)).collect();
+                    assert_eq!(
+                        ran, expected,
+                        "{case}: (report, route free), once each, in order"
+                    );
+                    match outcome {
+                        Ok(()) => assert!(
+                            !send_panics && mask == 0,
+                            "{case}: a panic did not propagate"
+                        ),
+                        Err(panic) if send_panics => assert_eq!(
+                            panic.downcast_ref::<&str>(),
+                            Some(&"send panics"),
+                            "{case}: the send's panic must propagate"
+                        ),
+                        Err(panic) => assert_eq!(
+                            panic.downcast_ref::<usize>(),
+                            Some(&(mask.trailing_zeros() as usize)),
+                            "{case}: the first handler's panic must propagate"
+                        ),
+                    }
+                    assert!(route_is_free(&b, id), "{case}: the route stayed locked");
+                    assert_no_hold_is_left_open(&case);
+                }
+            }
+        }
+        assert!(cases >= 60, "{cases} cases");
+    }
+
+    /// A later handler's panic payload whose own drop panics. `deliver`
+    /// drops that payload in a `catch_unwind` of its own. Dropped outside
+    /// one, its panic left the delivery loop, and the reports behind it
+    /// never ran.
+    #[tokio::test]
+    async fn a_panic_payload_that_panics_on_drop_does_not_lose_the_reports_behind_it() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                if !std::thread::panicking() {
+                    panic!("the payload's drop panics");
+                }
+            }
+        }
+        let n = 4;
+        let kept = parking_lot::Mutex::new(Vec::new());
+        let (b, id) = backend(move |frame| {
+            let mut queue = kept.lock();
+            if queue.len() < n {
+                queue.push(frame);
+                return;
+            }
+            let previous = std::mem::take(&mut *queue);
+            drop(queue);
+            for frame in previous {
+                fail(frame);
+            }
+            drop(frame);
+        })
+        .await;
+        let (tx, rx) = flume::unbounded();
+        for i in 0..n {
+            let tx = tx.clone();
+            send(
+                &b,
+                id,
+                callback(move || {
+                    tx.send(i).unwrap();
+                    match i {
+                        0 => panic!("the first handler panics"),
+                        1 => std::panic::panic_any(Bomb),
+                        _ => {}
+                    }
+                }),
+            );
+        }
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            send(&b, id, Arc::new(NoopErrorHandler))
+        }));
+        assert!(outcome.is_err(), "a panic must propagate");
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [0, 1, 2, 3],
+            "every report runs once"
+        );
+        assert_no_hold_is_left_open("payload drop panics");
+    }
+
+    /// A nested send whose transport reports its frame and then panics. It
+    /// runs from a payload destructor inside an outer send's hold, after
+    /// the outer send kept an earlier frame's report. The panic crosses
+    /// the nested hold, which catches nothing. The outer hold still
+    /// delivers both reports once, and leaves no hold open.
+    #[tokio::test]
+    async fn a_nested_send_that_panics_does_not_lose_the_outer_reports() {
+        let kept = parking_lot::Mutex::new(None::<KeptSend>);
+        let sends = AtomicUsize::new(0);
+        let (b, id) = backend(move |frame| match sends.fetch_add(1, Ordering::SeqCst) {
+            // The earlier send: keep its frame.
+            0 => *kept.lock() = Some(frame),
+            // The outer send: report the earlier frame, and drop this
+            // one, so the backend's copy of its payload is the last.
+            1 => {
+                let earlier = kept.lock().take().unwrap();
+                fail(earlier);
+                drop(frame);
+            }
+            // The nested send, from the payload's destructor.
+            _ => {
+                fail(frame);
+                panic!("nested transport panics");
+            }
+        })
+        .await;
+        let (tx, rx) = flume::unbounded();
+        let report = |name: &'static str| {
+            let c = b.clone();
+            let tx = tx.clone();
+            callback(move || tx.send((name, route_is_free(&c, id))).unwrap())
+        };
+        send(&b, id, report("earlier"));
+        assert!(rx.try_recv().is_err(), "the kept frame was reported early");
+
+        let c = b.clone();
+        let nested_handler = report("nested");
+        let owner = OnDrop(Some(move || send(&c, id, nested_handler)));
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            b.send_routed(
+                id,
+                Route::Primary,
+                0,
+                OutboundFrame {
+                    header: Bytes::new(),
+                    payload: Bytes::from_owner(owner),
+                    message_type: MessageType::Message,
+                },
+                SendErrorHandler::new(Arc::new(NoopErrorHandler)),
+            )
+            .map(drop)
+        }));
+        let panic = outcome.expect_err("the nested send's panic must propagate");
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"nested transport panics")
+        );
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [("earlier", true), ("nested", true)],
+            "(report, route free), once each"
+        );
+        assert!(route_is_free(&b, id));
+        assert_no_hold_is_left_open("nested send panics");
+    }
+
+    /// Three reports in one send allocate once: the third goes to the
+    /// overflow `Vec`. The limitations chapter states this cost.
+    #[tokio::test]
+    async fn a_send_that_carries_three_reports_allocates_once() {
+        // An array, so the transport itself allocates nothing.
+        let kept = parking_lot::Mutex::new([None, None]);
+        let (b, id) = backend(move |frame: KeptSend| {
+            let mut queue = kept.lock();
+            for slot in queue.iter_mut() {
+                if slot.is_none() {
+                    *slot = Some(frame);
+                    return;
+                }
+            }
+            let previous = std::mem::take(&mut *queue);
+            drop(queue);
+            for (h, p, cb) in previous.into_iter().flatten() {
+                cb.on_error(h, p, String::new());
+            }
+            let (h, p, cb) = frame;
+            cb.on_error(h, p, String::new());
+        })
+        .await;
+        let calls = Arc::new(CountingErrorHandler::default());
+        let cb = SendErrorHandler::new(calls.clone());
+        let go = || {
+            b.send_routed(id, Route::Primary, 0, plain_frame(), cb.clone())
+                .unwrap()
+        };
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            for _ in 0..3 {
+                drop(go()); // warm: keep, keep, report three
+            }
+            let (_, keep1) = crate::test_alloc::allocations_in(go);
+            let (_, keep2) = crate::test_alloc::allocations_in(go);
+            let (_, three) = crate::test_alloc::allocations_in(go);
+            assert_eq!(calls.calls.load(Ordering::SeqCst), 6);
+            assert_eq!((keep1, keep2, three), (0, 0, 1));
+        });
+    }
+
+    /// A transport that gives up an earlier send's frame inside a later
+    /// send reports it through that frame's handler, as the `Transport`
+    /// docs require. The hold then keeps the frame, and every value drops
+    /// with the shard free. A frame freed without a report drops under the
+    /// later send's route instead. The limitations chapter says when the
+    /// in-tree transports do that.
+    #[tokio::test]
+    async fn an_earlier_frame_the_transport_reports_in_a_later_send_drops_outside_the_route() {
+        let kept = parking_lot::Mutex::new(None::<KeptSend>);
+        let (b, id) = backend(move |frame| {
+            let earlier = kept.lock().replace(frame);
+            if let Some(earlier) = earlier {
+                fail(earlier);
+            }
+        })
+        .await;
+        let probes = Probes::new(&b, id);
+        let sent = b
+            .send_routed(id, Route::Primary, 0, probes.frame(), probes.handler())
+            .unwrap();
+        assert!(matches!(sent, SendOutcome::Admitted));
+        assert!(probes.seen().is_empty(), "the kept frame dropped early");
+        send(&b, id, Arc::new(NoopErrorHandler));
+        assert_eq!(
+            probes.seen(),
+            [("handler", true), ("header", true), ("payload", true)],
+            "(value, shard free when dropped)"
+        );
+    }
 }

@@ -138,7 +138,12 @@ Three rules make that guard safe:
    exiting.
 3. No caller value (a frame's header or payload, a caller's handler, a peer
    record) loses its last reference under a route guard. Its drop can run the
-   caller's code, which can send or register a peer.
+   caller's code, which can send or register a peer. This covers a frame from
+   an earlier send that the transport gives up inside a later send only if
+   the transport reports it. A frame freed without a report drops under the
+   later send's guard. The
+   [limitations](../appendix/limitations.md#a-sends-failure-report-cases-the-route-guard-rules-leave-out)
+   chapter says when the in-tree transports do that.
 
 The other exceptions: the per-peer `registration_locks` mutex held across
 `Transport::register` (safe because `Transport::register` must not call back
@@ -147,14 +152,15 @@ a callee that must not block or call back (rule 2).
 
 - A transport can report a failure while a send holds the route guard: in
   `send_message`, in `max_message_size` for a reply, through an admission
-  that has already failed, or for an earlier send, as TCP fails a dead
-  connection's queued frames when a send reaps it. So the whole send runs in
-  a report hold (`with_report_hold`). Each failure reported on that thread
-  waits in a list on the send's stack, and runs after the guard drops. The
-  thread-local that points at the list has no destructor, so it still works
-  while the thread's other thread-locals are torn down. Each report runs in
-  its own `catch_unwind`. Build a `SendErrorHandler` once per handler: a
-  wrapper per send is an allocation per message.
+  that has already failed, or for an earlier send, as TCP fails the frames
+  that wait in a dead connection's admission gate when a send reaps it. So
+  the whole send runs in a report hold (`with_report_hold`). Each failure
+  reported on that thread waits in a list on the send's stack, and runs
+  after the guard drops. The thread-local that points at the list has no
+  destructor, so it still works while the thread's other thread-locals are
+  torn down. Each report runs in its own `catch_unwind`. Build a
+  `SendErrorHandler` once per handler: a wrapper per send is an allocation
+  per message.
 - The send takes copies of the frame and the handler before the guard, and
   drops them after it. A refusal hands the frame back instead of dropping it,
   and the admission bookkeeping runs after the guard too. A replaced or

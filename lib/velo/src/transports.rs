@@ -1757,7 +1757,14 @@ impl HeldReports {
             if let Err(panic) = ran {
                 match first {
                     None => first = Some(panic),
-                    Some(_) => log_dropped_panic(&panic),
+                    Some(_) => {
+                        log_dropped_panic(&panic);
+                        // A payload's drop can panic too. Keep it inside the
+                        // loop, so the reports behind it still run.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            drop(panic)
+                        }));
+                    }
                 }
             }
         }
