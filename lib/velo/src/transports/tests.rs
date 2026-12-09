@@ -4116,7 +4116,12 @@ mod route_guard {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             send(&b, id, Arc::new(NoopErrorHandler))
         }));
-        assert!(outcome.is_err(), "a panic must propagate");
+        let panic = outcome.expect_err("a panic must propagate");
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"the first handler panics"),
+            "the first handler's panic must propagate, not one from the cleanup"
+        );
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
             [0, 1, 2, 3],
