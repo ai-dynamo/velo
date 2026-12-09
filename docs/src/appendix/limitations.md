@@ -232,7 +232,7 @@ outside a contract or costs more to cover than it is worth.
 
 ## Re-registering an instance ID does not move live connections
 
-**What happens.** Re-registering an existing `InstanceId` with a new endpoint updates the transport's peer map, but already-open TCP, UDS, QUIC, and gRPC connections keep their original endpoint, and ZMQ and UCX dial lazily on first use. A staged named frame admitted while `fetches_on_route` is true can therefore still reach an older endpoint if the same `InstanceId` was reused across mixed-version records. The reverse happens on UCX: its worker looks the endpoint up when it takes a frame from its queue, so a frame queued before the new record arrived goes to the new record's endpoint.
+**What happens.** Re-registering an existing `InstanceId` with a new endpoint updates the transport's peer map, but already-open TCP, UDS, QUIC, and gRPC connections keep their original endpoint, and ZMQ and UCX dial lazily on first use. A ZMQ socket that a send has opened keeps its endpoint as well. ZMQ replaces it only after a send on it fails, or when the peer is unregistered. A staged named frame admitted while `fetches_on_route` is true can therefore still reach an older endpoint if the same `InstanceId` was reused across mixed-version records. The reverse happens on UCX: its worker looks the endpoint up when it takes a frame from its queue, so a frame queued before the new record arrived goes to the new record's endpoint.
 
 **When.** One `InstanceId` is registered with two different records, one of them from a velo release before routed-fetch support. Normal operation assigns a fresh `InstanceId` to every process.
 
