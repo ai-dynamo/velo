@@ -50,13 +50,6 @@ process. Now in `DataStore::end_lease` the call that takes a count
 to 0 calls `try_free`. Counts change under a read guard on the slot's `DashMap`
 shard, and `try_free` compares both under its write lock.
 
-Another failure: an earlier supported registration, paused after one transport
-took its endpoint, published after a later downgrade had finished. It read a
-downgrade count of zero and raised the flag, and a staged frame reached the
-downgraded endpoint (`a_completed_downgrade_is_not_undone_by_an_earlier_registration`).
-Now `VeloBackend` serializes `register_peer` per peer so registrations of one
-peer run one at a time.
-
 **Test.** Start both sides on a `std::sync::Barrier`, for a few thousand rounds,
 and run the test 50 times. Read a gauge while every thread waits at the next
 barrier, and compare it with the true count. For a check, change the state
@@ -390,13 +383,6 @@ ends by itself.
   the batch, so a read when the batch reached the capture gave 0. The consumer
   counts a slot closed in `velo_streaming_mux_live_slots` after it hands the
   reader the terminal, so a read when the reader's channel closed gave 1.
-- To show that a send gave no frame to a transport, count where the frame
-  leaves the sender. The receiver's inbound count rises only when the frame
-  arrives. Two downgrade tests read that count when the refused send
-  returned, and passed with a frame on its way. They now read
-  `CappedUds::outbound_messages` before and after the send:
-  `a_downgrade_in_progress_refuses_a_staged_named_send`
-  (`lib/velo/tests/transport_choice/staged.rs`).
 - A barrier proves an event was handled only if the event brings the loop
   there. An event dropped early, or handled in a wake past the barrier, leaves
   the loop to arrive at some later wake.
@@ -476,16 +462,6 @@ work, a short timeout, or an arranged wake.
   `record_frame` left the sender's `stopped()` waiting for an acknowledgement.
 - Hold a watchdog with `DrainSignal::hold_watchdog` (test builds) until the
   records the test needs have arrived, or in a byte-budget test have been read.
-- To show that a thread waits, wait until it reaches the wait, then check for
-  a while that it does not finish. A sleep and one check prove nothing: a
-  thread that has not started has not finished either, so on a loaded host
-  the check passes with the lock removed. A second registration of a peer has
-  reached the per-peer lock when the registration contention count has risen
-  by one (`Velo::registration_contentions`, `test-helpers`):
-  `a_completed_downgrade_is_not_undone_by_an_earlier_registration`
-  (`lib/velo/tests/transport_choice/staged.rs`). The count rises only when a
-  registration finds the lock held. A count of the lock's `Arc` shows a
-  clone, not a lock attempt.
 - A watch for an event that must not happen makes its last check at or
   after its deadline. A `while now < end` loop makes no check when the
   thread runs late after it set `end`. A test of a cancelled GET watched the

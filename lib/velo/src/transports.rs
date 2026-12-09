@@ -168,7 +168,7 @@ pub(crate) struct VeloBackend {
     /// Registrations, of any peer, that found the peer's registration lock
     /// held. Tests wait for this to rise, not for the lock's `Arc` count: a
     /// count of the `Arc` shows a clone, not a lock attempt (gotcha 8).
-    #[cfg(any(test, feature = "test-helpers"))]
+    #[cfg(test)]
     registration_contentions: std::sync::atomic::AtomicUsize,
     alternative_transports: DashMap<InstanceId, Vec<TransportKey>>,
     workers: DashMap<WorkerId, InstanceId>,
@@ -457,7 +457,7 @@ impl VeloBackend {
                 priorities: Mutex::new(priorities),
                 primary_transport: DashMap::new(),
                 registration_locks: DashMap::new(),
-                #[cfg(any(test, feature = "test-helpers"))]
+                #[cfg(test)]
                 registration_contentions: std::sync::atomic::AtomicUsize::new(0),
                 alternative_transports: DashMap::new(),
                 workers: DashMap::new(),
@@ -657,10 +657,9 @@ impl VeloBackend {
             // The transport the send will use: no peer lookup, so the named
             // path reads an index. A send to a peer not registered on it
             // fails at the send, not here.
-            Route::Named(origin)
-            | Route::NamedStaged(origin)
-            | Route::Reply(Some(origin))
-            | Route::StrictReply(origin) => origin,
+            Route::Named(origin) | Route::Reply(Some(origin)) | Route::StrictReply(origin) => {
+                origin
+            }
         };
         self.by_index
             .get(origin_slot(origin))
@@ -796,7 +795,7 @@ impl VeloBackend {
                 // passed, for example during its `_hello`, still gets the
                 // typed error.
                 Err(match route {
-                    Route::Named(_) | Route::NamedStaged(_) => {
+                    Route::Named(_) => {
                         anyhow::Error::new(TransportChoiceError::PeerNotRegistered { peer: target })
                     }
                     _ => VeloBackendError::InstanceNotRegistered(target).into(),
@@ -904,22 +903,6 @@ impl VeloBackend {
             Route::Named(origin) => {
                 let error = TransportChoiceError::NotServedByPeer {
                     peer: target,
-                    transport: self.key_of(origin),
-                };
-                return refuse(error.into(), header, payload, on_error);
-            }
-            Route::NamedStaged(origin) if peer.serves(origin) && peer.fetches_on_route => {
-                &self.by_index[origin_slot(origin)]
-            }
-            Route::NamedStaged(origin) if !peer.serves(origin) => {
-                let error = TransportChoiceError::NotServedByPeer {
-                    peer: target,
-                    transport: self.key_of(origin),
-                };
-                return refuse(error.into(), header, payload, on_error);
-            }
-            Route::NamedStaged(origin) => {
-                let error = choice::RoutedFetchRefused {
                     transport: self.key_of(origin),
                 };
                 return refuse(error.into(), header, payload, on_error);
@@ -1321,7 +1304,7 @@ impl VeloBackend {
     /// How many registrations, of any peer, found that peer's registration
     /// lock held and waited for it. A test that checks that a registration
     /// waits reads this first, then waits until it rises.
-    #[cfg(any(test, feature = "test-helpers"))]
+    #[cfg(test)]
     pub(crate) fn registration_contentions(&self) -> usize {
         self.registration_contentions
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -1332,6 +1315,12 @@ impl VeloBackend {
     /// The highest-priority compatible transport becomes the peer's *primary*.
     /// Returns [`VeloBackendError::NoCompatibleTransports`] if no transport
     /// can accept the peer's address.
+    ///
+    /// A registered peer keeps a capability that an earlier record listed
+    /// when `peer` does not list it. An instance id is one running process,
+    /// and the capabilities of a process are fixed in its build. So a record
+    /// without one is an incomplete record, as [`PeerInfo::new`] makes it,
+    /// and not a peer that lost the capability.
     pub fn register_peer(&self, peer: PeerInfo) -> Result<(), VeloBackendError> {
         let instance_id = peer.instance_id();
         // The record this registration replaces. A record's bytes can run
@@ -1347,17 +1336,15 @@ impl VeloBackend {
             locks: &self.registration_locks,
             peer: instance_id,
         };
-        // Registrations of one peer run one at a time, so the flag a send
-        // reads is the one the last registration published (I9). The map's
-        // shard guard ends with this statement: never wait for the lock
-        // while holding it.
+        // Registrations of one peer run one at a time. The map's shard guard
+        // ends with this statement: never wait for the lock while holding it.
         let lock = Arc::clone(&self.registration_locks.entry(instance_id).or_default());
         let _turn = match lock.try_lock() {
             Some(turn) => turn,
             None => {
                 // A contender that found the lock held. The tests wait for
                 // this, not for the Arc's count (gotcha 8).
-                #[cfg(any(test, feature = "test-helpers"))]
+                #[cfg(test)]
                 self.registration_contentions
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 lock.lock()
@@ -1376,11 +1363,6 @@ impl VeloBackend {
     ) -> Result<(), VeloBackendError> {
         let instance_id = peer.instance_id();
         let supports = peer.capabilities().contains(choice::ROUTED_FETCH);
-        let found = (!supports).then(|| {
-            self.primary_transport
-                .get_mut(&instance_id)
-                .map(|mut route| std::mem::replace(&mut route.fetches_on_route, false))
-        });
         let mut compatible_transports = Vec::new();
         let mut failures = Vec::new();
         for (key, transport) in self.transports.iter() {
@@ -1390,13 +1372,6 @@ impl VeloBackend {
             }
         }
         if compatible_transports.is_empty() {
-            if found == Some(Some(true))
-                && let Some(mut route) = self.primary_transport.get_mut(&instance_id)
-            {
-                // Every transport refused the record and kept what it held, so the
-                // route found here still sends where it did.
-                route.fetches_on_route = true;
-            }
             tracing::warn!(peer = %instance_id, ?failures, "No transport could register peer");
             return Err(VeloBackendError::NoCompatibleTransports);
         }
@@ -1430,11 +1405,16 @@ impl VeloBackend {
         // the backend's own: a send's error handler can register a peer.
         // The record this one replaces goes to the caller's slot, which
         // outlives the entry and the registration lock.
-        let route = self.primary_transport.entry(instance_id).insert(PeerRoute {
+        let entry = self.primary_transport.entry(instance_id);
+        // Read under the entry, so two registrations of one peer end with
+        // the capability whichever runs last.
+        let fetches_on_route = supports
+            || matches!(&entry, dashmap::Entry::Occupied(route) if route.get().fetches_on_route);
+        let route = entry.insert(PeerRoute {
             primary: primary_transport.clone(),
             primary_origin: self.index_of[&primary_transport_key],
             served,
-            fetches_on_route: supports,
+            fetches_on_route,
         });
         *replaced = self.peers.insert(instance_id, peer.clone());
         if let Some(observer) = self.peer_observer.get() {

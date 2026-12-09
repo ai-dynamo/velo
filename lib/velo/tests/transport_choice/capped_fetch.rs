@@ -27,7 +27,6 @@ pub(super) struct CappedUds {
     pub(super) before_response: Mutex<Option<Hook>>,
     pub(super) on_max_message_size: Mutex<Option<Hook>>,
     pub(super) before_message: Mutex<Option<(usize, Hook)>>,
-    pub(super) after_register: Mutex<Option<Hook>>,
     pub(super) hold_chunk: Mutex<Option<Hook>>,
     pub(super) hold_first_response: Mutex<Option<Hook>>,
     /// Fail the admission of the first `Message` frame whose header holds
@@ -49,17 +48,11 @@ impl CappedUds {
             before_response: Mutex::new(None),
             on_max_message_size: Mutex::new(None),
             before_message: Mutex::new(None),
-            after_register: Mutex::new(None),
             hold_chunk: Mutex::new(None),
             hold_first_response: Mutex::new(None),
             refuse_first: Mutex::new(None),
             outbound_messages: AtomicUsize::new(0),
         })
-    }
-
-    /// How many `Message` frames the runtime gave this transport to send.
-    pub(super) fn outbound_messages(&self) -> usize {
-        self.outbound_messages.load(Ordering::Relaxed)
     }
 }
 
@@ -73,12 +66,7 @@ impl Transport for CappedUds {
     }
 
     fn register(&self, peer: PeerInfo) -> Result<(), TransportError> {
-        self.inner.register(peer)?;
-        let hook = self.after_register.lock().take();
-        if let Some(hook) = hook {
-            hook();
-        }
-        Ok(())
+        self.inner.register(peer)
     }
 
     fn unregister(&self, instance_id: InstanceId) {

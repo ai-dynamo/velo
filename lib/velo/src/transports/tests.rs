@@ -3028,10 +3028,8 @@ mod route_guard {
 
     /// Each route the backend refuses under the route guard drops the frame
     /// and the caller's handler after the guard: a named route the peer is not
-    /// on, the same for a staged named route, a staged route to a peer that
-    /// cannot fetch on it, and a strict reply the peer is not on. The frame
-    /// was a local of the guarded function and dropped at its early return,
-    /// under the guard.
+    /// on, and a strict reply the peer is not on. The frame was a local of
+    /// the guarded function and dropped at its early return, under the guard.
     #[tokio::test]
     async fn every_refused_route_drops_its_frame_outside_the_route() {
         // The peer is on "a" only: "b" refuses every record.
@@ -3048,29 +3046,24 @@ mod route_guard {
         let peer = make_peer_info(&["a", "b"]);
         let id = peer.instance_id();
         b.register_peer(peer).unwrap();
-        let (served, unserved) = (TransportOrigin::new(0), TransportOrigin::new(1));
+        let unserved = TransportOrigin::new(1);
         let probes = Probes::new(&b, id);
         let mut found = Vec::new();
         for (case, route) in [
             ("named", Route::Named(unserved)),
-            ("staged", Route::NamedStaged(unserved)),
-            ("staged without routed fetch", Route::NamedStaged(served)),
             ("strict reply", Route::StrictReply(unserved)),
         ] {
             let error = match b.send_routed(id, route, 0, probes.frame(), probes.handler()) {
                 Ok(_) => panic!("{case}: the route was not refused"),
                 Err(error) => error,
             };
-            let refused_as_expected = match case {
-                "staged without routed fetch" => {
-                    error.downcast_ref::<choice::RoutedFetchRefused>().is_some()
-                }
-                _ => matches!(
+            assert!(
+                matches!(
                     error.downcast_ref::<TransportChoiceError>(),
                     Some(TransportChoiceError::NotServedByPeer { .. })
                 ),
-            };
-            assert!(refused_as_expected, "{case}: refused with {error:#}");
+                "{case}: refused with {error:#}"
+            );
             for (what, free) in probes.seen() {
                 found.push((case, what, free));
             }
@@ -3079,7 +3072,7 @@ mod route_guard {
             .iter()
             .map(|(case, what, _)| (*case, *what, true))
             .collect();
-        assert_eq!(found.len(), 12, "a probe never ran: {found:?}");
+        assert_eq!(found.len(), 6, "a probe never ran: {found:?}");
         assert_eq!(found, expected, "(route, value, shard free when dropped)");
     }
 

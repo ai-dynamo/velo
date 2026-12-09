@@ -237,15 +237,17 @@ outside a contract or costs more to cover than it is worth.
 
 **Lifted by.** Not scheduled. Running velo's own tasks on a runtime the application cannot hold would lift it; what that costs per message is not measured. `lib/velo/tests/streaming/held_thread.rs` tests the workaround, and shows the stall in an ignored test (`--ignored`): no test setup can force the stall, because another wake can reach the velo task first.
 
-## Re-registering an instance ID does not move live connections
+## Re-registering an instance ID keeps its connections and its capabilities
 
-**What happens.** Re-registering an existing `InstanceId` with a new endpoint updates the transport's peer map, but already-open TCP, UDS, QUIC, and gRPC connections keep their original endpoint, and ZMQ and UCX dial lazily on first use. A ZMQ socket that a send has opened keeps its endpoint as well. ZMQ replaces it only after a send on it fails, or when the peer is unregistered. A staged named frame admitted while `fetches_on_route` is true can therefore still reach an older endpoint if the same `InstanceId` was reused across mixed-version records. The reverse happens on UCX: its worker looks the endpoint up when it takes a frame from its queue, so a frame queued before the new record arrived goes to the new record's endpoint.
+**What happens.** Re-registering an existing `InstanceId` with a new endpoint updates the transport's peer map, but already-open TCP, UDS, QUIC, and gRPC connections keep their original endpoint, and ZMQ and UCX dial lazily on first use. A ZMQ socket that a send has opened keeps its endpoint as well. ZMQ replaces it only after a send on it fails, or when the peer is unregistered. The reverse happens on UCX: its worker looks the endpoint up when it takes a frame from its queue, so a frame queued before the new record arrived goes to the new record's endpoint. The node also keeps the `velo.routed-fetch/1` capability that an earlier record listed when the new record does not list it. So it still stages a named send over the threshold for that `InstanceId`.
 
-**When.** One `InstanceId` is registered with two different records, one of them from a velo release before routed-fetch support. Normal operation assigns a fresh `InstanceId` to every process.
+**When.** One `InstanceId` is registered with the records of two processes. For the capability, the second is a velo release before routed-fetch support. Normal operation assigns a fresh `InstanceId` to every process, and the capabilities of a process are fixed in its build.
 
-**Why.** In-tree transports bind an endpoint when opening a connection rather than closing live connections during `Transport::register`. As a backstop, an older receiver cannot parse `<handle>@<key>` in `_rv`, so it fetches nothing and answers a unary or ack/nack call with a resolve error.
+**Why.** In-tree transports bind an endpoint when opening a connection rather than closing live connections during `Transport::register`. A record without capabilities is what `PeerInfo::new` makes, and a caller can register one after the complete record. If it removed the capability, each named send over the threshold to that peer would fail with `WouldStage`. As a backstop, an older receiver cannot parse `<handle>@<key>` in `_rv`, so it fetches nothing and answers a unary or ack/nack call with a resolve error.
 
-**Lifted by.** Not scheduled. Closing it fully requires changing the `Transport` contract so every transport closes live connections when a peer's endpoint changes.
+**Workaround.** Unregister the `InstanceId` before you register it for another process. `unregister_peer` closes the peer's connections, and the next registration starts from its own record.
+
+**Lifted by.** Not scheduled. Moving live connections requires changing the `Transport` contract so every transport closes them when a peer's endpoint changes.
 
 ## An older app cannot read a peer record with capabilities in compact MessagePack
 

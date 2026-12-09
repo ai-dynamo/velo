@@ -1937,21 +1937,6 @@ impl Velo {
             .map(|key| key.as_str().to_string())
     }
 
-    /// How many registrations, of any peer, found that peer's registration
-    /// lock held and waited for it.
-    ///
-    /// Exposed for tests only. A test that checks that a second registration
-    /// waits for the first reads this before it starts the second, then waits
-    /// until it rises by one, not for a fixed time: a slow worker thread can
-    /// start the second registration after any sleep. A count of the lock's
-    /// `Arc` would show only that the second registration cloned it, not that
-    /// it tried the lock.
-    #[cfg(feature = "test-helpers")]
-    #[doc(hidden)]
-    pub fn registration_contentions(&self) -> usize {
-        self.inner.messenger.backend().registration_contentions()
-    }
-
     /// How many leases on this instance's data a consumer has ended with a
     /// detach (`_rv_detach`).
     ///

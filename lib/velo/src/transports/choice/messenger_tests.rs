@@ -2176,106 +2176,39 @@ async fn an_endpoint_named_like_a_capability_is_not_support() {
     );
 }
 
-/// Wait until a second registration waits for the registration lock: the
-/// backend's contention count has risen by one from `before`, which the test
-/// reads before it starts the second registration. The count rises only when
-/// a registration finds the lock held. A fixed sleep instead passes or fails
-/// with the speed of the worker thread that starts the second registration,
-/// and a count of the lock's `Arc` shows a clone, not a lock attempt.
-async fn wait_for_a_waiting_registration(backend: &crate::transports::VeloBackend, before: usize) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while backend.registration_contentions() == before {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the second registration never found the registration lock held"
-        );
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    assert_eq!(
-        backend.registration_contentions(),
-        before + 1,
-        "more than one registration found the registration lock held"
-    );
-}
-
-/// Check for 200 ms that `waiting`, which has reached the registration lock,
-/// does not finish. With the lock it cannot. A registration that skipped the
-/// lock finishes well inside this time, so the check fails then.
-async fn assert_it_waits<T>(waiting: &tokio::task::JoinHandle<T>, what: &str) {
-    let end = tokio::time::Instant::now() + Duration::from_millis(200);
-    while tokio::time::Instant::now() < end {
-        assert!(!waiting.is_finished(), "{what}");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
-/// Invariant I9: a supported registration waits for a running downgrade of the
-/// same peer instead of raising `fetches_on_route` while the downgrade runs.
+/// A record without the capability does not take it from a registered id.
+///
+/// An id is one running process, and that process's capabilities are fixed
+/// in its build. `PeerInfo::new` makes a record that lists none, and such a
+/// record can follow the complete one: a caller can register a peer by its
+/// address alone. When that removed the capability, each named send over
+/// the threshold to the peer failed with `WouldStage` until a complete
+/// record came again.
+///
+/// An unregister ends what the node knows about the id, so the next
+/// registration starts from its own record.
 #[tokio::test]
-async fn a_registration_waits_for_the_running_one() {
-    let n = node(&["wide", "narrow"]).await;
-    n.messenger
-        .register_peer(routed(PeerInfo::new(n.peer, address(&["wide", "narrow"]))))
-        .unwrap();
+async fn a_record_without_a_capability_does_not_remove_it() {
+    let n = node_routed(&["wide", "narrow"]).await;
     let backend = n.messenger.backend();
-    let narrow_origin = backend.transport_route(&"narrow".into()).unwrap().origin;
+    let origin = backend.transport_route(&"narrow".into()).unwrap().origin;
+    let bare = || PeerInfo::new(n.peer, address(&["wide", "narrow"]));
+    assert!(backend.check_named_stage(n.peer, origin, 17, 16).is_ok());
 
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    *n.narrow.on_register.lock() = Some(Box::new(move || {
-        entered_tx.send(()).unwrap();
-        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    }));
-
-    let messenger = Arc::clone(&n.messenger);
-    let peer = n.peer;
-    let downgrade = tokio::task::spawn_blocking(move || {
-        messenger.register_peer(PeerInfo::new(peer, address(&["wide", "narrow"])))
-    });
-    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-
-    assert!(matches!(
-        backend.check_named_stage(peer, narrow_origin, 17, 16),
-        Err(TransportChoiceError::WouldStage { .. })
-    ));
-
-    // A supported registration of the same peer waits behind the downgrade.
-    let messenger2 = Arc::clone(&n.messenger);
-    let before = backend.registration_contentions();
-    let supported = tokio::task::spawn_blocking(move || {
-        messenger2.register_peer(routed(PeerInfo::new(peer, address(&["wide", "narrow"]))))
-    });
-    wait_for_a_waiting_registration(backend, before).await;
-    assert_it_waits(
-        &supported,
-        "supported registration must wait for the running downgrade",
-    )
-    .await;
+    n.messenger.register_peer(bare()).unwrap();
+    let kept = backend.check_named_stage(n.peer, origin, 17, 16);
     assert!(
-        matches!(
-            backend.check_named_stage(peer, narrow_origin, 17, 16),
-            Err(TransportChoiceError::WouldStage { .. })
-        ),
-        "supported registration must not raise flag while downgrade runs"
+        kept.is_ok(),
+        "a record without the capability removed it: {kept:?}"
     );
 
-    release_tx.send(()).unwrap();
-    downgrade.await.unwrap().unwrap();
-    supported.await.unwrap().unwrap();
-
-    // Supported registration ran last, so the flag is raised again.
+    n.messenger.unregister_peer(n.peer);
+    n.messenger.register_peer(bare()).unwrap();
+    let fresh = backend.check_named_stage(n.peer, origin, 17, 16);
     assert!(
-        backend
-            .check_named_stage(peer, narrow_origin, 17, 16)
-            .is_ok()
+        matches!(fresh, Err(TransportChoiceError::WouldStage { .. })),
+        "a new registration got a capability that its record does not list: {fresh:?}"
     );
-
-    // A failed downgrade leaves no lock entry behind.
-    let err = n
-        .messenger
-        .register_peer(PeerInfo::new(peer, address(&["none"])));
-    assert!(err.is_err());
-    assert_eq!(backend.registration_locks_len(), 0);
 }
 
 /// Invariant I9: an upgrade raises `fetches_on_route` only when the route is
@@ -2508,127 +2441,4 @@ async fn a_discard_after_the_reaper_removed_the_slot_is_quiet() {
         .sweep_expired(std::time::Instant::now() + Duration::from_secs(1));
     assert_eq!(removed, 1);
     stager.discard(&handle);
-}
-
-/// Invariant I9: a registration that every transport rejects leaves the
-/// previous working route and its `fetches_on_route` flag intact.
-#[tokio::test]
-async fn a_rejected_registration_keeps_the_route_it_found() {
-    let n = node(&["wide", "narrow"]).await;
-    n.messenger
-        .register_peer(routed(PeerInfo::new(n.peer, address(&["wide", "narrow"]))))
-        .unwrap();
-    let backend = n.messenger.backend();
-    let origin = backend.transport_route(&"narrow".into()).unwrap().origin;
-    assert!(backend.check_named_stage(n.peer, origin, 17, 16).is_ok());
-    assert!(
-        n.messenger
-            .register_peer(PeerInfo::new(n.peer, address(&["none"])))
-            .is_err()
-    );
-    let result = backend.check_named_stage(n.peer, origin, 17, 16);
-    assert!(
-        result.is_ok(),
-        "existing route after every transport rejected the new record: {result:?}"
-    );
-    assert_eq!(backend.registration_locks_len(), 0);
-}
-
-/// Invariant I9: a second downgrade waits for the first, and a subsequent
-/// supported registration waits for the second downgrade before raising the flag.
-#[tokio::test]
-async fn a_second_downgrade_waits_for_the_first() {
-    let n = node(&["wide", "narrow"]).await;
-    let peer = n.peer;
-    let supported = move || routed(PeerInfo::new(peer, address(&["wide", "narrow"])));
-    let downgrade_info = move || PeerInfo::new(peer, address(&["wide", "narrow"]));
-    n.messenger.register_peer(supported()).unwrap();
-    let backend = n.messenger.backend();
-    let origin = backend.transport_route(&"narrow".into()).unwrap().origin;
-    assert!(backend.check_named_stage(peer, origin, 17, 16).is_ok());
-
-    // 2. Arm H1 and start downgrade D1.
-    let (h1_tx, h1_rx) = std::sync::mpsc::channel();
-    let (r1_tx, r1_rx) = std::sync::mpsc::channel();
-    *n.narrow.on_register.lock() = Some(Box::new(move || {
-        h1_tx.send(()).unwrap();
-        r1_rx.recv_timeout(Duration::from_secs(8)).unwrap();
-    }));
-    let c1 = n.messenger.clone();
-    let d1 = tokio::task::spawn_blocking(move || c1.register_peer(downgrade_info()));
-    h1_rx.recv_timeout(Duration::from_secs(8)).unwrap();
-
-    // 3. Start downgrade D2; it waits behind D1.
-    let c2 = n.messenger.clone();
-    let before = backend.registration_contentions();
-    let d2 = tokio::task::spawn_blocking(move || c2.register_peer(downgrade_info()));
-    wait_for_a_waiting_registration(backend, before).await;
-    assert_it_waits(&d2, "second downgrade must wait for the first").await;
-
-    // 4. Arm H2 (H1 is spent), release D1, join D1, wait for D2 to hit H2.
-    let (h2_tx, h2_rx) = std::sync::mpsc::channel();
-    let (r2_tx, r2_rx) = std::sync::mpsc::channel();
-    *n.narrow.on_register.lock() = Some(Box::new(move || {
-        h2_tx.send(()).unwrap();
-        r2_rx.recv_timeout(Duration::from_secs(8)).unwrap();
-    }));
-    r1_tx.send(()).unwrap();
-    d1.await.unwrap().unwrap();
-    h2_rx.recv_timeout(Duration::from_secs(8)).unwrap();
-
-    // 5. Start supported registration S; it waits behind D2 and flag stays down.
-    let c3 = n.messenger.clone();
-    let before = backend.registration_contentions();
-    let s = tokio::task::spawn_blocking(move || c3.register_peer(supported()));
-    wait_for_a_waiting_registration(backend, before).await;
-    assert_it_waits(&s, "supported registration must wait for D2").await;
-    let check = backend.check_named_stage(peer, origin, 17, 16);
-    assert!(
-        matches!(check, Err(TransportChoiceError::WouldStage { .. })),
-        "second downgrade is still running: {check:?}"
-    );
-
-    // 6. Release D2, join D2 and S. S ran last -> Ok, lock map empty.
-    r2_tx.send(()).unwrap();
-    d2.await.unwrap().unwrap();
-    s.await.unwrap().unwrap();
-    assert!(backend.check_named_stage(peer, origin, 17, 16).is_ok());
-    assert_eq!(backend.registration_locks_len(), 0);
-}
-
-/// Invariant I9: an unregister during a rejected registration is not undone
-/// when the rejected registration returns `NoCompatibleTransports`.
-#[tokio::test]
-async fn a_rejected_registration_after_an_unregister_brings_nothing_back() {
-    let n = node(&["wide", "narrow"]).await;
-    let peer = n.peer;
-    n.messenger
-        .register_peer(routed(PeerInfo::new(peer, address(&["wide", "narrow"]))))
-        .unwrap();
-    let backend = n.messenger.backend();
-    let origin = backend.transport_route(&"narrow".into()).unwrap().origin;
-
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    *n.narrow.on_register.lock() = Some(Box::new(move || {
-        entered_tx.send(()).unwrap();
-        release_rx.recv_timeout(Duration::from_secs(8)).unwrap();
-    }));
-
-    let c = n.messenger.clone();
-    let rejected = tokio::task::spawn_blocking(move || {
-        c.register_peer(PeerInfo::new(peer, address(&["none"])))
-    });
-    entered_rx.recv_timeout(Duration::from_secs(8)).unwrap();
-
-    // Unregister takes no registration lock, so it completes immediately.
-    n.messenger.unregister_peer(peer);
-
-    release_tx.send(()).unwrap();
-    assert!(rejected.await.unwrap().is_err());
-    assert_eq!(
-        backend.check_named_stage(peer, origin, 17, 16),
-        Err(TransportChoiceError::PeerNotRegistered { peer })
-    );
-    assert_eq!(backend.registration_locks_len(), 0);
 }

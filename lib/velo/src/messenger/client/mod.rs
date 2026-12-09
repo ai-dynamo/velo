@@ -204,8 +204,7 @@ impl ActiveMessageClient {
                 // The budget is also the payload's time-to-live here: once
                 // the caller has given up, nobody waits for it.
                 let handle = stager.stage(payload, budget);
-                let threshold = stager.threshold();
-                staged_guard = Some((stager, handle.clone(), threshold));
+                staged_guard = Some((stager, handle.clone()));
                 Some(Staged {
                     handle,
                     budget,
@@ -215,15 +214,10 @@ impl ActiveMessageClient {
             None => None,
         };
 
-        let send_route = match (route, staged.is_some()) {
-            (Route::Named(origin), true) => Route::NamedStaged(origin),
-            (r, _) => r,
-        };
-
         let (header, payload, message_type) = match encode_outbound(message, staged) {
             Ok(encoded) => encoded,
             Err(e) => {
-                if let Some((stager, handle, _)) = staged_guard {
+                if let Some((stager, handle)) = staged_guard {
                     stager.discard(&handle);
                 }
                 return Err(e.into());
@@ -241,7 +235,7 @@ impl ActiveMessageClient {
             let _entered = span.enter();
             self.backend.send_routed(
                 target,
-                send_route,
+                route,
                 lane,
                 OutboundFrame {
                     header,
@@ -255,7 +249,7 @@ impl ActiveMessageClient {
         #[cfg(not(feature = "distributed-tracing"))]
         let result = self.backend.send_routed(
             target,
-            send_route,
+            route,
             lane,
             OutboundFrame {
                 header,
@@ -265,29 +259,13 @@ impl ActiveMessageClient {
             self.error_handler.clone(),
         );
 
-        match result {
-            Ok(outcome) => Ok(outcome),
-            Err(err) => {
-                let threshold = if let Some((stager, handle, threshold)) = staged_guard {
-                    stager.discard(&handle);
-                    Some(threshold)
-                } else {
-                    None
-                };
-                if let Some(refused) =
-                    err.downcast_ref::<crate::transports::choice::RoutedFetchRefused>()
-                    && let Some(threshold) = threshold
-                {
-                    return Err(TransportChoiceError::WouldStage {
-                        transport: refused.transport.clone(),
-                        len,
-                        threshold,
-                    }
-                    .into());
-                }
-                Err(err)
-            }
+        // A send that failed leaves nobody to fetch what it staged.
+        if result.is_err()
+            && let Some((stager, handle)) = staged_guard
+        {
+            stager.discard(&handle);
         }
+        result
     }
 
     /// Largest payload this client will carry to `target` in one eager send

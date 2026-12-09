@@ -127,15 +127,6 @@ pub(crate) struct ReplyTooLarge {
     pub(crate) capacity: usize,
 }
 
-/// A staged named send whose peer no longer advertises routed-fetch support at
-/// final dispatch inside `try_send_routed`. Translated to
-/// [`TransportChoiceError::WouldStage`] by `ActiveMessageClient::send_message`.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("peer cannot fetch staged payloads on transport {transport}")]
-pub(crate) struct RoutedFetchRefused {
-    pub(crate) transport: TransportKey,
-}
-
 /// Which transport one send goes out on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
@@ -143,9 +134,6 @@ pub(crate) enum Route {
     Primary,
     /// This transport, or fail.
     Named(TransportOrigin),
-    /// A named send whose payload is staged: as `Named`, and the peer must
-    /// advertise routed fetch.
-    NamedStaged(TransportOrigin),
     /// A reply: the transport the request came in on when the peer is
     /// registered on it, and the primary otherwise. The fallback is counted
     /// in `velo_transport_reply_reroutes_total`.
@@ -185,8 +173,10 @@ pub(crate) struct PeerRoute {
     pub(crate) primary_origin: TransportOrigin,
     /// One bit per transport index that accepted the peer.
     pub(crate) served: u32,
-    /// The peer advertised [`ROUTED_FETCH`] in `PeerInfo.capabilities` and
-    /// can fetch staged payloads on the transport named in `_rv`.
+    /// A record of the peer listed [`ROUTED_FETCH`] in
+    /// `PeerInfo.capabilities`: the peer can fetch staged payloads on the
+    /// transport named in `_rv`. A later record without it does not clear
+    /// this.
     pub(crate) fetches_on_route: bool,
 }
 
