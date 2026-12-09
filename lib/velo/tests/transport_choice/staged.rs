@@ -596,6 +596,10 @@ async fn a_named_get_whose_strict_reply_is_refused_fails_and_ends_its_lease() {
 /// it had fetched in full, and the caller got an error. The sender kept the
 /// staged payload until the caller's time bound, and without a bound it kept
 /// the payload for good.
+///
+/// The second release must leave over TCP, the receiver's primary. UDS takes
+/// a second release here, so a second try on UDS also frees the payload. The
+/// two frame counts tell the routes apart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_release_refused_at_admission_on_the_named_route_is_sent_over_the_primary() {
     let dir = tempfile::tempdir().unwrap();
@@ -610,7 +614,20 @@ async fn a_release_refused_at_admission_on_the_named_route_is_sent_over_the_prim
         .velo
         .register_peer(sender.velo.peer_info())
         .unwrap();
-    *uds.refuse_admission_of.lock() = Some(b"_rv_release");
+    *uds.refuse_first.lock() = Some((b"_rv_release", 0));
+    // `_rv_release` is the one `Message` frame that this receiver sends over
+    // TCP here: the acquire and the pulls go on the named route.
+    let tcp_messages = || {
+        MetricSnapshot::from_registry(&receiver.reg).counter_sum(
+            "velo_transport_frames_total",
+            &[
+                ("transport", "tcp"),
+                ("direction", "outbound"),
+                ("message_type", "message"),
+            ],
+        )
+    };
+    let tcp_before = tcp_messages();
 
     let len = 300 * 1024;
     let reply = sender
@@ -623,8 +640,10 @@ async fn a_release_refused_at_admission_on_the_named_route_is_sent_over_the_prim
         .timeout(Duration::from_secs(30))
         .send()
         .await;
-    assert!(
-        uds.refuse_admission_of.lock().is_none(),
+    // The receiver replies after it ended its lease, so both counts are final.
+    let on_uds = uds.refuse_first.lock().map_or(0, |(_, seen)| seen);
+    assert_ne!(
+        on_uds, 0,
         "the release never went to UDS, so this test refused nothing"
     );
     let reply = reply.expect("the receiver dropped a payload that it had fetched");
@@ -638,6 +657,13 @@ async fn a_release_refused_at_admission_on_the_named_route_is_sent_over_the_prim
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let on_tcp = tcp_messages() - tcp_before;
+    assert_eq!(
+        (on_uds, on_tcp),
+        (1, 1.0),
+        "the second release must go once, over TCP: UDS was given {on_uds} releases, and TCP \
+         sent {on_tcp} message frames"
+    );
     shutdown([&sender, &receiver]).await;
 }
 
