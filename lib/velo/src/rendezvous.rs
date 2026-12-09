@@ -544,7 +544,9 @@ impl RendezvousManager {
         // reaper period. The period is half the timeout, but at least 10 ms,
         // and shorter when the arena sweep below needs it. A busy runtime can
         // delay a sweep further, so this is not a hard bound. For a 1 ms lease
-        // the normal bound is 11 ms.
+        // the normal bound is 11 ms. A renewal that arrives after the deadline
+        // can come too late: a sweep that has already listed the lease still
+        // releases it.
         let lease_period = (config.lease_timeout / 2).max(std::time::Duration::from_millis(10));
         // The same task also sweeps the arena pool, so it ticks at
         // whichever of the two duties needs it sooner. One task rather than two

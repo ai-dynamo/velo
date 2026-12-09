@@ -128,7 +128,9 @@ pub struct RdmaRendezvousConfig {
     /// one timeout after its last renewal, and normally within one timeout
     /// plus one reaper period. The period is half of this value, but at least
     /// 10 ms, and shorter when the arena sweep needs it. A busy runtime can
-    /// delay a sweep further, so this is not a hard bound.
+    /// delay a sweep further, so this is not a hard bound. A renewal that
+    /// arrives after the deadline can come too late: a sweep that has already
+    /// listed the lease still releases it.
     ///
     /// It can stay tight because a live transfer renews: the consumer tickets
     /// a keepalive every half-deadline for as long as its GET is running, so
