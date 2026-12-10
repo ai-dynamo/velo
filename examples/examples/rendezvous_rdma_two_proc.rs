@@ -85,7 +85,8 @@ struct Args {
     #[arg(long, default_value = "/tmp/velo-rendezvous-rdma")]
     dir: PathBuf,
 
-    /// Payload size in bytes.
+    /// Payload size in bytes. A consumer started alone reads it from the
+    /// owner's card instead.
     #[arg(long, default_value_t = 8 * 1024 * 1024)]
     size: usize,
 }
@@ -221,7 +222,8 @@ async fn owner(args: Args) -> Result<()> {
 
 async fn consumer(args: Args) -> Result<()> {
     let card: OwnerCard = await_card(&args.dir.join("owner.json")).await?;
-    let (velo, registry) = build(args.size).await?;
+    // Sized from the owner's card: the consumer's own `--size` may differ.
+    let (velo, registry) = build(card.size).await?;
 
     let owner_instance = card.peer.instance_id();
     velo.register_peer(card.peer)?;
