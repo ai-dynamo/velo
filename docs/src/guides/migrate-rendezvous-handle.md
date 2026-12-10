@@ -19,6 +19,8 @@ velo 0.23.0 changes `DataHandle`. A handle names its owner's `InstanceId`, a UUI
 
 `parse` returns a `ParseHandleError`. Its `Legacy` variant means that the text is a 0.22 handle.
 
+With the `test-helpers` feature, `Velo::staged_payload_len` takes the `DataHandle` instead of the anchor's id, and `RvAcquireRequest.handle` is a `DataHandle`, so `handle.to_handle()` becomes `handle`.
+
 ## Peers
 
 A 0.22 peer and a 0.23 peer refuse each other's handles, in serde and in text. Two peers that send each other a payload over the staging threshold exchange a handle in the `_rv` header, even if neither names a `DataHandle`. Upgrade 0.22 and 0.23 peers together. See [Version skew](../concepts/rendezvous.md#version-skew).

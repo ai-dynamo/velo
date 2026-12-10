@@ -11,10 +11,21 @@ velo 0.23.0 maps one RDMA arena per instance at build and registers it once. The
 
 | 0.22 | 0.23.0 |
 |---|---|
-| `velo.register_external_memory(ptr, len)` or `velo.register_owned(buf)`, then `velo.register_data_in_region(&guard, range)` | `velo.register_data_pinned(&buf[range]).await`. It copies the bytes into the arena. |
+| `velo.register_external_memory(ptr, len)` or `velo.register_owned(buf)`, then `velo.register_data_in_region(&guard, range)` | `velo.register_data_pinned(bytes).await`, with the bytes of the range. It copies them into the arena. |
 | `RegionGuard`, `RegionWatch`, `Deregistered`, `RegisterOwnedError` | None. |
 | `RdmaError::BudgetExceeded` from `alloc_pinned_writer` when the pool could not grow | `RdmaError::ArenaFull { requested, arena_bytes }` |
 | `RdmaError::NotOwned` | None. |
+
+`register_data_in_region` took a `Range<u64>`, and a slice takes a `Range<usize>`. Convert the range and check it against the buffer:
+
+```rust
+let start = usize::try_from(range.start)?;
+let end = usize::try_from(range.end)?;
+let bytes = buf
+    .get(start..end)
+    .ok_or_else(|| anyhow::anyhow!("the range is outside the buffer"))?;
+let handle = velo.register_data_pinned(bytes).await;
+```
 
 `RdmaError::NotConfigured` now also means that the arena size is zero, that the arena did not map, or that the instance has shut down.
 
