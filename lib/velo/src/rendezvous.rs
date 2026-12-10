@@ -109,7 +109,7 @@ use std::time::Instant;
 use crate::observability::{HandlerOutcome, RendezvousOp, VeloMetrics};
 use anyhow::Result;
 use bytes::Bytes;
-use velo_ext::WorkerId;
+use velo_ext::{InstanceId, WorkerId};
 
 /// Central manager for rendezvous data staging and retrieval.
 ///
@@ -117,9 +117,8 @@ use velo_ext::WorkerId;
 /// for locally staged data and provides methods for both owner-side (register) and
 /// consumer-side (get, release) operations.
 pub(crate) struct RendezvousManager {
-    /// The WorkerId of the worker that owns this manager.
-    worker_id: WorkerId,
-    /// The data store holding staged slots and active transfers.
+    /// The data store holding staged slots and active transfers. It knows the
+    /// instance it stages for, which decides whether a handle is local.
     store: Arc<store::DataStore>,
     /// Messenger and its runtime, set once via `register_handlers()`.
     messenger_lock: OnceLock<MessengerLink>,
@@ -294,17 +293,17 @@ pub(crate) struct RdmaContext {
 }
 
 impl RendezvousManager {
-    /// Create a new `RendezvousManager` for the given worker.
+    /// Create a new `RendezvousManager` for the given instance.
     #[cfg(test)]
-    pub fn new(worker_id: WorkerId) -> Self {
-        Self::build(worker_id, None, store::DEFAULT_CHUNKED_LEASE_TIMEOUT)
+    pub fn new(instance_id: InstanceId) -> Self {
+        Self::build(instance_id, None, store::DEFAULT_CHUNKED_LEASE_TIMEOUT)
     }
 
     /// Create a new `RendezvousManager` with metrics.
     #[cfg(test)]
-    pub fn with_metrics(worker_id: WorkerId, metrics: Arc<VeloMetrics>) -> Self {
+    pub fn with_metrics(instance_id: InstanceId, metrics: Arc<VeloMetrics>) -> Self {
         Self::build(
-            worker_id,
+            instance_id,
             Some(metrics),
             store::DEFAULT_CHUNKED_LEASE_TIMEOUT,
         )
@@ -313,14 +312,13 @@ impl RendezvousManager {
     /// A manager whose store gives `chunked_lease_timeout` to a chunked lease
     /// whose consumer asks for no deadline.
     pub(crate) fn build(
-        worker_id: WorkerId,
+        instance_id: InstanceId,
         metrics: Option<Arc<VeloMetrics>>,
         chunked_lease_timeout: std::time::Duration,
     ) -> Self {
         Self {
-            worker_id,
             store: Arc::new(
-                store::DataStore::with_metrics(metrics.clone())
+                store::DataStore::with_metrics(instance_id, metrics.clone())
                     .with_chunked_lease_timeout(chunked_lease_timeout),
             ),
             messenger_lock: OnceLock::new(),
@@ -414,8 +412,8 @@ impl RendezvousManager {
 
     /// Stage data at this worker and return a [`DataHandle`].
     ///
-    /// The handle encodes this worker's ID and a local slot ID. Pass it to
-    /// consumers via any channel (AM, event, typed message field).
+    /// The handle names this instance, a new anchor id and the length. Pass
+    /// it to consumers via any channel (AM, event, typed message field).
     ///
     /// Default refcount is 1.
     pub fn register_data(&self, data: Bytes) -> DataHandle {
@@ -432,7 +430,7 @@ impl RendezvousManager {
         let started = Instant::now();
         let data_len = body.total_len() as usize;
         let expires = opts.as_ref().is_some_and(|o| o.ttl.is_some());
-        let local_id = self.store.register_body(body, opts);
+        let handle = self.store.register_body(body, opts);
         if expires {
             store::ensure_reaper(&self.store);
         }
@@ -444,7 +442,12 @@ impl RendezvousManager {
             );
             m.record_rendezvous_bytes(RendezvousOp::Register, data_len);
         }
-        DataHandle::pack(self.worker_id, local_id)
+        handle
+    }
+
+    /// Whether `handle` names data this instance staged.
+    fn is_local(&self, handle: &DataHandle) -> bool {
+        handle.owner() == self.store.owner()
     }
 
     /// Backs [`Velo::register_data_pinned`](crate::Velo::register_data_pinned), whose docs
@@ -766,12 +769,16 @@ impl RendezvousManager {
     /// sends a `_rv_metadata` typed unary to the owner.
     pub async fn metadata(&self, handle: DataHandle) -> Result<DataMetadata> {
         let started = Instant::now();
-        let (target_worker, local_id) = handle.unpack();
-        let result = if target_worker == self.worker_id {
+        let result = if self.is_local(&handle) {
             // Local fast-path
             self.store
-                .metadata(local_id)
-                .ok_or_else(|| anyhow::anyhow!("rendezvous handle not found: {handle}"))
+                .check_handle(&handle)
+                .map_err(anyhow::Error::from)
+                .and_then(|local_id| {
+                    self.store
+                        .metadata(local_id)
+                        .ok_or_else(|| anyhow::anyhow!("rendezvous handle not found: {handle}"))
+                })
         } else {
             // Built in its own statement so the Messenger is dropped before the wait.
             let send = consumer::Consumer::metadata_request(self.messenger()?.client(), handle)?;
@@ -848,9 +855,9 @@ impl RendezvousManager {
         named: Option<&str>,
     ) -> Result<(Bytes, u64, Option<consumer::TransferRoute>)> {
         let started = Instant::now();
-        let (target_worker, local_id) = handle.unpack();
-        let result = if target_worker == self.worker_id {
+        let result = if self.is_local(&handle) {
             // Local fast-path: acquire lock and clone bytes
+            let local_id = self.store.check_handle(&handle)?;
             let lease_id = self
                 .store
                 .acquire_read_lock(local_id)
@@ -862,7 +869,7 @@ impl RendezvousManager {
                 .ok_or_else(|| anyhow::anyhow!("slot vanished after lock acquire"))?;
             Ok((data, lease.disarm(), None))
         } else {
-            match self.transfer_route(target_worker, named).await {
+            match self.transfer_route(handle.owner().worker_id(), named).await {
                 Ok(route) => {
                     consumer::Consumer::get_within(self, handle, limit, lease_timeout, route)
                         .await
@@ -890,11 +897,11 @@ impl RendezvousManager {
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub async fn get_pinned(&self, handle: DataHandle) -> Result<(rdma::PinnedBuf, u64)> {
         let started = Instant::now();
-        let (target_worker, local_id) = handle.unpack();
-        let result = if target_worker == self.worker_id {
+        let result = if self.is_local(&handle) {
             // Local: there is no transfer to make zero-copy, so this is an
             // acquire plus a copy into a pooled buffer. Offered anyway so a
             // caller can use one code path for handles that may be either.
+            let local_id = self.store.check_handle(&handle)?;
             let lease_id = self
                 .store
                 .acquire_read_lock(local_id)
@@ -913,7 +920,7 @@ impl RendezvousManager {
             buf.copy_from_slice(&data);
             Ok((buf, lease.disarm()))
         } else {
-            match self.transfer_route(target_worker, None).await {
+            match self.transfer_route(handle.owner().worker_id(), None).await {
                 Ok(route) => consumer::Consumer::get_pinned(self, handle, route).await,
                 Err(e) => Err(e),
             }
@@ -990,9 +997,9 @@ impl RendezvousManager {
         dest: &mut impl RendezvousWrite,
     ) -> Result<u64> {
         let started = Instant::now();
-        let (target_worker, local_id) = handle.unpack();
-        let result = if target_worker == self.worker_id {
+        let result = if self.is_local(&handle) {
             // Local fast-path
+            let local_id = self.store.check_handle(&handle)?;
             let lease_id = self
                 .store
                 .acquire_read_lock(local_id)
@@ -1005,7 +1012,7 @@ impl RendezvousManager {
             dest.write_chunk(0, &data)?;
             Ok(lease.disarm())
         } else {
-            match self.transfer_route(target_worker, None).await {
+            match self.transfer_route(handle.owner().worker_id(), None).await {
                 Ok(route) => consumer::Consumer::get_into(self, handle, dest, route).await,
                 Err(e) => Err(e),
             }
@@ -1024,8 +1031,8 @@ impl RendezvousManager {
     /// Increment the refcount on a handle (for additional consumers).
     pub async fn ref_handle(&self, handle: DataHandle) -> Result<()> {
         let started = Instant::now();
-        let (target_worker, local_id) = handle.unpack();
-        let result = if target_worker == self.worker_id {
+        let result = if self.is_local(&handle) {
+            let local_id = self.store.check_handle(&handle)?;
             if !self.store.ref_increment(local_id) {
                 anyhow::bail!("rendezvous handle not found: {handle}");
             }
@@ -1051,8 +1058,8 @@ impl RendezvousManager {
     /// its reference: then the last reader's detach frees the slot.
     pub async fn detach(&self, handle: DataHandle, lease_id: u64) -> Result<()> {
         let started = Instant::now();
-        let (target_worker, local_id) = handle.unpack();
-        let result = if target_worker == self.worker_id {
+        let result = if self.is_local(&handle) {
+            let local_id = self.store.check_handle(&handle)?;
             match self
                 .store
                 .end_lease(lease_id, local_id, store::LeaseEnd::Detach)
@@ -1100,8 +1107,8 @@ impl RendezvousManager {
         route: Option<consumer::TransferRoute>,
     ) -> Result<()> {
         let started = Instant::now();
-        let (target_worker, local_id) = handle.unpack();
-        let result = if target_worker == self.worker_id {
+        let result = if self.is_local(&handle) {
+            let local_id = self.store.check_handle(&handle)?;
             match self
                 .store
                 .end_lease(lease_id, local_id, store::LeaseEnd::Release)
@@ -1142,8 +1149,9 @@ impl RendezvousManager {
     /// A handle another worker staged is not this worker's to drop, and a
     /// synchronous call cannot reach that worker anyway, so it does nothing.
     pub(crate) fn unregister_data(&self, handle: DataHandle) -> bool {
-        let (worker, local_id) = handle.unpack();
-        worker == self.worker_id && self.store.release_owner_reference(local_id)
+        self.store
+            .check_handle(&handle)
+            .is_ok_and(|local_id| self.store.release_owner_reference(local_id))
     }
 
     /// Get direct access to the data store (for transparent mode integration).
@@ -1185,7 +1193,7 @@ impl RendezvousManager {
         // client: a remote get can lose its Messenger while it waits, and a
         // remote lease read as local would be released from this store, where
         // the owner's lease and slot ids can name a live lease of our own.
-        let lease = if handle.worker_id() == self.worker_id {
+        let lease = if self.is_local(&handle) {
             Lease::Local
         } else {
             Lease::Remote(client.cloned(), route)
@@ -1362,7 +1370,7 @@ impl LeaseGuard {
             route,
             |route| {
                 let payload = serde_json::to_vec(&protocol::RvLeaseRenewRequest {
-                    handle: protocol::RvHandleWire::from_handle(self.handle),
+                    handle: self.handle,
                     lease_id: self.lease_id,
                 })?;
                 let builder = crate::messenger::client::builders::AmSendBuilder::new_unchecked(
@@ -1370,7 +1378,7 @@ impl LeaseGuard {
                     "_rv_lease_renew",
                 )
                 .raw_payload(Bytes::from(payload))
-                .worker(self.handle.worker_id());
+                .worker(self.handle.owner().worker_id());
                 Ok(match route {
                     Some(route) => builder.route(route.route),
                     None => builder,
@@ -1400,7 +1408,7 @@ impl Drop for LeaseGuard {
         if !self.armed {
             return;
         }
-        let (_, local_id) = self.handle.unpack();
+        let local_id = self.handle.id();
         let lease_id = self.lease_id;
         let handle = self.handle;
 
@@ -1584,15 +1592,16 @@ mod lease_guard_tests {
     use super::*;
 
     /// A remote lease whose guard has no client must not be released from
-    /// this instance's own store. Lease and slot ids count from 1 on every
-    /// instance, so the remote owner's ids can name a live local lease, and
-    /// the Messenger can drop while a remote get waits, leaving no client.
+    /// this instance's own store. Lease ids count from 1 on every instance,
+    /// so the remote owner's lease id can name a live local lease, and the
+    /// Messenger can drop while a remote get waits, leaving no client.
     #[tokio::test]
     async fn a_remote_lease_guard_never_touches_the_local_store() {
-        let manager = RendezvousManager::new(WorkerId::from_u64(1));
-        let (_, slot) = manager.register_data(Bytes::from_static(b"local")).unpack();
+        let manager = RendezvousManager::new(InstanceId::new_v4());
+        let local = manager.register_data(Bytes::from_static(b"local"));
+        let slot = local.id();
         let lease = manager.data_store().acquire_read_lock(slot).unwrap();
-        let remote = DataHandle::pack(WorkerId::from_u64(2), slot);
+        let remote = DataHandle::new(InstanceId::new_v4(), slot, local.len());
         drop(manager.lease_guard(remote, lease, None));
         assert_eq!(
             manager.data_store().consume_lease(lease, slot),

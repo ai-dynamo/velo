@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Notify, Semaphore};
 use velo::test_helpers::RvAcquireRequest;
-use velo::{Handler, TypedContext, Velo};
+use velo::{DataHandle, Handler, TypedContext, Velo};
 
 /// What a stalled owner saw, and the gate that holds it.
 #[derive(Clone)]
@@ -30,7 +30,7 @@ pub struct Stall {
     pub entered: Arc<Notify>,
     /// Each permit lets one stalled `_rv_acquire` through.
     pub gate: Arc<Semaphore>,
-    asked: Arc<Mutex<Vec<u64>>>,
+    asked: Arc<Mutex<Vec<DataHandle>>>,
 }
 
 impl Stall {
@@ -42,8 +42,8 @@ impl Stall {
         }
     }
 
-    /// The owner's local ids of the payloads that fetches asked for, in order.
-    pub fn asked(&self) -> Vec<u64> {
+    /// The handles of the payloads that fetches asked for, in order.
+    pub fn asked(&self) -> Vec<DataHandle> {
         self.asked.lock().unwrap().clone()
     }
 }
@@ -64,8 +64,7 @@ pub fn stall_fetches(owner: &Velo, stall: &Stall) {
                     let node = node.clone();
                     let stall = stall.clone();
                     async move {
-                        let (_, local_id) = ctx.input.handle.to_handle().unpack();
-                        stall.asked.lock().unwrap().push(local_id);
+                        stall.asked.lock().unwrap().push(ctx.input.handle);
                         stall.entered.notify_one();
                         stall.gate.acquire().await?.forget();
                         let node = node
@@ -80,15 +79,19 @@ pub fn stall_fetches(owner: &Velo, stall: &Stall) {
         .unwrap();
 }
 
-/// Whether `owner` still holds the staged payload `local_id`.
-pub fn still_staged(owner: &Velo, local_id: u64) -> bool {
-    owner.staged_payload_len(local_id).is_some()
+/// Whether `owner` still holds the staged payload `handle`.
+pub fn still_staged(owner: &Velo, handle: DataHandle) -> bool {
+    owner.staged_payload_len(handle).is_some()
 }
 
-/// Whether `owner` lets go of the staged payload `local_id` within `within`.
-pub async fn released_within(owner: &Velo, local_id: u64, within: std::time::Duration) -> bool {
+/// Whether `owner` lets go of the staged payload `handle` within `within`.
+pub async fn released_within(
+    owner: &Velo,
+    handle: DataHandle,
+    within: std::time::Duration,
+) -> bool {
     tokio::time::timeout(within, async {
-        while still_staged(owner, local_id) {
+        while still_staged(owner, handle) {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })

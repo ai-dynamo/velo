@@ -51,8 +51,8 @@ use velo_ext::WorkerId;
 use crate::rendezvous::RendezvousManager;
 use crate::rendezvous::handle::DataHandle;
 use crate::rendezvous::protocol::{
-    AcquireResponse, DataMetadata, RdmaOffer, RvAcquireRequest, RvDetachRequest, RvHandleWire,
-    RvMetadataRequest, RvPullRequest, RvRefRequest, RvReleaseRequest,
+    AcquireResponse, DataMetadata, RdmaOffer, RvAcquireRequest, RvDetachRequest, RvMetadataRequest,
+    RvPullRequest, RvRefRequest, RvReleaseRequest,
 };
 use crate::rendezvous::write::RendezvousWrite;
 use crate::transports::choice::TransportRoute;
@@ -94,10 +94,8 @@ impl Consumer {
     ) -> Result<TypedUnaryBuilder<DataMetadata>> {
         Ok(
             TypedUnaryBuilder::new_unchecked(Arc::clone(client), "_rv_metadata")
-                .payload(&RvMetadataRequest {
-                    handle: RvHandleWire::from_handle(handle),
-                })?
-                .worker(handle.worker_id()),
+                .payload(&RvMetadataRequest { handle })?
+                .worker(handle.owner().worker_id()),
         )
     }
 
@@ -122,7 +120,7 @@ impl Consumer {
         route: TransferRoute,
     ) -> Result<(Bytes, u64)> {
         let client = &manager.client()?;
-        let target_worker = handle.worker_id();
+        let target_worker = handle.owner().worker_id();
         let offer = rdma_offer(manager, target_worker, &route);
         let offered = offer.is_some();
         let response = acquire(client, handle, route, offer, lease_timeout).await?;
@@ -141,6 +139,7 @@ impl Consumer {
                     target_worker,
                     route,
                     ChunkPlan {
+                        handle,
                         transfer_id,
                         total_len,
                         chunk_size,
@@ -262,7 +261,7 @@ impl Consumer {
         route: TransferRoute,
     ) -> Result<(crate::rendezvous::rdma::PinnedBuf, u64)> {
         let client = &manager.client()?;
-        let target_worker = handle.worker_id();
+        let target_worker = handle.owner().worker_id();
         let offer = rdma_offer(manager, target_worker, &route);
         let offered = offer.is_some();
         let response = acquire(client, handle, route, offer, None).await?;
@@ -341,6 +340,7 @@ impl Consumer {
                     target_worker,
                     route,
                     ChunkPlan {
+                        handle,
                         transfer_id,
                         total_len,
                         chunk_size,
@@ -379,7 +379,7 @@ impl Consumer {
         route: TransferRoute,
     ) -> Result<u64> {
         let client = &manager.client()?;
-        let target_worker = handle.worker_id();
+        let target_worker = handle.owner().worker_id();
         let offer = rdma_offer(manager, target_worker, &route);
         let offered = offer.is_some();
         let response = acquire(client, handle, route, offer, None).await?;
@@ -398,6 +398,7 @@ impl Consumer {
                     target_worker,
                     route,
                     ChunkPlan {
+                        handle,
                         transfer_id,
                         total_len,
                         chunk_size,
@@ -510,10 +511,8 @@ impl Consumer {
         handle: DataHandle,
     ) -> Result<UnaryBuilder> {
         Ok(UnaryBuilder::new_unchecked(Arc::clone(client), "_rv_ref")
-            .raw_payload(Bytes::from(serde_json::to_vec(&RvRefRequest {
-                handle: RvHandleWire::from_handle(handle),
-            })?))
-            .worker(handle.worker_id()))
+            .raw_payload(Bytes::from(serde_json::to_vec(&RvRefRequest { handle })?))
+            .worker(handle.owner().worker_id()))
     }
 
     /// The detach message, built without sending it. The send holds only the
@@ -527,10 +526,10 @@ impl Consumer {
     ) -> Result<AmSendBuilder> {
         let mut send = AmSendBuilder::new_unchecked(Arc::clone(client), "_rv_detach")
             .raw_payload(Bytes::from(serde_json::to_vec(&RvDetachRequest {
-                handle: RvHandleWire::from_handle(handle),
+                handle,
                 lease_id,
             })?))
-            .worker(handle.worker_id());
+            .worker(handle.owner().worker_id());
         if let Some(tr) = route {
             send = send.route(tr.route);
         }
@@ -546,10 +545,10 @@ impl Consumer {
     ) -> Result<AmSendBuilder> {
         let mut send = AmSendBuilder::new_unchecked(Arc::clone(client), "_rv_release")
             .raw_payload(Bytes::from(serde_json::to_vec(&RvReleaseRequest {
-                handle: RvHandleWire::from_handle(handle),
+                handle,
                 lease_id,
             })?))
-            .worker(handle.worker_id());
+            .worker(handle.owner().worker_id());
         if let Some(tr) = route {
             send = send.route(tr.route);
         }
@@ -665,10 +664,10 @@ async fn acquire(
     let mut call =
         TypedUnaryBuilder::<AcquireResponse>::new_unchecked(Arc::clone(client), "_rv_acquire")
             .payload(&RvAcquireRequest {
-                handle: RvHandleWire::from_handle(handle),
+                handle,
                 rdma: offer,
             })?
-            .worker(handle.worker_id())
+            .worker(handle.owner().worker_id())
             .route(route.route);
     if let Some(headers) = crate::rendezvous::protocol::transfer_headers(route.named, lease_timeout)
     {
@@ -989,11 +988,23 @@ async fn run_get(
             "no rdma registry on this instance",
         )
     })?;
+    // The owner refuses a handle with the wrong length, so a descriptor of
+    // another length comes from a broken owner. No GET posts for it.
+    if desc.len != handle.len() {
+        return Err(RdmaFallback::new(
+            RdmaPathReason::DecodeError,
+            format!(
+                "descriptor length {} does not match {handle}, which is {} bytes long",
+                desc.len,
+                handle.len()
+            ),
+        ));
+    }
     let peer = manager
         .messenger()
         .map_err(|e| RdmaFallback::new(RdmaPathReason::GetFailed, e.to_string()))?
         .backend()
-        .try_translate_worker_id(handle.worker_id())
+        .try_translate_worker_id(handle.owner().worker_id())
         .map_err(|e| {
             RdmaFallback::new(
                 RdmaPathReason::GetFailed,
@@ -1276,7 +1287,7 @@ async fn chunked_only(
     limit: u64,
     lease_timeout: Option<std::time::Duration>,
 ) -> Result<(Bytes, u64)> {
-    let target_worker = handle.worker_id();
+    let target_worker = handle.owner().worker_id();
     let response = acquire(client, handle, route, None, lease_timeout).await?;
     let lease = manager.lease_guard_on(handle, response.lease_id(), Some(client), Some(route));
     match response {
@@ -1292,6 +1303,7 @@ async fn chunked_only(
                 target_worker,
                 route,
                 ChunkPlan {
+                    handle,
                     transfer_id,
                     total_len,
                     chunk_size,
@@ -1364,6 +1376,19 @@ fn check_chunks(total_len: u64, chunk_size: u32, chunk_count: u32) -> Result<()>
     Ok(())
 }
 
+/// Refuse an owner's stated length that is not the handle's. The owner
+/// refuses a handle with the wrong length, so only a broken owner states
+/// another, and a reader that trusted it would size its buffer from it.
+fn check_len(handle: DataHandle, stated: u64) -> Result<()> {
+    if stated != handle.len() {
+        anyhow::bail!(
+            "the owner stated {stated} bytes for {handle}, which is {} bytes long",
+            handle.len()
+        );
+    }
+    Ok(())
+}
+
 /// Refuse a chunk that is not the length its place in the payload gives it:
 /// `chunk_size`, or what is left for the last one. A short chunk would leave
 /// a gap of zeros, and a long one would run past the payload.
@@ -1379,6 +1404,9 @@ fn check_chunk(total_len: u64, chunk_size: u32, chunk_index: u32, len: usize) ->
 }
 
 struct ChunkPlan {
+    /// The handle the transfer reads. Each pull names it, and the owner's
+    /// stated length must be its length.
+    handle: DataHandle,
     transfer_id: u64,
     total_len: u64,
     chunk_size: u32,
@@ -1393,11 +1421,13 @@ async fn pull_chunks(
     limit: u64,
 ) -> Result<BytesMut> {
     let ChunkPlan {
+        handle,
         transfer_id,
         total_len,
         chunk_size,
         chunk_count,
     } = plan;
+    check_len(handle, total_len)?;
     if total_len > limit {
         return Err(PayloadTooLarge {
             len: total_len,
@@ -1412,6 +1442,7 @@ async fn pull_chunks(
     // Pull chunks sequentially. Pipelining can be added as an optimization.
     for chunk_index in 0..chunk_count {
         let req = RvPullRequest {
+            handle,
             transfer_id,
             chunk_index,
         };
@@ -1446,14 +1477,17 @@ async fn pull_chunks_into(
     dest: &mut impl RendezvousWrite,
 ) -> Result<()> {
     let ChunkPlan {
+        handle,
         transfer_id,
         total_len,
         chunk_size,
         chunk_count,
     } = plan;
+    check_len(handle, total_len)?;
     check_chunks(total_len, chunk_size, chunk_count)?;
     for chunk_index in 0..chunk_count {
         let req = RvPullRequest {
+            handle,
             transfer_id,
             chunk_index,
         };

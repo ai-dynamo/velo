@@ -30,15 +30,23 @@ An owner can drop its reference with `unregister_data` while a reader holds a le
 
 A reaped lease does not prove that the reader's RDMA GET finished. The reaper frees the slot under the same contract as any reaped lease: a peer that still reads can fail or read freed memory (see [RDMA design](../development/rdma-design.md)).
 
-### When a slot is freed
+### The handle
 
-A slot holds two counts: references and read locks. `register_data` starts with one reference, and each `get` takes a read lock under a lease. The owner frees the slot when both counts are 0, whichever reaches 0 last.
+A `DataHandle` names three things: the owner's `InstanceId`, an anchor id, and the length of the payload in bytes. The anchor id is a UUID v7, so no two anchors share one, in one process or across processes. Each request to the owner carries the handle, and the owner checks it before it touches a slot:
 
-An owner can drop its reference while a reader holds a lease. Then the slot stays until the last lease ends, and the call that ends it frees the slot. Six paths end a lease: local and remote `detach`, local and remote `release`, the drop of a `get` that did not finish, and the lease reaper. All six free the slot this way.
+1. A handle that names another instance is refused: "belongs to instance X, not to this instance Y".
+2. A handle whose id is not staged here, or whose length is not the staged length, is refused: "not found".
 
-A reaped lease does not prove that the reader's RDMA GET finished. The reaper frees the slot under the same contract as any reaped lease: a peer that still reads can fail or read freed memory (see [RDMA design](../development/rdma-design.md)).
+`_rv_pull` carries the handle too, and the owner serves a chunk only for a transfer of that anchor. Transfer ids count from 1 in each process. The consumer also checks the length that the owner states, in the RDMA descriptor and in the chunked plan, against the handle before it reads.
 
-A handle is a `u128`: the owner's `WorkerId` in the upper 64 bits and a local slot id in the lower 64. Serde writes it as `{hi, lo}` because MessagePack has no clean `u128` encoding.
+Before 0.23.0, a handle held the owner's `WorkerId` and a slot id from a counter that started at 1 in each process. The owner looked up the slot id only. A request that a stale route delivered to a process that replaced the owner at the same address therefore found the replacement's own slot, and read its bytes.
+
+The handle has two wire forms. Each starts with its version, 1:
+
+- Serde writes `{v, owner, id, len}`. A velo 0.22 decoder expects `{hi, lo}`, and it refuses this form in JSON and in the map and array forms of MessagePack.
+- `Display` writes `v1.<owner>.<id>.<len>`, with each UUID as 32 hex digits. `FromStr` reads it back. Because the text starts with a letter, the 0.22 parser (a `u128` parse) refuses it. The `_rv` header of a [transparent send](#transparent-staging) carries this form. A 0.22 handle is a bare number, and `parse` returns `ParseHandleError::Legacy` for it.
+
+Rejected: decode both forms in 0.23.0 and serve 0.22 handles. That keeps the slot counter that a stale route can hit, for one more release.
 
 The owner registers seven handlers: `_rv_metadata`, `_rv_acquire`, `_rv_pull`, `_rv_ref`, `_rv_detach`, `_rv_release`, and `_rv_lease_renew`. The control plane uses JSON over ordinary messenger calls, so any transport carries it.
 
@@ -68,7 +76,7 @@ sequenceDiagram
     else owner answers chunked
         O-->>C: Ready {lease_id, transfer_id, chunk_size, chunk_count}
         loop chunk_count times
-            C->>O: _rv_pull {transfer_id, index}
+            C->>O: _rv_pull {handle, transfer_id, index}
             O-->>C: chunk bytes
         end
     end
@@ -271,7 +279,12 @@ The key is bounded at 4096 bytes by the descriptor and at 1024 bytes by the UCX 
 
 ## Version skew
 
-Two `#[serde(default)]` fields make a mixed-version deployment fall back to chunked instead of failing:
+The handle changed form in 0.23.0, and no fallback covers that change. Upgrade 0.22 and 0.23 peers together. Across those two versions, each side refuses the other's handle:
+
+- A 0.22 peer cannot decode a 0.23 handle. It refuses a 0.23 large send with "invalid rendezvous handle".
+- A 0.23 peer refuses a 0.22 handle. Its serde form does not decode, and its text form gives `ParseHandleError::Legacy`.
+
+Within one handle form, two `#[serde(default)]` fields make a mixed-version deployment fall back to chunked instead of failing:
 
 - `RvAcquireRequest::rdma` (the offer). An old owner ignores it and answers `Ready`. An old consumer omits it, and an owner that sees no offer never answers `Rdma`.
 - `AcquireResponse::Rdma::lease_timeout_ms`. If a future owner omits it, the default `0` means no deadline, which is the old behavior.

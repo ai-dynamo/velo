@@ -65,7 +65,7 @@ fn store_of(node: &crate::Velo) -> Arc<DataStore> {
 
 /// Wait up to 5 s for the owner to free `slot`. A remote handler runs after
 /// the reader's call returns, so the test polls for the end state.
-async fn freed(store: &DataStore, slot: u64) -> bool {
+async fn freed(store: &DataStore, slot: crate::rendezvous::handle::AnchorId) -> bool {
     tokio::time::timeout(Duration::from_secs(5), async {
         while store.metadata(slot).is_some() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -89,7 +89,7 @@ async fn the_owner_call_refreshes_the_gauge() {
 
     assert!(owner.unregister_data(handle));
 
-    assert!(store_of(&owner).metadata(handle.unpack().1).is_none());
+    assert!(store_of(&owner).metadata(handle.id()).is_none());
     let gauge = active_slots(&registry);
     shut_down([owner]).await;
     assert_eq!(gauge, 0.0, "Velo::unregister_data freed the slot");
@@ -105,7 +105,7 @@ async fn a_local_detach_refreshes_the_gauge() {
 
     owner.detach(handle, lease).await.unwrap();
 
-    assert!(store_of(&owner).metadata(handle.unpack().1).is_none());
+    assert!(store_of(&owner).metadata(handle.id()).is_none());
     let gauge = active_slots(&registry);
     shut_down([owner]).await;
     assert_eq!(gauge, 0.0, "the local detach freed the slot");
@@ -133,7 +133,7 @@ async fn a_remote_detach_refreshes_the_gauge() {
 
     reader.detach(handle, lease).await.unwrap();
 
-    let slot_freed = freed(&store_of(&owner), handle.unpack().1).await;
+    let slot_freed = freed(&store_of(&owner), handle.id()).await;
     let gauge = active_slots(&registry);
     shut_down([reader, owner]).await;
     assert!(slot_freed, "the owner's _rv_detach handler freed the slot");
@@ -146,7 +146,7 @@ async fn a_remote_release_refreshes_the_gauge() {
 
     reader.release(handle, lease).await.unwrap();
 
-    let slot_freed = freed(&store_of(&owner), handle.unpack().1).await;
+    let slot_freed = freed(&store_of(&owner), handle.id()).await;
     let gauge = active_slots(&registry);
     shut_down([reader, owner]).await;
     assert!(slot_freed, "the owner's _rv_release handler freed the slot");
@@ -168,7 +168,7 @@ fn concurrent_frees_leave_the_gauge_at_zero() {
     const ROUNDS: usize = 5_000;
     let registry = Registry::new();
     let metrics = Arc::new(VeloMetrics::register(&registry).unwrap());
-    let store = DataStore::with_metrics(Some(metrics));
+    let store = DataStore::with_metrics(velo_ext::InstanceId::new_v4(), Some(metrics));
     let barrier = std::sync::Barrier::new(THREADS);
     let stale = parking_lot::Mutex::new(None);
     std::thread::scope(|scope| {
@@ -176,8 +176,9 @@ fn concurrent_frees_leave_the_gauge_at_zero() {
             let (store, registry, barrier, stale) = (&store, &registry, &barrier, &stale);
             scope.spawn(move || {
                 for round in 0..ROUNDS {
-                    let slot =
-                        store.register_body(SlotBody::InMemory(Bytes::from_static(PAYLOAD)), None);
+                    let slot = store
+                        .register_body(SlotBody::InMemory(Bytes::from_static(PAYLOAD)), None)
+                        .id();
                     barrier.wait();
                     assert!(store.release_owner_reference(slot));
                     if barrier.wait().is_leader() {
@@ -210,7 +211,7 @@ fn replacing_a_manager_with_the_same_metrics_counts_only_live_slots() {
     let registry = Registry::new();
     let metrics = Arc::new(VeloMetrics::register(&registry).unwrap());
     let first = super::RendezvousManager::with_metrics(
-        velo_ext::WorkerId::from_u64(1),
+        velo_ext::InstanceId::new_v4(),
         Arc::clone(&metrics),
     );
     first.register_data(Bytes::from_static(PAYLOAD));
@@ -220,14 +221,9 @@ fn replacing_a_manager_with_the_same_metrics_counts_only_live_slots() {
     assert!(discarded.upgrade().is_none(), "the first store was dropped");
 
     let replacement =
-        super::RendezvousManager::with_metrics(velo_ext::WorkerId::from_u64(1), metrics);
+        super::RendezvousManager::with_metrics(velo_ext::InstanceId::new_v4(), metrics);
     let handle = replacement.register_data(Bytes::from_static(PAYLOAD));
-    assert!(
-        replacement
-            .data_store()
-            .metadata(handle.unpack().1)
-            .is_some()
-    );
+    assert!(replacement.data_store().metadata(handle.id()).is_some());
     assert_eq!(replacement.data_store().slots.len(), 1);
     let with_one_slot = active_slots(&registry);
     assert!(replacement.unregister_data(handle));

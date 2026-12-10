@@ -575,7 +575,7 @@ async fn a_named_send_cannot_request_staging_through_its_headers() {
                 .unwrap()
                 .headers(std::collections::HashMap::from([(
                     "_rv".to_string(),
-                    handle.as_u128().to_string(),
+                    handle.to_string(),
                 )]))
                 .raw_payload(Bytes::from_static(b"inline"))
                 .transport("uds")

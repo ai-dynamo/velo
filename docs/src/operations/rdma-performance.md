@@ -148,7 +148,7 @@ The warm-pair table came from a measurement harness, `rv_sweep`. It is not a shi
 
 1. For each size, stage `--reps` separate slots with `register_data_pinned`. A slot is single-use, because `release` drops its only reference. One slot per rep lets the pair measure a warm endpoint instead of a new wireup each time.
 2. Record `metadata(handle).pinned` for each slot, and print `rdma_registered_bytes()`.
-3. Write `owner.json`: the owner's `PeerInfo` and a list of `(size, handle as u128 decimal, pinned)`.
+3. Write `owner.json`: the owner's `PeerInfo` and a list of `(size, handle, pinned)`, with each handle in its text form (`handle.to_string()`).
 4. Wait for `consumer.json`, register the consumer as a peer, and wait for a `done` file.
 5. Call `shutdown(ShutdownPolicy::Timeout(30 s))`.
 

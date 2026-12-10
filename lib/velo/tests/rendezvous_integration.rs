@@ -720,3 +720,70 @@ async fn a_get_cancelled_before_its_acquire_answer_has_its_lease_reaped() {
     assert_eq!(pair.owner.rendezvous_detached_leases(), 0);
     freed_once_the_owner_lets_go(&pair.owner, handle).await;
 }
+
+/// A process that replaced a handle's owner at the same address can receive
+/// requests for that handle over a stale route. It refuses each one with
+/// `NotMine`, rather than serve an anchor of its own. Ids once counted from 1
+/// in every process, so the replacement could hold a slot with the old id.
+/// An id the replacement never staged, in a handle that names it, gets
+/// `NotFound`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_owner_refuses_the_old_owners_handle() {
+    let pair = VeloPair::new().await;
+    let replacement = Velo::builder()
+        .add_transport(new_tcp_transport())
+        .build()
+        .await
+        .unwrap();
+    pair.consumer
+        .register_peer(replacement.peer_info())
+        .unwrap();
+    replacement
+        .register_peer(pair.consumer.peer_info())
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let old = pair.owner.register_data(Bytes::from(vec![1u8; 4096]));
+    let own = replacement.register_data(Bytes::from(vec![2u8; 4096]));
+
+    // Each request that names a handle, sent where a stale route sends it.
+    for (name, body) in [
+        ("_rv_metadata", serde_json::json!({ "handle": old })),
+        ("_rv_acquire", serde_json::json!({ "handle": old })),
+        ("_rv_ref", serde_json::json!({ "handle": old })),
+        (
+            "_rv_pull",
+            serde_json::json!({ "handle": old, "transfer_id": 1, "chunk_index": 0 }),
+        ),
+    ] {
+        let answer = pair
+            .consumer
+            .messenger()
+            .unary_streaming(name)
+            .raw_payload(Bytes::from(serde_json::to_vec(&body).unwrap()))
+            .instance(replacement.instance_id())
+            .send()
+            .await;
+        let err = answer.expect_err(name);
+        assert!(
+            err.to_string().contains("not to this instance"),
+            "{name}: {err}"
+        );
+    }
+    let meta = replacement.metadata(own).await.unwrap();
+    assert_eq!(meta.refcount, 1, "the replacement's own anchor changed");
+
+    // An id the replacement never staged, in a handle that names it.
+    let mut unknown = serde_json::to_value(own).unwrap();
+    unknown["id"] = serde_json::json!(uuid::Uuid::new_v4());
+    let unknown: DataHandle = serde_json::from_value(unknown).unwrap();
+    let err = pair.consumer.get(unknown).await.unwrap_err();
+    assert!(err.to_string().contains("not found"), "{err}");
+    let err = pair.consumer.metadata(unknown).await.unwrap_err();
+    assert!(err.to_string().contains("not found"), "{err}");
+
+    // The old owner still serves its handle.
+    let (data, lease) = pair.consumer.get(old).await.unwrap();
+    assert_eq!(data, Bytes::from(vec![1u8; 4096]));
+    pair.consumer.release(old, lease).await.unwrap();
+}

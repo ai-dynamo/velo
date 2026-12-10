@@ -187,7 +187,7 @@ impl crate::messenger::large_payload::LargePayloadStager for NeverStages {
 /// Give `messenger` the [`NeverStages`] stager.
 fn refuse_to_stage(messenger: &Messenger) {
     let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
-        velo_ext::WorkerId::from_u64(9),
+        velo_ext::InstanceId::new_v4(),
     ));
     messenger.set_large_payload_support(
         Arc::new(NeverStages),
@@ -725,7 +725,7 @@ async fn a_named_send_that_would_stage_is_refused_before_a_slot() {
     const THRESHOLD: usize = 1024;
     let node = node(&["wide", "narrow"]).await;
     let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
-        velo_ext::WorkerId::from_u64(7),
+        velo_ext::InstanceId::new_v4(),
     ));
     node.messenger.set_large_payload_support(
         Arc::new(
@@ -1125,7 +1125,7 @@ async fn a_named_call_whose_hello_would_stage_is_refused_before_a_slot() {
     const THRESHOLD: usize = 16;
     let node = node(&["wide", "narrow"]).await;
     let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
-        velo_ext::WorkerId::from_u64(7),
+        velo_ext::InstanceId::new_v4(),
     ));
     node.messenger.set_large_payload_support(
         Arc::new(
@@ -1192,7 +1192,7 @@ async fn a_named_handshake_that_would_stage_is_refused_with_a_full_arena() {
     const THRESHOLD: usize = 16;
     let node = node(&["wide", "narrow"]).await;
     let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
-        velo_ext::WorkerId::from_u64(7),
+        velo_ext::InstanceId::new_v4(),
     ));
     node.messenger.set_large_payload_support(
         Arc::new(
@@ -1377,7 +1377,7 @@ async fn a_peer_forgotten_during_the_hello_preflight_is_reported_as_unregistered
     );
 
     let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
-        velo_ext::WorkerId::from_u64(7),
+        velo_ext::InstanceId::new_v4(),
     ));
     node.messenger.set_large_payload_support(
         Arc::new(ForgetPeer {
@@ -1465,7 +1465,7 @@ async fn a_named_hello_is_not_staged_for_a_peer_that_fetches_on_its_route() {
         )))
         .unwrap();
     let hello_manager = Arc::new(crate::rendezvous::RendezvousManager::new(
-        velo_ext::WorkerId::from_u64(8),
+        velo_ext::InstanceId::new_v4(),
     ));
     hello_node.messenger.set_large_payload_support(
         Arc::new(
@@ -1511,7 +1511,7 @@ async fn a_staged_unnamed_hello_expires_with_the_handshake_timeout() {
         )))
         .unwrap();
     let hello_manager = Arc::new(crate::rendezvous::RendezvousManager::new(
-        velo_ext::WorkerId::from_u64(8),
+        velo_ext::InstanceId::new_v4(),
     ));
     hello_node.messenger.set_large_payload_support(
         Arc::new(
@@ -1654,7 +1654,7 @@ async fn a_send_refused_after_staging_discards_the_payload() {
         discards: Arc::clone(&discards),
     });
     let manager = Arc::new(crate::rendezvous::RendezvousManager::new(
-        velo_ext::WorkerId::from_u64(9),
+        velo_ext::InstanceId::new_v4(),
     ));
     n.messenger.set_large_payload_support(
         stager.clone(),

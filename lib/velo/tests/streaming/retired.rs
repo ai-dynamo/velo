@@ -492,16 +492,14 @@ async fn sent_resolves_while_a_staged_item_is_still_held() {
         Ok(Retirement::Sent)
     );
 
-    // The first slot the producer staged: the item, still here.
-    let handle = velo::DataHandle::pack(producer.velo.instance_id().worker_id(), 1);
-    let staged = producer.velo.metadata(handle).await;
+    // The slot the producer staged: the item, still here.
+    let staged = producer.velo.staged_payload_lens();
     tokio::task::spawn_blocking(move || held.wait())
         .await
         .expect("release the consumer");
-    let staged = staged.expect("the staged item is still held when Sent resolves");
     assert!(
-        staged.total_len as usize >= STAGED,
-        "the staged slot is the item: {staged:?}"
+        staged.iter().any(|&len| len as usize >= STAGED),
+        "the staged item is still held when Sent resolves: {staged:?}"
     );
     drop(anchor);
     drop(consumer);

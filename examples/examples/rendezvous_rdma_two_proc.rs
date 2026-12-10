@@ -181,7 +181,7 @@ async fn owner(args: Args) -> Result<()> {
         &args.dir.join("owner.json"),
         &OwnerCard {
             peer: velo.peer_info(),
-            handle: handle.as_u128().to_string(),
+            handle: handle.to_string(),
             size: args.size,
         },
     )?;
@@ -239,7 +239,7 @@ async fn consumer(args: Args) -> Result<()> {
     .await
     .context("the owner's handler list never arrived")??;
 
-    let handle = DataHandle::from_u128(card.handle.parse()?);
+    let handle: DataHandle = card.handle.parse()?;
     let started = Instant::now();
     let (data, lease) = velo.get(handle).await?;
     let elapsed = started.elapsed();

@@ -16,6 +16,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::rendezvous::handle::HandleRefusal;
 use crate::rendezvous::protocol::{
     AcquireResponse, RvAcquireRequest, RvDetachRequest, RvLeaseRenewRequest, RvMetadataRequest,
     RvPullRequest, RvRefRequest, RvReleaseRequest, requested_lease_timeout,
@@ -29,16 +30,22 @@ use crate::rendezvous::store::{
 pub fn create_rv_metadata_handler(store: Arc<DataStore>) -> crate::Handler {
     crate::Handler::typed_unary(
         "_rv_metadata",
-        move |ctx: crate::TypedContext<RvMetadataRequest>| {
-            let handle = ctx.input.handle.to_handle();
-            let (_, local_id) = handle.unpack();
-            match store.metadata(local_id) {
-                Some(meta) => Ok(meta),
-                None => anyhow::bail!("rendezvous handle not found: {handle}"),
-            }
-        },
+        move |ctx: crate::TypedContext<RvMetadataRequest>| serve_metadata(&store, &ctx.input),
     )
     .build()
+}
+
+/// What the `_rv_metadata` handler answers to `request`.
+fn serve_metadata(
+    store: &DataStore,
+    request: &RvMetadataRequest,
+) -> anyhow::Result<crate::rendezvous::protocol::DataMetadata> {
+    let handle = request.handle;
+    let local_id = store.check_handle(&handle)?;
+    match store.metadata(local_id) {
+        Some(meta) => Ok(meta),
+        None => anyhow::bail!("rendezvous handle not found: {handle}"),
+    }
 }
 
 /// Build the `_rv_acquire` handler: acquires a read lock and answers with
@@ -145,8 +152,8 @@ fn serve_acquire(
     draining: bool,
     max_chunk: u32,
 ) -> anyhow::Result<AcquireResponse> {
-    let handle = request.handle.to_handle();
-    let (_, local_id) = handle.unpack();
+    let handle = request.handle;
+    let local_id = store.check_handle(&handle)?;
 
     // Acquire read lock
     let lease_id = store
@@ -230,7 +237,7 @@ fn serve_acquire(
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 fn rdma_response(
     store: &Arc<DataStore>,
-    local_id: u64,
+    local_id: crate::rendezvous::handle::AnchorId,
     lease_id: u64,
     total_len: u64,
     offer: Option<&crate::rendezvous::protocol::RdmaOffer>,
@@ -324,18 +331,24 @@ pub fn create_rv_pull_handler(store: Arc<DataStore>) -> crate::Handler {
         "_rv_pull",
         move |ctx: crate::Context| -> crate::UnifiedResponse {
             let req: RvPullRequest = serde_json::from_slice(&ctx.payload)?;
-            match store.pull_chunk(req.transfer_id, req.chunk_index) {
-                Some(chunk) => Ok(Some(chunk)),
-                None => anyhow::bail!(
-                    "chunk not found: transfer_id={}, chunk_index={}",
-                    req.transfer_id,
-                    req.chunk_index
-                ),
-            }
+            serve_pull(&store, &req).map(Some)
         },
     )
     .strict_reply_when_marked()
     .build()
+}
+
+/// What the `_rv_pull` handler answers to `request`.
+fn serve_pull(store: &DataStore, request: &RvPullRequest) -> anyhow::Result<bytes::Bytes> {
+    let anchor = store.check_handle(&request.handle)?;
+    match store.pull_chunk(anchor, request.transfer_id, request.chunk_index) {
+        Some(chunk) => Ok(chunk),
+        None => anyhow::bail!(
+            "chunk not found: transfer_id={}, chunk_index={}",
+            request.transfer_id,
+            request.chunk_index
+        ),
+    }
 }
 
 /// Build the `_rv_ref` handler: increments refcount.
@@ -347,15 +360,21 @@ pub fn create_rv_ref_handler(store: Arc<DataStore>) -> crate::Handler {
         "_rv_ref",
         move |ctx: crate::Context| -> crate::UnifiedResponse {
             let req: RvRefRequest = serde_json::from_slice(&ctx.payload)?;
-            let handle = req.handle.to_handle();
-            let (_, local_id) = handle.unpack();
-            if !store.ref_increment(local_id) {
-                anyhow::bail!("_rv_ref: handle not found: {handle}");
-            }
+            serve_ref(&store, &req)?;
             Ok(None)
         },
     )
     .build()
+}
+
+/// What the `_rv_ref` handler does with `request`.
+fn serve_ref(store: &DataStore, request: &RvRefRequest) -> anyhow::Result<()> {
+    let handle = request.handle;
+    let local_id = store.check_handle(&handle)?;
+    if !store.ref_increment(local_id) {
+        anyhow::bail!("_rv_ref: handle not found: {handle}");
+    }
+    Ok(())
 }
 
 /// Build the `_rv_lease_renew` handler: pushes an RDMA lease's deadline out by
@@ -375,38 +394,56 @@ pub fn create_rv_ref_handler(store: Arc<DataStore>) -> crate::Handler {
 pub fn create_rv_lease_renew_handler(store: Arc<DataStore>) -> crate::Handler {
     crate::Handler::am_handler("_rv_lease_renew", move |ctx: crate::Context| {
         let req: RvLeaseRenewRequest = serde_json::from_slice(&ctx.payload)?;
-        let handle = req.handle.to_handle();
-        let (_, local_id) = handle.unpack();
-
-        match store.lease_slot(req.lease_id) {
-            Some(expected_local_id) if expected_local_id == local_id => {
-                if !store.renew_lease(req.lease_id) {
-                    tracing::debug!(
-                        lease = req.lease_id,
-                        %handle,
-                        "_rv_lease_renew: lease carries no deadline to renew, or its reap has begun"
-                    );
-                }
-            }
-            Some(expected_local_id) => {
-                tracing::warn!(
-                    "_rv_lease_renew: lease {} maps to slot {}, not {}",
-                    req.lease_id,
-                    expected_local_id,
-                    local_id,
-                );
-            }
-            None => {
-                tracing::debug!(
-                    lease = req.lease_id,
-                    %handle,
-                    "_rv_lease_renew: lease already ended"
-                );
-            }
-        }
+        serve_lease_renew(&store, &req);
         Ok(())
     })
     .build()
+}
+
+/// What the `_rv_lease_renew` handler does with `request`.
+fn serve_lease_renew(store: &DataStore, req: &RvLeaseRenewRequest) {
+    let handle = req.handle;
+    let local_id = match store.check_handle(&handle) {
+        Ok(id) => id,
+        Err(refusal) => {
+            // The renewal races the release that ends the transfer, and a
+            // release can free the anchor first. Only another instance's
+            // handle is worth more than a debug line.
+            if matches!(refusal, HandleRefusal::NotMine { .. }) {
+                tracing::warn!(lease = req.lease_id, "_rv_lease_renew: {refusal}");
+            } else {
+                tracing::debug!(lease = req.lease_id, "_rv_lease_renew: {refusal}");
+            }
+            return;
+        }
+    };
+
+    match store.lease_slot(req.lease_id) {
+        Some(expected_local_id) if expected_local_id == local_id => {
+            if !store.renew_lease(req.lease_id) {
+                tracing::debug!(
+                    lease = req.lease_id,
+                    %handle,
+                    "_rv_lease_renew: lease carries no deadline to renew, or its reap has begun"
+                );
+            }
+        }
+        Some(expected_local_id) => {
+            tracing::warn!(
+                "_rv_lease_renew: lease {} maps to slot {}, not {}",
+                req.lease_id,
+                expected_local_id,
+                local_id,
+            );
+        }
+        None => {
+            tracing::debug!(
+                lease = req.lease_id,
+                %handle,
+                "_rv_lease_renew: lease already ended"
+            );
+        }
+    }
 }
 
 /// Build the `_rv_detach` handler: releases read lock without decrementing refcount.
@@ -414,35 +451,46 @@ pub fn create_rv_lease_renew_handler(store: Arc<DataStore>) -> crate::Handler {
 pub fn create_rv_detach_handler(store: Arc<DataStore>) -> crate::Handler {
     crate::Handler::am_handler("_rv_detach", move |ctx: crate::Context| {
         let req: RvDetachRequest = serde_json::from_slice(&ctx.payload)?;
-        let handle = req.handle.to_handle();
-        let (_, local_id) = handle.unpack();
-
-        match store.end_lease(req.lease_id, local_id, LeaseEnd::Detach) {
-            LeaseOutcome::Consumed => {
-                #[cfg(feature = "test-helpers")]
-                store.note_remote_detach();
-            }
-            // Nothing was consumed, so nothing is released and the lease keeps
-            // its deadline — a mismatched detach cannot strand the slot it
-            // names *or* the slot it does not.
-            LeaseOutcome::Mismatch { actual } => {
-                tracing::warn!(
-                    "_rv_detach: lease {} maps to slot {}, not {}; ignored",
-                    req.lease_id,
-                    actual,
-                    local_id,
-                );
-            }
-            LeaseOutcome::Unknown => {
-                tracing::warn!(
-                    "_rv_detach: invalid or already-consumed lease {} for {handle}",
-                    req.lease_id,
-                );
-            }
-        }
+        serve_detach(&store, &req);
         Ok(())
     })
     .build()
+}
+
+/// What the `_rv_detach` handler does with `request`.
+fn serve_detach(store: &DataStore, req: &RvDetachRequest) {
+    let handle = req.handle;
+    let local_id = match store.check_handle(&handle) {
+        Ok(id) => id,
+        Err(refusal) => {
+            tracing::warn!(lease = req.lease_id, "_rv_detach: {refusal}; ignored");
+            return;
+        }
+    };
+
+    match store.end_lease(req.lease_id, local_id, LeaseEnd::Detach) {
+        LeaseOutcome::Consumed => {
+            #[cfg(feature = "test-helpers")]
+            store.note_remote_detach();
+        }
+        // Nothing was consumed, so nothing is released and the lease keeps
+        // its deadline — a mismatched detach cannot strand the slot it
+        // names *or* the slot it does not.
+        LeaseOutcome::Mismatch { actual } => {
+            tracing::warn!(
+                "_rv_detach: lease {} maps to slot {}, not {}; ignored",
+                req.lease_id,
+                actual,
+                local_id,
+            );
+        }
+        LeaseOutcome::Unknown => {
+            tracing::warn!(
+                "_rv_detach: invalid or already-consumed lease {} for {handle}",
+                req.lease_id,
+            );
+        }
+    }
 }
 
 /// Build the `_rv_release` handler: releases read lock AND decrements refcount.
@@ -450,29 +498,40 @@ pub fn create_rv_detach_handler(store: Arc<DataStore>) -> crate::Handler {
 pub fn create_rv_release_handler(store: Arc<DataStore>) -> crate::Handler {
     crate::Handler::am_handler("_rv_release", move |ctx: crate::Context| {
         let req: RvReleaseRequest = serde_json::from_slice(&ctx.payload)?;
-        let handle = req.handle.to_handle();
-        let (_, local_id) = handle.unpack();
-
-        match store.end_lease(req.lease_id, local_id, LeaseEnd::Release) {
-            LeaseOutcome::Consumed => {}
-            LeaseOutcome::Mismatch { actual } => {
-                tracing::warn!(
-                    "_rv_release: lease {} maps to slot {}, not {}; ignored",
-                    req.lease_id,
-                    actual,
-                    local_id,
-                );
-            }
-            LeaseOutcome::Unknown => {
-                tracing::warn!(
-                    "_rv_release: invalid or already-consumed lease {} for {handle}",
-                    req.lease_id,
-                );
-            }
-        }
+        serve_release(&store, &req);
         Ok(())
     })
     .build()
+}
+
+/// What the `_rv_release` handler does with `request`.
+fn serve_release(store: &DataStore, req: &RvReleaseRequest) {
+    let handle = req.handle;
+    let local_id = match store.check_handle(&handle) {
+        Ok(id) => id,
+        Err(refusal) => {
+            tracing::warn!(lease = req.lease_id, "_rv_release: {refusal}; ignored");
+            return;
+        }
+    };
+
+    match store.end_lease(req.lease_id, local_id, LeaseEnd::Release) {
+        LeaseOutcome::Consumed => {}
+        LeaseOutcome::Mismatch { actual } => {
+            tracing::warn!(
+                "_rv_release: lease {} maps to slot {}, not {}; ignored",
+                req.lease_id,
+                actual,
+                local_id,
+            );
+        }
+        LeaseOutcome::Unknown => {
+            tracing::warn!(
+                "_rv_release: invalid or already-consumed lease {} for {handle}",
+                req.lease_id,
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -483,19 +542,148 @@ mod tests {
 
     use bytes::Bytes;
 
+    use velo_ext::InstanceId;
+
     use crate::rendezvous::DataHandle;
-    use crate::rendezvous::protocol::RvHandleWire;
+    use crate::rendezvous::handle::{AnchorId, new_anchor_id};
     use crate::rendezvous::store::{DEFAULT_CHUNKED_LEASE_TIMEOUT, SlotBody};
 
     /// One 4 KiB slot in `store`, and the acquire a consumer sends for it.
-    fn staged(store: &DataStore) -> (u64, RvAcquireRequest) {
-        let id = store.register_body(SlotBody::InMemory(Bytes::from(vec![7u8; 4096])), None);
-        let handle = DataHandle::pack(velo_ext::WorkerId::from_u64(1), id);
-        let request = RvAcquireRequest {
-            handle: RvHandleWire::from_handle(handle),
+    fn staged(store: &DataStore) -> (AnchorId, RvAcquireRequest) {
+        let handle = store.register_body(SlotBody::InMemory(Bytes::from(vec![7u8; 4096])), None);
+        let request = RvAcquireRequest { handle, rdma: None };
+        (handle.id(), request)
+    }
+
+    fn refusal(err: &anyhow::Error) -> Option<HandleRefusal> {
+        err.downcast_ref::<HandleRefusal>().copied()
+    }
+
+    /// A handle that names another instance is refused before any lookup,
+    /// even when an anchor here has its id. A stale route can deliver a
+    /// request to the process that replaced the handle's owner at the same
+    /// address, and ids once counted from 1 in every process, so that
+    /// process could hold a slot with the same id and serve its bytes. Every
+    /// handler that takes a handle is checked, with a live lease and
+    /// transfer of the anchor for the requests that name one.
+    #[test]
+    fn a_handle_for_another_instance_is_not_mine_even_when_its_id_is_staged_here() {
+        let store = Arc::new(DataStore::new());
+        let (id, request) = staged(&store);
+        let mine = request.handle;
+        let foreign = DataHandle::new(InstanceId::new_v4(), id, mine.len());
+        let not_mine = |err: anyhow::Error| {
+            assert!(
+                matches!(refusal(&err), Some(HandleRefusal::NotMine { .. })),
+                "{err}"
+            );
+            assert!(err.to_string().contains("not to this instance"), "{err}");
+        };
+        let (lease, transfer) =
+            granted(serve_acquire(&store, &request, None, false, DEFAULT_CHUNK_SIZE).unwrap());
+
+        not_mine(serve_metadata(&store, &RvMetadataRequest { handle: foreign }).unwrap_err());
+        let acquire = RvAcquireRequest {
+            handle: foreign,
             rdma: None,
         };
-        (id, request)
+        not_mine(serve_acquire(&store, &acquire, None, false, DEFAULT_CHUNK_SIZE).unwrap_err());
+        not_mine(serve_ref(&store, &RvRefRequest { handle: foreign }).unwrap_err());
+        let pull = RvPullRequest {
+            handle: foreign,
+            transfer_id: transfer,
+            chunk_index: 0,
+        };
+        not_mine(serve_pull(&store, &pull).unwrap_err());
+        let lease_of = |handle| RvReleaseRequest {
+            handle,
+            lease_id: lease,
+        };
+        serve_detach(
+            &store,
+            &RvDetachRequest {
+                handle: foreign,
+                lease_id: lease,
+            },
+        );
+        serve_release(&store, &lease_of(foreign));
+
+        assert_eq!(store.lease_slot(lease), Some(id), "the lease survives");
+        let slot = store.slots.get(&id).unwrap();
+        assert_eq!(slot.refcount.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            slot.read_lock_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        drop(slot);
+        assert_eq!(store.deadline_count(), 1, "one lease was granted");
+
+        // A renewal with the foreign handle does not save a lease that is
+        // due. The sweep reaps it.
+        let past = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+        assert!(store.set_lease_deadline_at(lease, id, Duration::from_secs(1), past));
+        serve_lease_renew(
+            &store,
+            &RvLeaseRenewRequest {
+                handle: foreign,
+                lease_id: lease,
+            },
+        );
+        assert_eq!(store.sweep_expired(Instant::now()), (1, 0));
+    }
+
+    /// An id this owner never staged gets `NotFound`, as does a staged id
+    /// with a length that is not the anchor's: a longer one could read past
+    /// the anchor into memory staged for another. No lease is granted, so no
+    /// transfer exists for a consumer to read, and a pull, a reference or a
+    /// metadata query with the wrong handle is refused the same way.
+    #[test]
+    fn an_unknown_id_or_a_wrong_length_is_not_found() {
+        let store = Arc::new(DataStore::new());
+        let (id, request) = staged(&store);
+        let len = request.handle.len();
+        let (_, transfer) =
+            granted(serve_acquire(&store, &request, None, false, DEFAULT_CHUNK_SIZE).unwrap());
+        let not_found = |handle: DataHandle, err: anyhow::Error| {
+            assert!(
+                matches!(refusal(&err), Some(HandleRefusal::NotFound { .. })),
+                "{handle:?}: {err}"
+            );
+        };
+        for handle in [
+            DataHandle::new(store.owner(), new_anchor_id(), len),
+            DataHandle::new(store.owner(), id, len + 1),
+            DataHandle::new(store.owner(), id, len - 1),
+            DataHandle::new(store.owner(), id, 0),
+        ] {
+            let wrong = RvAcquireRequest { handle, rdma: None };
+            not_found(
+                handle,
+                serve_acquire(&store, &wrong, None, false, DEFAULT_CHUNK_SIZE).unwrap_err(),
+            );
+            not_found(
+                handle,
+                serve_metadata(&store, &RvMetadataRequest { handle }).unwrap_err(),
+            );
+            not_found(
+                handle,
+                serve_ref(&store, &RvRefRequest { handle }).unwrap_err(),
+            );
+            let pull = RvPullRequest {
+                handle,
+                transfer_id: transfer,
+                chunk_index: 0,
+            };
+            not_found(handle, serve_pull(&store, &pull).unwrap_err());
+        }
+        assert_eq!(
+            store.deadline_count(),
+            1,
+            "only the first acquire got a lease"
+        );
+        assert_eq!(store.transfers.len(), 1);
+        assert_eq!(store.metadata(id).unwrap().refcount, 1);
     }
 
     /// The lease and the transfer of a chunked answer.
@@ -544,7 +732,7 @@ mod tests {
         let answer = serve_acquire(&store, &request, None, false, DEFAULT_CHUNK_SIZE).unwrap();
         let (lease, transfer) = granted(answer);
         let pulled = Instant::now();
-        assert!(store.pull_chunk(transfer, 0).is_some());
+        assert!(store.pull_chunk(request.handle.id(), transfer, 0).is_some());
 
         let early = pulled + DEFAULT_CHUNKED_LEASE_TIMEOUT - Duration::from_millis(1);
         assert_eq!(

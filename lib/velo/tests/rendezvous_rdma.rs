@@ -1004,11 +1004,9 @@ async fn an_acquire_without_the_offer_field_is_answered_chunked() {
     let handle = pair.owner.velo.register_data_pinned(&payload).await;
     assert!(pair.consumer.velo.metadata(handle).await.unwrap().pinned);
 
-    let raw = handle.as_u128();
     let old_wire = format!(
-        r#"{{"handle":{{"hi":{},"lo":{}}}}}"#,
-        (raw >> 64) as u64,
-        raw as u64
+        r#"{{"handle":{}}}"#,
+        serde_json::to_string(&handle).expect("handle")
     );
     assert!(!old_wire.contains("rdma"), "the point of the test");
 
@@ -1100,11 +1098,9 @@ async fn a_sub_millisecond_lease_timeout_is_clamped_before_it_reaches_the_wire()
     // Second, the wire probe, against a handle nothing reads again — the lease
     // it takes out is reaped within a tick or two.
     let handle = pair.owner.velo.register_data_pinned(&payload).await;
-    let raw = handle.as_u128();
     let acquire = format!(
-        r#"{{"handle":{{"hi":{},"lo":{}}},"rdma":{{"backends":["ucx"]}}}}"#,
-        (raw >> 64) as u64,
-        raw as u64
+        r#"{{"handle":{},"rdma":{{"backends":["ucx"]}}}}"#,
+        serde_json::to_string(&handle).expect("handle")
     );
     let bytes: Bytes = pair
         .consumer
@@ -2506,4 +2502,46 @@ async fn a_lease_renewal_leaves_a_pinned_route_that_the_owner_lost() {
     pair.consumer.velo.release(handle, lease).await.unwrap();
     shutdown(pair).await;
     assert!(running > 0, "test did not hold GET open");
+}
+
+/// A handle whose length is not the anchor's is refused, and no GET is
+/// posted. The owner checks the length before it answers with a descriptor,
+/// so a reader that overstated it could not read past the anchor into memory
+/// staged for another. The wrong handle is made the way a peer would make
+/// it: by editing the serde form.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handle_with_the_wrong_length_is_refused_before_any_get() {
+    let pair = Pair::new().await;
+    let payload = pattern(512 * 1024);
+    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    assert!(pair.consumer.velo.metadata(handle).await.unwrap().pinned);
+    let descriptors = pair.owner.path_count("ok");
+    let gets = pair.consumer.path_count("ok") + pair.consumer.path_count("get_failed");
+
+    for len in [handle.len() - 1, handle.len() + 1, 0, u64::MAX] {
+        let mut wire = serde_json::to_value(handle).expect("handle");
+        wire["len"] = serde_json::json!(len);
+        let wrong: DataHandle = serde_json::from_value(wire).expect("handle");
+        let err = pair.consumer.velo.get(wrong).await.unwrap_err();
+        assert!(err.to_string().contains("not found"), "len {len}: {err}");
+    }
+    assert_eq!(
+        pair.owner.path_count("ok"),
+        descriptors,
+        "the owner answered a wrong length with a descriptor"
+    );
+    assert_eq!(
+        pair.consumer.path_count("ok") + pair.consumer.path_count("get_failed"),
+        gets,
+        "the consumer posted a GET for a wrong length"
+    );
+
+    let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
+    assert_pattern(&data, payload.len());
+    pair.consumer
+        .velo
+        .release(handle, lease)
+        .await
+        .expect("release");
+    shutdown(pair).await;
 }

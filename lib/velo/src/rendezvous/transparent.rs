@@ -86,8 +86,8 @@ impl LargePayloadStager for RendezvousStager {
             Some(opts) => self.manager.register_data_with(payload, opts),
             None => self.manager.register_data(payload),
         };
-        // Encode handle as u128 decimal string for header transport
-        handle.as_u128().to_string()
+        // The text form: a velo 0.22 receiver cannot read it as a handle.
+        handle.to_string()
     }
 
     fn threshold(&self) -> usize {
@@ -95,10 +95,8 @@ impl LargePayloadStager for RendezvousStager {
     }
 
     fn discard(&self, handle: &str) {
-        if let Ok(raw) = handle.parse::<u128>() {
-            let removed = self
-                .manager
-                .unregister_data(crate::DataHandle::from_u128(raw));
+        if let Ok(parsed) = handle.parse::<crate::DataHandle>() {
+            let removed = self.manager.unregister_data(parsed);
             if !removed {
                 tracing::trace!(
                     handle,
@@ -157,10 +155,7 @@ impl LargePayloadResolver for RendezvousResolver {
         let handle_str = handle_str.to_string();
         let route = route.map(str::to_string);
         Box::pin(async move {
-            let raw: u128 = handle_str
-                .parse()
-                .map_err(|e| anyhow::anyhow!("invalid rendezvous handle: {e}"))?;
-            let handle = crate::DataHandle::from_u128(raw);
+            let handle: crate::DataHandle = handle_str.parse()?;
             let (data, lease_id, transfer_route) = self
                 .manager
                 .get_within(handle, self.limit, within, route.as_deref())

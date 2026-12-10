@@ -102,7 +102,7 @@ pub use crate::streaming::handle::StreamAnchorHandle;
 pub use crate::streaming::sender::StreamSender;
 
 // Rendezvous
-pub use crate::rendezvous::handle::DataHandle;
+pub use crate::rendezvous::handle::{DataHandle, ParseHandleError};
 pub use crate::rendezvous::protocol::DataMetadata;
 pub use crate::rendezvous::store::RegisterOptions;
 pub use crate::rendezvous::write::RendezvousWrite;
@@ -745,7 +745,7 @@ impl VeloBuilder {
 
         // Create RendezvousManager and register handlers
         let rendezvous_manager = Arc::new(crate::rendezvous::RendezvousManager::build(
-            worker_id,
+            messenger.instance_id(),
             self.metrics.clone(),
             self.chunked_lease_timeout,
         ));
@@ -2067,7 +2067,7 @@ impl Velo {
     }
 
     /// The length of the payload this instance holds staged under
-    /// `local_id`, or `None` once it is gone.
+    /// `handle`, or `None` once it is gone.
     ///
     /// Exposed for tests only. Every way a staged payload ends (release,
     /// detach, a reaped lease, a TTL, the owner's own release) must free its
@@ -2075,11 +2075,26 @@ impl Velo {
     /// the node.
     #[cfg(feature = "test-helpers")]
     #[doc(hidden)]
-    pub fn staged_payload_len(&self, local_id: u64) -> Option<u64> {
+    pub fn staged_payload_len(&self, handle: DataHandle) -> Option<u64> {
         self.inner
             .rendezvous_manager
             .data_store()
-            .get_total_len(local_id)
+            .get_total_len(handle.id())
+    }
+
+    /// The lengths of every payload this instance holds staged, in no order.
+    ///
+    /// Exposed for tests only, for a test that cannot name the handles.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub fn staged_payload_lens(&self) -> Vec<u64> {
+        self.inner
+            .rendezvous_manager
+            .data_store()
+            .slots
+            .iter()
+            .map(|slot| slot.total_len)
+            .collect()
     }
 
     /// What this instance's `_rv_acquire` handler answers to `request` and
@@ -2428,7 +2443,7 @@ mod tests {
             Arc::clone(&stream) as Arc<dyn crate::streaming::FrameTransport>,
         ));
         anchors.register_handlers(Arc::clone(&messenger)).unwrap();
-        let rendezvous = Arc::new(RendezvousManager::new(worker_id));
+        let rendezvous = Arc::new(RendezvousManager::new(messenger.instance_id()));
         rendezvous
             .register_handlers(Arc::clone(&messenger))
             .unwrap();
@@ -3619,7 +3634,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stalled_lease_detach_does_not_hold_the_messenger() {
         let (messenger, peer_instance) = stalled_messenger().await;
-        let rendezvous = Arc::new(RendezvousManager::new(messenger.instance_id().worker_id()));
+        let rendezvous = Arc::new(RendezvousManager::new(messenger.instance_id()));
         rendezvous
             .register_handlers(Arc::clone(&messenger))
             .unwrap();
@@ -3628,7 +3643,11 @@ mod tests {
         // The gate holds one frame: the first detach is admitted at once, the
         // second waits on admission for as long as the peer stays stalled.
         for lease in 1..=2 {
-            let handle = crate::DataHandle::pack(peer_instance.worker_id(), lease);
+            let handle = crate::DataHandle::new(
+                peer_instance,
+                crate::rendezvous::handle::new_anchor_id(),
+                64,
+            );
             drop(rendezvous.lease_guard(handle, lease, Some(messenger.client())));
         }
         drop(messenger);
@@ -3654,7 +3673,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stalled_rendezvous_call_does_not_hold_the_messenger() {
         let (messenger, peer_instance, sends) = counted_stalled_messenger().await;
-        let rendezvous = Arc::new(RendezvousManager::new(messenger.instance_id().worker_id()));
+        let rendezvous = Arc::new(RendezvousManager::new(messenger.instance_id()));
         rendezvous
             .register_handlers(Arc::clone(&messenger))
             .unwrap();
@@ -3669,7 +3688,11 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let handle = crate::DataHandle::pack(peer_instance.worker_id(), 1);
+        let handle = crate::DataHandle::new(
+            peer_instance,
+            crate::rendezvous::handle::new_anchor_id(),
+            64,
+        );
         let calls: Vec<tokio::task::JoinHandle<()>> = vec![
             tokio::spawn({
                 let rendezvous = Arc::clone(&rendezvous);

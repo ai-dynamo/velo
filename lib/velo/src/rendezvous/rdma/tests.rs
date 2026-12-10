@@ -2783,18 +2783,20 @@ fn shutdown_demotes_a_pinned_slot_rather_than_dropping_it() {
     let region = bare_region(backing.clone().into_boxed_slice());
     let store = DataStore::new();
 
-    let local_id = store.register_body(
-        SlotBody::Pinned(PinnedSlot::from_region(
-            region.in_flight.acquire(),
-            RegionWatch::for_test(Arc::clone(&region)),
-            crate::rendezvous::descriptor::DescriptorBackend::Ucx,
-            region.ptr as u64,
-            LEN as u64,
-            1,
-            Bytes::from_static(b"packed-key"),
-        )),
-        None,
-    );
+    let local_id = store
+        .register_body(
+            SlotBody::Pinned(PinnedSlot::from_region(
+                region.in_flight.acquire(),
+                RegionWatch::for_test(Arc::clone(&region)),
+                crate::rendezvous::descriptor::DescriptorBackend::Ucx,
+                region.ptr as u64,
+                LEN as u64,
+                1,
+                Bytes::from_static(b"packed-key"),
+            )),
+            None,
+        )
+        .id();
     assert_eq!(store.stage_mode(local_id), Some(StageMode::Pinned));
     assert_eq!(
         region.in_flight.in_flight_count(),
@@ -2855,18 +2857,20 @@ fn shutdown_drops_a_slot_whose_region_has_already_gone() {
 
     let region = bare_region(vec![3u8; 4096].into_boxed_slice());
     let store = DataStore::new();
-    let local_id = store.register_body(
-        SlotBody::Pinned(PinnedSlot::from_region(
-            region.in_flight.acquire(),
-            RegionWatch::for_test(Arc::clone(&region)),
-            crate::rendezvous::descriptor::DescriptorBackend::Ucx,
-            region.ptr as u64,
-            4096,
-            1,
-            Bytes::from_static(b"packed-key"),
-        )),
-        None,
-    );
+    let local_id = store
+        .register_body(
+            SlotBody::Pinned(PinnedSlot::from_region(
+                region.in_flight.acquire(),
+                RegionWatch::for_test(Arc::clone(&region)),
+                crate::rendezvous::descriptor::DescriptorBackend::Ucx,
+                region.ptr as u64,
+                4096,
+                1,
+                Bytes::from_static(b"packed-key"),
+            )),
+            None,
+        )
+        .id();
 
     region.latch_deregistered();
 

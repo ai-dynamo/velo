@@ -82,8 +82,8 @@ fn consumer_paths_resolve() {
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     let _ = region_staging as fn(&velo::Velo, &RegionGuard) -> _;
 
-    let handle = DataHandle::pack(velo::WorkerId::from_u64(7), 9);
-    assert_eq!(handle.unpack(), (velo::WorkerId::from_u64(7), 9));
+    let handle: Result<DataHandle, velo::ParseHandleError> = "7".parse();
+    assert!(matches!(handle, Err(velo::ParseHandleError::Legacy(_))));
     assert_ne!(MESSENGER_MUX_KEY, TCP_STREAM_KEY);
     let _ = AnchorConfig::default();
     let _ = MuxConfig::default();

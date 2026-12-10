@@ -14,20 +14,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use velo_ext::WorkerId;
+use velo_ext::InstanceId;
 
 use super::RendezvousManager;
-use super::handle::DataHandle;
+use super::handle::{AnchorId, DataHandle, new_anchor_id};
 use super::store::{DataStore, LeaseEnd, LeaseOutcome, SlotBody};
 
 const PAYLOAD: &[u8] = b"payload";
 
 fn local() -> RendezvousManager {
-    RendezvousManager::new(WorkerId::from_u64(1))
+    RendezvousManager::new(InstanceId::new_v4())
 }
 
-fn slot_of(handle: DataHandle) -> u64 {
-    handle.unpack().1
+fn slot_of(handle: DataHandle) -> AnchorId {
+    handle.id()
 }
 
 #[test]
@@ -76,12 +76,16 @@ fn an_unknown_handle_does_nothing() {
     let handle = manager.register_data(Bytes::from_static(PAYLOAD));
     let slot = slot_of(handle);
 
-    // Another worker's handle with the same local id: not this worker's slot.
-    let foreign = DataHandle::pack(WorkerId::from_u64(2), slot);
+    // Another instance's handle with the same anchor id: not this
+    // instance's slot.
+    let foreign = DataHandle::new(InstanceId::new_v4(), slot, handle.len());
     assert!(!manager.unregister_data(foreign));
-    // This worker, a slot it never staged.
-    let missing = DataHandle::pack(WorkerId::from_u64(1), slot + 1_000);
+    // This instance, an anchor it never staged.
+    let missing = DataHandle::new(handle.owner(), new_anchor_id(), handle.len());
     assert!(!manager.unregister_data(missing));
+    // This anchor, with a length that is not its own.
+    let longer = DataHandle::new(handle.owner(), slot, handle.len() + 1);
+    assert!(!manager.unregister_data(longer));
 
     let meta = manager.data_store().metadata(slot).expect("slot untouched");
     assert_eq!(meta.refcount, 1);
@@ -124,7 +128,9 @@ fn the_owner_call_and_the_last_reader_leaving_together_free_the_slot() {
 
     for _ in 0..2_000 {
         let store = Arc::new(DataStore::new());
-        let slot = store.register_body(SlotBody::InMemory(Bytes::from_static(PAYLOAD)), None);
+        let slot = store
+            .register_body(SlotBody::InMemory(Bytes::from_static(PAYLOAD)), None)
+            .id();
         let lease = store.acquire_read_lock(slot).unwrap();
         let start = Arc::new(Barrier::new(2));
         let owner = {

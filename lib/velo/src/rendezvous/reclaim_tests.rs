@@ -18,7 +18,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use velo_ext::WorkerId;
 
 use super::RendezvousManager;
 use super::handle::DataHandle;
@@ -29,7 +28,7 @@ const PAYLOAD: &[u8] = b"payload";
 /// Drop the owner's reference the way the owner's release does it, while
 /// the reader's lease still holds the slot.
 fn drop_owner_reference(store: &DataStore, handle: DataHandle, lease: u64) {
-    let (_, slot) = handle.unpack();
+    let slot = handle.id();
     assert_eq!(
         store.lease_slot(lease),
         Some(slot),
@@ -44,7 +43,7 @@ fn drop_owner_reference(store: &DataStore, handle: DataHandle, lease: u64) {
 }
 
 fn local() -> RendezvousManager {
-    RendezvousManager::new(WorkerId::from_u64(1))
+    RendezvousManager::new(velo_ext::InstanceId::new_v4())
 }
 
 #[tokio::test]
@@ -58,7 +57,7 @@ async fn local_detach_frees_the_slot_of_a_released_owner() {
 
     assert!(manager.data_store().lease_slot(lease).is_none());
     assert!(
-        manager.data_store().metadata(handle.unpack().1).is_none(),
+        manager.data_store().metadata(handle.id()).is_none(),
         "local detach left a slot with no reader and no reference"
     );
 }
@@ -74,7 +73,7 @@ async fn local_release_frees_the_slot_of_a_released_owner() {
 
     assert!(manager.data_store().lease_slot(lease).is_none());
     assert!(
-        manager.data_store().metadata(handle.unpack().1).is_none(),
+        manager.data_store().metadata(handle.id()).is_none(),
         "local release left a slot with no reader and no reference"
     );
 }
@@ -83,7 +82,7 @@ async fn local_release_frees_the_slot_of_a_released_owner() {
 async fn a_lease_guard_drop_frees_the_slot_of_a_released_owner() {
     let manager = local();
     let handle = manager.register_data(Bytes::from_static(PAYLOAD));
-    let slot = handle.unpack().1;
+    let slot = handle.id();
     let lease = manager.data_store().acquire_read_lock(slot).unwrap();
     let guard = manager.lease_guard(handle, lease, None);
     drop_owner_reference(manager.data_store(), handle, lease);
@@ -100,9 +99,9 @@ async fn a_lease_guard_drop_frees_the_slot_of_a_released_owner() {
 #[test]
 fn the_reaper_frees_the_slot_of_a_released_owner() {
     let store = DataStore::new();
-    let slot = store.register_body(SlotBody::InMemory(Bytes::from_static(PAYLOAD)), None);
+    let handle = store.register_body(SlotBody::InMemory(Bytes::from_static(PAYLOAD)), None);
+    let slot = handle.id();
     let lease = store.acquire_read_lock(slot).unwrap();
-    let handle = DataHandle::pack(WorkerId::from_u64(1), slot);
     store.set_lease_deadline(lease, slot, Duration::from_secs(1));
     drop_owner_reference(&store, handle, lease);
 
@@ -125,7 +124,7 @@ fn the_reaper_frees_the_slot_of_a_released_owner() {
 async fn a_slot_with_a_reader_still_attached_is_not_freed() {
     let manager = local();
     let handle = manager.register_data(Bytes::from_static(PAYLOAD));
-    let slot = handle.unpack().1;
+    let slot = handle.id();
     let (_, first) = manager.get(handle).await.unwrap();
     let (_, second) = manager.get(handle).await.unwrap();
     drop_owner_reference(manager.data_store(), handle, first);
@@ -146,10 +145,10 @@ async fn a_slot_with_a_reader_still_attached_is_not_freed() {
 #[test]
 fn reaping_one_of_two_leases_keeps_the_slot() {
     let store = DataStore::new();
-    let slot = store.register_body(SlotBody::InMemory(Bytes::from_static(PAYLOAD)), None);
+    let handle = store.register_body(SlotBody::InMemory(Bytes::from_static(PAYLOAD)), None);
+    let slot = handle.id();
     let first = store.acquire_read_lock(slot).unwrap();
     let second = store.acquire_read_lock(slot).unwrap();
-    let handle = DataHandle::pack(WorkerId::from_u64(1), slot);
     store.set_lease_deadline(first, slot, Duration::from_secs(1));
     drop_owner_reference(&store, handle, first);
 
@@ -167,7 +166,9 @@ fn reaping_one_of_two_leases_keeps_the_slot() {
 #[test]
 fn a_reader_that_attaches_before_try_free_keeps_the_slot() {
     let store = DataStore::new();
-    let slot = store.register_body(SlotBody::InMemory(Bytes::from_static(PAYLOAD)), None);
+    let slot = store
+        .register_body(SlotBody::InMemory(Bytes::from_static(PAYLOAD)), None)
+        .id();
     let first = store.acquire_read_lock(slot).unwrap();
     assert!(store.release_owner_reference(slot));
 
@@ -190,7 +191,9 @@ fn a_reader_that_attaches_before_try_free_keeps_the_slot() {
 #[test]
 fn a_reaped_heap_chunk_stays_owned() {
     let store = DataStore::new();
-    let slot = store.register_body(SlotBody::InMemory(Bytes::from(vec![42u8; 2048])), None);
+    let slot = store
+        .register_body(SlotBody::InMemory(Bytes::from(vec![42u8; 2048])), None)
+        .id();
     let lease = store.acquire_read_lock(slot).unwrap();
     let (transfer, _, _) = store.create_transfer(slot, lease, 1024).unwrap();
     let held = store.get_chunk(transfer, 0).unwrap();
@@ -237,7 +240,7 @@ async fn remote_read() -> (crate::Velo, crate::Velo, DataHandle, u64) {
 
 /// Wait up to 5 s for the owner to free `slot`. The handler runs after the
 /// reader's call returns, so the test polls for the end state.
-async fn freed_on_owner(store: &DataStore, slot: u64) -> bool {
+async fn freed_on_owner(store: &DataStore, slot: super::handle::AnchorId) -> bool {
     tokio::time::timeout(Duration::from_secs(5), async {
         while store.metadata(slot).is_some() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -262,7 +265,7 @@ async fn remote_detach_frees_the_slot_of_a_released_owner() {
 
     reader.detach(handle, lease).await.unwrap();
 
-    let freed = freed_on_owner(&store, handle.unpack().1).await;
+    let freed = freed_on_owner(&store, handle.id()).await;
     shut_down([reader, owner]).await;
     assert!(
         freed,
@@ -278,7 +281,7 @@ async fn remote_release_frees_the_slot_of_a_released_owner() {
 
     reader.release(handle, lease).await.unwrap();
 
-    let freed = freed_on_owner(&store, handle.unpack().1).await;
+    let freed = freed_on_owner(&store, handle.id()).await;
     shut_down([reader, owner]).await;
     assert!(
         freed,
@@ -298,7 +301,9 @@ fn an_owner_and_its_last_reader_leaving_together_free_the_slot() {
 
     for _ in 0..2_000 {
         let store = Arc::new(DataStore::new());
-        let slot = store.register_body(SlotBody::InMemory(Bytes::from_static(PAYLOAD)), None);
+        let slot = store
+            .register_body(SlotBody::InMemory(Bytes::from_static(PAYLOAD)), None)
+            .id();
         let lease = store.acquire_read_lock(slot).unwrap();
         let start = Arc::new(Barrier::new(2));
         let owner = {

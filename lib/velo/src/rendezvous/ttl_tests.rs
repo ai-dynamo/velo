@@ -40,7 +40,7 @@ fn ttl_data_expires_after_handler_registration(stage_before_handlers: bool) -> b
         )
         .unwrap();
     let messenger = Arc::clone(velo.messenger());
-    let manager = Arc::new(RendezvousManager::new(messenger.instance_id().worker_id()));
+    let manager = Arc::new(RendezvousManager::new(messenger.instance_id()));
     assert!(tokio::runtime::Handle::try_current().is_err());
     let stage = || {
         manager.register_data_with(
@@ -58,7 +58,7 @@ fn ttl_data_expires_after_handler_registration(stage_before_handlers: bool) -> b
     };
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(1), async {
-            while manager.data_store().metadata(handle.unpack().1).is_some() {
+            while manager.data_store().metadata(handle.id()).is_some() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

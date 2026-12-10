@@ -123,8 +123,8 @@ pub(crate) fn transfer_headers(
 /// Request payload for the `_rv_metadata` typed-unary handler.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RvMetadataRequest {
-    /// The handle to query (as u128 wire format).
-    pub handle: RvHandleWire,
+    /// The handle to query.
+    pub handle: crate::DataHandle,
 }
 
 /// Response from `_rv_metadata`: lightweight info about staged data (no lock acquired).
@@ -167,7 +167,7 @@ pub struct RdmaOffer {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RvAcquireRequest {
     /// The handle to acquire a read lock on.
-    pub handle: RvHandleWire,
+    pub handle: crate::DataHandle,
     /// RDMA backends this consumer can pull with, if any.
     ///
     /// Absent on the wire for a consumer built before the RDMA path, and
@@ -229,6 +229,10 @@ impl AcquireResponse {
 /// Request payload for the `_rv_pull` unary handler.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RvPullRequest {
+    /// The handle the transfer reads. The owner refuses a pull whose handle
+    /// names another instance or another anchor than the transfer's: transfer
+    /// ids count from 1 in every process.
+    pub handle: crate::DataHandle,
     /// Transfer ID from the `AcquireResponse::Chunked`.
     pub transfer_id: u64,
     /// Zero-based chunk index to retrieve.
@@ -242,20 +246,20 @@ pub struct RvPullRequest {
 /// Request payload for the `_rv_ref` fire-and-forget handler.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RvRefRequest {
-    pub handle: RvHandleWire,
+    pub handle: crate::DataHandle,
 }
 
 /// Request payload for the `_rv_detach` fire-and-forget handler.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RvDetachRequest {
-    pub handle: RvHandleWire,
+    pub handle: crate::DataHandle,
     pub lease_id: u64,
 }
 
 /// Request payload for the `_rv_release` fire-and-forget handler.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RvReleaseRequest {
-    pub handle: RvHandleWire,
+    pub handle: crate::DataHandle,
     pub lease_id: u64,
 }
 
@@ -272,44 +276,19 @@ pub struct RvReleaseRequest {
 /// keepalive races the release that ends the transfer by construction.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RvLeaseRenewRequest {
-    pub handle: RvHandleWire,
+    pub handle: crate::DataHandle,
     pub lease_id: u64,
-}
-
-// ---------------------------------------------------------------------------
-// Handle wire format
-// ---------------------------------------------------------------------------
-
-/// Wire-safe representation of a [`crate::DataHandle`] as two u64 fields.
-///
-/// Avoids u128 serialization issues across serde backends.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct RvHandleWire {
-    pub hi: u64,
-    pub lo: u64,
-}
-
-impl RvHandleWire {
-    pub fn from_handle(handle: crate::DataHandle) -> Self {
-        let raw = handle.as_u128();
-        Self {
-            hi: (raw >> 64) as u64,
-            lo: raw as u64,
-        }
-    }
-
-    pub fn to_handle(self) -> crate::DataHandle {
-        crate::DataHandle::from_u128(((self.hi as u128) << 64) | (self.lo as u128))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The shapes as they were *before* this phase, reconstructed here so the
-    /// skew tests exercise a real old peer rather than a new one with a field
-    /// set to `None`.
+    /// The shapes as they were before the RDMA fields, reconstructed here so
+    /// the skew tests exercise a real old peer rather than a new one with a
+    /// field set to `None`. The handle is the current one: a peer with the
+    /// handle of velo 0.22 cannot talk to this version at all
+    /// (`a_v0_22_request_is_refused`).
     ///
     /// Keeping them in the test rather than under a `#[cfg]` in the module is
     /// deliberate: they are not a supported configuration of this build, they
@@ -319,14 +298,8 @@ mod tests {
         use serde::{Deserialize, Serialize};
 
         #[derive(Debug, Serialize, Deserialize)]
-        pub struct RvHandleWire {
-            pub hi: u64,
-            pub lo: u64,
-        }
-
-        #[derive(Debug, Serialize, Deserialize)]
         pub struct RvAcquireRequest {
-            pub handle: RvHandleWire,
+            pub handle: crate::DataHandle,
         }
 
         #[derive(Debug, Serialize, Deserialize)]
@@ -345,8 +318,45 @@ mod tests {
         }
     }
 
-    fn handle() -> RvHandleWire {
-        RvHandleWire { hi: 7, lo: 42 }
+    fn handle() -> crate::DataHandle {
+        crate::DataHandle::new(
+            velo_ext::InstanceId::new_v4(),
+            crate::rendezvous::handle::new_anchor_id(),
+            42,
+        )
+    }
+
+    /// A velo 0.22 peer's request names its handle as `{hi, lo}`. This
+    /// version refuses it rather than guess at a handle, and a 0.22 owner
+    /// refuses this version's handle the same way.
+    #[test]
+    fn a_v0_22_request_is_refused() {
+        let old = br#"{"handle":{"hi":7,"lo":42},"rdma":{"backends":["ucx"]}}"#;
+        assert!(serde_json::from_slice::<RvAcquireRequest>(old).is_err());
+        assert!(
+            serde_json::from_slice::<RvReleaseRequest>(
+                br#"{"handle":{"hi":7,"lo":42},"lease_id":1}"#
+            )
+            .is_err()
+        );
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct V0_22Handle {
+            hi: u64,
+            lo: u64,
+        }
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct V0_22Acquire {
+            handle: V0_22Handle,
+        }
+        let new = serde_json::to_vec(&RvAcquireRequest {
+            handle: handle(),
+            rdma: None,
+        })
+        .unwrap();
+        assert!(serde_json::from_slice::<V0_22Acquire>(&new).is_err());
     }
 
     /// An old consumer's acquire has no `rdma` key at all. It must deserialize,
@@ -354,10 +364,9 @@ mod tests {
     /// as an offer would send a descriptor to a peer that cannot decode it.
     #[test]
     fn an_old_consumers_acquire_carries_no_offer() {
-        let old = serde_json::to_vec(&old_wire::RvAcquireRequest {
-            handle: old_wire::RvHandleWire { hi: 7, lo: 42 },
-        })
-        .expect("serialize the old shape");
+        let h = handle();
+        let old = serde_json::to_vec(&old_wire::RvAcquireRequest { handle: h })
+            .expect("serialize the old shape");
         assert!(
             !String::from_utf8_lossy(&old).contains("rdma"),
             "the old shape must not mention the field this test is about"
@@ -365,8 +374,7 @@ mod tests {
 
         let new: RvAcquireRequest = serde_json::from_slice(&old).expect("deserialize");
         assert!(new.rdma.is_none());
-        assert_eq!(new.handle.hi, 7);
-        assert_eq!(new.handle.lo, 42);
+        assert_eq!(new.handle, h);
     }
 
     /// A new consumer's acquire carries the offer. An old owner must still read
@@ -374,8 +382,9 @@ mod tests {
     /// used to get.
     #[test]
     fn an_old_owner_ignores_a_new_consumers_offer() {
+        let h = handle();
         let new = serde_json::to_vec(&RvAcquireRequest {
-            handle: handle(),
+            handle: h,
             rdma: Some(RdmaOffer {
                 backends: vec!["ucx".to_string()],
             }),
@@ -384,8 +393,7 @@ mod tests {
 
         let old: old_wire::RvAcquireRequest =
             serde_json::from_slice(&new).expect("an old owner must still parse a new acquire");
-        assert_eq!(old.handle.hi, 7);
-        assert_eq!(old.handle.lo, 42);
+        assert_eq!(old.handle, h);
     }
 
     /// A lease deadline asked for in the header reads back as asked, rounded
@@ -436,8 +444,11 @@ mod tests {
     /// that as "no offer" rather than as an empty offer it might mishandle.
     #[test]
     fn an_explicit_null_offer_is_no_offer() {
-        let json = br#"{"handle":{"hi":7,"lo":42},"rdma":null}"#;
-        let req: RvAcquireRequest = serde_json::from_slice(json).expect("deserialize");
+        let json = format!(
+            r#"{{"handle":{},"rdma":null}}"#,
+            serde_json::to_string(&handle()).unwrap()
+        );
+        let req: RvAcquireRequest = serde_json::from_str(&json).expect("deserialize");
         assert!(req.rdma.is_none());
     }
 
@@ -446,8 +457,11 @@ mod tests {
     /// the merits rather than failing the acquire.
     #[test]
     fn an_offer_of_unknown_backends_still_parses() {
-        let json = br#"{"handle":{"hi":1,"lo":2},"rdma":{"backends":["nixl","libfabric"]}}"#;
-        let req: RvAcquireRequest = serde_json::from_slice(json).expect("deserialize");
+        let json = format!(
+            r#"{{"handle":{},"rdma":{{"backends":["nixl","libfabric"]}}}}"#,
+            serde_json::to_string(&handle()).unwrap()
+        );
+        let req: RvAcquireRequest = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(
             req.rdma.expect("offer").backends,
             vec!["nixl".to_string(), "libfabric".to_string()]

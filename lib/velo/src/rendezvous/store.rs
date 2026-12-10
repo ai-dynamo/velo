@@ -71,7 +71,10 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use dashmap::DashMap;
 
+use velo_ext::InstanceId;
+
 use crate::observability::VeloMetrics;
+use crate::rendezvous::handle::{AnchorId, DataHandle, HandleRefusal, new_anchor_id};
 use crate::rendezvous::protocol::DataMetadata;
 
 /// Default chunk size for chunked transfers (512 KiB).
@@ -188,7 +191,7 @@ pub(crate) struct DataSlot {
 #[allow(dead_code)]
 pub(crate) struct TransferState {
     /// Which DataSlot this transfer reads from.
-    pub slot_local_id: u64,
+    pub slot_local_id: AnchorId,
     /// The lease ID associated with the read lock.
     pub lease_id: u64,
     /// Size of each chunk in bytes.
@@ -203,7 +206,7 @@ pub(crate) struct TransferState {
 #[derive(Clone, Copy, Debug)]
 struct LeaseDeadline {
     /// The slot the lease holds a read lock on.
-    local_id: u64,
+    local_id: AnchorId,
     /// When the owner stops waiting.
     expires_at: Instant,
     /// How far a renewal pushes the deadline out.
@@ -229,7 +232,7 @@ struct LeaseDeadline {
 /// A lease a sweep found due and marked, for the reap that follows.
 struct DueLease {
     lease_id: u64,
-    local_id: u64,
+    local_id: AnchorId,
     rdma: bool,
 }
 
@@ -328,7 +331,7 @@ pub enum LeaseOutcome {
     /// it.
     Mismatch {
         /// The slot the lease actually holds.
-        actual: u64,
+        actual: AnchorId,
     },
     /// No such lease — never issued, or already ended.
     Unknown,
@@ -382,21 +385,22 @@ impl Default for RegisterOptions {
 
 /// Owner-side registry of staged rendezvous data.
 ///
-/// Holds data slots keyed by local ID and active chunked transfer state.
+/// Holds data slots keyed by anchor id and active chunked transfer state.
 /// Thread-safe via [`DashMap`] and atomic counters.
 pub struct DataStore {
-    /// Monotonically increasing slot ID counter. Starts at 1 (0 is reserved).
-    next_id: AtomicU64,
+    /// The instance this store stages data for. Every handle it mints names
+    /// it, and [`check_handle`](Self::check_handle) refuses any other.
+    owner: InstanceId,
     /// Active data slots.
-    pub(crate) slots: DashMap<u64, DataSlot>,
+    pub(crate) slots: DashMap<AnchorId, DataSlot>,
     /// Active chunked transfers keyed by transfer_id.
     pub(crate) transfers: DashMap<u64, TransferState>,
     /// Monotonically increasing transfer ID counter.
     next_transfer_id: AtomicU64,
     /// Monotonically increasing lease ID counter.
     next_lease_id: AtomicU64,
-    /// Outstanding leases: lease_id → local_id. Consumed on detach/release.
-    active_leases: DashMap<u64, u64>,
+    /// Outstanding leases: lease_id → anchor id. Consumed on detach/release.
+    active_leases: DashMap<u64, AnchorId>,
     /// Deadlines for the leases that carry one: every lease that an
     /// `_rv_acquire` granted, unless the chunked default cannot be held by
     /// `Instant`. Entries are removed by the same
@@ -410,7 +414,7 @@ pub struct DataStore {
     chunked_lease_timeout: Duration,
     /// When each slot registered with a time-to-live expires. Only those
     /// slots are here, so the reaper never walks the whole table.
-    expiring: DashMap<u64, Instant>,
+    expiring: DashMap<AnchorId, Instant>,
     /// Whether [`ensure_reaper`]'s sweep is running, and what stops it.
     reaper: Reaper,
     /// Runs inside `register_body`, between its two inserts, so a test can
@@ -461,9 +465,15 @@ pub struct DataStore {
 }
 
 impl DataStore {
+    /// A store for a new random instance, for a test.
     pub fn new() -> Self {
+        Self::for_owner(InstanceId::new_v4())
+    }
+
+    /// A store that stages data for `owner`.
+    pub(crate) fn for_owner(owner: InstanceId) -> Self {
         Self {
-            next_id: AtomicU64::new(1),
+            owner,
             slots: DashMap::new(),
             transfers: DashMap::new(),
             next_transfer_id: AtomicU64::new(1),
@@ -531,11 +541,33 @@ impl DataStore {
         self.answer_without_offer.swap(false, Ordering::SeqCst)
     }
 
-    /// A store that emits into `metrics`.
-    pub(crate) fn with_metrics(metrics: Option<Arc<VeloMetrics>>) -> Self {
-        let mut store = Self::new();
+    /// A store for `owner` that emits into `metrics`.
+    pub(crate) fn with_metrics(owner: InstanceId, metrics: Option<Arc<VeloMetrics>>) -> Self {
+        let mut store = Self::for_owner(owner);
         store.metrics = metrics;
         store
+    }
+
+    /// The instance this store stages data for.
+    pub(crate) fn owner(&self) -> InstanceId {
+        self.owner
+    }
+
+    /// The anchor `handle` names, checked before anything else reads it:
+    /// first that the handle names this instance, then that an anchor here
+    /// has its id and its length. A length that differs could read past the
+    /// anchor into memory staged for another.
+    pub(crate) fn check_handle(&self, handle: &DataHandle) -> Result<AnchorId, HandleRefusal> {
+        if handle.owner() != self.owner {
+            return Err(HandleRefusal::NotMine {
+                handle: *handle,
+                this: self.owner,
+            });
+        }
+        match self.slots.get(&handle.id()) {
+            Some(slot) if slot.total_len == handle.len() => Ok(handle.id()),
+            _ => Err(HandleRefusal::NotFound { handle: *handle }),
+        }
     }
 
     /// The metrics handle, if this instance was built with one.
@@ -581,12 +613,17 @@ impl DataStore {
         }
     }
 
-    /// Register an already-built body and return the local slot ID.
+    /// Register an already-built body and return its handle, with a new
+    /// anchor id.
     ///
     /// The staging path — pool, external region, or plain bytes — decides the
     /// body; everything after that is the same slot.
-    pub(crate) fn register_body(&self, body: SlotBody, opts: Option<RegisterOptions>) -> u64 {
-        let local_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn register_body(
+        &self,
+        body: SlotBody,
+        opts: Option<RegisterOptions>,
+    ) -> DataHandle {
+        let local_id = new_anchor_id();
         let total_len = body.total_len();
         let ttl = opts.as_ref().and_then(|o| o.ttl);
         // Counted in before the insert, so that a free on another thread
@@ -619,11 +656,11 @@ impl DataStore {
         {
             self.expiring.insert(local_id, at);
         }
-        local_id
+        DataHandle::new(self.owner, local_id, total_len)
     }
 
     /// Query metadata for a slot (no lock acquired).
-    pub fn metadata(&self, local_id: u64) -> Option<DataMetadata> {
+    pub fn metadata(&self, local_id: AnchorId) -> Option<DataMetadata> {
         self.slots.get(&local_id).map(|slot| DataMetadata {
             total_len: slot.total_len,
             refcount: slot.refcount.load(Ordering::Relaxed),
@@ -633,7 +670,7 @@ impl DataStore {
 
     /// How a slot is staged, or `None` if it does not exist.
     #[cfg(any(test, all(target_os = "linux", feature = "ucx")))]
-    pub fn stage_mode(&self, local_id: u64) -> Option<StageMode> {
+    pub fn stage_mode(&self, local_id: AnchorId) -> Option<StageMode> {
         self.slots.get(&local_id).map(|slot| slot.body.stage_mode())
     }
 
@@ -646,7 +683,7 @@ impl DataStore {
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub(crate) fn with_pinned<R>(
         &self,
-        local_id: u64,
+        local_id: AnchorId,
         f: impl FnOnce(&super::pinned::PinnedSlot) -> R,
     ) -> Option<R> {
         let slot = self.slots.get(&local_id)?;
@@ -657,7 +694,7 @@ impl DataStore {
     }
 
     /// Acquire a read lock on a slot. Returns a lease ID, or None if the slot doesn't exist.
-    pub fn acquire_read_lock(&self, local_id: u64) -> Option<u64> {
+    pub fn acquire_read_lock(&self, local_id: AnchorId) -> Option<u64> {
         let slot = self.slots.get(&local_id)?;
         slot.read_lock_count.fetch_add(1, Ordering::Relaxed);
         let lease_id = self.next_lease_id.fetch_add(1, Ordering::Relaxed);
@@ -688,7 +725,7 @@ impl DataStore {
     /// This is also the single point where a lease's deadline is discarded, so
     /// every path that ends a lease — detach, release, and the reaper's own
     /// forced release — drops the deadline with it.
-    pub fn consume_lease(&self, lease_id: u64, expected_local_id: u64) -> LeaseOutcome {
+    pub fn consume_lease(&self, lease_id: u64, expected_local_id: AnchorId) -> LeaseOutcome {
         // `remove_if` decides and removes under one shard lock: a concurrent
         // detach for the same lease cannot slip between the comparison and the
         // removal, so exactly one caller can be told `Consumed`.
@@ -718,7 +755,7 @@ impl DataStore {
     /// For the one caller that must check a lease's identity but must *not* end
     /// it: `_rv_lease_renew`. Detach and release check identity as a side
     /// effect of consuming, which is not an option for a keepalive.
-    pub(crate) fn lease_slot(&self, lease_id: u64) -> Option<u64> {
+    pub(crate) fn lease_slot(&self, lease_id: u64) -> Option<AnchorId> {
         self.active_leases
             .get(&lease_id)
             .map(|entry| *entry.value())
@@ -731,7 +768,7 @@ impl DataStore {
     pub(crate) fn set_lease_deadline(
         &self,
         lease_id: u64,
-        local_id: u64,
+        local_id: AnchorId,
         timeout: Duration,
     ) -> bool {
         self.grant_deadline(lease_id, local_id, timeout, false, Instant::now())
@@ -744,7 +781,7 @@ impl DataStore {
     pub(crate) fn set_rdma_lease_deadline(
         &self,
         lease_id: u64,
-        local_id: u64,
+        local_id: AnchorId,
         timeout: Duration,
     ) -> bool {
         self.grant_deadline(lease_id, local_id, timeout, true, Instant::now())
@@ -756,7 +793,7 @@ impl DataStore {
     pub(crate) fn set_lease_deadline_at(
         &self,
         lease_id: u64,
-        local_id: u64,
+        local_id: AnchorId,
         timeout: Duration,
         granted: Instant,
     ) -> bool {
@@ -769,7 +806,7 @@ impl DataStore {
     fn grant_deadline(
         &self,
         lease_id: u64,
-        local_id: u64,
+        local_id: AnchorId,
         timeout: Duration,
         rdma: bool,
         granted: Instant,
@@ -884,7 +921,7 @@ impl DataStore {
             }
             tracing::debug!(
                 lease = lease.lease_id,
-                slot = lease.local_id,
+                slot = %lease.local_id,
                 rdma = lease.rdma,
                 "rendezvous: force-released a lease past its deadline"
             );
@@ -971,7 +1008,7 @@ impl DataStore {
     /// creating the transfer, and a slot whose time-to-live runs out in
     /// between ends the lease first. A deadline that names another slot than
     /// its lease is set by no caller.
-    pub(crate) fn force_release_lease(&self, lease_id: u64, local_id: u64) -> bool {
+    pub(crate) fn force_release_lease(&self, lease_id: u64, local_id: AnchorId) -> bool {
         match self.end_lease(lease_id, local_id, LeaseEnd::Release) {
             LeaseOutcome::Consumed => true,
             LeaseOutcome::Unknown | LeaseOutcome::Mismatch { .. } => {
@@ -1010,7 +1047,12 @@ impl DataStore {
     ///
     /// Returns what [`consume_lease`](Self::consume_lease) found. Nothing is
     /// changed unless that is [`LeaseOutcome::Consumed`].
-    pub(crate) fn end_lease(&self, lease_id: u64, local_id: u64, end: LeaseEnd) -> LeaseOutcome {
+    pub(crate) fn end_lease(
+        &self,
+        lease_id: u64,
+        local_id: AnchorId,
+        end: LeaseEnd,
+    ) -> LeaseOutcome {
         let outcome = self.consume_lease(lease_id, local_id);
         if outcome != LeaseOutcome::Consumed {
             return outcome;
@@ -1031,7 +1073,7 @@ impl DataStore {
     /// Returns what is left of that count and the other count's value, read
     /// under the same shard guard. `None` if the slot is gone, or the count
     /// was already zero (logged, not underflowed).
-    fn take_one(&self, local_id: u64, count: Count) -> Option<(u32, u32)> {
+    fn take_one(&self, local_id: AnchorId, count: Count) -> Option<(u32, u32)> {
         let slot = self.slots.get(&local_id)?;
         let (this, other) = match count {
             Count::ReadLocks => (&slot.read_lock_count, &slot.refcount),
@@ -1047,7 +1089,7 @@ impl DataStore {
     }
 
     /// Increment the reference count for a slot.
-    pub fn ref_increment(&self, local_id: u64) -> bool {
+    pub fn ref_increment(&self, local_id: AnchorId) -> bool {
         if let Some(slot) = self.slots.get(&local_id) {
             slot.refcount.fetch_add(1, Ordering::Relaxed);
             true
@@ -1069,7 +1111,7 @@ impl DataStore {
     /// which compares both counts under the shard's write lock.
     ///
     /// Synchronous and runtime-free, so an owner can call it from `Drop`.
-    pub(crate) fn release_owner_reference(&self, local_id: u64) -> bool {
+    pub(crate) fn release_owner_reference(&self, local_id: AnchorId) -> bool {
         {
             let Some(slot) = self.slots.get(&local_id) else {
                 return false;
@@ -1089,7 +1131,7 @@ impl DataStore {
     }
 
     /// Try to free a slot if both refcount and read_lock_count are zero.
-    pub fn try_free(&self, local_id: u64) {
+    pub fn try_free(&self, local_id: AnchorId) {
         // Use entry API to avoid TOCTOU: only remove if both counters are zero.
         let freed = self.slots.remove_if(&local_id, |_, slot| {
             slot.refcount.load(Ordering::Relaxed) == 0
@@ -1109,14 +1151,14 @@ impl DataStore {
     /// Free for an in-memory slot (a refcount bump) and a copy for a pinned
     /// one, because the caller gets bytes it may hold indefinitely and pinned
     /// staging cannot promise to outlive them.
-    pub fn get_data(&self, local_id: u64) -> Option<Bytes> {
+    pub fn get_data(&self, local_id: AnchorId) -> Option<Bytes> {
         self.slots
             .get(&local_id)
             .and_then(|slot| slot.body.to_bytes())
     }
 
     /// Get the total length of data in a slot.
-    pub fn get_total_len(&self, local_id: u64) -> Option<u64> {
+    pub fn get_total_len(&self, local_id: AnchorId) -> Option<u64> {
         self.slots.get(&local_id).map(|slot| slot.total_len)
     }
 
@@ -1124,7 +1166,7 @@ impl DataStore {
     /// Returns (transfer_id, chunk_size, chunk_count).
     pub fn create_transfer(
         &self,
-        local_id: u64,
+        local_id: AnchorId,
         lease_id: u64,
         max_chunk_size: u32,
     ) -> Option<(u64, u32, u32)> {
@@ -1165,13 +1207,28 @@ impl DataStore {
         slot.body.read_at(offset, (end - offset) as usize)
     }
 
-    /// Serve one chunk to a consumer, and renew its lease's deadline if the
-    /// lease has one: a consumer that is still pulling is still reading.
-    pub(crate) fn pull_chunk(&self, transfer_id: u64, chunk_index: u32) -> Option<Bytes> {
+    /// Serve one chunk of `anchor` to a consumer, and renew its lease's
+    /// deadline if the lease has one: a consumer that is still pulling is
+    /// still reading.
+    ///
+    /// `None` for a transfer that reads another anchor. Transfer ids count
+    /// from 1 in every process, so a pull that a stale route delivered to
+    /// another process can name a live transfer there.
+    pub(crate) fn pull_chunk(
+        &self,
+        anchor: AnchorId,
+        transfer_id: u64,
+        chunk_index: u32,
+    ) -> Option<Bytes> {
+        let lease_id = {
+            let transfer = self.transfers.get(&transfer_id)?;
+            if transfer.slot_local_id != anchor {
+                return None;
+            }
+            transfer.lease_id
+        };
         let chunk = self.get_chunk(transfer_id, chunk_index)?;
-        if let Some(lease_id) = self.transfers.get(&transfer_id).map(|t| t.lease_id) {
-            self.renew_lease(lease_id);
-        }
+        self.renew_lease(lease_id);
         Some(chunk)
     }
 
@@ -1212,7 +1269,7 @@ impl DataStore {
         // Collected first: the copy below happens under a *read* guard on the
         // slot, and taking that while iterating the same map would hold a shard
         // lock across every copy in it.
-        let pinned: Vec<u64> = self
+        let pinned: Vec<AnchorId> = self
             .slots
             .iter()
             .filter(|entry| matches!(entry.value().body, SlotBody::Pinned(_)))
@@ -1268,7 +1325,7 @@ impl DataStore {
         let leases = self.reap_expired_leases(now);
         // Collected first: freeing a slot touches the maps this iterator
         // would be holding a shard of.
-        let due: Vec<u64> = self
+        let due: Vec<AnchorId> = self
             .expiring
             .iter()
             .filter(|entry| *entry.value() <= now)
@@ -1289,7 +1346,7 @@ impl DataStore {
     /// lease granted to a consumer that has since given up holds nothing. A
     /// consumer still reading gets "chunk not found", and its later release
     /// finds no lease, which is a no-op.
-    fn expire_slot(&self, local_id: u64) -> bool {
+    fn expire_slot(&self, local_id: AnchorId) -> bool {
         self.expiring.remove(&local_id);
         if self.slots.remove(&local_id).is_none() {
             return false;
@@ -1436,16 +1493,18 @@ mod tests {
     fn test_register_and_get() {
         let store = DataStore::new();
         let data = Bytes::from(vec![1u8, 2, 3, 4]);
-        let id = store.register_body(SlotBody::InMemory(data.clone()), None);
-        assert_eq!(id, 1);
-        assert_eq!(store.get_data(id).unwrap(), data);
+        let handle = store.register_body(SlotBody::InMemory(data.clone()), None);
+        assert_eq!(handle.owner(), store.owner());
+        assert_eq!(handle.len(), 4);
+        assert_eq!(handle.id().get_version_num(), 7);
+        assert_eq!(store.get_data(handle.id()).unwrap(), data);
     }
 
     #[test]
     fn test_metadata() {
         let store = DataStore::new();
         let data = Bytes::from(vec![0u8; 1024]);
-        let id = store.register_body(SlotBody::InMemory(data), None);
+        let id = store.register_body(SlotBody::InMemory(data), None).id();
         let meta = store.metadata(id).unwrap();
         assert_eq!(meta.total_len, 1024);
         assert_eq!(meta.refcount, 1);
@@ -1456,7 +1515,9 @@ mod tests {
     #[test]
     fn test_ref_counting() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("hello")), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from("hello")), None)
+            .id();
 
         // Initial refcount is 1
         assert_eq!(store.metadata(id).unwrap().refcount, 1);
@@ -1483,7 +1544,9 @@ mod tests {
     #[test]
     fn test_read_lock_prevents_free() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from("data")), None)
+            .id();
 
         let lease = store.acquire_read_lock(id).unwrap();
 
@@ -1503,7 +1566,7 @@ mod tests {
     fn test_chunked_transfer() {
         let store = DataStore::new();
         let data = Bytes::from(vec![0xAA; 2000]);
-        let id = store.register_body(SlotBody::InMemory(data), None);
+        let id = store.register_body(SlotBody::InMemory(data), None).id();
         let lease_id = store.acquire_read_lock(id).unwrap();
 
         let (transfer_id, chunk_size, chunk_count) =
@@ -1536,10 +1599,12 @@ mod tests {
     #[test]
     fn a_lease_the_store_grants_directly_has_no_deadline() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from(vec![7u8; 4096])), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from(vec![7u8; 4096])), None)
+            .id();
         let lease = store.acquire_read_lock(id).unwrap();
         let (transfer, _, _) = store.create_transfer(id, lease, 4096).unwrap();
-        assert!(store.pull_chunk(transfer, 0).is_some());
+        assert!(store.pull_chunk(id, transfer, 0).is_some());
 
         assert_eq!(store.deadline_count(), 0);
         assert_eq!(
@@ -1557,7 +1622,9 @@ mod tests {
     #[test]
     fn a_renewed_lease_is_filed_again_and_reaped_at_its_new_deadline() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from("data")), None)
+            .id();
         let lease = store.acquire_read_lock(id).unwrap();
         let t0 = Instant::now();
         assert!(store.set_lease_deadline_at(lease, id, Duration::from_secs(1), t0));
@@ -1594,7 +1661,9 @@ mod tests {
     #[test]
     fn a_sweep_reads_only_the_leases_that_are_due() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from("data")), None)
+            .id();
         let t0 = Instant::now();
         for _ in 0..100 {
             let lease = store.acquire_read_lock(id).unwrap();
@@ -1619,7 +1688,9 @@ mod tests {
     #[test]
     fn an_ended_lease_leaves_the_wheel_when_its_bucket_is_due() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from("data")), None)
+            .id();
         let lease = store.acquire_read_lock(id).unwrap();
         let t0 = Instant::now();
         assert!(store.set_lease_deadline_at(lease, id, Duration::from_secs(1), t0));
@@ -1641,7 +1712,9 @@ mod tests {
     #[test]
     fn a_lease_filed_twice_is_reaped_once() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from("data")), None)
+            .id();
         let lease = store.acquire_read_lock(id).unwrap();
         let t0 = Instant::now();
         assert!(store.set_lease_deadline_at(lease, id, Duration::from_secs(1), t0));
@@ -1665,7 +1738,9 @@ mod tests {
     #[test]
     fn a_renewal_after_the_sweep_found_the_lease_due_is_refused() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from("data")), None)
+            .id();
         let lease = store.acquire_read_lock(id).unwrap();
         let t0 = Instant::now();
         assert!(store.set_lease_deadline_at(lease, id, Duration::from_secs(1), t0));
@@ -1696,7 +1771,9 @@ mod tests {
     #[test]
     fn a_lease_one_sweep_holds_is_not_lost_to_another() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from("data")), None)
+            .id();
         let lease = store.acquire_read_lock(id).unwrap();
         let t0 = Instant::now();
         assert!(store.set_lease_deadline_at(lease, id, Duration::from_secs(1), t0));
@@ -1745,8 +1822,12 @@ mod tests {
     #[test]
     fn a_deadline_that_names_the_wrong_slot_is_dropped() {
         let store = DataStore::new();
-        let mine = store.register_body(SlotBody::InMemory(Bytes::from("mine")), None);
-        let theirs = store.register_body(SlotBody::InMemory(Bytes::from("theirs")), None);
+        let mine = store
+            .register_body(SlotBody::InMemory(Bytes::from("mine")), None)
+            .id();
+        let theirs = store
+            .register_body(SlotBody::InMemory(Bytes::from("theirs")), None)
+            .id();
         let lease = store.acquire_read_lock(mine).unwrap();
         let t0 = Instant::now();
         assert!(store.set_lease_deadline_at(lease, theirs, Duration::from_secs(1), t0));
@@ -1767,8 +1848,10 @@ mod tests {
         use crate::observability::test_helpers::MetricSnapshot;
         let registry = prometheus::Registry::new();
         let metrics = Arc::new(VeloMetrics::register(&registry).unwrap());
-        let store = DataStore::with_metrics(Some(metrics));
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let store = DataStore::with_metrics(InstanceId::new_v4(), Some(metrics));
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from("data")), None)
+            .id();
         let rdma = store.acquire_read_lock(id).unwrap();
         let chunked = store.acquire_read_lock(id).unwrap();
         assert!(store.set_rdma_lease_deadline(rdma, id, Duration::from_secs(1)));
@@ -1801,7 +1884,9 @@ mod tests {
     #[test]
     fn a_sweep_warns_once_however_many_leases_it_reaps() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from("data")), None)
+            .id();
         assert!(store.ref_increment(id));
         assert!(store.ref_increment(id));
         for _ in 0..3 {
@@ -1828,8 +1913,10 @@ mod tests {
         use crate::observability::test_helpers::MetricSnapshot;
         let registry = prometheus::Registry::new();
         let metrics = Arc::new(VeloMetrics::register(&registry).unwrap());
-        let store = DataStore::with_metrics(Some(metrics));
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let store = DataStore::with_metrics(InstanceId::new_v4(), Some(metrics));
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from("data")), None)
+            .id();
         let lease = store.acquire_read_lock(id).unwrap();
         assert!(store.set_lease_deadline(lease, id, Duration::from_secs(1)));
 
@@ -1849,7 +1936,9 @@ mod tests {
     #[test]
     fn a_sweep_with_nothing_due_allocates_nothing() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from("data")), None)
+            .id();
         let t0 = Instant::now();
         for i in 0..64u32 {
             let lease = store.acquire_read_lock(id).unwrap();
@@ -1869,7 +1958,9 @@ mod tests {
     #[test]
     fn a_deadline_past_what_instant_holds_is_not_set() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from("data")), None)
+            .id();
         let lease = store.acquire_read_lock(id).unwrap();
         assert!(!store.set_lease_deadline(lease, id, Duration::MAX));
         assert_eq!((store.deadline_count(), store.filed_count()), (0, 0));
@@ -1880,7 +1971,9 @@ mod tests {
     #[test]
     fn consuming_a_lease_drops_its_deadline() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from("data")), None)
+            .id();
         let lease = store.acquire_read_lock(id).unwrap();
         store.set_lease_deadline(lease, id, Duration::from_secs(30));
         assert_eq!(store.deadline_count(), 1);
@@ -1901,8 +1994,12 @@ mod tests {
     #[test]
     fn a_mismatched_lease_is_not_consumed_and_stays_reapable() {
         let store = DataStore::new();
-        let mine = store.register_body(SlotBody::InMemory(Bytes::from(vec![0u8; 4096])), None);
-        let theirs = store.register_body(SlotBody::InMemory(Bytes::from(vec![1u8; 4096])), None);
+        let mine = store
+            .register_body(SlotBody::InMemory(Bytes::from(vec![0u8; 4096])), None)
+            .id();
+        let theirs = store
+            .register_body(SlotBody::InMemory(Bytes::from(vec![1u8; 4096])), None)
+            .id();
         let lease = store.acquire_read_lock(mine).unwrap();
         store.set_lease_deadline(lease, mine, Duration::from_millis(0));
 
@@ -1943,7 +2040,9 @@ mod tests {
     #[test]
     fn force_release_frees_a_transparent_style_slot() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from(vec![0u8; 4096])), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from(vec![0u8; 4096])), None)
+            .id();
         let lease = store.acquire_read_lock(id).unwrap();
         let (transfer_id, _, _) = store.create_transfer(id, lease, 1024).unwrap();
         store.set_lease_deadline(lease, id, Duration::from_millis(0));
@@ -1965,7 +2064,9 @@ mod tests {
     #[test]
     fn a_chunked_lease_deadline_is_renewed_by_pulls_and_reaped_without_them() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from(vec![7u8; 4096])), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from(vec![7u8; 4096])), None)
+            .id();
         let lease = store.acquire_read_lock(id).unwrap();
         let (transfer, _, _) = store.create_transfer(id, lease, 1024).unwrap();
         let granted = Instant::now();
@@ -1975,7 +2076,7 @@ mod tests {
         // granted + 160 ms, so a sweep at granted + 130 ms, which would reap
         // the lease as granted, finds nothing due.
         std::thread::sleep(Duration::from_millis(60));
-        assert!(store.pull_chunk(transfer, 0).is_some());
+        assert!(store.pull_chunk(id, transfer, 0).is_some());
         assert_eq!(
             store.sweep_expired(granted + Duration::from_millis(130)),
             (0, 0),
@@ -2006,11 +2107,13 @@ mod tests {
     #[test]
     fn reaping_a_readers_lease_takes_the_owners_reference() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from(vec![7u8; 4096])), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from(vec![7u8; 4096])), None)
+            .id();
         let lease = store.acquire_read_lock(id).unwrap();
         let (transfer, _, _) = store.create_transfer(id, lease, 4096).unwrap();
         assert!(store.set_lease_deadline(lease, id, Duration::from_secs(1)));
-        assert!(store.pull_chunk(transfer, 0).is_some());
+        assert!(store.pull_chunk(id, transfer, 0).is_some());
 
         let (leases, _) = store.sweep_expired(Instant::now() + Duration::from_secs(2));
         assert_eq!(leases, 1, "the idle lease is reaped");
@@ -2030,12 +2133,14 @@ mod tests {
     #[test]
     fn reaping_a_vanished_referencing_readers_lease_takes_its_reference() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from(vec![7u8; 4096])), None);
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from(vec![7u8; 4096])), None)
+            .id();
         assert!(store.ref_increment(id));
         let lease = store.acquire_read_lock(id).unwrap();
         let (transfer, _, _) = store.create_transfer(id, lease, 4096).unwrap();
         assert!(store.set_lease_deadline(lease, id, Duration::from_secs(1)));
-        assert!(store.pull_chunk(transfer, 0).is_some());
+        assert!(store.pull_chunk(id, transfer, 0).is_some());
 
         let (leases, _) = store.sweep_expired(Instant::now() + Duration::from_secs(2));
         assert_eq!(leases, 1, "the idle lease is reaped");
@@ -2053,12 +2158,18 @@ mod tests {
     fn a_slot_past_its_time_to_live_is_freed_with_every_lease_on_it() {
         let store = DataStore::new();
         let ttl = RegisterOptions::new().ttl(Duration::from_millis(100));
-        let unread = store.register_body(
-            SlotBody::InMemory(Bytes::from(vec![1u8; 4096])),
-            Some(ttl.clone()),
-        );
-        let read = store.register_body(SlotBody::InMemory(Bytes::from(vec![2u8; 4096])), Some(ttl));
-        let kept = store.register_body(SlotBody::InMemory(Bytes::from(vec![3u8; 4096])), None);
+        let unread = store
+            .register_body(
+                SlotBody::InMemory(Bytes::from(vec![1u8; 4096])),
+                Some(ttl.clone()),
+            )
+            .id();
+        let read = store
+            .register_body(SlotBody::InMemory(Bytes::from(vec![2u8; 4096])), Some(ttl))
+            .id();
+        let kept = store
+            .register_body(SlotBody::InMemory(Bytes::from(vec![3u8; 4096])), None)
+            .id();
         let lease = store.acquire_read_lock(read).unwrap();
         let (transfer, _, _) = store.create_transfer(read, lease, 1024).unwrap();
         store.set_lease_deadline(lease, read, Duration::from_secs(3600));
@@ -2082,7 +2193,9 @@ mod tests {
     fn a_slot_released_before_its_time_to_live_leaves_no_expiry_behind() {
         let store = DataStore::new();
         let ttl = RegisterOptions::new().ttl(Duration::from_secs(3600));
-        let id = store.register_body(SlotBody::InMemory(Bytes::from(vec![1u8; 4096])), Some(ttl));
+        let id = store
+            .register_body(SlotBody::InMemory(Bytes::from(vec![1u8; 4096])), Some(ttl))
+            .id();
         assert!(store.has_pending_expiry());
         let lease = store.acquire_read_lock(id).unwrap();
         assert!(store.release_owner_reference(id));
@@ -2093,10 +2206,12 @@ mod tests {
         assert!(store.metadata(id).is_none());
         assert!(!store.has_pending_expiry());
 
-        let removed = store.register_body(
-            SlotBody::InMemory(Bytes::from(vec![1u8; 16])),
-            Some(RegisterOptions::new().ttl(Duration::from_secs(3600))),
-        );
+        let removed = store
+            .register_body(
+                SlotBody::InMemory(Bytes::from(vec![1u8; 16])),
+                Some(RegisterOptions::new().ttl(Duration::from_secs(3600))),
+            )
+            .id();
         assert!(store.release_owner_reference(removed));
         assert!(store.metadata(removed).is_none());
         assert!(!store.has_pending_expiry());
@@ -2123,7 +2238,9 @@ mod tests {
     async fn the_reaper_runs_only_while_something_is_pending() {
         let store = Arc::new(DataStore::new());
         let ttl = || Some(RegisterOptions::new().ttl(Duration::from_millis(20)));
-        let first = store.register_body(SlotBody::InMemory(Bytes::from(vec![1u8; 16])), ttl());
+        let first = store
+            .register_body(SlotBody::InMemory(Bytes::from(vec![1u8; 16])), ttl())
+            .id();
         ensure_reaper(&store);
         assert!(store.reaper.running.load(Ordering::Acquire));
         assert!(
@@ -2135,7 +2252,9 @@ mod tests {
             "the reaper stopped with nothing pending"
         );
 
-        let second = store.register_body(SlotBody::InMemory(Bytes::from(vec![2u8; 16])), ttl());
+        let second = store
+            .register_body(SlotBody::InMemory(Bytes::from(vec![2u8; 16])), ttl())
+            .id();
         ensure_reaper(&store);
         assert!(
             eventually(|| store.metadata(second).is_none()).await,
@@ -2148,10 +2267,12 @@ mod tests {
     #[tokio::test]
     async fn a_stopped_reaper_stays_stopped() {
         let store = Arc::new(DataStore::new());
-        let id = store.register_body(
-            SlotBody::InMemory(Bytes::from(vec![1u8; 16])),
-            Some(RegisterOptions::new().ttl(Duration::from_millis(1))),
-        );
+        let id = store
+            .register_body(
+                SlotBody::InMemory(Bytes::from(vec![1u8; 16])),
+                Some(RegisterOptions::new().ttl(Duration::from_millis(1))),
+            )
+            .id();
         store.stop_reaper();
         ensure_reaper(&store);
         tokio::time::sleep(SWEEP_PERIOD * 3).await;
@@ -2175,10 +2296,12 @@ mod tests {
             .set(Box::new(move |store: &DataStore| {
                 store.sweep_expired(later);
             }));
-        let id = store.register_body(
-            SlotBody::InMemory(Bytes::from(vec![1u8; 16])),
-            Some(RegisterOptions::new().ttl(Duration::ZERO)),
-        );
+        let id = store
+            .register_body(
+                SlotBody::InMemory(Bytes::from(vec![1u8; 16])),
+                Some(RegisterOptions::new().ttl(Duration::ZERO)),
+            )
+            .id();
         assert_eq!(
             store.sweep_expired(later),
             (0, 1),
@@ -2201,10 +2324,12 @@ mod tests {
     #[test]
     fn a_deadline_for_a_lease_that_expiry_ended_is_dropped() {
         let store = DataStore::new();
-        let id = store.register_body(
-            SlotBody::InMemory(Bytes::from(vec![1u8; 4096])),
-            Some(RegisterOptions::new().ttl(Duration::ZERO)),
-        );
+        let id = store
+            .register_body(
+                SlotBody::InMemory(Bytes::from(vec![1u8; 4096])),
+                Some(RegisterOptions::new().ttl(Duration::ZERO)),
+            )
+            .id();
         let lease = store.acquire_read_lock(id).unwrap();
         store.create_transfer(id, lease, 1024).unwrap();
         assert_eq!(
