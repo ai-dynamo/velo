@@ -50,6 +50,13 @@ again after the call that can change it.
   hung, the caller's `_hello` registered it again. The lookup ran out and
   dropped a reply that had a route, and a discovery refusal did the same. Read
   the table again before acting on the failure.
+- A list of due items is stale when each item is acted on. The lease sweep
+  listed the expired leases, then reaped each. A renewal between the two
+  moved the deadline and returned true, and the lease was reaped anyway. The
+  sweep now reads each due record and marks it under one shard lock, and a
+  renewal refuses a marked record. To test it, renew from a hook that runs
+  between the sweep's mark and its reap
+  (`rendezvous::store::tests::a_renewal_after_the_sweep_found_the_lease_due_is_refused`).
 
 **Failure.** A rendezvous slot is freed when its reference count and its
 read-lock count are both 0. Its owner and its last reader each decremented
