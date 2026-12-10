@@ -84,28 +84,54 @@ unsafe impl Send for ArenaMemory {}
 // SAFETY: as above.
 unsafe impl Sync for ArenaMemory {}
 
-impl ArenaMemory {
-    /// The length [`map`](Self::map) would map for a request of `len` bytes.
-    ///
-    /// The caller charges this number against the budget before it maps.
-    pub(crate) fn mapped_len(len: usize) -> Option<usize> {
-        let page = page_size();
-        match huge_page_size() {
-            Some(h) if len >= h => len.checked_next_multiple_of(h),
-            _ => len.checked_next_multiple_of(page),
-        }
-        .filter(|n| *n > 0)
+/// The length, alignment and page size of one arena mapping, from one read
+/// of the THP policy.
+///
+/// The budget charge, the suballocator and the mapping all take their
+/// length from one layout. Each read of the policy is a separate sysfs read,
+/// and the policy can change between two of them. A suballocator sized from
+/// one read, over a mapping sized from another, could hand out offsets past
+/// the end of the mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Layout {
+    len: usize,
+    align: usize,
+    huge: bool,
+}
+
+impl Layout {
+    /// The layout for a request of `len` bytes, on this host now.
+    pub(crate) fn of(len: usize) -> Option<Self> {
+        Self::with_pages(len, page_size(), huge_page_size())
     }
 
-    /// Map and populate [`mapped_len(len)`](Self::mapped_len) bytes.
+    /// The layout for `len` bytes, with base pages of `page` bytes and, when
+    /// THP takes advice, huge pages of `huge` bytes. A request of one huge
+    /// page or more is rounded up to huge pages, and any other to base pages.
+    fn with_pages(len: usize, page: usize, huge: Option<usize>) -> Option<Self> {
+        let huge = huge.filter(|h| len >= *h);
+        let align = huge.unwrap_or(page);
+        let len = len.checked_next_multiple_of(align).filter(|n| *n > 0)?;
+        Some(Self {
+            len,
+            align,
+            huge: huge.is_some(),
+        })
+    }
+
+    /// Length in bytes, as mapped.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl ArenaMemory {
+    /// Map and populate `layout.len()` bytes.
     ///
     /// Blocking: it faults in every page, so call it off the async runtime.
-    pub(crate) fn map(len: usize) -> io::Result<Self> {
+    pub(crate) fn map(layout: Layout) -> io::Result<Self> {
         let page = page_size();
-        let huge = huge_page_size().filter(|h| len >= *h);
-        let align = huge.unwrap_or(page);
-        let len = Self::mapped_len(len)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "arena length"))?;
+        let Layout { len, align, huge } = layout;
         let ptr = map_aligned(len, align)?;
         // From here every early return unmaps.
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -118,8 +144,7 @@ impl ArenaMemory {
         };
         // SAFETY: the range is this mapping, and the advice changes no
         // contents. A failure leaves base pages, which still work.
-        if huge.is_some() && unsafe { libc::madvise(memory.base(), len, libc::MADV_HUGEPAGE) } == 0
-        {
+        if huge && unsafe { libc::madvise(memory.base(), len, libc::MADV_HUGEPAGE) } == 0 {
             memory.tier = PageTier::Thp;
         }
         memory.populate(align, page)?;
@@ -379,7 +404,7 @@ mod tests {
         let h = huge_page_size().expect("THP is on, so its size is readable");
 
         for len in [h, 4 * h, 3 * h + 1] {
-            let memory = ArenaMemory::map(len).expect("map");
+            let memory = ArenaMemory::map(Layout::of(len).expect("layout")).expect("map");
             assert_eq!(memory.addr() % h, 0, "{len} B: not on a {h} B boundary");
             assert_eq!(memory.len(), len.next_multiple_of(h));
             assert_eq!(memory.tier(), PageTier::Thp, "{len} B in mode {mode:?}");
@@ -389,10 +414,29 @@ mod tests {
             );
         }
 
-        let small = ArenaMemory::map(h / 2).expect("map");
+        let small = ArenaMemory::map(Layout::of(h / 2).expect("layout")).expect("map");
         assert_eq!(small.tier(), PageTier::Base);
         assert_eq!(small.huge_page_bytes(), 0);
         assert_eq!(small.len(), h / 2);
+    }
+
+    /// A mapping takes its length and alignment from its layout, whatever
+    /// the THP policy says when it maps. The budget and the suballocator are
+    /// sized from the same layout, so a policy change during build cannot
+    /// leave the suballocator larger than the mapping.
+    #[test]
+    fn a_mapping_has_the_length_of_its_layout() {
+        let page = page_size();
+        let huge = 2 << 20;
+        assert!(huge > page, "a huge page is larger than a base page");
+        let request = huge + page;
+        for (thp, len) in [(Some(huge), 2 * huge), (None, huge + page)] {
+            let layout = Layout::with_pages(request, page, thp).expect("layout");
+            assert_eq!(layout.len(), len, "THP {thp:?}");
+            let memory = ArenaMemory::map(layout).expect("map");
+            assert_eq!(memory.len(), len, "THP {thp:?}");
+            assert_eq!(memory.addr() % layout.align, 0, "THP {thp:?}");
+        }
     }
 
     /// Every byte of a fresh arena reads zero and keeps what is written to
@@ -405,7 +449,7 @@ mod tests {
             None => vec![page, 64 * page],
         };
         for len in lens {
-            let memory = ArenaMemory::map(len).expect("map");
+            let memory = ArenaMemory::map(Layout::of(len).expect("layout")).expect("map");
             let ptr = memory.as_ptr();
             // SAFETY: the mapping is `memory.len()` bytes long, and no other
             // reference into it exists.

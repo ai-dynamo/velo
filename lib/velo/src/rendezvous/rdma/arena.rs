@@ -49,7 +49,7 @@ use offset_allocator::{Allocation, Allocator};
 use parking_lot::Mutex;
 
 use super::backend::{RdmaBackend, RdmaError};
-use super::memory::{ArenaMemory, PageTier};
+use super::memory::{ArenaMemory, Layout, PageTier};
 
 /// Suballocation unit, the base page size UCX registers at on most hosts.
 pub(crate) const GRANULE: usize = 4096;
@@ -152,7 +152,10 @@ impl Arena {
         static GENERATIONS: AtomicU64 = AtomicU64::new(1);
 
         let requested = usize::try_from(bytes).map_err(|_| RdmaError::OutOfRange)?;
-        let len = ArenaMemory::mapped_len(requested).ok_or(RdmaError::OutOfRange)?;
+        // One read of the THP policy sizes the budget charge, the
+        // suballocator and the mapping. See `Layout`.
+        let layout = Layout::of(requested).ok_or(RdmaError::OutOfRange)?;
+        let len = layout.len();
         // Before anything is mapped: the suballocator counts granules in a
         // `u32`, so it cannot describe an arena above 16 TiB.
         let granules = u32::try_from(len / GRANULE).map_err(|_| RdmaError::OutOfRange)?;
@@ -165,12 +168,19 @@ impl Arena {
             .filter(|&n| n < u32::MAX - 1)
             .ok_or(RdmaError::OutOfRange)?;
         let mut reservation = budget.try_reserve(len as u64)?;
-        let memory = tokio::task::spawn_blocking(move || ArenaMemory::map(requested))
+        let memory = tokio::task::spawn_blocking(move || ArenaMemory::map(layout))
             .await
             .map_err(|e| RdmaError::Backend(format!("mapping the arena panicked: {e}")))?
             .map_err(|e| RdmaError::Backend(format!("mapping a {len} B arena failed: {e}")))?;
+        // The suballocator hands out offsets up to `len`, and `PinnedBuf`
+        // makes slices from them, so a shorter mapping must never be used.
+        if memory.len() != len {
+            return Err(RdmaError::Backend(format!(
+                "mapped {} B for a {len} B layout",
+                memory.len()
+            )));
+        }
         let memory = Arc::new(memory);
-        debug_assert_eq!(memory.len(), len, "mapped_len and map disagree");
         let keepalive: super::backend::Keepalive = memory.clone();
         let region = backend.map(memory.addr(), memory.len(), keepalive).await?;
         reservation.raise_to(region.effective_len.max(len as u64));
