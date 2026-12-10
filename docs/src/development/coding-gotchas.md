@@ -385,6 +385,11 @@ stalled hosts:
 - The 2 s close wait of `closed()`. An acknowledgement read after a stall gives
   quinn an RTT sample with the stall in it, and draining outlasts the wait.
 - A 2 s rendezvous lease, with 1 s left for a renewal: the owner reaped it.
+- A 500 ms rendezvous lease on a CI runner, in a test that checked that the
+  owner reaped nothing. The test now counts the renewals that reach the
+  owner. Two 1 s `SIGSTOP` stalls fail the old check every time
+  (`a_lease_renewal_leaves_a_pinned_route_that_the_owner_lost`,
+  `lib/velo/tests/rendezvous_rdma.rs`).
 - `TCP_USER_TIMEOUT`, against a peer that never reads, when a test took over
   30 s to encode.
 - A QUIC writer's 1 s wait for its last acknowledgement. It closed, warned that
