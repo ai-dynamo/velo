@@ -40,8 +40,10 @@ pub trait RendezvousWrite {
     /// [`PinnedWriter`] is the destination that returns `Some`. There is
     /// deliberately no public constructor for [`RdmaDestination`]: a valid one
     /// names a region this instance has registered with its RDMA backend, which
-    /// only velo can arrange. An out-of-tree implementor keeps the default and
-    /// loses nothing but the last copy.
+    /// only velo can arrange. A writer from another instance's arena is not
+    /// registered here, so `get_into` on this instance copies into it. An
+    /// out-of-tree implementor keeps the default and loses nothing but the
+    /// last copy.
     ///
     /// Takes `&mut self` because handing out a destination the NIC will write
     /// into must exclude every other writer for the duration, and `&mut` is the
@@ -76,6 +78,10 @@ pub struct RdmaDestination<'a> {
     /// reserved.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     hold: Option<super::rdma::TransferHold>,
+    /// The arena's process-wide generation. Region ids are local to a
+    /// transport, so this, not `region_id`, says whose arena it is.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    generation: u64,
     /// Ties this destination to the `&mut` borrow it came from. The borrow is
     /// what excludes other *local* writers for as long as the destination
     /// exists; the hold above is what survives the borrow ending.
@@ -83,34 +89,30 @@ pub struct RdmaDestination<'a> {
 }
 
 impl RdmaDestination<'_> {
-    /// Describe a registered destination.
+    /// Describe `buf`, and hand the transfer the reservation that keeps it
+    /// out of the arena's free list.
     ///
-    /// `pub(crate)`: `region_id` must name a region this instance registered
-    /// with its backend, and only velo can arrange that. A public constructor
-    /// would let a caller hand the backend a number it made up, which the
-    /// backend would refuse — but only after the acquire had already committed
-    /// to the RDMA path.
-    /// Describe a registered destination, and hand the transfer the
-    /// reservation that keeps it out of the arena's free list.
-    ///
+    /// `pub(crate)`: only velo can name a region its backend registered.
     /// There is deliberately no unheld constructor: every destination velo
     /// builds is one an outstanding transfer must be able to outlive, and a
-    /// second constructor without that argument would be the easy way to
-    /// reintroduce the recycle-under-the-NIC bug.
+    /// constructor without the hold would be the easy way to reintroduce the
+    /// recycle-under-the-NIC bug.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub(crate) fn held(
-        region_id: u64,
-        offset: u64,
-        capacity: u64,
-        hold: super::rdma::TransferHold,
-    ) -> Self {
+    pub(crate) fn held(buf: &super::rdma::PinnedBuf) -> Self {
         Self {
-            region_id,
-            offset,
-            capacity,
-            hold: Some(hold),
+            region_id: buf.backend_region_id(),
+            offset: buf.arena_offset(),
+            capacity: buf.len() as u64,
+            hold: Some(buf.hold()),
+            generation: buf.generation(),
             marker: std::marker::PhantomData,
         }
+    }
+
+    /// The generation of the arena this destination lies in.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Take the reservation, to move it into the transfer.
@@ -208,6 +210,10 @@ impl RendezvousWrite for Vec<u8> {
 /// still implements the chunked path, so the same value works whichever way the
 /// owner answers.
 ///
+/// The copy is saved only on the instance that allocated it. Another
+/// instance in the same process treats it as ordinary memory: its GET lands
+/// in that instance's own arena and is copied once.
+///
 /// Holding one holds arena space; drop it or take the buffer with
 /// [`into_inner`](Self::into_inner) once the bytes have been consumed.
 ///
@@ -295,16 +301,11 @@ impl RendezvousWrite for PinnedWriter {
     }
 
     fn rdma_destination(&mut self) -> Option<RdmaDestination<'_>> {
-        Some(RdmaDestination::held(
-            self.buf.backend_region_id(),
-            self.buf.arena_offset(),
-            self.buf.len() as u64,
-            // The transfer's own reservation. Dropping this writer while a
-            // transfer into it is outstanding therefore returns *this* handle's
-            // claim and nothing else; the space comes back when the backend
-            // finishes.
-            self.buf.hold(),
-        ))
+        // The transfer's own reservation. Dropping this writer while a
+        // transfer into it is outstanding therefore returns *this* handle's
+        // claim and nothing else; the space comes back when the backend
+        // finishes.
+        Some(RdmaDestination::held(&self.buf))
     }
 }
 

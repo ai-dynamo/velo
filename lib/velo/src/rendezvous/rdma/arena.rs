@@ -205,6 +205,12 @@ impl Arena {
         self.charged
     }
 
+    /// Process-wide registration number. No other arena in this process
+    /// has it.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Which pages back the arena.
     pub(crate) fn tier(&self) -> PageTier {
         self.memory.tier()
@@ -370,6 +376,11 @@ impl PinnedBuf {
     /// Backend region id of the arena.
     pub(crate) fn backend_region_id(&self) -> u64 {
         self.inner.arena.backend_region_id
+    }
+
+    /// Process-wide generation of the arena.
+    pub(crate) fn generation(&self) -> u64 {
+        self.inner.arena.generation
     }
 
     /// Reserve this range for a transfer that may outlive the buffer.

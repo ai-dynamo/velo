@@ -386,9 +386,12 @@ impl Consumer {
     ) -> Result<u64> {
         let client = &manager.client()?;
         let target_worker = handle.owner().worker_id();
-        // A registered destination needs no arena space. Any other lands the
-        // GET in an arena buffer first, so it needs room for the payload.
-        let room_for = dest.rdma_destination().is_none().then_some(handle.len());
+        // A destination in this instance's arena needs no arena space. Any
+        // other lands the GET in an arena buffer first, so it needs room for
+        // the payload.
+        let room_for = local_destination(manager, dest)
+            .is_none()
+            .then_some(handle.len());
         let offer = rdma_offer(manager, target_worker, &route, room_for);
         let offered = offer.is_some();
         let response = acquire(client, handle, route, offer, None).await?;
@@ -698,6 +701,32 @@ fn rdma_offer(
     None
 }
 
+/// `dest`'s registered range, when it lies in this instance's arena.
+///
+/// Region ids are local to a transport, and every instance maps its arena at
+/// build. So a [`PinnedWriter`](crate::PinnedWriter) from another instance in
+/// this process names a region here by accident, and a GET to it would land
+/// over a buffer of this instance. The offer and the transfer both ask here,
+/// so they cannot disagree.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+fn local_destination<'a>(
+    manager: &RendezvousManager,
+    dest: &'a mut impl RendezvousWrite,
+) -> Option<crate::rendezvous::write::RdmaDestination<'a>> {
+    let ctx = manager.data_store().rdma()?;
+    dest.rdma_destination()
+        .filter(|target| ctx.registry.owns(target))
+}
+
+/// Without UCX no destination is registered memory.
+#[cfg(not(all(target_os = "linux", feature = "ucx")))]
+fn local_destination<'a>(
+    _manager: &RendezvousManager,
+    _dest: &'a mut impl RendezvousWrite,
+) -> Option<crate::rendezvous::write::RdmaDestination<'a>> {
+    None
+}
+
 /// What this consumer can pull with, for an acquire aimed at `target` (D6).
 ///
 /// `room_for` is the length the GET's destination will take from the arena,
@@ -862,15 +891,10 @@ async fn rdma_pull(
         .alloc_pinned(len)
         .map_err(|e| RdmaFallback::new(super::rdma::refusal_reason(&e), e.to_string()))?;
 
-    let dest = crate::rendezvous::write::RdmaDestination::held(
-        buf.backend_region_id(),
-        buf.arena_offset(),
-        buf.len() as u64,
-        // The transfer's claim on the arena space. If this future is dropped
-        // mid-flight, `buf` goes with it but the space does not come back until
-        // the backend has finished writing into it.
-        buf.hold(),
-    );
+    // The destination holds the transfer's claim on the arena space. If this
+    // future is dropped mid-flight, `buf` goes with it but the space does not
+    // come back until the backend has finished writing into it.
+    let dest = crate::rendezvous::write::RdmaDestination::held(&buf);
     run_get(manager, handle, lease, route, &desc, dest, lease_timeout_ms).await?;
     Ok(buf)
 }
@@ -898,9 +922,9 @@ async fn rdma_pull_into(
         )
     })?;
 
-    // The zero-copy case: the destination is itself registered memory, so the
-    // NIC writes into it and nothing is copied at all.
-    if let Some(target) = dest.rdma_destination() {
+    // The zero-copy case: the destination is registered memory in this
+    // instance's arena, so the NIC writes into it and nothing is copied.
+    if let Some(target) = local_destination(manager, dest) {
         if target.capacity() < desc.len {
             return Err(RdmaFallback::new(
                 RdmaPathReason::DecodeError,

@@ -213,6 +213,17 @@ impl RdmaRegistry {
         self.arena.is_some()
     }
 
+    /// Whether `dest` lies in this instance's arena.
+    ///
+    /// Region ids are local to a transport, and every instance maps its
+    /// arena at build, so a destination cut from another instance's arena
+    /// can name a region here by accident.
+    pub(crate) fn owns(&self, dest: &crate::rendezvous::write::RdmaDestination<'_>) -> bool {
+        self.arena
+            .as_ref()
+            .is_some_and(|arena| arena.generation() == dest.generation())
+    }
+
     /// Whether `len` bytes would fit in the arena now. A hint: see
     /// [`Arena::could_fit`].
     pub(crate) fn could_fit(&self, len: u64) -> bool {

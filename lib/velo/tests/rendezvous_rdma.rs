@@ -1578,6 +1578,63 @@ async fn get_into_a_pinned_writer_takes_the_zero_copy_path() {
     shutdown(pair).await;
 }
 
+/// A [`PinnedWriter`] from another instance is not registered memory here.
+///
+/// Region ids are local to a transport, and every instance maps its arena at
+/// build. So the first writer of two instances in one process has the same
+/// region id and offset. A reader that took a foreign writer's coordinates
+/// posted its GET into its own arena, over a live buffer of its own, and left
+/// the foreign writer as it was. A foreign writer must take the copy path,
+/// like a `Vec`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_writer_from_another_instance_takes_the_copy_path() {
+    let pair = Pair::new().await;
+    let other = Node::start(None).await;
+
+    let payload = pattern(64 * 1024);
+    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+
+    // First in each arena, so both sit at offset 0 of region 1.
+    let mut mine = pair
+        .consumer
+        .velo
+        .alloc_pinned_writer(payload.len())
+        .await
+        .expect("a consumer writer");
+    mine.write_chunk(0, &vec![0xEE; payload.len()])
+        .expect("fill the consumer's writer");
+    let mut foreign = other
+        .velo
+        .alloc_pinned_writer(payload.len())
+        .await
+        .expect("a writer from another instance");
+
+    let lease = pair
+        .consumer
+        .velo
+        .get_into(handle, &mut foreign)
+        .await
+        .expect("get_into a foreign writer");
+
+    let reached = foreign.as_slice() == &payload[..];
+    let kept = mine.as_slice().iter().all(|&b| b == 0xEE);
+    assert!(
+        reached && kept,
+        "the bytes reached the foreign writer: {reached}. The consumer's own buffer \
+         kept its bytes: {kept}"
+    );
+    assert_eq!(
+        pair.consumer.path_count("ok"),
+        1,
+        "a foreign writer still rides the RDMA path, with one copy"
+    );
+
+    pair.consumer.velo.release(handle, lease).await.unwrap();
+    drop((mine, foreign));
+    other.velo.shutdown(ShutdownPolicy::Timeout(T)).await;
+    shutdown(pair).await;
+}
+
 /// A cancelled transfer keeps its destination reserved until the NIC is done
 /// with it.
 ///
