@@ -156,6 +156,14 @@ impl Arena {
         // Before anything is mapped: the suballocator counts granules in a
         // `u32`, so it cannot describe an arena above 16 TiB.
         let granules = u32::try_from(len / GRANULE).map_err(|_| RdmaError::OutOfRange)?;
+        // `offset-allocator` keeps a node for each free region as well as for
+        // each allocation, and refuses once its free list is down to its last
+        // node. So one buffer in every granule needs two nodes more than the
+        // granule count. It panics on a count at or above `u32::MAX - 1`.
+        let max_allocs = granules
+            .checked_add(2)
+            .filter(|&n| n < u32::MAX - 1)
+            .ok_or(RdmaError::OutOfRange)?;
         let mut reservation = budget.try_reserve(len as u64)?;
         let memory = tokio::task::spawn_blocking(move || ArenaMemory::map(requested))
             .await
@@ -173,10 +181,7 @@ impl Arena {
             generation: GENERATIONS.fetch_add(1, Ordering::Relaxed),
             charged: reservation.bytes(),
             granules,
-            // `max_allocs` is the granule count, not less. Fewer nodes than
-            // granules lets a fragmented arena run out of nodes while it still
-            // has room, and that reads as full.
-            free: Mutex::new(Allocator::with_max_allocs(granules, granules)),
+            free: Mutex::new(Allocator::with_max_allocs(granules, max_allocs)),
             live: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
         });

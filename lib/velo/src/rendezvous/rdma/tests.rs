@@ -291,6 +291,36 @@ async fn a_full_arena_refuses_and_reuses_what_comes_back() {
     assert_eq!(backend.maps(), 1, "reuse registered something new");
 }
 
+/// Every granule of an arena can be held at once, and an arena of one
+/// granule builds.
+///
+/// `offset-allocator` keeps a node for each free region as well as for each
+/// allocation, and refuses once its free list is down to its last node. With
+/// one node per granule, two granules were out of reach, and an arena of one
+/// granule panicked at build.
+#[tokio::test]
+async fn every_granule_can_be_held_at_once() {
+    for bytes in [GRANULE, 2 * GRANULE, 16 * GRANULE] {
+        let (_backend, registry) = mock_registry(bytes as u64).await;
+        let granules = registry.arena().expect("arena").len() / GRANULE;
+        let held: Vec<_> = (0..granules)
+            .map(|i| {
+                registry
+                    .alloc_pinned(GRANULE)
+                    .unwrap_or_else(|e| panic!("granule {i} of {granules}: {e}"))
+            })
+            .collect();
+        assert!(
+            matches!(
+                registry.alloc_pinned(GRANULE),
+                Err(RdmaError::ArenaFull { .. })
+            ),
+            "an arena of {granules} granules holds {granules} buffers and no more"
+        );
+        drop(held);
+    }
+}
+
 /// A transfer's hold keeps the space reserved after its buffer is dropped,
 /// so a cancelled GET cannot land in memory the arena handed to somebody
 /// else.
