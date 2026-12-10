@@ -276,6 +276,34 @@ async fn test_rendezvous_local_fast_path() {
     pair.owner.release(handle, lease_id).await.unwrap();
 }
 
+/// The test helper checks the whole handle, as the owner's handlers do. A
+/// handle with a staged payload's id and another length or owner names no
+/// payload here. The helper once looked up the id alone, so a test could
+/// pass for a handle the owner refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn staged_payload_len_checks_the_whole_handle() {
+    let pair = VeloPair::new().await;
+    let handle = pair.owner.register_data(Bytes::from_static(&[1, 2, 3]));
+    assert_eq!(pair.owner.staged_payload_len(handle), Some(3));
+
+    let edited = |edit: &dyn Fn(&mut serde_json::Value)| -> DataHandle {
+        let mut wire = serde_json::to_value(handle).expect("encode");
+        edit(&mut wire);
+        serde_json::from_value(wire).expect("decode")
+    };
+    let longer = edited(&|wire| wire["len"] = 4.into());
+    let elsewhere = edited(&|wire| {
+        wire["owner"] = serde_json::to_value(pair.consumer.instance_id()).expect("owner");
+    });
+    for wrong in [longer, elsewhere] {
+        assert!(
+            pair.owner.metadata(wrong).await.is_err(),
+            "the owner refuses {wrong}"
+        );
+        assert_eq!(pair.owner.staged_payload_len(wrong), None, "{wrong}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Test: large payload get_into (chunked path with explicit buffer)
 // ---------------------------------------------------------------------------

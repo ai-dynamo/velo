@@ -1964,7 +1964,8 @@ impl Velo {
     }
 
     /// The length of the payload this instance holds staged under
-    /// `handle`, or `None` once it is gone.
+    /// `handle`, or `None` once it is gone or when the owner would refuse
+    /// `handle`.
     ///
     /// Exposed for tests only. Every way a staged payload ends (release,
     /// detach, a reaped lease, a TTL, the owner's own release) must free its
@@ -1973,10 +1974,10 @@ impl Velo {
     #[cfg(feature = "test-helpers")]
     #[doc(hidden)]
     pub fn staged_payload_len(&self, handle: DataHandle) -> Option<u64> {
-        self.inner
-            .rendezvous_manager
-            .data_store()
-            .get_total_len(handle.id())
+        let store = self.inner.rendezvous_manager.data_store();
+        // The whole handle, as the owner's handlers check it.
+        let id = store.check_handle(&handle).ok()?;
+        store.get_total_len(id)
     }
 
     /// The lengths of every payload this instance holds staged, in no order.
