@@ -1,0 +1,547 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The hold rules, one test each. The plan's test numbers are in the names'
+//! doc comments.
+//!
+//! These are plain `#[test]`s with no runtime, so no background sweep runs.
+//! Each test sweeps by hand, at a clock it moved itself.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use velo_ext::InstanceId;
+
+use super::*;
+use crate::rendezvous::protocol::{ReadOutcome, Verdict};
+use crate::rendezvous::store::{DataStore, SlotBody};
+
+const ATTACH: Duration = Duration::from_secs(10);
+const MS: Duration = Duration::from_millis(1);
+
+fn store() -> Arc<DataStore> {
+    Arc::new(DataStore::new())
+}
+
+fn stage(store: &DataStore, len: usize) -> DataHandle {
+    store.insert_anchor(SlotBody::InMemory(Bytes::from(pattern(len))))
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+fn terms(rdma: bool) -> AttachTerms {
+    AttachTerms {
+        id: new_hold_id(),
+        timeout: ATTACH,
+        chunk_size: 4096,
+        rdma,
+    }
+}
+
+fn done(outcome: ReadOutcome, drop_ref: Option<HoldId>) -> DoneRequest {
+    DoneRequest {
+        outcome,
+        drop_ref,
+        source_quiet: true,
+    }
+}
+
+fn sweep(store: &DataStore) -> HoldSweep {
+    store.sweep_holds(store.clock().now())
+}
+
+/// Test 10. A renewal after the attach's deadline fails before the sweep
+/// runs, and it does not bring the attach back: the done that follows gets
+/// `Ended`. A renewal that checked only the sweep's mark revived it, which is
+/// what let a late GET pass as alive.
+#[test]
+fn a_renewal_after_the_deadline_fails_before_the_sweep_runs() {
+    let store = store();
+    let handle = stage(&store, 8192);
+    let attach = terms(true);
+    store.attach(&handle, attach).unwrap();
+
+    assert!(
+        store.renew_attaches(&[(handle.id(), attach.id)]).is_empty(),
+        "a live attach renews"
+    );
+    store.clock().advance(ATTACH * 2);
+    assert_eq!(
+        store.renew_attaches(&[(handle.id(), attach.id)]),
+        vec![attach.id],
+        "a renewal after the deadline fails, with no sweep in between"
+    );
+    assert_eq!(
+        store
+            .done(&handle, attach.id, done(ReadOutcome::Read, None))
+            .unwrap(),
+        Verdict::Ended,
+        "the failed renewal did not revive the attach"
+    );
+}
+
+/// Test 13. The owner commits a done, and the reply is lost. The retry gets
+/// the recorded verdict and changes nothing. Another request for the same
+/// attach gets `Unknown`. After the receipt window, so does the retry.
+#[test]
+fn a_retried_done_gets_the_recorded_verdict() {
+    let store = store();
+    let handle = stage(&store, 8192);
+    let (r, _) = store.add_ref(&handle, Duration::from_secs(60)).unwrap();
+    let attach = terms(true);
+    store.attach(&handle, attach).unwrap();
+
+    let request = done(ReadOutcome::Read, Some(r));
+    assert_eq!(
+        store.done(&handle, attach.id, request).unwrap(),
+        Verdict::Alive
+    );
+    assert_eq!(
+        store.ref_count(handle.id()),
+        0,
+        "Alive drops the named reference"
+    );
+    assert_eq!(
+        store.done(&handle, attach.id, request).unwrap(),
+        Verdict::Alive,
+        "the retry replays the verdict"
+    );
+    assert_eq!(
+        store
+            .done(&handle, attach.id, done(ReadOutcome::Abandoned, None))
+            .unwrap(),
+        Verdict::Unknown,
+        "a request that differs from the recorded one gets Unknown"
+    );
+
+    store
+        .clock()
+        .advance(super::super::DEFAULT_RECEIPT_WINDOW + MS);
+    assert_eq!(store.evict_receipts(store.clock().now()), 1);
+    assert_eq!(
+        store.done(&handle, attach.id, request).unwrap(),
+        Verdict::Unknown,
+        "an evicted receipt answers Unknown"
+    );
+}
+
+/// A receipt answers only for the anchor it was written for.
+#[test]
+fn a_receipt_does_not_answer_for_another_anchor() {
+    let store = store();
+    let first = stage(&store, 4096);
+    let second = stage(&store, 4096);
+    let attach = terms(true);
+    store.attach(&first, attach).unwrap();
+    let request = done(ReadOutcome::Read, None);
+    assert_eq!(
+        store.done(&first, attach.id, request).unwrap(),
+        Verdict::Alive
+    );
+    assert_eq!(
+        store.done(&second, attach.id, request).unwrap(),
+        Verdict::Unknown
+    );
+}
+
+/// Test 14. A second release, and a release of an id the anchor never had,
+/// answer Ok and change nothing.
+#[test]
+fn a_second_release_and_an_unknown_release_change_nothing() {
+    let store = store();
+    let handle = stage(&store, 4096);
+    let (r, _) = store.add_ref(&handle, Duration::from_secs(60)).unwrap();
+    let (kept, _) = store.add_ref(&handle, Duration::from_secs(60)).unwrap();
+
+    store.drop_ref(&handle, r).unwrap();
+    store.drop_ref(&handle, r).unwrap();
+    store.drop_ref(&handle, new_hold_id()).unwrap();
+    assert_eq!(store.ref_count(handle.id()), 1, "only `r` went");
+    assert!(store.renew_ref(&handle, kept, ATTACH).unwrap().is_some());
+    assert_eq!(store.anchor_count(), 1);
+}
+
+/// Test 16. After the last reference ends, a new attach or reference gets
+/// `NotFound`, and the anchor stays until its last attach ends.
+#[test]
+fn the_last_attach_frees_an_anchor_with_no_reference() {
+    let store = store();
+    let handle = stage(&store, 4096);
+    let attach = terms(true);
+    store.attach(&handle, attach).unwrap();
+
+    assert!(store.release_owner_hold(handle.id()));
+    assert!(
+        !store.release_owner_hold(handle.id()),
+        "one owner reference"
+    );
+    assert_eq!(store.anchor_count(), 1, "the attach keeps the anchor");
+    assert!(matches!(
+        store.attach(&handle, terms(true)),
+        Err(HandleRefusal::NotFound { .. })
+    ));
+    assert!(matches!(
+        store.add_ref(&handle, ATTACH),
+        Err(HandleRefusal::NotFound { .. })
+    ));
+    assert!(matches!(
+        store.view_anchor(&handle),
+        Err(HandleRefusal::NotFound { .. })
+    ));
+
+    assert_eq!(
+        store
+            .done(&handle, attach.id, done(ReadOutcome::Read, None))
+            .unwrap(),
+        Verdict::Alive
+    );
+    assert_eq!(store.anchor_count(), 0, "the last attach freed it");
+}
+
+/// Test 17. The sweep ends an attach at its deadline and never ends a
+/// reference for it. A reference past its deadline admits no attach, even
+/// before the sweep.
+#[test]
+fn the_sweep_ends_an_expired_attach_and_never_a_reference() {
+    let store = store();
+    let handle = stage(&store, 4096);
+    let (r, _) = store.add_ref(&handle, Duration::from_secs(60)).unwrap();
+    store.release_owner_hold(handle.id());
+    let attach = terms(true);
+    store.attach(&handle, attach).unwrap();
+
+    store.clock().advance(ATTACH + MS);
+    sweep(&store);
+    assert_eq!(store.anchor_count(), 1, "the reference keeps the anchor");
+    assert_eq!(
+        store.ref_count(handle.id()),
+        1,
+        "the lapsed attach took no reference"
+    );
+    assert_eq!(
+        store
+            .done(&handle, attach.id, done(ReadOutcome::Read, Some(r)))
+            .unwrap(),
+        Verdict::Ended,
+        "the expired attach left a receipt"
+    );
+    assert_eq!(
+        store.ref_count(handle.id()),
+        1,
+        "an Ended read keeps its reference"
+    );
+
+    store.clock().advance(Duration::from_secs(60));
+    assert!(
+        matches!(
+            store.attach(&handle, terms(true)),
+            Err(HandleRefusal::NotFound { .. })
+        ),
+        "a reference past its deadline admits no attach before the sweep"
+    );
+    assert!(store.renew_ref(&handle, r, ATTACH).unwrap().is_none());
+    sweep(&store);
+    assert_eq!(store.anchor_count(), 0);
+}
+
+/// The owner's own reference has no deadline.
+#[test]
+fn the_owner_reference_has_no_deadline() {
+    let store = store();
+    let handle = stage(&store, 4096);
+    store.clock().advance(Duration::from_secs(86_400));
+    sweep(&store);
+    let view = store.view_anchor(&handle).unwrap();
+    assert_eq!((view.len, view.body.total_len()), (4096, 4096));
+    assert!(store.attach(&handle, terms(false)).is_ok());
+}
+
+/// A pull checks the attach, moves its deadline, and refuses a lapsed attach
+/// and a chunk past the end.
+#[test]
+fn a_chunk_pull_renews_its_attach_and_stops_at_the_deadline() {
+    let store = store();
+    let handle = stage(&store, 10_000);
+    let attach = terms(false);
+    store.attach(&handle, attach).unwrap();
+
+    // Margins of seconds: the real clock moves too.
+    store.clock().advance(ATTACH / 2);
+    let hold = store.chunk(&handle, attach.id, 2).unwrap();
+    assert_eq!(
+        hold.read().unwrap(),
+        Bytes::from(pattern(10_000)).slice(8192..)
+    );
+    store.clock().advance(ATTACH * 3 / 4);
+    assert!(
+        store.chunk(&handle, attach.id, 0).is_ok(),
+        "the pull moved the deadline"
+    );
+    assert!(matches!(
+        store.chunk(&handle, attach.id, 3),
+        Err(ChunkRefusal::OutOfRange { index: 3, .. })
+    ));
+    store.clock().advance(ATTACH);
+    assert!(matches!(
+        store.chunk(&handle, attach.id, 0),
+        Err(ChunkRefusal::Ended { .. })
+    ));
+}
+
+/// Test 56, in the store. A pull validated before its attach expired keeps
+/// the body after the attach expires and the anchor is freed, and copies the
+/// anchor's own bytes.
+#[test]
+fn a_chunk_copy_keeps_its_bytes_after_the_anchor_is_freed() {
+    let store = store();
+    let handle = stage(&store, 4096);
+    let attach = terms(false);
+    store.attach(&handle, attach).unwrap();
+    let hold = store.chunk(&handle, attach.id, 0).unwrap();
+
+    store.clock().advance(ATTACH * 2);
+    store.release_owner_hold(handle.id());
+    sweep(&store);
+    assert_eq!(store.anchor_count(), 0);
+    assert_eq!(hold.read().unwrap(), Bytes::from(pattern(4096)));
+}
+
+/// Test 56, over a real arena. The range of a freed anchor is not reused
+/// while a pull that was validated before the free still copies from it.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[tokio::test]
+async fn a_chunk_copy_keeps_its_arena_range_until_it_has_its_bytes() {
+    use crate::rendezvous::descriptor::DescriptorBackend;
+    use crate::rendezvous::pinned::PinnedSlot;
+    use crate::rendezvous::rdma::RdmaError;
+
+    const ARENA: usize = 1 << 20;
+    let (_backend, registry) = crate::rendezvous::rdma::tests::mock_registry(ARENA as u64).await;
+    let mut buf = registry.alloc_pinned(ARENA).unwrap();
+    buf.copy_from_slice(&pattern(ARENA));
+    let store = store();
+    let handle = store.insert_anchor(SlotBody::Pinned(PinnedSlot::from_pool(
+        buf,
+        DescriptorBackend::Ucx,
+    )));
+    let attach = AttachTerms {
+        chunk_size: ARENA as u32,
+        ..terms(false)
+    };
+    store.attach(&handle, attach).unwrap();
+    let hold = store.chunk(&handle, attach.id, 0).unwrap();
+
+    store.clock().advance(ATTACH * 2);
+    store.release_owner_hold(handle.id());
+    sweep(&store);
+    assert_eq!(store.anchor_count(), 0);
+    assert!(
+        matches!(
+            registry.alloc_pinned(ARENA),
+            Err(RdmaError::ArenaFull { .. })
+        ),
+        "the range is still reserved by the pull"
+    );
+    assert_eq!(hold.read().unwrap(), Bytes::from(pattern(ARENA)));
+    drop(hold);
+    assert!(
+        registry.alloc_pinned(ARENA).is_ok(),
+        "the copy gave the range back"
+    );
+}
+
+/// Part of test 46, in the store. A complete chunk-only read drops its
+/// reference even after its attach expired, because each chunk was copied
+/// under a live attach. A missing reference counts as dropped.
+#[test]
+fn a_complete_chunk_read_drops_its_reference_after_its_attach_expired() {
+    let store = store();
+    let handle = stage(&store, 4096);
+    let (r, _) = store.add_ref(&handle, Duration::from_secs(60)).unwrap();
+    store.release_owner_hold(handle.id());
+    let attach = terms(false);
+    store.attach(&handle, attach).unwrap();
+    store.clock().advance(ATTACH + MS);
+
+    store
+        .done(&handle, attach.id, done(ReadOutcome::Chunks, Some(r)))
+        .unwrap();
+    assert_eq!(
+        store.anchor_count(),
+        0,
+        "the reference went, and the anchor with it"
+    );
+    assert!(
+        store
+            .done(&handle, attach.id, done(ReadOutcome::Chunks, Some(r)))
+            .is_ok(),
+        "a repeat finds nothing and is not an error"
+    );
+}
+
+/// An abandoned read never drops a reference.
+#[test]
+fn an_abandoned_read_keeps_its_reference() {
+    let store = store();
+    let handle = stage(&store, 4096);
+    let (r, _) = store.add_ref(&handle, Duration::from_secs(60)).unwrap();
+    let attach = terms(true);
+    store.attach(&handle, attach).unwrap();
+    assert_eq!(
+        store
+            .done(&handle, attach.id, done(ReadOutcome::Abandoned, Some(r)))
+            .unwrap(),
+        Verdict::Alive
+    );
+    assert_eq!(store.ref_count(handle.id()), 1);
+}
+
+/// Only an attach granted an arena place leaves a receipt: no other attach
+/// can carry a GET.
+#[test]
+fn only_an_arena_attach_leaves_a_receipt() {
+    let store = store();
+    let handle = stage(&store, 4096);
+    let chunked = terms(false);
+    let arena = terms(true);
+    store.attach(&handle, chunked).unwrap();
+    store.attach(&handle, arena).unwrap();
+    store
+        .done(&handle, chunked.id, done(ReadOutcome::Chunks, None))
+        .unwrap();
+    assert_eq!(store.receipt_count(), 0);
+    store.clock().advance(ATTACH + MS);
+    sweep(&store);
+    assert_eq!(
+        store.receipt_count(),
+        1,
+        "the expired arena attach left one"
+    );
+}
+
+/// A free that takes a lapsed arena attach with it leaves the receipt the
+/// sweep would have left. The done after it gets `Ended`, not `Unknown`.
+#[test]
+fn a_free_leaves_a_receipt_for_a_lapsed_arena_attach() {
+    let store = store();
+    let handle = stage(&store, 4096);
+    let attach = terms(true);
+    store.attach(&handle, attach).unwrap();
+    store.clock().advance(ATTACH + MS);
+
+    assert!(store.release_owner_hold(handle.id()));
+    assert_eq!(store.anchor_count(), 0, "no live hold is left");
+    assert_eq!(
+        store
+            .done(&handle, attach.id, done(ReadOutcome::Read, None))
+            .unwrap(),
+        Verdict::Ended
+    );
+}
+
+/// Every call refuses a handle that names another instance, even when an
+/// anchor here has its id.
+#[test]
+fn every_hold_call_refuses_another_instances_handle() {
+    let store = store();
+    let handle = stage(&store, 4096);
+    let foreign = DataHandle::new(InstanceId::new_v4(), handle.id(), handle.len());
+    let not_mine = |r: Result<(), HandleRefusal>| matches!(r, Err(HandleRefusal::NotMine { .. }));
+    assert!(not_mine(store.view_anchor(&foreign).map(drop)));
+    assert!(not_mine(store.attach(&foreign, terms(true)).map(drop)));
+    assert!(not_mine(store.add_ref(&foreign, ATTACH).map(drop)));
+    assert!(not_mine(store.drop_ref(&foreign, new_hold_id())));
+    assert!(not_mine(
+        store.renew_ref(&foreign, new_hold_id(), ATTACH).map(drop)
+    ));
+    assert!(not_mine(
+        store
+            .done(&foreign, new_hold_id(), done(ReadOutcome::Read, None))
+            .map(drop)
+    ));
+    assert!(matches!(
+        store.chunk(&foreign, new_hold_id(), 0),
+        Err(ChunkRefusal::Handle(HandleRefusal::NotMine { .. }))
+    ));
+}
+
+/// A handle with the anchor's id and another length names no anchor here.
+#[test]
+fn a_handle_of_another_length_names_no_anchor() {
+    let store = store();
+    let handle = stage(&store, 4096);
+    let longer = DataHandle::new(handle.owner(), handle.id(), handle.len() + 1);
+    assert!(matches!(
+        store.attach(&longer, terms(true)),
+        Err(HandleRefusal::NotFound { .. })
+    ));
+}
+
+/// From the shutdown cutoff on, no deadline moves past it, and a new attach
+/// that would end as it begins is refused.
+#[test]
+fn no_deadline_moves_past_the_shutdown_cutoff() {
+    let store = store();
+    let handle = stage(&store, 4096);
+    let cutoff = store.clock().now() + Duration::from_secs(2);
+    store.set_cutoff(cutoff);
+    let attach = terms(true);
+    assert_eq!(store.attach(&handle, attach).unwrap(), cutoff);
+    store.clock().advance(Duration::from_secs(1));
+    assert!(store.renew_attaches(&[(handle.id(), attach.id)]).is_empty());
+    store.clock().advance(Duration::from_secs(1));
+    assert_eq!(
+        store.renew_attaches(&[(handle.id(), attach.id)]),
+        vec![attach.id],
+        "the renewal did not move the deadline past the cutoff"
+    );
+    assert!(matches!(
+        store.attach(&handle, terms(true)),
+        Err(HandleRefusal::NotFound { .. })
+    ));
+}
+
+/// The lock order holds under load: done, renewal, pulls, sweeps and
+/// evictions on many threads all finish. A call that took a receipt and then
+/// an anchor's entry, against one that took them the other way, would
+/// deadlock here.
+#[test]
+fn concurrent_hold_calls_finish() {
+    const THREADS: usize = 8;
+    const ROUNDS: usize = 200;
+    let store = store();
+    let (tx, rx) = std::sync::mpsc::channel();
+    for t in 0..THREADS {
+        let store = Arc::clone(&store);
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for round in 0..ROUNDS {
+                let handle = stage(&store, 4096);
+                let attach = AttachTerms {
+                    timeout: MS * ((round % 3) as u32 + 1),
+                    ..terms(true)
+                };
+                if store.attach(&handle, attach).is_err() {
+                    continue;
+                }
+                let _ = store.chunk(&handle, attach.id, 0);
+                store.renew_attaches(&[(handle.id(), attach.id)]);
+                if (t + round) % 2 == 0 {
+                    store.clock().advance(MS);
+                    sweep(&store);
+                    store.evict_receipts(store.clock().now());
+                }
+                let _ = store.done(&handle, attach.id, done(ReadOutcome::Read, None));
+                store.release_owner_hold(handle.id());
+            }
+            let _ = tx.send(());
+        });
+    }
+    for _ in 0..THREADS {
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("a hold call deadlocked or stalled");
+    }
+}

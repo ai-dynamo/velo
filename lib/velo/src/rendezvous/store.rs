@@ -77,12 +77,21 @@ use crate::observability::VeloMetrics;
 use crate::rendezvous::handle::{AnchorId, DataHandle, HandleRefusal, new_anchor_id};
 use crate::rendezvous::protocol::DataMetadata;
 
+// The hold model is wired in by the swap from leases to attaches. Until then
+// only its tests use it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod holds;
+
 /// Default chunk size for chunked transfers (512 KiB).
 pub const DEFAULT_CHUNK_SIZE: u32 = 512 * 1024;
 
 /// The deadline of a chunked lease whose consumer asks for none, unless the
 /// builder sets another one.
 pub(crate) const DEFAULT_CHUNKED_LEASE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the owner keeps the receipt of an ended attach, unless the
+/// builder sets another window.
+pub(crate) const DEFAULT_RECEIPT_WINDOW: Duration = Duration::from_secs(30);
 
 /// How data is staged in memory.
 ///
@@ -239,18 +248,19 @@ struct DueLease {
 /// How much time one bucket of the deadline wheel covers.
 const BUCKET_WIDTH: Duration = Duration::from_millis(10);
 
-/// Lease ids filed by the bucket of their deadline.
+/// Lease ids, or hold keys, filed by the bucket of their deadline.
 ///
-/// An index, not a record: the sweep reads each lease's deadline from
-/// `lease_deadlines`, so an id filed at an old deadline, or filed twice, or
-/// left by a lease that ended, costs one lookup and is never reaped early.
-struct DeadlineWheel {
+/// An index, not a record: the sweep reads each deadline from its record
+/// (`lease_deadlines`, or the anchor's holds), so an id filed at an old
+/// deadline, or filed twice, or left by a hold that ended, costs one lookup
+/// and is never reaped early.
+struct DeadlineWheel<K = u64> {
     /// Bucket 0 starts here.
     epoch: Instant,
-    buckets: parking_lot::Mutex<BTreeMap<u64, Vec<u64>>>,
+    buckets: parking_lot::Mutex<BTreeMap<u64, Vec<K>>>,
 }
 
-impl DeadlineWheel {
+impl<K: Copy> DeadlineWheel<K> {
     fn new() -> Self {
         Self {
             epoch: Instant::now(),
@@ -264,7 +274,7 @@ impl DeadlineWheel {
         u64::try_from(ticks).unwrap_or(u64::MAX)
     }
 
-    fn file(&self, lease_id: u64, at: Instant) {
+    fn file(&self, lease_id: K, at: Instant) {
         let bucket = self.bucket_of(at);
         self.buckets
             .lock()
@@ -273,7 +283,7 @@ impl DeadlineWheel {
             .push(lease_id);
     }
 
-    fn file_all(&self, leases: &[(u64, Instant)]) {
+    fn file_all(&self, leases: &[(K, Instant)]) {
         if leases.is_empty() {
             return;
         }
@@ -290,7 +300,7 @@ impl DeadlineWheel {
     /// A lease that is not yet due is filed again by the caller, after this
     /// returns. Taking bucket by bucket while filing would take that lease
     /// again, without end.
-    fn take_due(&self, now: Instant) -> BTreeMap<u64, Vec<u64>> {
+    fn take_due(&self, now: Instant) -> BTreeMap<u64, Vec<K>> {
         let due = self.bucket_of(now);
         let mut buckets = self.buckets.lock();
         // A split builds new tree nodes even when it takes nothing.
@@ -313,6 +323,10 @@ impl DeadlineWheel {
     #[cfg(test)]
     fn filed(&self) -> usize {
         self.buckets.lock().values().map(Vec::len).sum()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.buckets.lock().is_empty()
     }
 }
 
@@ -417,6 +431,20 @@ pub struct DataStore {
     expiring: DashMap<AnchorId, Instant>,
     /// Whether [`ensure_reaper`]'s sweep is running, and what stops it.
     reaper: Reaper,
+    /// Anchors and the holds on them. See [`holds`].
+    anchors: DashMap<AnchorId, holds::Anchor>,
+    /// The receipts of ended attaches that may have carried a GET.
+    receipts: holds::Receipts,
+    /// How long a receipt is kept.
+    receipt_window: Duration,
+    /// References and attaches with a deadline, by the bucket of that
+    /// deadline. Times come from `clock`.
+    hold_wheel: DeadlineWheel<holds::HoldKey>,
+    /// The owner's clock for holds.
+    clock: holds::Clock,
+    /// Set when shutdown starts its bounded drain. No hold deadline moves
+    /// past it.
+    cutoff: std::sync::OnceLock<Instant>,
     /// Runs inside `register_body`, between its two inserts, so a test can
     /// put a sweep in that window.
     #[cfg(test)]
@@ -484,6 +512,12 @@ impl DataStore {
             chunked_lease_timeout: DEFAULT_CHUNKED_LEASE_TIMEOUT,
             expiring: DashMap::new(),
             reaper: Reaper::default(),
+            anchors: DashMap::new(),
+            receipts: holds::Receipts::default(),
+            receipt_window: DEFAULT_RECEIPT_WINDOW,
+            hold_wheel: DeadlineWheel::new(),
+            clock: holds::Clock::default(),
+            cutoff: std::sync::OnceLock::new(),
             #[cfg(test)]
             between_inserts: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -1244,6 +1278,10 @@ impl DataStore {
     /// freed by expiry. A slot that a lease's release frees counts as a lease.
     pub fn sweep_expired(&self, now: Instant) -> (usize, usize) {
         let leases = self.reap_expired_leases(now);
+        // Holds read their own clock, which a test can move.
+        let held_now = self.clock.now();
+        let holds = self.sweep_holds(held_now);
+        self.evict_receipts(held_now);
         // Collected first: freeing a slot touches the maps this iterator
         // would be holding a shard of.
         let due: Vec<AnchorId> = self
@@ -1252,7 +1290,7 @@ impl DataStore {
             .filter(|entry| *entry.value() <= now)
             .map(|entry| *entry.key())
             .collect();
-        let mut slots = 0;
+        let mut slots = holds.freed;
         for local_id in due {
             if self.expire_slot(local_id) {
                 slots += 1;
@@ -1291,7 +1329,7 @@ impl DataStore {
 
     /// Whether a lease deadline or a time-to-live is pending.
     fn has_pending_expiry(&self) -> bool {
-        !self.lease_deadlines.is_empty() || !self.expiring.is_empty()
+        !self.lease_deadlines.is_empty() || !self.expiring.is_empty() || self.holds_pending()
     }
 
     /// The runtime [`ensure_reaper`] starts the sweep on. Set once; a second
@@ -1401,7 +1439,7 @@ impl Drop for DataStore {
     /// `&mut self` means no other call can change the slots now.
     fn drop(&mut self) {
         if let Some(m) = &self.metrics {
-            m.sub_rendezvous_active_slots(self.slots.len());
+            m.sub_rendezvous_active_slots(self.slots.len() + self.anchors.len());
         }
     }
 }

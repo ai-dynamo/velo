@@ -42,7 +42,7 @@ const TEARDOWN_ORDER: [TeardownStep; 3] = [
 
 /// An [`RdmaBackend`] that registers nothing and keeps each keepalive until
 /// [`teardown`](Self::teardown).
-struct MockBackend {
+pub(crate) struct MockBackend {
     next_id: AtomicU64,
     held: parking_lot::Mutex<Vec<(u64, Keepalive)>>,
     maps: AtomicU64,
@@ -120,7 +120,7 @@ impl RdmaBackend for MockBackend {
 }
 
 /// A registry over a mock backend, with an arena of `arena_bytes`.
-async fn mock_registry(arena_bytes: u64) -> (Arc<MockBackend>, RdmaRegistry) {
+pub(crate) async fn mock_registry(arena_bytes: u64) -> (Arc<MockBackend>, RdmaRegistry) {
     let backend = MockBackend::new();
     let registry = mock_registry_over(&backend, arena_bytes, 1 << 30).await;
     (backend, registry)

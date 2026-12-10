@@ -1,0 +1,698 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The holds that keep an anchor's bytes, and the receipts of ended reads.
+//!
+//! | Hold | Deadline | Ends by |
+//! |---|---|---|
+//! | The owner's reference | None | Dropping the `DataAnchor` |
+//! | A handed-off reference | Its time to live | A release, a `take`, or the deadline |
+//! | An attach | Short, renewed while the read runs | `_rv_done`, or the deadline |
+//!
+//! # A hold ends at its deadline
+//!
+//! Every call compares a hold's deadline with the clock. The sweep only frees
+//! what has already ended. So a renewal after the deadline fails even before
+//! the sweep runs, and an ended attach never comes back.
+//!
+//! # One lock
+//!
+//! An anchor's references and attaches live in the anchor's own map entry. A
+//! done decides the verdict, ends the attach, drops the reference and writes
+//! the receipt while it holds that entry. Receipts live in their own map,
+//! because they outlive the anchor. The order is always the anchor's entry,
+//! then the receipts. Nothing takes an anchor's entry while it holds a
+//! receipt. A `DashMap` that is asked for a shard the caller already holds
+//! deadlocks rather than fails.
+//!
+//! # Freeing
+//!
+//! An anchor with no live reference is hidden: a new attach or reference gets
+//! `NotFound`, and no call can give it a reference again. It is freed when no
+//! attach is live either. A chunk copy holds the body's `Arc`, so the exact
+//! allocation stays reserved until the copy has its bytes, even when the
+//! anchor is freed during the copy. An expired attach frees its range at
+//! once. A GET that runs late then reads reused memory, and the done after it
+//! gets `Ended`.
+//!
+//! # Receipts
+//!
+//! Only an attach granted an arena place can carry a GET, so only those
+//! leave a receipt. A done records its request and its verdict, and a retry
+//! of the same request gets the same verdict. An attach that expired records
+//! that, so a done after it gets `Ended`. A receipt is evicted after the
+//! receipt window, and a done after that gets `Unknown`.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use uuid::Uuid;
+
+use super::{DataStore, SlotBody, ensure_reaper};
+use crate::rendezvous::handle::{AnchorId, DataHandle, HandleRefusal, new_anchor_id};
+use crate::rendezvous::protocol::{ReadOutcome, Verdict};
+
+/// The id of a reference or an attach: a UUID v7, as an anchor id is, so no
+/// process makes the same one.
+pub(crate) type HoldId = Uuid;
+
+/// A new reference or attach id.
+pub(crate) fn new_hold_id() -> HoldId {
+    new_anchor_id()
+}
+
+/// The owner's clock for holds.
+///
+/// `Instant::now()`, plus an offset that tests move. `tokio::time::pause`
+/// does not move `Instant`, and a paused runtime moves its own clock while it
+/// is idle, which makes a test over a transport flaky.
+#[derive(Default)]
+pub(crate) struct Clock {
+    #[cfg(any(test, feature = "test-helpers"))]
+    offset_nanos: std::sync::atomic::AtomicU64,
+}
+
+impl Clock {
+    pub(crate) fn now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            let offset = self.offset_nanos.load(std::sync::atomic::Ordering::Relaxed);
+            if offset != 0 {
+                return now + Duration::from_nanos(offset);
+            }
+        }
+        now
+    }
+
+    /// Move this clock forward by `by`.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub(crate) fn advance(&self, by: Duration) {
+        let nanos = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
+        self.offset_nanos
+            .fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A hold, filed in the deadline wheel at the bucket of its deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HoldKey {
+    anchor: AnchorId,
+    hold: HoldId,
+}
+
+/// One read in progress.
+#[derive(Clone, Copy, Debug)]
+struct Attach {
+    deadline: Instant,
+    /// How far a renewal or a chunk pull moves the deadline.
+    timeout: Duration,
+    /// The chunk size the owner chose for this attach's reply route.
+    chunk_size: u32,
+    /// Granted an arena place, so a GET may read under it.
+    rdma: bool,
+}
+
+/// What keeps one anchor's bytes. See the module docs.
+pub(crate) struct Anchor {
+    body: Arc<SlotBody>,
+    len: u64,
+    /// The owner's own reference. It has no deadline.
+    owner_ref: bool,
+    /// Handed-off references and their deadlines.
+    refs: HashMap<HoldId, Instant>,
+    /// Attaches, live or lapsed. A lapsed one stays until a done, the sweep
+    /// or a free removes it.
+    attaches: HashMap<HoldId, Attach>,
+}
+
+impl Anchor {
+    fn has_live_ref(&self, now: Instant) -> bool {
+        self.owner_ref || self.refs.values().any(|&deadline| deadline > now)
+    }
+
+    /// No live reference and no live attach. Nothing can make it live again:
+    /// a new reference or attach needs a live reference.
+    fn is_dead(&self, now: Instant) -> bool {
+        !self.has_live_ref(now) && self.attaches.values().all(|a| a.deadline <= now)
+    }
+
+    fn deadline_of(&self, hold: HoldId) -> Option<Instant> {
+        self.attaches
+            .get(&hold)
+            .map(|a| a.deadline)
+            .or_else(|| self.refs.get(&hold).copied())
+    }
+
+    /// Remove every hold whose deadline has passed. Returns the lapsed
+    /// attaches that carry a receipt.
+    fn prune(&mut self, now: Instant) -> Vec<HoldId> {
+        self.refs.retain(|_, deadline| *deadline > now);
+        let mut lapsed = Vec::new();
+        self.attaches.retain(|id, attach| {
+            if attach.deadline > now {
+                return true;
+            }
+            if attach.rdma {
+                lapsed.push(*id);
+            }
+            false
+        });
+        lapsed
+    }
+}
+
+/// What a reader's done asked for. A retry must ask for the same thing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DoneRequest {
+    pub(crate) outcome: ReadOutcome,
+    /// The handed-off reference to drop, for a `take`.
+    pub(crate) drop_ref: Option<HoldId>,
+    /// Every GET this reader posted under the attach has completed.
+    pub(crate) source_quiet: bool,
+}
+
+/// The record of an ended attach that may have carried a GET.
+#[derive(Clone, Copy, Debug)]
+enum Receipt {
+    Done {
+        anchor: AnchorId,
+        request: DoneRequest,
+        verdict: Verdict,
+    },
+    Expired {
+        anchor: AnchorId,
+    },
+}
+
+/// The terms of a new attach, chosen by the owner's handler.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AttachTerms {
+    /// The new attach's id, made before the answer is sized.
+    pub(crate) id: HoldId,
+    pub(crate) timeout: Duration,
+    pub(crate) chunk_size: u32,
+    /// The answer gives an arena place.
+    pub(crate) rdma: bool,
+}
+
+/// An anchor a new attach may name, as the owner's handler sees it before it
+/// sizes its answer.
+pub(crate) struct AnchorView {
+    /// The body. Holding it keeps the allocation, so an offset read from it
+    /// stays valid for an attach made from this view.
+    pub(crate) body: Arc<SlotBody>,
+    pub(crate) len: u64,
+}
+
+/// One chunk's range, with the body held until the bytes are copied.
+pub(crate) struct ChunkHold {
+    body: Arc<SlotBody>,
+    offset: u64,
+    len: usize,
+}
+
+impl ChunkHold {
+    /// Copy the chunk out. `None` when the range is outside the body.
+    pub(crate) fn read(&self) -> Option<Bytes> {
+        self.body.read_at(self.offset, self.len)
+    }
+}
+
+/// Why the owner refused a chunk pull.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum ChunkRefusal {
+    #[error(transparent)]
+    Handle(#[from] HandleRefusal),
+    /// The attach has ended, or never existed here.
+    #[error("rendezvous attach {attach} has ended")]
+    Ended { attach: HoldId },
+    /// The chunk starts at or past the anchor's end.
+    #[error("chunk {index} is past the end of {handle}")]
+    OutOfRange { handle: DataHandle, index: u32 },
+}
+
+/// What a sweep of holds ended.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HoldSweep {
+    /// Anchors freed because their last hold ended.
+    pub(crate) freed: usize,
+}
+
+/// The receipts of ended attaches, and when each is evicted.
+#[derive(Default)]
+pub(crate) struct Receipts {
+    map: dashmap::DashMap<HoldId, Receipt>,
+    /// In the order they were written. The window is fixed, so this is the
+    /// order of eviction, give or take a write that raced another.
+    queue: parking_lot::Mutex<VecDeque<(Instant, HoldId)>>,
+}
+
+impl DataStore {
+    /// The anchor's entry for `handle`, if the handle is this instance's and
+    /// the lengths match.
+    fn anchor_mut(
+        &self,
+        handle: &DataHandle,
+    ) -> Result<Option<dashmap::mapref::one::RefMut<'_, AnchorId, Anchor>>, HandleRefusal> {
+        self.check_owner(handle)?;
+        Ok(self
+            .anchors
+            .get_mut(&handle.id())
+            .filter(|anchor| anchor.len == handle.len()))
+    }
+
+    /// Refuse a handle that names another instance.
+    pub(crate) fn check_owner(&self, handle: &DataHandle) -> Result<(), HandleRefusal> {
+        if handle.owner() == self.owner() {
+            Ok(())
+        } else {
+            Err(HandleRefusal::NotMine {
+                handle: *handle,
+                this: self.owner(),
+            })
+        }
+    }
+
+    /// Stage `body` as a new anchor that the owner holds, and return its
+    /// handle.
+    pub(crate) fn insert_anchor(&self, body: SlotBody) -> DataHandle {
+        let id = new_anchor_id();
+        let len = body.total_len();
+        // Counted in before the insert, so a free on another thread cannot
+        // count the anchor out first and leave the gauge below 0.
+        if let Some(m) = &self.metrics {
+            m.inc_rendezvous_active_slots();
+        }
+        self.anchors.insert(
+            id,
+            Anchor {
+                body: Arc::new(body),
+                len,
+                owner_ref: true,
+                refs: HashMap::new(),
+                attaches: HashMap::new(),
+            },
+        );
+        DataHandle::new(self.owner(), id, len)
+    }
+
+    /// Drop the owner's reference. Returns whether this call dropped it.
+    ///
+    /// Synchronous and runtime-free, so a `DataAnchor` can call it from
+    /// `Drop`.
+    pub(crate) fn release_owner_hold(&self, id: AnchorId) -> bool {
+        let now = self.clock.now();
+        let dropped = match self.anchors.get_mut(&id) {
+            Some(mut anchor) => std::mem::replace(&mut anchor.owner_ref, false),
+            None => false,
+        };
+        if dropped {
+            self.free_if_dead(id, now);
+        }
+        dropped
+    }
+
+    /// Add a handed-off reference that ends at `now + ttl`. Needs a live
+    /// reference: a hidden anchor answers `NotFound`.
+    pub(crate) fn add_ref(
+        self: &Arc<Self>,
+        handle: &DataHandle,
+        ttl: Duration,
+    ) -> Result<(HoldId, Instant), HandleRefusal> {
+        let now = self.clock.now();
+        let not_found = HandleRefusal::NotFound { handle: *handle };
+        let deadline = now.checked_add(ttl).ok_or(not_found)?;
+        let id = new_hold_id();
+        {
+            let mut anchor = self.anchor_mut(handle)?.ok_or(not_found)?;
+            if !anchor.has_live_ref(now) {
+                return Err(not_found);
+            }
+            anchor.refs.insert(id, deadline);
+        }
+        self.file_hold(handle.id(), id, deadline);
+        Ok((id, deadline))
+    }
+
+    /// Drop a handed-off reference. A second drop, or an id this anchor does
+    /// not hold, changes nothing and is not an error.
+    pub(crate) fn drop_ref(
+        &self,
+        handle: &DataHandle,
+        ref_id: HoldId,
+    ) -> Result<(), HandleRefusal> {
+        let now = self.clock.now();
+        let dropped = match self.anchor_mut(handle)? {
+            Some(mut anchor) => anchor.refs.remove(&ref_id).is_some(),
+            None => false,
+        };
+        if dropped {
+            self.free_if_dead(handle.id(), now);
+        }
+        Ok(())
+    }
+
+    /// Move a live reference's deadline to `now + ttl`, never earlier than
+    /// it was. `None` when the reference has ended, even if the sweep has
+    /// not run yet.
+    pub(crate) fn renew_ref(
+        &self,
+        handle: &DataHandle,
+        ref_id: HoldId,
+        ttl: Duration,
+    ) -> Result<Option<Instant>, HandleRefusal> {
+        let now = self.clock.now();
+        let Some(mut anchor) = self.anchor_mut(handle)? else {
+            return Ok(None);
+        };
+        let Some(deadline) = anchor.refs.get_mut(&ref_id) else {
+            return Ok(None);
+        };
+        if *deadline <= now {
+            return Ok(None);
+        }
+        if let Some(target) = now.checked_add(ttl) {
+            *deadline = (*deadline).max(target);
+        }
+        Ok(Some(*deadline))
+    }
+
+    /// The anchor `handle` names, for a new attach. `NotFound` when it is
+    /// gone, hidden, or of another length.
+    pub(crate) fn view_anchor(&self, handle: &DataHandle) -> Result<AnchorView, HandleRefusal> {
+        self.check_owner(handle)?;
+        let now = self.clock.now();
+        match self.anchors.get(&handle.id()) {
+            Some(anchor) if anchor.len == handle.len() && anchor.has_live_ref(now) => {
+                Ok(AnchorView {
+                    body: Arc::clone(&anchor.body),
+                    len: anchor.len,
+                })
+            }
+            _ => Err(HandleRefusal::NotFound { handle: *handle }),
+        }
+    }
+
+    /// Start an attach on the anchor `handle` names. Returns its deadline.
+    /// `NotFound` when the anchor has no live reference.
+    pub(crate) fn attach(
+        self: &Arc<Self>,
+        handle: &DataHandle,
+        terms: AttachTerms,
+    ) -> Result<Instant, HandleRefusal> {
+        let now = self.clock.now();
+        let not_found = HandleRefusal::NotFound { handle: *handle };
+        // Past the shutdown cutoff, an attach would end as it began.
+        let deadline = self.bound(now.checked_add(terms.timeout).ok_or(not_found)?);
+        if deadline <= now {
+            return Err(not_found);
+        }
+        {
+            let mut anchor = self.anchor_mut(handle)?.ok_or(not_found)?;
+            if !anchor.has_live_ref(now) {
+                return Err(not_found);
+            }
+            anchor.attaches.insert(
+                terms.id,
+                Attach {
+                    deadline,
+                    timeout: terms.timeout,
+                    chunk_size: terms.chunk_size,
+                    rdma: terms.rdma,
+                },
+            );
+        }
+        self.file_hold(handle.id(), terms.id, deadline);
+        Ok(deadline)
+    }
+
+    /// Renew each live attach in `entries`. Returns the ids that are not
+    /// live: ended, lapsed, or unknown here.
+    pub(crate) fn renew_attaches(&self, entries: &[(AnchorId, HoldId)]) -> Vec<HoldId> {
+        let now = self.clock.now();
+        let mut ended = Vec::new();
+        for &(anchor_id, attach_id) in entries {
+            let renewed = self
+                .anchors
+                .get_mut(&anchor_id)
+                .and_then(|mut anchor| {
+                    let attach = anchor.attaches.get_mut(&attach_id)?;
+                    if attach.deadline <= now {
+                        return None;
+                    }
+                    let target = now.checked_add(attach.timeout)?;
+                    attach.deadline = attach.deadline.max(self.bound(target));
+                    Some(())
+                })
+                .is_some();
+            if !renewed {
+                ended.push(attach_id);
+            }
+        }
+        ended
+    }
+
+    /// Serve chunk `index` of a live attach: check the attach, move its
+    /// deadline out, and hold the body for the copy.
+    pub(crate) fn chunk(
+        &self,
+        handle: &DataHandle,
+        attach_id: HoldId,
+        index: u32,
+    ) -> Result<ChunkHold, ChunkRefusal> {
+        let now = self.clock.now();
+        let ended = ChunkRefusal::Ended { attach: attach_id };
+        let mut anchor = self.anchor_mut(handle)?.ok_or(ended)?;
+        let len = anchor.len;
+        let body = Arc::clone(&anchor.body);
+        let attach = anchor.attaches.get_mut(&attach_id).ok_or(ended)?;
+        if attach.deadline <= now {
+            return Err(ended);
+        }
+        if let Some(target) = now.checked_add(attach.timeout) {
+            attach.deadline = attach.deadline.max(self.bound(target));
+        }
+        let size = u64::from(attach.chunk_size);
+        let offset = u64::from(index)
+            .checked_mul(size)
+            .filter(|&offset| offset < len)
+            .ok_or(ChunkRefusal::OutOfRange {
+                handle: *handle,
+                index,
+            })?;
+        let chunk = size.min(len - offset);
+        Ok(ChunkHold {
+            body,
+            offset,
+            len: usize::try_from(chunk).unwrap_or(usize::MAX),
+        })
+    }
+
+    /// End an attach and decide its verdict, as an `_rv_done` asks.
+    ///
+    /// A known attach answers `Alive` when it was live and `Ended` when its
+    /// deadline had passed. A `Read` that is `Alive` drops `drop_ref`. A
+    /// complete chunk-only read drops it whatever the verdict, because each
+    /// chunk was copied under a live attach. An abandoned read drops nothing.
+    /// A missing reference counts as dropped.
+    ///
+    /// A retry of a recorded request gets the recorded verdict and changes
+    /// nothing. Another request for a recorded attach gets `Unknown`.
+    pub(crate) fn done(
+        &self,
+        handle: &DataHandle,
+        attach_id: HoldId,
+        request: DoneRequest,
+    ) -> Result<Verdict, HandleRefusal> {
+        let now = self.clock.now();
+        let anchor_id = handle.id();
+        let mut held = false;
+        let verdict = match self.anchor_mut(handle)? {
+            Some(mut anchor) => {
+                let verdict = match anchor.attaches.remove(&attach_id) {
+                    Some(attach) => {
+                        let verdict = if attach.deadline > now {
+                            Verdict::Alive
+                        } else {
+                            Verdict::Ended
+                        };
+                        if attach.rdma {
+                            self.record_receipt(
+                                attach_id,
+                                Receipt::Done {
+                                    anchor: anchor_id,
+                                    request,
+                                    verdict,
+                                },
+                                now,
+                            );
+                        }
+                        verdict
+                    }
+                    None => self.replay(anchor_id, attach_id, request),
+                };
+                let drop = match request.outcome {
+                    ReadOutcome::Read => verdict == Verdict::Alive,
+                    ReadOutcome::Chunks => true,
+                    ReadOutcome::Abandoned => false,
+                };
+                if drop && let Some(ref_id) = request.drop_ref {
+                    anchor.refs.remove(&ref_id);
+                }
+                held = true;
+                verdict
+            }
+            None => self.replay(anchor_id, attach_id, request),
+        };
+        if held {
+            self.free_if_dead(anchor_id, now);
+        }
+        Ok(verdict)
+    }
+
+    /// The verdict for a done whose attach this anchor no longer holds.
+    fn replay(&self, anchor_id: AnchorId, attach_id: HoldId, request: DoneRequest) -> Verdict {
+        match self.receipts.map.get(&attach_id).map(|r| *r) {
+            Some(Receipt::Done {
+                anchor,
+                request: recorded,
+                verdict,
+            }) if anchor == anchor_id && recorded == request => verdict,
+            Some(Receipt::Expired { anchor }) if anchor == anchor_id => Verdict::Ended,
+            _ => Verdict::Unknown,
+        }
+    }
+
+    /// Write a receipt. Called with the anchor's entry held, or inside the
+    /// free that removes it, which is the lock order the module docs give.
+    fn record_receipt(&self, attach_id: HoldId, receipt: Receipt, now: Instant) {
+        self.receipts.map.insert(attach_id, receipt);
+        let evict_at = now.checked_add(self.receipt_window).unwrap_or(now);
+        self.receipts.queue.lock().push_back((evict_at, attach_id));
+    }
+
+    /// File a hold in the deadline wheel, and make sure a sweep runs.
+    fn file_hold(self: &Arc<Self>, anchor: AnchorId, hold: HoldId, deadline: Instant) {
+        self.hold_wheel.file(HoldKey { anchor, hold }, deadline);
+        ensure_reaper(self);
+    }
+
+    /// Free the anchor if nothing holds it, and return whether this call
+    /// freed it. A lapsed arena attach that goes with it leaves its receipt
+    /// while the entry is still held, so a done finds the attach or the
+    /// receipt, never neither. A free drops the store's `Arc` of the body. A
+    /// chunk copy still running keeps its own.
+    fn free_if_dead(&self, id: AnchorId, now: Instant) -> bool {
+        let freed = self
+            .anchors
+            .remove_if(&id, |_, anchor| {
+                if !anchor.is_dead(now) {
+                    return false;
+                }
+                for (&attach_id, attach) in &anchor.attaches {
+                    if attach.rdma {
+                        self.record_receipt(attach_id, Receipt::Expired { anchor: id }, now);
+                    }
+                }
+                true
+            })
+            .is_some();
+        if freed {
+            self.note_slot_removed();
+        }
+        freed
+    }
+
+    /// A deadline, no later than the shutdown cutoff once one is set.
+    fn bound(&self, at: Instant) -> Instant {
+        match self.cutoff.get() {
+            Some(&cutoff) => at.min(cutoff),
+            None => at,
+        }
+    }
+
+    /// End every hold whose deadline has passed at `now`, and free the
+    /// anchors left with no hold.
+    pub(crate) fn sweep_holds(&self, now: Instant) -> HoldSweep {
+        let mut sweep = HoldSweep::default();
+        let mut later = Vec::new();
+        for key in self.hold_wheel.take_due(now).into_values().flatten() {
+            {
+                let Some(mut anchor) = self.anchors.get_mut(&key.anchor) else {
+                    continue;
+                };
+                for attach_id in anchor.prune(now) {
+                    self.record_receipt(attach_id, Receipt::Expired { anchor: key.anchor }, now);
+                }
+                if let Some(deadline) = anchor.deadline_of(key.hold) {
+                    later.push((key, deadline));
+                }
+            }
+            if self.free_if_dead(key.anchor, now) {
+                sweep.freed += 1;
+            }
+        }
+        self.hold_wheel.file_all(&later);
+        sweep
+    }
+
+    /// Evict the receipts whose window has passed at `now`. Returns how many.
+    pub(crate) fn evict_receipts(&self, now: Instant) -> usize {
+        let due: Vec<HoldId> = {
+            let mut queue = self.receipts.queue.lock();
+            let mut due = Vec::new();
+            while let Some(&(at, id)) = queue.front() {
+                if at > now {
+                    break;
+                }
+                queue.pop_front();
+                due.push(id);
+            }
+            due
+        };
+        for id in &due {
+            self.receipts.map.remove(id);
+        }
+        due.len()
+    }
+
+    /// Whether a hold deadline or a receipt is waiting for a sweep.
+    pub(crate) fn holds_pending(&self) -> bool {
+        !self.hold_wheel.is_empty() || !self.receipts.queue.lock().is_empty()
+    }
+
+    /// Set the shutdown cutoff. From here no deadline moves past it. A
+    /// second call changes nothing.
+    pub(crate) fn set_cutoff(&self, at: Instant) {
+        let _ = self.cutoff.set(at);
+    }
+
+    /// The owner's clock for holds.
+    pub(crate) fn clock(&self) -> &Clock {
+        &self.clock
+    }
+
+    /// Anchors this store holds.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub(crate) fn anchor_count(&self) -> usize {
+        self.anchors.len()
+    }
+
+    /// Receipts this store holds.
+    #[cfg(test)]
+    pub(crate) fn receipt_count(&self) -> usize {
+        self.receipts.map.len()
+    }
+
+    /// Handed-off references the anchor holds, live or lapsed.
+    #[cfg(test)]
+    pub(crate) fn ref_count(&self, id: AnchorId) -> usize {
+        self.anchors.get(&id).map_or(0, |anchor| anchor.refs.len())
+    }
+}
+
+#[cfg(test)]
+mod tests;

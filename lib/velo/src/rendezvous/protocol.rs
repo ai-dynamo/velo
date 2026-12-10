@@ -280,6 +280,36 @@ pub struct RvLeaseRenewRequest {
     pub lease_id: u64,
 }
 
+// ---------------------------------------------------------------------------
+// Attach and done
+// ---------------------------------------------------------------------------
+
+/// How a read ended, as its `_rv_done` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ReadOutcome {
+    /// A GET was posted, or may have been. The reader waits for the verdict
+    /// before it uses the bytes, even after it read them again by chunks.
+    Read,
+    /// Every chunk arrived, and no GET was posted. Each chunk was copied
+    /// under a live attach, so the bytes are good whatever the verdict.
+    Chunks,
+    /// The reader gave up. It uses no bytes and keeps its reference.
+    Abandoned,
+}
+
+/// The owner's answer to an `_rv_done`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Verdict {
+    /// The attach was live when the done arrived, so the GET read this
+    /// anchor's bytes.
+    Alive,
+    /// The attach had ended. A GET may have read reused memory.
+    Ended,
+    /// The owner has no record of the attach, or the request differs from
+    /// the one it recorded.
+    Unknown,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

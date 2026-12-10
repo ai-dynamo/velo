@@ -324,4 +324,4 @@ impl Drop for RdmaRegistry {
 // The tests live beside their siblings as `rdma/tests.rs`.
 #[cfg(test)]
 #[path = "tests.rs"]
-mod tests;
+pub(crate) mod tests;
