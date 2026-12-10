@@ -711,6 +711,10 @@ pub(crate) struct WorkerShared {
     /// Test seam: the order of the last teardown steps.
     #[cfg(test)]
     pub teardown_log: parking_lot::Mutex<Vec<TeardownStep>>,
+    /// Test seam: while set, each region unmap runs and then reports a UCX
+    /// error, as a failed `ucp_mem_unmap` would.
+    #[cfg(test)]
+    pub fail_unmaps: AtomicBool,
 }
 
 /// Test seam: one step of the end of teardown, in [`WorkerShared::teardown_log`].
@@ -719,6 +723,7 @@ pub(crate) struct WorkerShared {
 pub(crate) enum TeardownStep {
     WorkerDestroyed,
     RegionUnmapped,
+    RegionUnmapFailed,
     ContextCleaned,
 }
 
@@ -1590,10 +1595,10 @@ pub(crate) type RegionKeepalive = Arc<dyn std::any::Any + Send + Sync>;
 ///
 /// A failed unmap, a panic that unwinds `WorkerState`, or an entry dropped any
 /// other way must not free memory that UCX may still have registered.
-struct Keepalive(Option<RegionKeepalive>);
+pub(super) struct Keepalive(Option<RegionKeepalive>);
 
 impl Keepalive {
-    fn new(keepalive: RegionKeepalive) -> Self {
+    pub(super) fn new(keepalive: RegionKeepalive) -> Self {
         Self(Some(keepalive))
     }
 
@@ -1606,8 +1611,10 @@ impl Keepalive {
 impl Drop for Keepalive {
     fn drop(&mut self) {
         if let Some(keepalive) = self.0.take() {
-            warn!("ucx: a region left the worker without a confirmed unmap; leaking its memory");
+            // Leaked before the log line: a subscriber that panics would
+            // otherwise drop the last reference as it unwinds.
             std::mem::forget(keepalive);
+            warn!("ucx: a region left the worker without a confirmed unmap; leaking its memory");
         }
     }
 }
@@ -3038,22 +3045,31 @@ impl WorkerState {
 
     /// `ucp_mem_unmap` one region entry that is already out of `self.regions`.
     ///
-    /// The entry's keepalive is released only when the unmap succeeds. A failed
-    /// unmap leaks it, with the memory under it.
+    /// The entry's keepalive is released, and the region stops counting as
+    /// registered, only when the unmap succeeds. A failed unmap leaks the
+    /// keepalive, with the memory under it, and keeps the region counted, so
+    /// the registry keeps the arena's budget charge.
     fn unmap_entry(&self, entry: RegionEntry) -> Result<(), RmaError> {
         // SAFETY: `memh` came from `ucp_mem_map` on this thread's context and
         // the entry has been removed from `self.regions`, so no further
         // operation can be posted against it.
         let st = unsafe { sys::ucp_mem_unmap(self.context, entry.memh) };
-        self.shared.live_regions.fetch_sub(1, Ordering::Relaxed);
-        if st == sys::ucs_status_t_UCS_OK {
-            entry.keepalive.release();
-            Ok(())
+        #[cfg(test)]
+        let st = if self.shared.fail_unmaps.load(Ordering::Relaxed) {
+            sys::ucs_status_t_UCS_ERR_IO_ERROR
         } else {
-            Err(RmaError::Ucx {
+            st
+        };
+        if st != sys::ucs_status_t_UCS_OK {
+            // UCX may still have the region registered, so it stays counted
+            // and the keepalive leaks with its memory as `entry` drops.
+            return Err(RmaError::Ucx {
                 status_name: status_string(st),
-            })
+            });
         }
+        self.shared.live_regions.fetch_sub(1, Ordering::Relaxed);
+        entry.keepalive.release();
+        Ok(())
     }
 
     /// Validate a GET, unpack its rkey and post it, or answer the caller.
@@ -3358,10 +3374,10 @@ impl WorkerState {
                 );
             }
             #[cfg(test)]
-            self.shared
-                .teardown_log
-                .lock()
-                .push(TeardownStep::RegionUnmapped);
+            self.shared.teardown_log.lock().push(match result {
+                Ok(()) => TeardownStep::RegionUnmapped,
+                Err(_) => TeardownStep::RegionUnmapFailed,
+            });
             for waiter in waiters {
                 let _ = waiter.send(result.clone());
             }

@@ -5146,6 +5146,84 @@ async fn teardown_unmaps_a_region_after_the_worker_and_lets_its_memory_go() {
     assert!(held.upgrade().is_none());
 }
 
+/// A failed unmap at teardown leaves the region counted as registered and
+/// keeps its memory, and the teardown log records the failure.
+///
+/// The count fell before the unmap's status was read. A failed unmap then
+/// read as no registration left, and the registry gave the arena's budget
+/// charge back while UCX might still hold the memory registered. The seam
+/// runs the real unmap and then reports a UCX error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_unmap_at_teardown_keeps_the_region_counted_and_its_memory() {
+    const LEN: usize = 64 * 1024;
+    let node = start_node().await;
+    let rma = node.transport.rdma_endpoint();
+    let pages = PageBuf::new(LEN);
+    let addr = pages.addr();
+    let reader = Arc::new(HeldPages(pages));
+    let held = Arc::downgrade(&reader);
+    rma.map_region(addr, LEN, reader).await.expect("map");
+    node.transport
+        .shared
+        .fail_unmaps
+        .store(true, Ordering::SeqCst);
+
+    node.transport.shutdown();
+
+    assert_eq!(
+        *node.transport.shared.teardown_log.lock(),
+        [
+            TeardownStep::WorkerDestroyed,
+            TeardownStep::RegionUnmapFailed,
+            TeardownStep::ContextCleaned,
+        ]
+    );
+    assert_eq!(
+        node.transport.shared.live_regions.load(Ordering::SeqCst),
+        1,
+        "the region whose unmap failed is still counted"
+    );
+    assert!(
+        held.upgrade().is_some(),
+        "the failed unmap freed the memory"
+    );
+}
+
+/// A subscriber that panics on the leak warning does not free the memory.
+///
+/// `Keepalive::drop` held the last reference in a local across its
+/// `warn!`. The subscriber's panic dropped that local, which freed memory
+/// that UCX might still have registered. The test runs in a child process,
+/// which sets the process's global subscriber (gotcha 11).
+#[test]
+fn a_subscriber_that_panics_on_the_leak_warning_keeps_the_memory() {
+    const NAME: &str = "a_subscriber_that_panics_on_the_leak_warning_keeps_the_memory";
+    if std::env::var_os(CHILD_TEST).is_none() {
+        let (status, output) = run_child_test(NAME, &[]);
+        assert!(
+            status.success() && output.contains("1 passed"),
+            "the child test failed ({status}):\n{output}"
+        );
+        return;
+    }
+    let seen = Arc::new(AtomicUsize::new(0));
+    tracing::subscriber::set_global_default(PanicsOn {
+        text: "without a confirmed unmap",
+        seen: seen.clone(),
+    })
+    .expect("the child process sets the only global subscriber");
+    let memory = Arc::new([0u8; 64]);
+    let held = Arc::downgrade(&memory);
+    let keepalive = crate::transports::ucx::worker::Keepalive::new(memory);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(keepalive)));
+    assert!(unwound.is_err(), "the subscriber panicked");
+    assert_eq!(seen.load(Ordering::SeqCst), 1, "the warning ran");
+    assert!(
+        held.upgrade().is_some(),
+        "the subscriber's panic freed the memory"
+    );
+}
+
 /// A transport dropped without `shutdown` stops its progress thread, which
 /// tears UCX down and lets the memory under each region go.
 ///

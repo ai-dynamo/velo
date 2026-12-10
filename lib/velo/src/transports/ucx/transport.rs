@@ -224,6 +224,8 @@ impl UcxTransport {
             progress_passes: AtomicU64::new(0),
             #[cfg(test)]
             teardown_log: parking_lot::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            fail_unmaps: std::sync::atomic::AtomicBool::new(false),
         });
         Self {
             key,
