@@ -110,6 +110,14 @@ pub(crate) struct RemoteRef {
     pub generation: u64,
 }
 
+/// Where a whole arena is in this process, and the key that reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct ArenaRegion {
+    pub base: u64,
+    pub len: u64,
+    pub packed_key: Bytes,
+}
+
 // ---------------------------------------------------------------------------
 // Arena
 // ---------------------------------------------------------------------------
@@ -397,6 +405,16 @@ impl PinnedBuf {
     /// Process-wide generation of the arena.
     pub(crate) fn generation(&self) -> u64 {
         self.inner.arena.generation
+    }
+
+    /// The whole arena this range is cut from, as a peer addresses it.
+    pub(crate) fn arena_region(&self) -> ArenaRegion {
+        let arena = &self.inner.arena;
+        ArenaRegion {
+            base: arena.base() as u64,
+            len: arena.len() as u64,
+            packed_key: arena.packed_key.clone(),
+        }
     }
 
     /// Reserve this range for a transfer that may outlive the buffer.

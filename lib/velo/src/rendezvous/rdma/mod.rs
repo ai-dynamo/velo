@@ -308,6 +308,11 @@ impl RdmaRegistry {
     pub(crate) fn backend_key(&self) -> &str {
         self.backend.key()
     }
+
+    /// The incarnation of the backend's worker.
+    pub(crate) fn incarnation(&self) -> u64 {
+        self.backend.incarnation()
+    }
 }
 
 impl Drop for RdmaRegistry {

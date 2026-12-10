@@ -10,6 +10,7 @@
 use bytes::Bytes;
 
 use super::descriptor::{DescriptorBackend, RdmaDescriptor};
+use super::protocol::{ArenaMeta, MemType};
 use super::rdma::PinnedBuf;
 use super::store::StageMode;
 
@@ -76,6 +77,23 @@ impl PinnedSlot {
     /// Which backend serves this slot, for matching a consumer's offer.
     pub(crate) fn backend(&self) -> DescriptorBackend {
         self.remote.backend
+    }
+
+    /// Where the staged bytes start in the arena.
+    pub(crate) fn arena_offset(&self) -> u64 {
+        self.buf.arena_offset()
+    }
+
+    /// The arena's metadata, for a reader that holds none for this owner.
+    pub(crate) fn arena_meta(&self) -> ArenaMeta {
+        let arena = self.buf.arena_region();
+        ArenaMeta {
+            base: arena.base,
+            len: arena.len,
+            packed_key: arena.packed_key,
+            mem_type: MemType::Dram,
+            device_id: 0,
+        }
     }
 
     /// Copy `len` staged bytes starting at `offset` into fresh memory, or

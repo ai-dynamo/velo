@@ -220,6 +220,9 @@ pub(crate) enum RdmaPathReason {
     /// The owner is draining. Teardown destroys its UCX worker, and a GET
     /// still running then fails, so the pull is served chunked instead.
     Draining,
+    /// The route the owner's answer takes cannot carry the arena's place
+    /// and metadata after its header, so the owner offered chunks.
+    RouteTooSmall,
 }
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -247,6 +250,7 @@ impl RdmaPathReason {
             Self::Budget => "budget",
             Self::NotConfigured => "not_configured",
             Self::Draining => "draining",
+            Self::RouteTooSmall => "route_too_small",
         }
     }
 }

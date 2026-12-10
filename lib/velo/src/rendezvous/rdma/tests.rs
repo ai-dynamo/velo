@@ -40,6 +40,9 @@ const TEARDOWN_ORDER: [TeardownStep; 3] = [
     TeardownStep::ContextCleaned,
 ];
 
+/// The worker incarnation [`MockBackend`] reports.
+pub(crate) const MOCK_INCARNATION: u64 = 0x1ca7;
+
 /// An [`RdmaBackend`] that registers nothing and keeps each keepalive until
 /// [`teardown`](Self::teardown).
 pub(crate) struct MockBackend {
@@ -116,6 +119,10 @@ impl RdmaBackend for MockBackend {
 
     fn live_registrations(&self) -> Option<usize> {
         Some(self.live())
+    }
+
+    fn incarnation(&self) -> u64 {
+        MOCK_INCARNATION
     }
 }
 

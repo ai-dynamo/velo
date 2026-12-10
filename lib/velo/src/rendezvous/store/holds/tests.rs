@@ -65,12 +65,12 @@ fn a_renewal_after_the_deadline_fails_before_the_sweep_runs() {
     store.attach(&handle, attach).unwrap();
 
     assert!(
-        store.renew_attaches(&[(handle.id(), attach.id)]).is_empty(),
+        store.renew_attaches([(handle.id(), attach.id)]).is_empty(),
         "a live attach renews"
     );
     store.clock().advance(ATTACH * 2);
     assert_eq!(
-        store.renew_attaches(&[(handle.id(), attach.id)]),
+        store.renew_attaches([(handle.id(), attach.id)]),
         vec![attach.id],
         "a renewal after the deadline fails, with no sweep in between"
     );
@@ -491,10 +491,10 @@ fn no_deadline_moves_past_the_shutdown_cutoff() {
     let attach = terms(true);
     assert_eq!(store.attach(&handle, attach).unwrap(), cutoff);
     store.clock().advance(Duration::from_secs(1));
-    assert!(store.renew_attaches(&[(handle.id(), attach.id)]).is_empty());
+    assert!(store.renew_attaches([(handle.id(), attach.id)]).is_empty());
     store.clock().advance(Duration::from_secs(1));
     assert_eq!(
-        store.renew_attaches(&[(handle.id(), attach.id)]),
+        store.renew_attaches([(handle.id(), attach.id)]),
         vec![attach.id],
         "the renewal did not move the deadline past the cutoff"
     );
@@ -528,7 +528,7 @@ fn concurrent_hold_calls_finish() {
                     continue;
                 }
                 let _ = store.chunk(&handle, attach.id, 0);
-                store.renew_attaches(&[(handle.id(), attach.id)]);
+                store.renew_attaches([(handle.id(), attach.id)]);
                 if (t + round) % 2 == 0 {
                     store.clock().advance(MS);
                     sweep(&store);

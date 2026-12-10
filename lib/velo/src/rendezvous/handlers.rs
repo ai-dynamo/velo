@@ -3,7 +3,10 @@
 
 //! Control-plane handler constructors for the rendezvous protocol.
 //!
-//! Seven handlers are registered on the owner side:
+//! The handlers of the hold protocol are in [`holds`]. Until the readers move
+//! to it, the lease handlers below serve every read.
+//!
+//! Seven lease handlers are registered on the owner side:
 //! - [`create_rv_metadata_handler`]: lock-free metadata query
 //! - [`create_rv_acquire_handler`]: acquires read lock, returns an RDMA
 //!   descriptor or chunked transfer metadata
@@ -24,6 +27,8 @@ use crate::rendezvous::protocol::{
 use crate::rendezvous::store::{
     DEFAULT_CHUNK_SIZE, DataStore, LeaseEnd, LeaseOutcome, ensure_reaper,
 };
+
+pub(crate) mod holds;
 
 /// Build the `_rv_metadata` handler: returns [`DataMetadata`](crate::rendezvous::protocol::DataMetadata)
 /// without acquiring a read lock.
@@ -129,12 +134,7 @@ pub(crate) fn pull_chunk_limit(
     let Some(capacity) = capacity else {
         return Ok(DEFAULT_CHUNK_SIZE);
     };
-    let header = crate::messenger::common::responses::encode_response_header(
-        crate::messenger::common::responses::ResponseId::from_u128(0),
-        crate::messenger::common::events::Outcome::Ok,
-        headers.cloned(),
-    )?
-    .len();
+    let header = reply_header_len(headers)?;
     anyhow::ensure!(
         capacity.saturating_sub(header) >= ACQUIRE_ANSWER_ROOM,
         "transport {transport} carries {capacity} bytes: after the {header}-byte reply header \
@@ -143,6 +143,38 @@ pub(crate) fn pull_chunk_limit(
     Ok(u32::try_from(capacity - header)
         .unwrap_or(u32::MAX)
         .min(DEFAULT_CHUNK_SIZE))
+}
+
+/// The bytes of a reply header that carries `headers` back.
+fn reply_header_len(
+    headers: Option<&std::collections::HashMap<String, String>>,
+) -> anyhow::Result<usize> {
+    Ok(crate::messenger::common::responses::encode_response_header(
+        crate::messenger::common::responses::ResponseId::from_u128(0),
+        crate::messenger::common::events::Outcome::Ok,
+        headers.cloned(),
+    )?
+    .len())
+}
+
+/// The bytes a reply to `worker` can carry after its header, over the
+/// transport that reply takes ([`VeloBackend::reply_capacity`]). `None`
+/// when that transport reports no limit. The reply header carries the
+/// request's `headers` back, so they count.
+///
+/// [`VeloBackend::reply_capacity`]: crate::transports::VeloBackend::reply_capacity
+fn reply_room(
+    backend: &crate::transports::VeloBackend,
+    worker: crate::WorkerId,
+    origin: Option<velo_ext::TransportOrigin>,
+    strict: bool,
+    headers: Option<&std::collections::HashMap<String, String>>,
+) -> anyhow::Result<Option<usize>> {
+    let (_, capacity) = backend.reply_capacity(worker, origin, strict)?;
+    match capacity {
+        Some(capacity) => Ok(Some(capacity.saturating_sub(reply_header_len(headers)?))),
+        None => Ok(None),
+    }
 }
 
 fn serve_acquire(
@@ -200,35 +232,76 @@ fn serve_acquire(
     })
 }
 
-/// Decide whether this acquire can be answered with an RDMA descriptor.
+/// The checks an owner runs before it lets a reader GET a staged payload,
+/// cheapest first. `Err` is why it serves chunks, which the caller records
+/// on `velo_rendezvous_rdma_path_total`: the series that makes a path nobody
+/// can see answerable in production. Each check is a plain fact about the
+/// read:
 ///
-/// `None` means "serve it chunked", and every `None` has recorded *why* on
-/// `velo_rendezvous_rdma_path_total` before returning — the series that makes a
-/// path nobody can see answerable in production. The checks run cheapest-first,
-/// and each one is a plain fact about this acquire:
-///
-/// 1. The consumer offered nothing, so it could not decode a descriptor.
-/// 2. This instance has no arena, so it has no pinned slots either.
+/// 1. The reader offered nothing, so it could not use an arena place.
+/// 2. This instance has no arena, so it has no pinned payloads either.
 /// 3. The kill switch is off (D6): rollback without a rebuild.
-/// 4. The slot is plain heap bytes.
+/// 4. The payload is plain heap bytes. `pinned` is asked only here, after
+///    the cheaper checks.
 /// 5. The payload is below `rdma_min_bytes`, where one GET does not pay for
 ///    itself against the single pull it would replace (D11).
-/// 6. The consumer's offer does not name the backend this owner serves (D12) —
-///    a NIXL-only consumer talking to a UCX owner is well-formed and simply
+/// 6. The reader's offer does not name the backend this owner serves (D12).
+///    A NIXL-only reader talking to a UCX owner is well-formed and simply
 ///    unservable.
-/// 7. This owner is draining (`draining`). The drain gate lets `_rv_acquire`
+/// 7. This owner is draining (`draining`). The drain gate lets the read
 ///    through so that a payload staged before the drain can still be pulled.
 ///    Teardown destroys this owner's UCX worker, and a GET still running then
 ///    fails, so a draining owner serves chunks. It comes after the facts
-///    above so that it counts only the acquires the drain changed: a
-///    heap-staged slot on a draining owner is still `not_pinned`, and one
-///    with no arena still `not_configured`, as the consumer labels it. The flag is read without
-///    ordering: an acquire that races `begin_drain` can still get a
-///    descriptor, which is the same straggler case as an acquire admitted
-///    before the gate.
-/// 8. The slot is gone, or the descriptor would not encode. Counted as
-///    `not_pinned`, because from the acquire's point of view that is what it
-///    now is.
+///    above so that it counts only the reads the drain changed: a
+///    heap-staged payload on a draining owner is still `not_pinned`, and one
+///    with no arena still `not_configured`, as the reader labels it. The flag
+///    is read without ordering: a read that races `begin_drain` can still get
+///    the arena, which is the same straggler case as a read admitted before
+///    the gate.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+fn rdma_gate<'a>(
+    store: &'a DataStore,
+    offer: Option<&crate::rendezvous::protocol::RdmaOffer>,
+    pinned: impl FnOnce() -> bool,
+    total_len: u64,
+    draining: bool,
+) -> Result<&'a crate::rendezvous::RdmaContext, crate::observability::RdmaPathReason> {
+    use crate::observability::RdmaPathReason;
+
+    let offer = offer.ok_or(RdmaPathReason::NoOffer)?;
+    // No arena: no `add_ucx_transport`, a zero arena size, or an arena that
+    // failed to map. That is a configuration fact, not a staging one, and
+    // `NotPinned` below means the payload exists on the heap. The reader
+    // records `NotConfigured` for this same condition, so any other label
+    // makes the two sides disagree about one fact.
+    let rdma = store
+        .rdma()
+        .filter(|r| r.registry.has_arena())
+        .ok_or(RdmaPathReason::NotConfigured)?;
+    if !rdma.config.enabled {
+        return Err(RdmaPathReason::KillSwitch);
+    }
+    if !pinned() {
+        return Err(RdmaPathReason::NotPinned);
+    }
+    if total_len < rdma.config.rdma_min_bytes {
+        return Err(RdmaPathReason::BelowMin);
+    }
+    if !offer.backends.iter().any(|name| name == rdma.backend.key()) {
+        return Err(RdmaPathReason::NoOffer);
+    }
+    if draining {
+        return Err(RdmaPathReason::Draining);
+    }
+    Ok(rdma)
+}
+
+/// Decide whether this acquire can be answered with an RDMA descriptor.
+///
+/// `None` means "serve it chunked", and every `None` has recorded why. The
+/// checks are [`rdma_gate`]'s, and one more: the slot is gone, or the
+/// descriptor would not encode. That is counted as `not_pinned`, because
+/// from the acquire's point of view that is what it now is.
 ///
 /// A lease that *is* answered with a descriptor always gets a deadline. A
 /// chunked lease gets one in `serve_acquire`: the deadline its consumer asks
@@ -262,33 +335,12 @@ fn rdma_response(
         .flatten();
     #[cfg(feature = "test-helpers")]
     let offer = offer.or(forced.as_ref());
-    let Some(offer) = offer else {
-        return decline(RdmaPathReason::NoOffer);
+    let pinned = || store.stage_mode(local_id) == Some(StageMode::Pinned);
+    let rdma = match rdma_gate(store, offer, pinned, total_len, draining) {
+        Ok(rdma) => rdma,
+        Err(reason) => return decline(reason),
     };
-    let Some(rdma) = store.rdma().filter(|r| r.registry.has_arena()) else {
-        // No arena: no `add_ucx_transport`, a zero arena size, or an arena
-        // that failed to map. That is a configuration fact, not a staging
-        // one, and `NotPinned` below means the slot exists on the heap. The
-        // consumer records `NotConfigured` for this same condition, so any
-        // other label makes the two sides disagree about one fact.
-        return decline(RdmaPathReason::NotConfigured);
-    };
-    if !rdma.config.enabled {
-        return decline(RdmaPathReason::KillSwitch);
-    }
-    if store.stage_mode(local_id) != Some(StageMode::Pinned) {
-        return decline(RdmaPathReason::NotPinned);
-    }
-    if total_len < rdma.config.rdma_min_bytes {
-        return decline(RdmaPathReason::BelowMin);
-    }
     let backend = rdma.backend;
-    if !offer.backends.iter().any(|name| name == backend.key()) {
-        return decline(RdmaPathReason::NoOffer);
-    }
-    if draining {
-        return decline(RdmaPathReason::Draining);
-    }
 
     // Built under the slot's map guard and encoded outside it. `None` here is a
     // slot that vanished or a slot staged for a different backend.

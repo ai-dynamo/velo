@@ -334,11 +334,14 @@ impl RendezvousManager {
     /// The manager holds the messenger weakly; the caller keeps it alive.
     ///
     /// Must be called exactly once. Registers seven underscore-prefixed
-    /// handlers: `_rv_metadata`, `_rv_acquire`, `_rv_pull`, `_rv_ref`,
-    /// `_rv_detach`, `_rv_release`, `_rv_lease_renew`.
+    /// lease handlers: `_rv_metadata`, `_rv_acquire`, `_rv_pull`, `_rv_ref`,
+    /// `_rv_detach`, `_rv_release`, `_rv_lease_renew`. Beside them it
+    /// registers the seven handlers of the hold protocol
+    /// ([`handlers::holds`]): `_rv_attach`, `_rv_renew`, `_rv_done`,
+    /// `_rv_chunk`, `_rv_ref_add`, `_rv_ref_drop`, `_rv_ref_renew`.
     ///
-    /// All seven are registered unconditionally, including on a build without
-    /// the RDMA path. `_rv_lease_renew` on such an owner is a no-op that logs
+    /// All fourteen are registered unconditionally, including on a build
+    /// without the RDMA path. `_rv_lease_renew` on such an owner is a no-op that logs
     /// at `debug` — no lease it grants ever carries a deadline — and that is
     /// the point: a consumer must not have to know whether the owner can grant
     /// RDMA leases before it is allowed to send a keepalive, and a handler that
@@ -374,6 +377,27 @@ impl RendezvousManager {
         messenger.register_drain_exempt_handler(create_rv_lease_renew_handler(Arc::clone(
             &self.store,
         )))?;
+
+        // The hold protocol. Every handler but `_rv_ref_add` serves a read of
+        // a payload staged before the drain. A new reference is new work, so
+        // the drain gate refuses it.
+        {
+            use handlers::holds::{
+                create_rv_attach_handler, create_rv_chunk_handler, create_rv_done_handler,
+                create_rv_ref_add_handler, create_rv_ref_drop_handler, create_rv_ref_renew_handler,
+                create_rv_renew_handler,
+            };
+            let store = &self.store;
+            messenger.register_drain_exempt_handler(create_rv_attach_handler(Arc::clone(store)))?;
+            messenger.register_drain_exempt_handler(create_rv_renew_handler(Arc::clone(store)))?;
+            messenger.register_drain_exempt_handler(create_rv_done_handler(Arc::clone(store)))?;
+            messenger.register_drain_exempt_handler(create_rv_chunk_handler(Arc::clone(store)))?;
+            messenger.register_streaming_handler(create_rv_ref_add_handler(Arc::clone(store)))?;
+            messenger
+                .register_drain_exempt_handler(create_rv_ref_drop_handler(Arc::clone(store)))?;
+            messenger
+                .register_drain_exempt_handler(create_rv_ref_renew_handler(Arc::clone(store)))?;
+        }
 
         self.messenger_lock
             .set(MessengerLink {

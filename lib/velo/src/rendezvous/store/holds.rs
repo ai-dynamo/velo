@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use uuid::Uuid;
 
-use super::{DataStore, SlotBody, ensure_reaper};
+use super::{DataStore, MAX_REF_TTL, SlotBody, ensure_reaper};
 use crate::rendezvous::handle::{AnchorId, DataHandle, HandleRefusal, new_anchor_id};
 use crate::rendezvous::protocol::{ReadOutcome, Verdict};
 
@@ -315,8 +315,9 @@ impl DataStore {
         dropped
     }
 
-    /// Add a handed-off reference that ends at `now + ttl`. Needs a live
-    /// reference: a hidden anchor answers `NotFound`.
+    /// Add a handed-off reference that ends at `now + ttl`, with `ttl` cut
+    /// to [`MAX_REF_TTL`]. Needs a live reference: a hidden anchor answers
+    /// `NotFound`.
     pub(crate) fn add_ref(
         self: &Arc<Self>,
         handle: &DataHandle,
@@ -324,7 +325,7 @@ impl DataStore {
     ) -> Result<(HoldId, Instant), HandleRefusal> {
         let now = self.clock.now();
         let not_found = HandleRefusal::NotFound { handle: *handle };
-        let deadline = now.checked_add(ttl).ok_or(not_found)?;
+        let deadline = now.checked_add(ttl.min(MAX_REF_TTL)).ok_or(not_found)?;
         let id = new_hold_id();
         {
             let mut anchor = self.anchor_mut(handle)?.ok_or(not_found)?;
@@ -356,8 +357,8 @@ impl DataStore {
     }
 
     /// Move a live reference's deadline to `now + ttl`, never earlier than
-    /// it was. `None` when the reference has ended, even if the sweep has
-    /// not run yet.
+    /// it was, with `ttl` cut to [`MAX_REF_TTL`]. `None` when the reference
+    /// has ended, even if the sweep has not run yet.
     pub(crate) fn renew_ref(
         &self,
         handle: &DataHandle,
@@ -374,7 +375,7 @@ impl DataStore {
         if *deadline <= now {
             return Ok(None);
         }
-        if let Some(target) = now.checked_add(ttl) {
+        if let Some(target) = now.checked_add(ttl.min(MAX_REF_TTL)) {
             *deadline = (*deadline).max(target);
         }
         Ok(Some(*deadline))
@@ -431,10 +432,13 @@ impl DataStore {
 
     /// Renew each live attach in `entries`. Returns the ids that are not
     /// live: ended, lapsed, or unknown here.
-    pub(crate) fn renew_attaches(&self, entries: &[(AnchorId, HoldId)]) -> Vec<HoldId> {
+    pub(crate) fn renew_attaches(
+        &self,
+        entries: impl IntoIterator<Item = (AnchorId, HoldId)>,
+    ) -> Vec<HoldId> {
         let now = self.clock.now();
         let mut ended = Vec::new();
-        for &(anchor_id, attach_id) in entries {
+        for (anchor_id, attach_id) in entries {
             let renewed = self
                 .anchors
                 .get_mut(&anchor_id)
@@ -675,6 +679,16 @@ impl DataStore {
         &self.clock
     }
 
+    /// How long an attach lives without a renewal or a chunk pull.
+    pub(crate) fn attach_timeout(&self) -> Duration {
+        self.attach_timeout
+    }
+
+    /// How long the receipt of an ended attach is kept.
+    pub(crate) fn receipt_window(&self) -> Duration {
+        self.receipt_window
+    }
+
     /// Anchors this store holds.
     #[cfg(any(test, feature = "test-helpers"))]
     pub(crate) fn anchor_count(&self) -> usize {
@@ -691,6 +705,14 @@ impl DataStore {
     #[cfg(test)]
     pub(crate) fn ref_count(&self, id: AnchorId) -> usize {
         self.anchors.get(&id).map_or(0, |anchor| anchor.refs.len())
+    }
+
+    /// Attaches the anchor holds, live or lapsed.
+    #[cfg(test)]
+    pub(crate) fn attach_count(&self, id: AnchorId) -> usize {
+        self.anchors
+            .get(&id)
+            .map_or(0, |anchor| anchor.attaches.len())
     }
 }
 

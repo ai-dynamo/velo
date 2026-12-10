@@ -93,6 +93,15 @@ pub(crate) const DEFAULT_CHUNKED_LEASE_TIMEOUT: Duration = Duration::from_secs(3
 /// builder sets another window.
 pub(crate) const DEFAULT_RECEIPT_WINDOW: Duration = Duration::from_secs(30);
 
+/// How long an attach lives without a renewal or a chunk pull, unless the
+/// builder sets another timeout.
+pub(crate) const DEFAULT_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The longest time to live a handed-off reference gets. A longer one is
+/// cut to this, so a caller that asks for "forever" gets a year, not a
+/// refusal from a clock that cannot add the time.
+pub(crate) const MAX_REF_TTL: Duration = Duration::from_secs(365 * 24 * 3600);
+
 /// How data is staged in memory.
 ///
 /// Reporting only. Derived from [`SlotBody`] on every query rather than stored
@@ -437,6 +446,8 @@ pub struct DataStore {
     receipts: holds::Receipts,
     /// How long a receipt is kept.
     receipt_window: Duration,
+    /// How long an attach lives without a renewal or a chunk pull.
+    attach_timeout: Duration,
     /// References and attaches with a deadline, by the bucket of that
     /// deadline. Times come from `clock`.
     hold_wheel: DeadlineWheel<holds::HoldKey>,
@@ -515,6 +526,7 @@ impl DataStore {
             anchors: DashMap::new(),
             receipts: holds::Receipts::default(),
             receipt_window: DEFAULT_RECEIPT_WINDOW,
+            attach_timeout: DEFAULT_ATTACH_TIMEOUT,
             hold_wheel: DeadlineWheel::new(),
             clock: holds::Clock::default(),
             cutoff: std::sync::OnceLock::new(),

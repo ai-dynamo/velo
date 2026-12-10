@@ -402,6 +402,12 @@ impl RdmaEndpoint {
         self.submit(|reply| Cmd::RmaGet { req, reply }).await
     }
 
+    /// This worker's incarnation, as its address publishes it. A restarted
+    /// worker has a new one.
+    pub(crate) fn incarnation(&self) -> u64 {
+        self.shared.incarnation
+    }
+
     /// Regions the progress thread currently holds mapped.
     ///
     /// Maintained by the progress thread itself, so it is evidence rather than

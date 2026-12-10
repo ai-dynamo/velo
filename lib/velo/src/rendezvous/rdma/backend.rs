@@ -172,6 +172,11 @@ pub(crate) trait RdmaBackend: Send + Sync {
     /// Read remote memory into a locally registered region.
     fn get(&self, req: BackendGet) -> BoxFuture<'_, Result<(), RdmaError>>;
 
+    /// The incarnation of this backend's worker. A reader GETs only over an
+    /// endpoint to the incarnation an attach names, and caches the arena's
+    /// key under it.
+    fn incarnation(&self) -> u64;
+
     /// How many registrations this backend still holds, if it can say.
     ///
     /// The backend's own count, not the registry's bookkeeping. The registry
@@ -239,6 +244,10 @@ impl RdmaBackend for UcxBackend {
     /// The progress thread's own region count.
     fn live_registrations(&self) -> Option<usize> {
         Some(self.endpoint.live_regions())
+    }
+
+    fn incarnation(&self) -> u64 {
+        self.endpoint.incarnation()
     }
 
     /// True once UCX refused a GET to the peer's current incarnation for want
