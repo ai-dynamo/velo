@@ -11,8 +11,8 @@
 //! free from the counter it changed itself: detach looked at nothing, and
 //! release and the reaper asked `ref_decrement`, which returns false when the
 //! count is already 0. So every path left a slot nobody could reach, for the
-//! life of the process. With RDMA staging the slot also holds its region's
-//! in-flight guard, so `RegionGuard::unregister` waited out its whole timeout.
+//! life of the process. With RDMA staging the slot also held its arena
+//! space for good.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

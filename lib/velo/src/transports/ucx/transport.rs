@@ -269,6 +269,13 @@ impl UcxTransport {
         self.shared.live_regions.load(Ordering::SeqCst)
     }
 
+    /// The end-of-teardown steps the progress thread has logged, in order.
+    /// For `rendezvous::rdma`'s tests, which cannot reach `shared`.
+    #[cfg(test)]
+    pub(crate) fn teardown_log(&self) -> Vec<super::worker::TeardownStep> {
+        self.shared.teardown_log.lock().clone()
+    }
+
     /// Unpacked remote keys the progress thread has not destroyed yet. Same
     /// discipline as [`live_regions`](Self::live_regions); signed, because a
     /// negative value would mean a double destroy and is worth seeing.

@@ -11,8 +11,7 @@ The RDMA path needs the `ucx` feature on Linux. See [Run rendezvous over RDMA](.
 | Call | Side | Effect |
 |---|---|---|
 | `register_data(bytes)` | owner | Stage bytes in plain memory. Refcount 1. |
-| `register_data_pinned(&[u8])` | owner | Copy bytes into RDMA-registered pool memory. Never fails. |
-| `register_data_in_region(&guard, range)` | owner | Stage a range of caller-registered memory with no copy. |
+| `register_data_pinned(&[u8])` | owner | Copy bytes into the RDMA arena. Never fails. |
 | `metadata(handle)` | consumer | Size, refcount, and `pinned`. Takes no lock. |
 | `get(handle)` | consumer | Take a read lock, move the bytes, return `(Bytes, lease_id)`. |
 | `get_pinned(handle)` | consumer | Same, but return a `PinnedBuf` in registered memory with no copy out. |
@@ -28,7 +27,7 @@ A slot holds two counts: references and read locks. `register_data` starts with 
 
 An owner can drop its reference with `unregister_data` while a reader holds a lease. Then the slot stays until the last lease ends, and the call that ends it frees the slot. Six paths end a lease: local and remote `detach`, local and remote `release`, the drop of a `get` that did not finish, and the lease reaper. All six free the slot this way.
 
-A reaped lease does not prove that the reader's RDMA GET finished. The reaper frees the slot under the same contract as any reaped lease: a peer that still reads can fail or read freed memory (see [RDMA design](../development/rdma-design.md)).
+A reaped lease does not prove that the reader's RDMA GET finished. The reaper frees the slot under the same contract as any reaped lease. The arena stays registered, so a peer that still reads can get bytes that the arena has given to another slot (see [RDMA design](../development/rdma-design.md)).
 
 ### The handle
 
@@ -92,15 +91,15 @@ The owner answers `AcquireResponse::Rdma` only if every check below passes. The 
 | # | Check | Reason label on refusal |
 |---|---|---|
 | 1 | The consumer sent an RDMA offer. | `no_offer` |
-| 2 | This instance has an RDMA registry (UCX was added with `add_ucx_transport`). | `not_configured` |
+| 2 | This instance has an RDMA arena: UCX was added with `add_ucx_transport`, and the arena is mapped. | `not_configured` |
 | 3 | The RDMA path is enabled on this owner (the kill switch is off). | `kill_switch` |
 | 4 | The slot is staged in registered memory. | `not_pinned` |
 | 5 | The payload is at least `rdma_min_bytes` (64 KiB by default). | `below_min` |
 | 6 | The offer names the backend this owner serves (`"ucx"`). | `no_offer` |
-| 7 | The owner is not draining. The shutdown sweep that follows a drain frees pinned memory. | `draining` |
+| 7 | The owner is not draining. Teardown destroys its UCX worker, and a GET still running then fails. | `draining` |
 | 8 | The staging still exists and the descriptor encodes. | `not_pinned` |
 
-Check 7 comes after the facts about the configuration and the slot, so `draining` counts only the acquires that the drain changed. A heap-staged slot on a draining owner still counts as `not_pinned`. Check 8 catches an external region that was deregistered under the slot.
+Check 7 comes after the facts about the configuration and the slot, so `draining` counts only the acquires that the drain changed. A heap-staged slot on a draining owner still counts as `not_pinned`. Check 8 catches a slot freed after check 4.
 
 A lease answered with a descriptor always gets a deadline. A chunked lease gets the deadline its consumer asks for, or else the owner's default (see [Leases and deadlines](#leases-and-deadlines)).
 
@@ -108,7 +107,7 @@ A lease answered with a descriptor always gets a deadline. A chunked lease gets 
 
 The consumer builds its offer from three local facts. It asks the owner nothing.
 
-- This instance has an RDMA registry.
+- This instance has an RDMA arena. For `get` and `get_pinned`, the arena also has room for the payload now, or the consumer counts `pool_exhausted`. A `get_into` destination can be the caller's own `PinnedWriter`, so `get_into` does not check for room.
 - The kill switch on this instance is off.
 - For an unnamed fetch, the owner is registered on the transport that owns the RDMA registry. For a named fetch, the named transport is that exact transport. Any other named transport records `no_offer` and pulls chunks over the named transport.
 
@@ -147,32 +146,21 @@ The fallback happens **exactly once**. The second acquire carries no offer, so a
 
 ### `register_data_pinned`
 
-This call copies the bytes into a pool buffer that the NIC can read. It returns a `DataHandle`, not a `Result`. If the pool cannot give memory, the call stages the bytes in plain memory and records why:
+This call copies the bytes into the RDMA arena. It returns a `DataHandle`, not a `Result`. If the arena cannot take the bytes, the call stages them in plain memory and records why:
 
-- The registered-bytes budget is spent: `budget`.
-- The pool cannot allocate for another reason: `pool_exhausted`.
+- The arena has no room: `pool_exhausted`.
+- The instance has no arena: `not_configured`. An instance with no UCX transport records nothing.
 - The kill switch is on: `kill_switch`.
-- The instance has no UCX transport: the data goes to plain memory.
 
-Zero-length data always goes to plain memory, because a GET has nothing to transfer. The call always costs one copy. The zero-copy form is `register_data_in_region` over memory that the caller registered.
+Zero-length data always goes to plain memory, because a GET has nothing to transfer. The call always costs one copy.
 
-### `register_data_in_region`
-
-This call stages a range of memory that the caller already registered with `register_external_memory` or `register_owned`. The range is relative to the registered pointer, not to the page-rounded effective range. A caller therefore cannot name a byte that is inside the registration but outside its own allocation.
-
-The call returns a `Result`. A fallback to plain memory copies bytes that the caller asked velo not to copy. The kill switch does not affect staging here. It only decides whether `_rv_acquire` answers with a descriptor.
-
-The slot holds an in-flight guard on the region. `RegionGuard::unregister` therefore waits for the anchors inside the region before it unmaps. The slot takes the guard first and then reads the region state. The reverse order leaves a gap in which the whole gate, drain, and unmap sequence can run.
-
-Chunked reads of an external slot never form a Rust reference into the region. A peer holding the key can write the region at any time. The read copies with `ptr::copy_nonoverlapping` into a fresh buffer, under the region's copy gate, 512 KiB at a time. The copy gate orders each read against the deregistration latch. A copy in progress delays the latch. A copy that starts after the latch sees the flag and refuses.
+Velo does not stage memory that the caller registered. The caller kept write access to it, so its bytes could change while a peer read them. Rejected: keep `register_data_in_region` and `RegionGuard` beside the arena. A caller with its own buffer copies it in with this call.
 
 ### Transparent staging
 
 The messenger stages any payload above 256 KiB through rendezvous and replaces it in the frame with a handle. The receiver resolves the handle before the handler runs, so handler code never sees the difference.
 
-The transparent stager runs inside the synchronous `send_message`. It uses only arenas that the pool has already mapped. It never maps a new arena, because mapping is an `ibv_reg_mr` whose cost is linear in size. A send must not stall on that.
-
-The result: **a process whose only staging is transparent never maps an arena and never takes the RDMA path.** One explicit `register_data_pinned` call maps the first arena. After that, transparent payloads use it. Growing the pool from a send on a background task was rejected. A caller cannot reason about a message send that causes a 64 MiB pin.
+The transparent stager runs inside the synchronous `send_message`. The arena is mapped and registered at build, so the stager cuts from it with no registration, from the first send. A send never maps memory, because mapping is an `ibv_reg_mr` whose cost is linear in size. When the arena has no room, the payload stays on the heap and is read chunked.
 
 #### The fetch has a deadline
 
@@ -221,9 +209,9 @@ The size is checked after the acquire, from its answer, not by a `_rv_metadata` 
 
 ## Reading on the consumer
 
-- `get` GETs into a pool buffer on the consumer, then copies into `Bytes` so the pool space returns at once.
-- `get_pinned` returns the pool buffer itself. On the chunked path it copies the chunks into a pool buffer, so the return type is the same on both paths.
-- `get_into` with a `PinnedWriter` (from `alloc_pinned_writer`) GETs straight into the caller buffer. Other `RendezvousWrite` destinations get a GET into a pool buffer and one copy.
+- `get` GETs into an arena buffer on the consumer, then copies into `Bytes` so the arena space returns at once.
+- `get_pinned` returns the arena buffer itself. On the chunked path it copies the chunks into an arena buffer, so the return type is the same on both paths.
+- `get_into` with a `PinnedWriter` (from `alloc_pinned_writer`) GETs straight into the caller buffer. Other `RendezvousWrite` destinations get a GET into an arena buffer and one copy.
 
 The GET runs on a spawned task that owns the destination reservation (a `TransferHold`). If the caller drops the `get` future, the task keeps running and the granules stay reserved until the backend reports completion. Without this, a dropped future returns the granules to the free list while the NIC still writes into them.
 
@@ -236,7 +224,7 @@ A chunked lease has the deadline its fetch asked for (`_rv_lease_ms`), or else t
 The owner sees every chunk request, so it sees an abandoned chunked transfer stop. It does not see an RDMA GET, because the consumer's NIC issues it. Without a deadline, a consumer that crashes mid-GET holds the read lock and the refcount forever. So an RDMA lease carries a deadline of its own, and the consumer renews it while the GET runs.
 
 - `lease_timeout` defaults to 30 s. The owner sends it to the consumer as `lease_timeout_ms`.
-- The owner reaper scans every `lease_timeout / 2`, with a 10 ms floor, and more often when the arena sweep needs it. A silent lease is force-released no earlier than one timeout after its last renewal, and normally within one timeout plus one scan period: 11 ms for a 1 ms lease. A busy runtime can delay a scan further, so this is not a hard bound. A renewal that arrives after a scan found the lease due is refused, and the scan releases the lease. The reaper and the store's sweep take due buckets from the same wheel. A renewed lease that one of them takes and files again can wait one more scan before it is reaped.
+- The owner reaper scans every `lease_timeout / 2`, with a 10 ms floor. A silent lease is force-released no earlier than one timeout after its last renewal, and normally within one timeout plus one scan period: 11 ms for a 1 ms lease. A busy runtime can delay a scan further, so this is not a hard bound. A renewal that arrives after a scan found the lease due is refused, and the scan releases the lease. The reaper and the store's sweep take due buckets from the same wheel. A renewed lease that one of them takes and files again can wait one more scan before it is reaped.
 - While a GET runs, the consumer sends `_rv_lease_renew` every `lease_timeout / 2`, with a 5 ms floor. A lost renewal is harmless, because the next one is half a deadline away.
 - Renewal runs as long as the GET does, even when the caller stopped waiting, because the NIC may still be reading the source. It also stops when the GET does: the GET's task polls the GET beside the renewal loop, so a renewal that waits for a full send channel does not keep the destination reserved, or the caller waiting, after the GET ends. Holding an RDMA lease idle past its deadline is not supported. A caller that holds data across a long pause releases it and acquires again.
 
@@ -293,62 +281,50 @@ The rule for new fields: every field is `#[serde(default)]`, and every default m
 
 ## Memory registration
 
-Velo registers memory in two ways. Both end in the same lifecycle.
+### The arena
 
-### The arena pool
+Velo sets `UCX_RCACHE_ENABLE=n` and `UCX_MEM_EVENTS=n` by default, so UCX installs no malloc hooks in the process. With those settings, every `ucp_mem_map` is a fresh `ibv_reg_mr` whose cost is linear in size, and UCX caches nothing. Pre-registered memory is therefore required, not an optimization.
 
-Velo sets `UCX_RCACHE_ENABLE=n` and `UCX_MEM_EVENTS=n` by default, so UCX installs no malloc hooks in the process. With those settings, every `ucp_mem_map` is a fresh `ibv_reg_mr` whose cost is linear in size, and UCX caches nothing. Pre-registered arenas are therefore required, not an optimization.
-
-- The pool registers a few large arenas. Each arena is one page-aligned allocation, one `ucp_mem_map`, and one packed rkey.
-- The first arena is 64 MiB (`initial_arena_bytes`). Later arenas grow geometrically up to 1 GiB (`max_arena_bytes`).
-- Inside an arena, `offset-allocator` hands out 4 KiB granules in O(1). Its float bins waste at most about 12.5%.
-- A request of 64 MiB or more (`dedicated_arena_min`) gets its own arena. Without this, the 12.5% round-up costs 128 MiB on a 1 GiB object.
-- The suballocator node pool is sized to the granule count, about 28 bytes per granule (0.7% of the arena). A smaller node pool makes a fragmented arena report "full" while it still has room. The pool then maps an arena that it does not need.
+- Each instance maps one arena at build, of `arena_bytes` (64 MiB by default), and registers it once: one `ucp_mem_map` and one packed rkey. `VeloBuilder::rdma_arena_bytes` sets the size. Zero maps no arena and turns RDMA staging off.
+- The arena does not grow, and nothing unmaps it before teardown. A request that it has no room for is refused with `RdmaError::ArenaFull`. Staging then goes to the heap, and the read goes chunked.
+- Inside the arena, `offset-allocator` hands out 4 KiB granules in O(1). Its float bins waste at most about 12.5%.
+- The suballocator node pool is sized to the granule count, about 28 bytes per granule (0.7% of the arena). A smaller node pool makes a fragmented arena report "full" while it still has room.
 - The free token (the private `Allocation` inside a `PinnedBuf`) and the wire descriptor are different values. A peer with a descriptor can read the range. It cannot free it, and the descriptor does not keep it alive.
 
-`registered_bytes_budget` (1 GiB by default) caps mapped bytes across the pool and external regions together. It counts what the kernel pins: whole pages, reconciled to the effective range that UCX reports. A mostly empty arena costs its full size. Over the budget, pinned staging falls back to plain memory. Budget exhaustion is never a hard error.
+A stable registration keeps the arena's key valid while the UCX worker runs. A late GET then reads mapped memory, not a deregistered range, which on InfiniBand aborts the process (see [RDMA design](../development/rdma-design.md#a-stale-rkey-aborts-the-process-on-infiniband)). Rejected: a pool that grows by arenas and unmaps empty ones after an idle time. Each unmap could come under a late GET.
 
-Pages outlive their registration. Arena memory is freed only after the backend confirms the unmap. A registry torn down without its shutdown sweep leaks its arenas and logs at `error`. A leak is the safer failure, because freeing pages that UCX still pins is the hazard this layer exists to prevent.
+`registered_bytes_budget` (1 GiB by default) caps registered bytes. The arena is charged against it at build, at the size that UCX reports it pinned. An arena larger than the budget is not mapped: velo warns, and the instance stages on the heap.
 
-### External registration
+### Huge pages
 
-`Velo::register_external_memory(ptr, len)` registers memory that the caller owns and returns a `RegionGuard`. The function is `unsafe`. Until `RegionGuard::deregistered()` resolves, the caller guarantees all of these:
+An arena of one huge page or more asks for transparent huge pages (THP). Registration costs less with them: on B200, registering 8 MiB takes 36.5 µs with THP and 250.9 µs with 4 KiB pages (see [RDMA design](../development/rdma-design.md)). Velo maps the arena in these steps, before it registers it:
 
-- `ptr` is valid for reads **and writes** of `len` bytes. Registering a read-only mapping is undefined behavior.
-- `ptr + len` does not wrap.
-- The allocation is not freed, moved, remapped, or reallocated.
-- No Rust reference into the range exists. A peer can write at any time.
+1. Read the THP size `H` from `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size`, and the THP mode. Use base pages when THP is off or the arena is smaller than `H`.
+2. Round the length up to `H`, and align the mapping to `H`.
+3. Call `madvise(MADV_HUGEPAGE)`.
+4. Fault every page in with `MADV_POPULATE_WRITE`, `H` bytes at a time. A later first touch got huge pages for only a small part of a large range.
+5. Name the mapping `velo-rdma-arena-<n>`, so `/proc/self/smaps` shows it as its own entry.
+6. Read its `AnonHugePages`. If they fall short, call `MADV_COLLAPSE` and read again. If they still fall short, warn once.
 
-`Velo::register_owned(Box<[u8]>)` is the safe form. Velo holds the buffer until an unmap is confirmed. On failure, the buffer comes back inside `RegisterOwnedError`, because `BudgetExceeded` is a routine refusal and must not consume the allocation. `RegionGuard::unregister_owned` gives the buffer back after release.
+`velo_rdma_arena_bytes{tier}` reports the arena's size by the pages asked for, `thp` or `base`. `velo_rdma_arena_huge_page_bytes` reports the bytes that huge pages back.
 
-The guard does not borrow. Its lifecycle:
+Velo does not use explicit hugetlb pages. It runs inside apps that reserve them for their own pools, and a default that took them would starve the app.
 
-- `deregistered().await` is the single release signal. It resolves on a confirmed unmap, or at the end of `Velo::shutdown`, whichever comes first. Only then can the caller free the memory.
-- `unregister(timeout)` gates new use, drains in-flight work, and unmaps. It returns `Deregistered::Drained` or `Deregistered::DrainTimedOut`. **Both mean the memory is released.** `DrainTimedOut` means velo did not wait for in-flight work. An earlier `Err(Timeout)` shape mixed up "still mapped" with "unmapped early", and only the first means "do not free".
-- `Drop` without `unregister` starts a background deregistration, logs at `warn`, and returns at once. It never blocks, because blocking in `Drop` inside a tokio runtime deadlocks the worker. The memory stays pinned until the background task finishes. An early drop is a liveness bug for the caller, not a soundness bug for anyone else.
-- `watch()` returns a `RegionWatch`. It carries the same observers but does not own the release, because `unregister` consumes the guard.
-- If the progress thread dies while the backend still reports registrations, `deregistered()` never resolves. Velo cannot prove the memory was released, so it leaks the memory on purpose.
+### Pages outlive their registration
+
+Teardown owns the deregistration. The UCX worker holds a reference to the arena's pages from the map, and lets it go only after a confirmed unmap. Each `PinnedBuf` cut from the arena holds one too. So the pages are unmapped after the registration ends and after the last buffer drops, whichever comes last. A local reader can keep a `PinnedBuf` across shutdown and read it.
 
 ### Registered means remotely writable
 
-UCP has no enforced protection field. Any holder of a region's key can **write** the region, not only read it. The GET-only shape of the rendezvous protocol is a convention, not an enforcement. Registration pins whole pages, so bytes next to the allocation share the pinning and the remote writability. `RegionGuard::effective_range` reports what was pinned.
+UCP has no enforced protection field. Any holder of a region's key can **write** the region, not only read it. The GET-only shape of the rendezvous protocol is a convention, not an enforcement. The arena is its own mapping, so no other allocation shares its pages.
 
-Registering memory is therefore a trust decision about the peers that this instance talks to. Key material only goes to peers that this instance already talks to. A `&mut [u8]`-shaped API is an aliasing lie, so velo does not offer one.
+Registering memory is therefore a trust decision about the peers that this instance talks to. Key material only goes to peers that this instance already talks to.
 
 ## Lifecycle pressure
 
-Registrations are evicted by a byte budget, never by an inactivity timer. A timer that evicts a registration while a peer still holds its descriptor creates a stale key. On InfiniBand, a stale key aborts the process. No surveyed system (UCX rcache, libfabric, MPICH, NCCL) evicts registrations on a timer.
+Nothing evicts the arena. A timer that evicts a registration while a peer still holds its descriptor creates a stale key. On InfiniBand, a stale key aborts the process. No surveyed system (UCX rcache, libfabric, MPICH, NCCL) evicts registrations on a timer.
 
-Two timers exist anyway, on objects that no peer can hold a reference to.
-
-### Arena reclamation
-
-One periodic sweep runs on the lease reaper's task. A second timer needs its own ordering against the first at shutdown.
-
-- **Empty pooled arenas**, only when `arena_reclaim_after` is set (off by default). An arena with no suballocation has no live descriptor into it, so an unmap is safe. `retain_arena_bytes` (64 MiB by default) keeps a warm floor mapped, so an idle-then-busy workload does not pay a fresh registration. The sweep considers the newest arenas first, so the small first arena survives as the floor.
-- **Empty dedicated arenas**, always, with no timer and no floor. A dedicated arena serves one request and is never offered again, so after its buffer drops it only consumes budget. Without this, a workload that stages 64 MiB objects repeatedly exhausts a 1 GiB budget after 16 of them and falls back to chunked for good.
-
-The sweep period is the smaller of `lease_timeout / 2` and `arena_reclaim_after / 2`, with a 10 ms floor. An arena is unmapped between one and two `arena_reclaim_after` intervals after it becomes empty.
+One timer exists, on an object that no peer can hold a reference to.
 
 ### Endpoint idle reaper
 
@@ -379,31 +355,30 @@ With both knobs on, a peer that is registered but never used is wired up once an
 
 ## Shutdown ordering
 
-An RDMA GET is invisible to the owner's in-flight counters. An unmap after transport teardown can remove memory under a transfer that nobody on the owner can see. `Velo::shutdown` therefore runs the RDMA sweep **before** messenger teardown, under one shared deadline.
+An RDMA GET is invisible to the owner's in-flight counters, so no count on the owner can show that a peer's GET has ended. Only after `ucp_worker_destroy` can no GET be served. So the arena stays registered until the worker is destroyed.
 
 ```mermaid
 sequenceDiagram
     participant App
     participant Velo
     participant RV as RendezvousManager
-    participant Reg as RdmaRegistry
     participant UCX as UCX progress thread
     App->>Velo: shutdown(policy)
     Velo->>Velo: begin_drain (messenger gate)
-    Velo->>RV: stop lease reaper, demote pinned slots to heap
-    Velo->>Reg: 1. Gate: refuse new registrations and allocations
-    Velo->>Reg: 2. Drain: wait for in-progress registrations and region in-flight counts
-    Velo->>Reg: 3. Deregister: unmap every region and arena
-    Reg->>UCX: unmap (regions before endpoints)
-    Velo->>Velo: messenger drain, teardown and close (remaining budget)
-    UCX->>UCX: teardown destroys the worker, then unmaps anything left
-    Velo->>Reg: latch deregistered() for every region
+    Velo->>RV: stop the lease reaper
+    Velo->>Velo: messenger drain, teardown and close
+    UCX->>UCX: ucp_worker_destroy
+    UCX->>UCX: unmap the arena, then let its pages go
+    UCX->>UCX: ucp_cleanup
+    Velo->>Velo: give the arena's budget charge back
 ```
 
-- **Demotion copies, it does not drop.** Each pinned slot is copied to the heap. A chunked pull admitted before the gate still finishes. A peer mid-GET holds a descriptor for the old address. That GET fails at its own end on InfiniBand and is silently lost over `UCX_TLS=tcp`.
-- **The gate is an ordering, not a flag.** Admission takes an in-flight guard first and then reads the gate with `SeqCst`, as `TransportAdapter::admit_message` does. A plain token check followed by a map is a check-then-act race. A registration can land after step 3 and leave pinned memory with no tracking entry.
-- **The drain is bounded.** When the budget runs out, velo warns and force-unmaps. The same straggler rule applies.
-- `RdmaConfig::shutdown_timeout` (30 s) bounds the sweep when the policy is `WaitForever`. `RdmaConfig::drop_dereg_timeout` (30 s) bounds a background deregistration from a dropped guard.
+- **A draining owner answers chunked** (check 7 above). A chunked pull admitted before the gate still finishes. A GET that still runs when the worker is destroyed fails at the reader.
+- **A buffer held across shutdown stays readable.** Its pages stay mapped until it drops (see [Pages outlive their registration](#pages-outlive-their-registration)).
+- **A `Velo` dropped without `shutdown` frees its arena.** Dropping the messenger starts transport teardown, and dropping the UCX transport stops its progress thread. Either one destroys the worker and deregisters the arena.
+- Rejected: unmap the arena before the worker is destroyed. See [RDMA design](../development/rdma-design.md) for why.
+
+The tests `a_buffer_held_across_shutdown_stays_readable_and_its_drop_unmaps_the_arena` and `an_instance_dropped_without_shutdown_frees_its_arena` in `rendezvous::rdma::tests` pin these. This order was checked over `UCX_TLS=tcp` only.
 
 See [Shutdown and drain](shutdown.md) for the messenger half.
 
@@ -419,19 +394,13 @@ See [Shutdown and drain](shutdown.md) for the messenger half.
 | `rdma_min_bytes` | `RdmaRendezvousConfig` | 64 KiB | Pinned slots below this answer chunked. |
 | `enabled` | `RdmaRendezvousConfig` | `true` | The kill switch. |
 | `lease_timeout` | `RdmaRendezvousConfig` | 30 s | RDMA lease deadline. Clamped to at least 1 ms. |
-| `initial_arena_bytes` | `RdmaPoolConfig` | 64 MiB | First pooled arena. |
-| `max_arena_bytes` | `RdmaPoolConfig` | 1 GiB | Largest pooled arena. |
-| `dedicated_arena_min` | `RdmaPoolConfig` | 64 MiB | Requests at or above this get their own arena. |
-| `registered_bytes_budget` | `RdmaPoolConfig` | 1 GiB | Cap on mapped bytes, pool and external. |
-| `arena_reclaim_after` | `RdmaPoolConfig` | `None` | Unmap empty pooled arenas after this long. |
-| `retain_arena_bytes` | `RdmaPoolConfig` | 64 MiB | Warm floor that reclamation keeps. |
-| `shutdown_timeout` | `RdmaConfig` | 30 s | Sweep bound under `WaitForever`. |
-| `drop_dereg_timeout` | `RdmaConfig` | 30 s | Bound on a dropped guard's background deregistration. |
+| `arena_bytes` | `RdmaPoolConfig`, or `VeloBuilder::rdma_arena_bytes` | 64 MiB | Size of the arena, mapped and registered at build. Zero maps none. |
+| `registered_bytes_budget` | `RdmaPoolConfig` | 1 GiB | Cap on registered bytes. An arena over it is not mapped. |
 | `eager_max` | `UcxTransportBuilder` | 1 MiB | Largest UCX Active Message. Not related to the RDMA path. |
 | `ep_idle_timeout` | `UcxTransportBuilder` | `None` | Endpoint idle reaper. Floor 500 ms. |
 | `eager_endpoints` | `UcxTransportBuilder` | `false` | Wire up endpoints at `register()`. |
 
-Pass `RdmaConfig` with `VeloBuilder::rdma_config`. It has no effect without `VeloBuilder::add_ucx_transport`. A UCX transport added with `add_transport` gives full messaging and no RDMA registry.
+Pass `RdmaConfig` with `VeloBuilder::rdma_config`. It has no effect without `VeloBuilder::add_ucx_transport`. A UCX transport added with `add_transport` gives full messaging and no RDMA registry. `VeloBuilder::rdma_arena_bytes` wins over `arena_bytes`, whichever is called first.
 
 The defaults keep the order `rdma_min_bytes <= DEFAULT_THRESHOLD < DEFAULT_CHUNK_SIZE` (64 KiB, 256 KiB, 512 KiB). A transparently staged payload is then large enough for the RDMA path from its first byte over the threshold. If `rdma_min_bytes` is above the transparent threshold, a band of payloads sits in pinned memory and never uses it.
 
@@ -439,7 +408,7 @@ The defaults keep the order `rdma_min_bytes <= DEFAULT_THRESHOLD < DEFAULT_CHUNK
 
 `VELO_RDMA_RENDEZVOUS_DISABLE=1` forces `RdmaRendezvousConfig::enabled` off. Velo reads it once, in `VeloBuilder::build`, so one process cannot answer half its acquires one way and half the other. Only `1`, `true`, `yes`, and `on` (any case) count. Any other value leaves the path on. A switch that fires on a typo silently costs performance, but a missed typo shows in the metric.
 
-The switch acts on both roles. An owner with it on never answers `Rdma` and stages new pooled slots in plain memory. A consumer with it on never sends an offer. Either side alone turns the path off, so a rollback works one node at a time. Pinned slots keep answering the chunked path, so no staged data becomes unreachable.
+The switch acts on both roles. An owner with it on never answers `Rdma` and stages new slots in plain memory. The arena stays mapped, so `get_pinned` and `alloc_pinned_writer` keep working. A consumer with it on never sends an offer. Either side alone turns the path off, so a rollback works one node at a time. Pinned slots keep answering the chunked path, so no staged data becomes unreachable.
 
 ## Metrics
 
@@ -449,14 +418,16 @@ The switch acts on both roles. An owner with it on never answers `Rdma` and stag
 | `velo_rendezvous_rdma_get_duration_seconds` | histogram | GET time, without the acquire round trip. |
 | `velo_rendezvous_chunked_leases_reaped_total` | counter | Chunked leases the owner force-released past their deadline. |
 | `velo_rendezvous_rdma_leases_reaped_total` | counter | RDMA leases the owner reaper force-released. |
-| `velo_rdma_registered_bytes` | gauge | Mapped bytes, pool and external. |
-| `velo_rdma_registrations_total{kind}` | counter | Registrations, `kind` = `arena` or `external`. |
+| `velo_rdma_registered_bytes` | gauge | Registered bytes: the arena, from build until teardown. |
+| `velo_rdma_registrations_total{kind}` | counter | Registrations, `kind` = `arena`. |
 | `velo_rdma_live_regions` | gauge | Regions the backend holds registered. |
+| `velo_rdma_arena_bytes{tier}` | gauge | The arena's size, by the pages asked for: `thp` or `base`. |
+| `velo_rdma_arena_huge_page_bytes` | gauge | Bytes of the arena that huge pages back, read from smaps at build. |
 
 Both sides record into `path_total`, at different points:
 
-- The owner records at staging time, when `register_data_pinned` falls back (`kill_switch`, `budget`, `pool_exhausted`). It also records at each acquire (`no_offer`, `not_configured`, `kill_switch`, `not_pinned`, `below_min`, `draining`, `ok`).
-- The consumer records when it builds its offer (`not_configured`, `kill_switch`, `no_offer`, `no_native_get`), after a failure (`decode_error`, `pool_exhausted`, `get_failed`), and when a GET completes (`ok`).
+- The owner records at staging time, when `register_data_pinned` falls back (`kill_switch`, `not_configured`, `pool_exhausted`). It also records at each acquire (`no_offer`, `not_configured`, `kill_switch`, `not_pinned`, `below_min`, `draining`, `ok`).
+- The consumer records when it builds its offer (`not_configured`, `kill_switch`, `pool_exhausted`, `no_offer`, `no_native_get`), after a failure (`decode_error`, `pool_exhausted`, `get_failed`), and when a GET completes (`ok`).
 
 The series counts decisions, not transfers. With the owner's kill switch on, one slot adds `kill_switch` once at staging and again at each acquire. A fallback acquire carries no offer, so the owner also counts `no_offer` for a consumer whose GET failed. The owner counts `ok` when it sends a descriptor, before the GET runs. The consumer's `ok` is the proof that a GET completed.
 

@@ -23,7 +23,7 @@ Velo 0.21 makes `Velo` a handle. `VeloBuilder::build()` returns `Velo`, not `Arc
 
 Velo 0.22.1 deprecates `Velo::anchor_manager()` and `Velo::rendezvous_manager()`, and 0.23.0 removes them. Their methods are on `Velo`, with three new ones: `create_anchor_with_config`, `active_anchor_count`, `renew_reservations`. Also new: `staging_threshold` and the owner's `unregister_data`. See [Move off the manager accessors](docs/src/guides/migrate-manager-accessors.md).
 
-Velo 0.23.0 makes six breaking changes:
+Velo 0.23.0 makes seven breaking changes:
 
 - It opens no per-stream listener by default: the messenger mux carries every remote stream. Call `stream_config` or `stream_bind_addr` to serve peers without the mux, or to turn the mux off. See [0.23.0: the per-stream listener is opt-in](docs/src/guides/migrate-services.md#0230-the-per-stream-listener-is-opt-in).
 - It removes the `Messenger` front door that 0.22.1 deprecated: `Messenger::builder`, `MessengerBuilder`, the peer, drain and shutdown methods of `Messenger`, and `Velo::graceful_shutdown`. Build and manage an instance through `Velo`. `Velo::shutdown` is the one shutdown. See [Move off the Messenger front door](docs/src/guides/migrate-messenger-front-door.md).
@@ -31,6 +31,7 @@ Velo 0.23.0 makes six breaking changes:
 - `velo-ext` 0.6.0 adds `PeerInfo.capabilities` and marks `PeerInfo` `#[non_exhaustive]`. A `PeerInfo` with capabilities, sent in compact MessagePack (as the queue and stream senders do), cannot be read by an app built on an older `velo-ext`. Upgrade both ends together.
 - An owner reaps a chunked lease that no pull renews for 30 s, as it reaps an RDMA lease. Set the time with `VeloBuilder::chunked_lease_timeout`. A `get` caller that holds a lease idle past it loses the lease, and the reap can free the owner's data. See [A reap can free the owner's data](docs/src/appendix/limitations.md#a-reap-can-free-the-owners-data).
 - A `DataHandle` names its owner's `InstanceId`, a UUID anchor id, and the length of the payload. An owner refuses a handle that names another instance. `pack`, `unpack`, `worker_id`, `as_u128` and `from_u128` are removed: use `owner`, `id` and `len`, and `to_string` and `parse` for text. A 0.22 peer and a 0.23 peer refuse each other's handles, so upgrade both ends together. See [Move to the rendezvous handle of 0.23.0](docs/src/guides/migrate-rendezvous-handle.md).
+- With UCX, each instance maps one RDMA arena at build, 64 MiB by default, with huge pages where the kernel gives them, and registers it once. The arena does not grow, and teardown deregisters it after it destroys the UCX worker. A payload that the arena has no room for is read chunked. Caller regions (`register_external_memory`, `register_owned`, `register_data_in_region`, `RegionGuard`) and the pool's growth and reclaim settings are removed. Size the arena with `VeloBuilder::rdma_arena_bytes`. See [Move to the fixed RDMA arena of 0.23.0](docs/src/guides/migrate-rdma-arena.md).
 
 velo-hub 0.23.0 changes how a hub extension and its client are written: the name and the payload move to a protocol type, `commit` returns a reply, and `Extensions` is a struct. See [Move a hub extension to 0.23.0](docs/src/guides/migrate-hub-extensions.md).
 

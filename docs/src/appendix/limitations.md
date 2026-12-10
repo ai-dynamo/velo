@@ -260,7 +260,7 @@ emulation off. See
 |---|---|---|
 | velo frames | 2: acquire and its answer | 8: acquire and its answer, then 3 pulls of 512 KiB and their answers |
 | UCX messages for the payload | 1 GET request and about 129 replies of 8 KiB (`UCX_TCP_TX_SEG_SIZE`) | the 3 chunk answers, each sent as an Active Message |
-| User-space copies of each payload byte, `get` | 3: the owner packs each reply, UCX unpacks it into the consumer's pooled buffer, and velo copies it out | 4 or 5: the owner copies the chunk out of its pinned slot, UCX packs it if it uses bcopy, UCX joins the fragments of the 512 KiB message (`ucp_am_copy_data_fragment`), the receiving transport copies it into a `Bytes`, and the consumer copies it into the result |
+| User-space copies of each payload byte, `get` | 3: the owner packs each reply, UCX unpacks it into the consumer's arena buffer, and velo copies it out | 4 or 5: the owner copies the chunk out of its pinned slot, UCX packs it if it uses bcopy, UCX joins the fragments of the 512 KiB message (`ucp_am_copy_data_fragment`), the receiving transport copies it into a `Bytes`, and the consumer copies it into the result |
 
 The first transfer to a peer also pays one acquire with a descriptor that is
 not used, and one detach.
@@ -281,3 +281,25 @@ start that names the UCX version it found.
 emulation can be turned back on. The test
 `software_get_aborts_an_owner_whose_puller_vanishes` in
 `lib/velo/src/transports/ucx/tests.rs` fails when that happens.
+
+## A payload larger than the arena's free room is read chunked
+
+**What happens.** `register_data_pinned` and a transparent send stage a
+payload on the heap when the arena has no room for it, and a peer reads it
+chunked. The owner counts `pool_exhausted`. A consumer whose arena has no
+room for the payload offers no RDMA and reads it chunked, and counts
+`pool_exhausted` too.
+
+**When.** The payload is larger than `arena_bytes` (64 MiB by default), or
+larger than the room that live slots and buffers leave in the arena.
+
+**Why.** The arena does not grow. A pool that grew by arenas and unmapped
+the empty ones could unmap an arena under a late GET. See
+[Memory registration](../concepts/rendezvous.md#memory-registration).
+
+**Workaround.** Raise `VeloBuilder::rdma_arena_bytes`, within
+`registered_bytes_budget` and the memlock limit. Release handles as soon as
+their readers are done.
+
+**Lifted by.** A registration of its own for a large object, deregistered
+only when no reader can reach it.

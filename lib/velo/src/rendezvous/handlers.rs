@@ -208,7 +208,7 @@ fn serve_acquire(
 /// and each one is a plain fact about this acquire:
 ///
 /// 1. The consumer offered nothing, so it could not decode a descriptor.
-/// 2. This instance has no registry, so it has no pinned slots either.
+/// 2. This instance has no arena, so it has no pinned slots either.
 /// 3. The kill switch is off (D6): rollback without a rebuild.
 /// 4. The slot is plain heap bytes.
 /// 5. The payload is below `rdma_min_bytes`, where one GET does not pay for
@@ -217,19 +217,18 @@ fn serve_acquire(
 ///    a NIXL-only consumer talking to a UCX owner is well-formed and simply
 ///    unservable.
 /// 7. This owner is draining (`draining`). The drain gate lets `_rv_acquire`
-///    through so that a payload staged before the drain can still be pulled,
-///    but the shutdown sweep that follows frees pinned memory, and a
-///    descriptor handed out now could name memory that a peer's NIC is still
-///    reading at that point. It comes after the facts above so that it counts
-///    only the acquires the drain changed: a heap-staged slot on a draining
-///    owner is still `not_pinned`, and one with no registry still
-///    `not_configured`, as the consumer labels it. The flag is read without
+///    through so that a payload staged before the drain can still be pulled.
+///    Teardown destroys this owner's UCX worker, and a GET still running then
+///    fails, so a draining owner serves chunks. It comes after the facts
+///    above so that it counts only the acquires the drain changed: a
+///    heap-staged slot on a draining owner is still `not_pinned`, and one
+///    with no arena still `not_configured`, as the consumer labels it. The flag is read without
 ///    ordering: an acquire that races `begin_drain` can still get a
 ///    descriptor, which is the same straggler case as an acquire admitted
 ///    before the gate.
-/// 8. The staging is gone: an external region was deregistered under the slot,
-///    or the descriptor would not encode. Counted as `not_pinned`, because from
-///    the acquire's point of view that is what it now is.
+/// 8. The slot is gone, or the descriptor would not encode. Counted as
+///    `not_pinned`, because from the acquire's point of view that is what it
+///    now is.
 ///
 /// A lease that *is* answered with a descriptor always gets a deadline. A
 /// chunked lease gets one in `serve_acquire`: the deadline its consumer asks
@@ -266,13 +265,12 @@ fn rdma_response(
     let Some(offer) = offer else {
         return decline(RdmaPathReason::NoOffer);
     };
-    let Some(rdma) = store.rdma() else {
-        // No registry at all: a `ucx` build whose instance never got
-        // `add_ucx_transport`. That is a transport-configuration fact, not a
-        // staging one, and `NotPinned` below means something else entirely —
-        // the slot exists and is heap-staged. The consumer records
-        // `NotConfigured` for this same condition, so labelling it anything
-        // else makes the two sides disagree about one fact.
+    let Some(rdma) = store.rdma().filter(|r| r.registry.has_arena()) else {
+        // No arena: no `add_ucx_transport`, a zero arena size, or an arena
+        // that failed to map. That is a configuration fact, not a staging
+        // one, and `NotPinned` below means the slot exists on the heap. The
+        // consumer records `NotConfigured` for this same condition, so any
+        // other label makes the two sides disagree about one fact.
         return decline(RdmaPathReason::NotConfigured);
     };
     if !rdma.config.enabled {
@@ -293,12 +291,10 @@ fn rdma_response(
     }
 
     // Built under the slot's map guard and encoded outside it. `None` here is a
-    // slot that vanished, a slot staged for a different backend, or an external
-    // region that has been deregistered underneath it — all of which mean the
-    // memory is not readable by a peer's NIC any more.
+    // slot that vanished or a slot staged for a different backend.
     let descriptor = store
         .with_pinned(local_id, |slot| {
-            (slot.backend() == backend).then(|| slot.descriptor())?
+            (slot.backend() == backend).then(|| slot.descriptor())
         })
         .flatten();
     let Some(bytes) = descriptor.and_then(|d| d.encode()) else {

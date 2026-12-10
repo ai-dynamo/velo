@@ -97,9 +97,11 @@ async fn local() -> Node {
         .allow_software_rma(true)
         .build()
         .unwrap();
+    // 8 MiB rather than the default 64: the payloads here are 1 MiB.
     let builder = Velo::builder()
         .add_transport(Arc::new(tcp))
         .add_ucx_transport(Arc::new(ucx))
+        .rdma_arena_bytes(8 << 20)
         .add_transport(quic());
     build(builder, Registry::new()).await
 }
@@ -360,14 +362,6 @@ async fn a_quic_only_node_stages_over_quic_while_its_peers_use_rdma_between_them
         Some(vec![key("tcp"), key("ucx"), key("quic")])
     );
     assert_eq!(c.velo.primary_transport_key(id(&b)).as_deref(), Some("tcp"));
-
-    // The transparent stager cuts from a mapped arena only; one pinned
-    // registration maps it (see `rendezvous_rdma`). Without it B stages in
-    // plain memory and C's fetch is chunked.
-    for n in [&b, &c] {
-        let warm = n.velo.register_data_pinned(&pattern(4096)).await;
-        assert!(n.velo.metadata(warm).await.unwrap().pinned);
-    }
 
     let paths_before = [&a, &b, &c].map(|n| (path(n, "ok"), path(n, "no_offer")));
     let payload = pattern(LARGE);

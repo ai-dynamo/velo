@@ -7,7 +7,7 @@ This guide builds velo with the `ucx` feature and wires the UCX transport for th
 - Linux on x86_64 or aarch64. On other platforms the `ucx` feature builds but adds no transport.
 - A C compiler and GNU `make`. The vendored UCX tarball ships a generated `configure`, so autotools and `cmake` are not necessary for this crate.
 - The rdma-core development headers. The build looks for three files: `infiniband/verbs.h`, `infiniband/mlx5dv.h`, and `rdma/rdma_cma.h`. On Debian and Ubuntu, `libibverbs-dev` and `librdmacm-dev` supply them.
-- For real RDMA: an InfiniBand or RoCE port in state `PORT_ACTIVE`, and a memlock limit large enough for the registered-bytes budget.
+- For real RDMA: an InfiniBand or RoCE port in state `PORT_ACTIVE`, and a memlock limit large enough for the arena (64 MiB by default).
 
 The headers are necessary even for a build that only runs over `UCX_TLS=tcp`. The UCX tests and CI run that way with no RDMA hardware.
 
@@ -79,13 +79,13 @@ let velo = Velo::builder()
     .build()
     .await?;
 
-// Owner: stage in registered memory. This call also maps the first arena.
+// Owner: stage in the arena that `build` mapped and registered.
 let handle = velo.register_data_pinned(&payload).await;
 ```
 
 The consumer calls `get`, `get_pinned`, or `get_into` as usual. Register the peers before the first `get`. A `get` to an owner that is not registered yet takes the chunked path.
 
-If the only staging in a process is transparent (large messenger payloads), call `register_data_pinned` once at startup. The transparent stager never maps an arena, so without that call it never uses the RDMA path.
+`build` maps and registers the arena, so transparent staging (large messenger payloads) uses the RDMA path from the first send. `VeloBuilder::rdma_arena_bytes` sets the arena's size. A payload that the arena has no room for is staged on the heap and read chunked.
 
 ## Set the runtime environment
 
@@ -125,7 +125,7 @@ Do not set `UCX_PROTO_ENABLE=n`. It is a common workaround for protocol-v2 fault
 
 6. If the IB partition gives this node partial pkey membership (`0x7fff`), set `UCX_IB_PKEY` explicitly. `UCX_IB_PKEY=auto` needs full membership, and raw verbs works where UCX fails.
 
-Some systems ship a memlock limit of 8 MiB. With that limit, `ibv_reg_mr` fails at 32 MiB, and the first 64 MiB arena cannot map.
+Some systems ship a memlock limit of 8 MiB. With that limit, `ibv_reg_mr` fails at 32 MiB, and the default 64 MiB arena cannot map. Velo then warns at build and stages on the heap.
 
 ## Verify the lane
 
@@ -235,10 +235,9 @@ timeout 300 cargo test -p velo --features ucx,test-helpers --lib transports::ucx
 | Consumer reports `no_offer` | The owner was not registered on the consumer yet (first `get`), or UCX is not registered for the owner. | Register the peer before the first `get`. Make sure that the owner advertises a UCX address. |
 | Owner reports `no_offer` | The consumer sent no offer: it has no UCX, its kill switch is on, or this was the fallback acquire after a failed GET. | Read the consumer's own `path_total` reasons. |
 | Either side reports `kill_switch` | `VELO_RDMA_RENDEZVOUS_DISABLE` is set to an affirmative value, or `RdmaRendezvousConfig::enabled` is `false`. | Unset the variable and restart. |
-| `not_configured` | UCX was added with `add_transport`. | Use `add_ucx_transport`. |
+| `not_configured` | UCX was added with `add_transport`, the arena size is zero, or the arena did not map. | Use `add_ucx_transport`. Read the build's warning for the arena, and check the memlock limit and `registered_bytes_budget`. |
 | Owner reports `draining` | The owner called `begin_drain`. It serves pulls of staged payloads chunked until it shuts down. | Nothing to do. This is expected during a shutdown. |
-| `pool_exhausted` on transparent sends | No arena is mapped. | Call `register_data_pinned` once at startup. |
-| `budget` | The registered-bytes budget is spent. | Raise `RdmaPoolConfig::registered_bytes_budget`, or set `arena_reclaim_after`. |
+| `pool_exhausted` | The arena had no room. | Raise `VeloBuilder::rdma_arena_bytes`, or release handles sooner. |
 | `ibv_reg_mr` fails at 32 MiB | The memlock limit is 8 MiB. | Set `ulimit -l unlimited`, or grant `IPC_LOCK` in a container. |
 | Process abort: `rc_verbs_impl.h:104 Fatal: receive completion ... with error` | A GET used an unusable or stale rkey on InfiniBand. | Report it. The single-use rkey rule was broken, or the TCP-only test above ran on InfiniBand. |
 | Process abort on the owner, over TCP: `ucp_request.inl:356 Fatal: unexpected error: Endpoint timeout`, or `stubs.c:107 Assertion '0' failed` | A puller with software RMA on went away (shut down or crashed) in the middle of a GET. UCX 1.22 aborts while it sends the reply, or while it discards the endpoint that still holds replies. | Find the puller that sets `UCX_PROTO_EMULATION_ENABLE=y`, or that runs an older velo, and turn the emulation off. See [A puller that goes away can abort the owner over TCP](../development/rdma-design.md#a-puller-that-goes-away-can-abort-the-owner-over-tcp). |

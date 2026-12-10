@@ -32,9 +32,9 @@
 //!   copy through the owner's handler.
 //!
 //! The RDMA answer requires four things at once, and any one of them missing
-//! means chunked: the slot is staged in registered memory
-//! ([`Velo::register_data_pinned`](crate::Velo::register_data_pinned) or
-//! `Velo::register_data_in_region`),
+//! means chunked: the slot is staged in the registered arena
+//! ([`Velo::register_data_pinned`](crate::Velo::register_data_pinned), or a
+//! large message sent through the messenger),
 //! the consumer advertised a backend the owner can serve, the payload is at
 //! least [`rdma_min_bytes`](rdma::RdmaRendezvousConfig::rdma_min_bytes), and
 //! neither side has the RDMA path switched off. GET-first and decided at
@@ -124,9 +124,8 @@ pub(crate) struct RendezvousManager {
     messenger_lock: OnceLock<MessengerLink>,
     /// Optional Prometheus metrics.
     metrics: Option<Arc<VeloMetrics>>,
-    /// Stops the lease reaper. Cancelled by `Velo::shutdown` before
-    /// the registration sweep, so the reaper is not force-releasing leases
-    /// while regions are being unmapped underneath them.
+    /// Stops the RDMA lease reaper. Cancelled by `Velo::shutdown` before the
+    /// messenger drain.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     reaper_shutdown: tokio_util::sync::CancellationToken,
     /// One armed fault for the next RDMA transfer. See
@@ -461,7 +460,7 @@ impl RendezvousManager {
             if !ctx.config.enabled {
                 self.store.record_path(RdmaPathReason::KillSwitch);
             } else {
-                match ctx.registry.alloc_pinned(data.len()).await {
+                match ctx.registry.alloc_pinned(data.len()) {
                     Ok(mut buf) => {
                         // `alloc_pinned` hands back exactly the requested
                         // length, so this cannot be a partial copy.
@@ -475,11 +474,7 @@ impl RendezvousManager {
                         );
                     }
                     Err(e) => {
-                        let reason = match e {
-                            rdma::RdmaError::BudgetExceeded { .. } => RdmaPathReason::Budget,
-                            _ => RdmaPathReason::PoolExhausted,
-                        };
-                        self.store.record_path(reason);
+                        self.store.record_path(rdma::refusal_reason(&e));
                         tracing::debug!(
                             bytes = data.len(),
                             error = %e,
@@ -492,22 +487,12 @@ impl RendezvousManager {
         self.register_data(Bytes::copy_from_slice(data))
     }
 
-    /// Stage data in pool memory *without blocking*, for the transparent
-    /// large-payload path.
+    /// Stage data in the arena *without blocking*, for the transparent
+    /// large-payload path, and in plain memory when the arena has no room.
     ///
-    /// Uses only arenas the pool has already mapped
-    /// ([`try_alloc_pinned`](rdma::RdmaRegistry::try_alloc_pinned)) and stages
-    /// in plain memory otherwise. The caller is the messenger's synchronous
-    /// `send_message`, which has no `await` to give and must not grow the pool
-    /// on a send: mapping an arena is an `ibv_reg_mr` whose cost is linear in
-    /// its size.
-    ///
-    /// The consequence, stated plainly: a process whose only staging is
-    /// transparent never maps an arena and therefore never takes the RDMA path.
-    /// The pool is grown by [`register_data_pinned`](Self::register_data_pinned),
-    /// which can await. Warming it from a send in the background was considered
-    /// and rejected — a message send that side-effects a 64 MiB pin on a
-    /// detached task is not something a caller can reason about.
+    /// The caller is the messenger's synchronous `send_message`. The arena is
+    /// mapped and registered at build, so an allocation here costs no
+    /// registration.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub(crate) fn register_data_pinned_sync(
         &self,
@@ -520,66 +505,23 @@ impl RendezvousManager {
         {
             if !ctx.config.enabled {
                 self.store.record_path(RdmaPathReason::KillSwitch);
-            } else if let Some(mut buf) = ctx.registry.try_alloc_pinned(data.len()) {
-                buf.copy_from_slice(&data);
-                return self.stage(
-                    store::SlotBody::Pinned(pinned::PinnedSlot::from_pool(buf, ctx.backend)),
-                    opts,
-                );
             } else {
-                self.store.record_path(RdmaPathReason::PoolExhausted);
+                match ctx.registry.alloc_pinned(data.len()) {
+                    Ok(mut buf) => {
+                        buf.copy_from_slice(&data);
+                        return self.stage(
+                            store::SlotBody::Pinned(pinned::PinnedSlot::from_pool(
+                                buf,
+                                ctx.backend,
+                            )),
+                            opts,
+                        );
+                    }
+                    Err(e) => self.store.record_path(rdma::refusal_reason(&e)),
+                }
             }
         }
         self.stage(store::SlotBody::InMemory(data), opts)
-    }
-
-    /// Backs [`Velo::register_data_in_region`](crate::Velo::register_data_in_region), whose docs
-    /// carry the contract.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub fn register_data_in_region(
-        &self,
-        guard: &rdma::RegionGuard,
-        range: std::ops::Range<u64>,
-    ) -> Result<DataHandle, rdma::RdmaError> {
-        let ctx = self.store.rdma().ok_or(rdma::RdmaError::NotConfigured)?;
-        let len = range
-            .end
-            .checked_sub(range.start)
-            .filter(|len| *len != 0)
-            .ok_or(rdma::RdmaError::OutOfRange)?;
-        if range.end > guard.len() {
-            return Err(rdma::RdmaError::OutOfRange);
-        }
-        let addr = guard
-            .addr()
-            .checked_add(range.start)
-            .ok_or(rdma::RdmaError::OutOfRange)?;
-
-        // Acquire *first*, then check. The guard is what a concurrent
-        // `unregister` waits on, so taking it after the check would leave a gap
-        // in which the whole gate-drain-unmap sequence could run. The read-time
-        // re-check inside the slot is the containment for what remains: a slot
-        // that lands after a drain has already timed out refuses its first read
-        // rather than touching freed memory.
-        let in_flight = guard.in_flight().acquire();
-        if guard.in_flight().is_draining() || guard.is_deregistered() || guard.is_shutting_down() {
-            drop(in_flight);
-            return Err(rdma::RdmaError::ShuttingDown);
-        }
-
-        let remote = guard.remote();
-        Ok(self.stage(
-            store::SlotBody::Pinned(pinned::PinnedSlot::from_region(
-                in_flight,
-                guard.watch(),
-                ctx.backend,
-                addr,
-                len,
-                remote.generation,
-                remote.packed_key,
-            )),
-            None,
-        ))
     }
 
     /// Bind the RDMA registry and start the lease reaper.
@@ -608,25 +550,12 @@ impl RendezvousManager {
         // Half the deadline. The floor keeps a tiny timeout from turning the
         // reaper into a spin. A lease is reaped no earlier than one timeout
         // after its last renewal, and normally within one timeout plus one
-        // reaper period. The period is half the timeout, but at least 10 ms,
-        // and shorter when the arena sweep below needs it. A busy runtime can
-        // delay a sweep further, so this is not a hard bound. For a 1 ms lease
-        // the normal bound is 11 ms. A renewal that arrives after a sweep
-        // found the lease due is refused, and the sweep releases the lease.
-        let lease_period = (config.lease_timeout / 2).max(std::time::Duration::from_millis(10));
-        // The same task also sweeps the arena pool, so it ticks at
-        // whichever of the two duties needs it sooner. One task rather than two
-        // because they have identical lifetimes — both exist exactly when an
-        // RDMA backend does — and identical exits, and because a second timer
-        // would be a second thing to cancel correctly at shutdown.
-        //
-        // Reclamation still runs on the lease cadence when
-        // `arena_reclaim_after` is unset: empty *dedicated* arenas are reclaimed
-        // unconditionally, so the sweep is never a no-op by configuration.
-        let period = match registry.arena_reclaim_after() {
-            Some(after) => lease_period.min((after / 2).max(std::time::Duration::from_millis(10))),
-            None => lease_period,
-        };
+        // reaper period. The period is half the timeout, but at least 10 ms.
+        // A busy runtime can delay a sweep further, so this is not a hard
+        // bound. For a 1 ms lease the normal bound is 11 ms. A renewal that
+        // arrives after a sweep found the lease due is refused, and the sweep
+        // releases the lease.
+        let period = (config.lease_timeout / 2).max(std::time::Duration::from_millis(10));
 
         let ctx = RdmaContext {
             registry: Arc::clone(&registry),
@@ -651,66 +580,16 @@ impl RendezvousManager {
         Ok(())
     }
 
-    /// Stop the lease reaper and release the staging the sweep is waiting for.
+    /// Stop the lease reapers: the RDMA one, and the store's sweep of chunked
+    /// lease deadlines and time-to-live.
     ///
-    /// Called by `Velo::shutdown` immediately before the registration
-    /// sweep, and it does two things.
-    ///
-    /// **The reapers stop**: the RDMA one, and the store's sweep of chunked
-    /// lease deadlines and time-to-live. They force-release leases and drop
-    /// the pinned staging under them, and doing that while the sweep walks
-    /// regions and arenas would have two tasks taking the same memory apart
-    /// from opposite ends. Cancelling is not a join — a tick already in
-    /// progress may still finish — and that overlap is benign: both paths end
-    /// a lease through the same store operations, which are individually
-    /// atomic, and the sweep tolerates a slot disappearing underneath it
-    /// because that is exactly what it is trying to make happen.
-    ///
-    /// The RDMA reaper also sweeps the arena pool, and *that* overlap is closed
-    /// rather than tolerated: `RdmaRegistry::reclaim_idle_arenas` holds an
-    /// admission ticket for its whole run, so the registry's own gate refuses a
-    /// reclaim that starts after the sweep and its drain waits out one already
-    /// running.
-    ///
-    /// **Pinned slots are demoted to the heap.** Each one holds a pool
-    /// suballocation or an in-flight guard on a caller's region, and the
-    /// sweep's drains wait on precisely those. One long-lived anchor would
-    /// otherwise consume the whole shutdown budget on a drain that cannot
-    /// finish, starving every later unmap and the messenger phase after it.
-    ///
-    /// The bytes are *copied to the heap*, not discarded. A chunked pull
-    /// admitted before the gate, or during the drain (the gate lets the pull
-    /// handlers through, and a draining owner answers every acquire chunked),
-    /// is still entitled to finish; dropping its slot would turn a completion
-    /// into "chunk not found" mid-transfer. The copy costs one pass
-    /// over everything staged, transiently, and that is the price of not
-    /// breaking a transfer already in progress.
-    ///
-    /// # What that means for a peer mid-read
-    ///
-    /// A peer's *RDMA* GET reads the staged memory directly, and demotion
-    /// releases it — the heap copy is a different address, and the descriptor
-    /// the peer holds names the old one. That is the owner-side mirror of the
-    /// risk D8 already documents and accepts for a straggling transfer at
-    /// shutdown, and the same behaviour the reaper's force-release already has:
-    /// on RDMA hardware the straggler fails at its own end, and over
-    /// `UCX_TLS=tcp` it is silently lost. Waiting indefinitely on peers that
-    /// may have crashed is what the bounded sweep exists to avoid.
-    ///
-    /// Chunked pulls, by contrast, keep working — which is the whole reason
-    /// demotion is not a drop.
+    /// Called by `Velo::shutdown` before the messenger drain. Cancelling is not
+    /// a join: a tick already running may still finish, and it ends leases
+    /// through the same store operations a release uses.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub(crate) fn shutdown(&self) {
         self.reaper_shutdown.cancel();
         self.store.stop_reaper();
-        let (demoted, dropped) = self.store.demote_pinned_slots();
-        if demoted != 0 || dropped != 0 {
-            tracing::debug!(
-                demoted,
-                dropped,
-                "rendezvous: released pinned staging ahead of the registration sweep"
-            );
-        }
     }
 
     /// Arm one fault on the next RDMA transfer this instance performs.
@@ -899,7 +778,7 @@ impl RendezvousManager {
         let started = Instant::now();
         let result = if self.is_local(&handle) {
             // Local: there is no transfer to make zero-copy, so this is an
-            // acquire plus a copy into a pooled buffer. Offered anyway so a
+            // acquire plus a copy into a arena buffer. Offered anyway so a
             // caller can use one code path for handles that may be either.
             let local_id = self.store.check_handle(&handle)?;
             let lease_id = self
@@ -916,7 +795,7 @@ impl RendezvousManager {
                 .get_data(local_id)
                 .ok_or_else(|| anyhow::anyhow!("slot vanished after lock acquire"))?;
             let ctx = self.store.rdma().ok_or(rdma::RdmaError::NotConfigured)?;
-            let mut buf = ctx.registry.alloc_pinned(data.len()).await?;
+            let mut buf = ctx.registry.alloc_pinned(data.len())?;
             buf.copy_from_slice(&data);
             Ok((buf, lease.disarm()))
         } else {
@@ -947,10 +826,9 @@ impl RendezvousManager {
     ///
     /// # Errors
     ///
-    /// [`NotConfigured`](rdma::RdmaError::NotConfigured) without a UCX
-    /// transport, [`BudgetExceeded`](rdma::RdmaError::BudgetExceeded) over the
-    /// registered-bytes ceiling, [`OutOfRange`](rdma::RdmaError::OutOfRange)
-    /// for a zero length.
+    /// [`NotConfigured`](rdma::RdmaError::NotConfigured) without an arena,
+    /// [`ArenaFull`](rdma::RdmaError::ArenaFull) when the arena has no room,
+    /// [`OutOfRange`](rdma::RdmaError::OutOfRange) for a zero length.
     ///
     /// Unlike the staging APIs there is no fallback here, because there is
     /// nothing to fall back *to*: the caller asked for registered memory
@@ -958,19 +836,17 @@ impl RendezvousManager {
     /// that can live with a copy should use a `Vec` directly, which works and
     /// still rides the RDMA path.
     ///
-    /// Dropping the writer releases its claim on the pool space, but a transfer
-    /// into it that is still outstanding holds a claim of its own — so the
-    /// space comes back when the *later* of the two lets go, and never while a
-    /// NIC write is still landing.
+    /// Dropping the writer releases its claim on the arena space, but a
+    /// transfer into it that is still outstanding holds a claim of its own, so
+    /// the space comes back when the *later* of the two lets go, and never
+    /// while a NIC write is still landing.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub async fn alloc_pinned_writer(
         &self,
         len: usize,
     ) -> Result<write::PinnedWriter, rdma::RdmaError> {
         let ctx = self.store.rdma().ok_or(rdma::RdmaError::NotConfigured)?;
-        Ok(write::PinnedWriter::new(
-            ctx.registry.alloc_pinned(len).await?,
-        ))
+        Ok(write::PinnedWriter::new(ctx.registry.alloc_pinned(len)?))
     }
 
     /// Pull data from a handle into an explicit destination buffer.
@@ -987,10 +863,10 @@ impl RendezvousManager {
     ///
     /// Dropping this future does not stop a transfer already in flight — UCX
     /// cannot recall one — so `dest` may still be written after the drop and
-    /// must be treated as holding unspecified bytes. The destination's own pool
+    /// must be treated as holding unspecified bytes. The destination's own arena
     /// space, where it has some, stays reserved until the backend finishes, so
-    /// a cancelled transfer can never land in memory the pool has since handed
-    /// to somebody else.
+    /// a cancelled transfer can never land in memory the arena has since
+    /// handed to somebody else.
     pub async fn get_into(
         &self,
         handle: DataHandle,
@@ -1232,7 +1108,7 @@ const MIN_LEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(
 /// deadline*, which is how an owner from before the reaper existed answers. So
 /// the owner would arm a deadline the consumer was told did not exist: no
 /// renewal ticker would start, the reaper would force-release the lease while
-/// the GET was still running, and the freed pool slice could be handed to the
+/// the GET was still running, and the freed arena space could be handed to the
 /// next allocation while a peer's NIC was still writing into it. Silent wrong
 /// data, from a config field with no validation on it.
 ///
@@ -1270,7 +1146,7 @@ fn normalize_lease_timeout(configured: std::time::Duration) -> std::time::Durati
 ///
 /// Every `get` variant is *acquire a lease, then do some work, then return the
 /// lease*. Each step between can fail — the slot vanished under the lock, this
-/// instance has no registry to allocate a destination from, the pool refused,
+/// instance has no arena to allocate a destination from, the arena was full,
 /// the caller's buffer was too small — and each failure that returns without
 /// the lease leaves the owner holding a read lock nobody will ever release.
 ///
@@ -1289,8 +1165,7 @@ fn normalize_lease_timeout(configured: std::time::Duration) -> std::time::Durati
 /// A *local* lease is released inline: it is a handful of map operations with
 /// nothing to await, so it cannot fail to happen. A *remote* one needs
 /// `_rv_detach` on the wire, which is async, so `Drop` spawns it on the runtime
-/// captured at construction — the same shape `RegionGuard` uses, and for the
-/// same reason: `Drop` must not block inside a runtime worker.
+/// captured at construction: `Drop` must not block inside a runtime worker.
 ///
 /// The spawn is caught rather than trusted, because `Handle::spawn` panics on a
 /// runtime that has already shut down and a panic inside `Drop` during an
@@ -1305,9 +1180,9 @@ fn normalize_lease_timeout(configured: std::time::Duration) -> std::time::Durati
 ///   drops this guard holding one when the GET ends. If the detach does not
 ///   land, the owner's reaper ends the lease no earlier than one timeout
 ///   after its last renewal, and normally within one timeout plus one reaper
-///   period. The period is half the timeout, but at least 10 ms, and shorter
-///   when the arena sweep needs it. A busy runtime can delay a sweep further,
-///   so this is not a hard bound. For a 1 ms lease the normal bound is 11 ms.
+///   period. The period is half the timeout, but at least 10 ms. A busy
+///   runtime can delay a sweep further, so this is not a hard bound. For a
+///   1 ms lease the normal bound is 11 ms.
 /// - A chunked lease, taken by the fallback or by a `Ready` answer, has a
 ///   deadline too: the bound its fetch asked for (`_rv_lease_ms`), or else
 ///   the owner's `chunked_lease_timeout`, 30 s by default. The owner ends the
@@ -1471,12 +1346,8 @@ impl Drop for LeaseGuard {
     }
 }
 
-/// The RDMA subsystem's periodic tick: force-release expired leases (D8), and
-/// sweep the arena pool for arenas nothing is using.
-///
-/// Two duties in one task because they have the same lifetime — both exist
-/// exactly when an RDMA backend does — the same orderly exit, and the same
-/// backstop. The tick period is the faster of what the two ask for; see
+/// The RDMA subsystem's periodic tick: force-release expired leases (D8),
+/// and sample the backend's region count for its gauge. The period is set in
 /// `set_rdma_context`.
 ///
 /// # Why an RDMA lease has its own deadline
@@ -1518,29 +1389,12 @@ async fn reap_expired_leases(
         }
         let Some(store) = store.upgrade() else { return };
 
-        let registry = registry.upgrade();
-
-        // Pool reclamation before the lease sweep, so a slot released
-        // by *this* tick's force-releases is reclaimed by the next one rather
-        // than being looked at in the same pass it was freed in. Awaiting it
-        // here is what serialises the two duties: an arena unmap and a lease
-        // force-release both take pool state apart, and running them
-        // concurrently would be two tasks doing that from opposite ends for no
-        // benefit at all.
-        if let Some(registry) = &registry {
-            registry.reclaim_idle_arenas().await;
-        }
-
         // Counts the leases it reaps and warns once, as the store's own
         // sweep does: either one can take a lease's bucket.
         store.reap_expired_leases(Instant::now());
         if let Some(m) = store.metrics() {
-            // Sampled on the tick rather than pushed from the registration
-            // paths, so the gauge reads current at scrape time instead of
-            // freezing at whatever the last registration left behind. Read
-            // after the reclaim above, so an arena unmapped by this tick is
-            // already out of the number.
-            if let Some(registry) = &registry
+            // Sampled on the tick, so the gauge reads current at scrape time.
+            if let Some(registry) = registry.upgrade()
                 && let Some(regions) = registry.live_regions()
             {
                 m.set_rdma_live_regions(regions);

@@ -105,17 +105,12 @@ These tests pin the contract:
 | A QUIC close before the peer acknowledged the stream end is counted once; a clean close counts nothing | `a_close_the_peer_did_not_acknowledge_is_counted` and `a_clean_close_counts_no_unacknowledged_close` in `lib/velo/src/transports/quic/tests.rs` |
 | The echo completes the waiting caller | `drain_rejection_echo_completes_awaiter` |
 
-## RDMA registrations go first
+## The RDMA arena is deregistered by teardown
 
-When the RDMA registration layer is installed, shutdown has four steps:
+When the RDMA registration layer is installed, shutdown has three steps:
 
 1. The gate closes. No new request can start. The pull of a payload staged before the drain still passes the gate, but a draining owner answers it chunked, never by RDMA.
-2. The registry sweep runs. New registrations are refused, in-flight transfers drain, and each region and arena is unmapped. Anything staged in registered memory first moves to the heap, so an admitted chunked transfer can finish.
-3. The messenger gate, drain, teardown, and close run as usual.
-4. Each registration that survived step 2 is declared released, but only if the backend reports that nothing is still registered.
+2. The messenger drain, teardown, and close run as usual. UCX teardown destroys the worker, then unmaps the arena, then cleans up the UCX context.
+3. The arena's budget charge is given back, but only if the backend reports that nothing is still registered.
 
-The order of steps 1 and 2 matters. An RDMA GET is issued by the NIC of the peer, so it never shows in the in-flight count of this instance. If the transport stopped first, Velo would unmap memory that a peer is still reading.
-
-Step 4 makes `RegionGuard::deregistered` safe to wait on. After an abnormal teardown, such as a progress thread that panicked, step 4 declares nothing. That memory leaks on purpose, because Velo does not tell a caller to free pages that it cannot prove are released.
-
-Under `ShutdownPolicy::Timeout`, the sweep and the messenger drain share one deadline. Under `WaitForever`, the sweep still uses `RdmaConfig::shutdown_timeout`, so a peer that crashed during a transfer cannot stop shutdown forever. See [Rendezvous and RDMA](rendezvous.md).
+An RDMA GET is issued by the NIC of the peer, so it never shows in the in-flight count of this instance. Only after the worker is destroyed can no GET be served, so the arena stays registered until then. Its pages stay mapped until the last buffer cut from them drops, so a local reader can keep one across shutdown. After an abnormal teardown, such as a progress thread that panicked, step 3 gives nothing back. See [Rendezvous and RDMA](rendezvous.md#shutdown-ordering).

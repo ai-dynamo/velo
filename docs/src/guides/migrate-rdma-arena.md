@@ -1,0 +1,37 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# Move to the fixed RDMA arena of 0.23.0
+
+velo 0.23.0 maps one RDMA arena per instance at build and registers it once. The arena does not grow, and nothing unmaps it before teardown. Caller regions are removed. See [Memory registration](../concepts/rendezvous.md#memory-registration) for why.
+
+## Calls
+
+| 0.22 | 0.23.0 |
+|---|---|
+| `velo.register_external_memory(ptr, len)` or `velo.register_owned(buf)`, then `velo.register_data_in_region(&guard, range)` | `velo.register_data_pinned(&buf[range]).await`. It copies the bytes into the arena. |
+| `RegionGuard`, `RegionWatch`, `Deregistered`, `RegisterOwnedError` | None. |
+| `RdmaError::BudgetExceeded` from `alloc_pinned_writer` when the pool could not grow | `RdmaError::ArenaFull { requested, arena_bytes }` |
+| `RdmaError::NotOwned` | None. |
+
+`RdmaError::NotConfigured` now also means that the arena size is zero, or that the arena did not map.
+
+## Configuration
+
+| 0.22 | 0.23.0 |
+|---|---|
+| `RdmaPoolConfig::initial_arena_bytes`, `max_arena_bytes` | `RdmaPoolConfig::arena_bytes`, 64 MiB by default, or `VeloBuilder::rdma_arena_bytes` |
+| `RdmaPoolConfig::dedicated_arena_min`, `arena_reclaim_after`, `retain_arena_bytes` | None. The arena does not grow or shrink. |
+| `RdmaConfig::shutdown_timeout`, `drop_dereg_timeout` | None. Teardown deregisters the arena after it destroys the UCX worker. |
+
+`registered_bytes_budget` stays. The arena is charged against it at build, and an arena larger than the budget is not mapped.
+
+## Behavior
+
+- `build` maps the arena, so a transparent send takes the RDMA path from the first one. A `register_data_pinned` call at startup to map the first arena is no longer needed.
+- Each instance faults its whole arena in at build: 64 MiB of resident memory by default, and locked memory on an RDMA NIC. Size it with `rdma_arena_bytes`, and give a process that runs many instances a smaller arena.
+- A payload that the arena has no room for is staged on the heap and read chunked. See [the limitation](../appendix/limitations.md#a-payload-larger-than-the-arenas-free-room-is-read-chunked).
+- Shutdown no longer copies pinned slots to the heap. A `PinnedBuf` held across shutdown stays readable until it drops.
+- `velo_rdma_registrations_total` has no `external` kind. `velo_rdma_arena_bytes{tier}` and `velo_rdma_arena_huge_page_bytes` are new.

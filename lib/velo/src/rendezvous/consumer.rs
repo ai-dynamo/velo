@@ -10,14 +10,20 @@
 //!
 //! # Eligibility is decided here, locally, before the acquire (D6)
 //!
-//! The offer that rides the acquire is built from three facts this side already
-//! knows: whether this instance has an RDMA registry, whether its kill switch
-//! is off, and whether the owner is registered on a transport whose key matches
-//! that registry's backend. The last is a lookup in the messenger's own peer
-//! table — the GET rides *this* consumer's UCX endpoint to the owner, so "UCX
-//! is registered for that peer" is the whole condition. UCX does not have to be
-//! the primary transport; a control plane on TCP with UCX beside it is the
-//! expected deployment.
+//! The offer that rides the acquire is built from facts this side already
+//! knows: whether this instance has an RDMA arena, whether its kill switch is
+//! off, whether the arena has room for the handle's length now, and whether the
+//! owner is registered on a transport whose key matches the registry's backend.
+//! The last is a lookup in the messenger's own peer table: the GET rides
+//! *this* consumer's UCX endpoint to the owner, so "UCX is registered for that
+//! peer" is the whole condition. UCX does not have to be the primary
+//! transport. A control plane on TCP with UCX beside it is the expected
+//! deployment.
+//!
+//! The room check reads the handle's length, so a full arena costs no
+//! descriptor, failed allocation and second acquire. It is a hint: another
+//! caller can take the space before the GET's destination is cut, and then
+//! the fallback below runs.
 //!
 //! Nothing is asked of the owner, which is what makes the scheme skew-safe: an
 //! owner that does not understand the offer ignores it and answers chunked.
@@ -121,7 +127,7 @@ impl Consumer {
     ) -> Result<(Bytes, u64)> {
         let client = &manager.client()?;
         let target_worker = handle.owner().worker_id();
-        let offer = rdma_offer(manager, target_worker, &route);
+        let offer = rdma_offer(manager, target_worker, &route, Some(handle.len()));
         let offered = offer.is_some();
         let response = acquire(client, handle, route, offer, lease_timeout).await?;
         let lease = manager.lease_guard_on(handle, response.lease_id(), Some(client), Some(route));
@@ -203,7 +209,7 @@ impl Consumer {
                 .await
                 {
                     // One copy out of registered memory, so the caller holds an
-                    // ordinary `Bytes` with no relationship to the pool and the
+                    // ordinary `Bytes` with no relationship to the arena and the
                     // space goes back immediately. `get_pinned` is the version
                     // that skips this copy.
                     Ok(buf) => Ok((
@@ -252,7 +258,7 @@ impl Consumer {
     /// When the owner answers with a descriptor the NIC writes into the
     /// returned buffer and nothing is copied at all. When it answers chunked —
     /// an in-memory slot, a payload under the threshold, a kill switch — the
-    /// chunks are pulled and then copied into a pooled buffer, so the return
+    /// chunks are pulled and then copied into a arena buffer, so the return
     /// type is the same either way and the caller does not branch.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub(crate) async fn get_pinned(
@@ -262,7 +268,7 @@ impl Consumer {
     ) -> Result<(crate::rendezvous::rdma::PinnedBuf, u64)> {
         let client = &manager.client()?;
         let target_worker = handle.owner().worker_id();
-        let offer = rdma_offer(manager, target_worker, &route);
+        let offer = rdma_offer(manager, target_worker, &route, Some(handle.len()));
         let offered = offer.is_some();
         let response = acquire(client, handle, route, offer, None).await?;
         let lease = manager.lease_guard_on(handle, response.lease_id(), Some(client), Some(route));
@@ -282,7 +288,7 @@ impl Consumer {
                 )
                 .await?;
                 let lease = manager.lease_guard_on(handle, lease_id, Some(client), Some(route));
-                let buf = copy_into_pool(manager, &data).await?;
+                let buf = copy_into_pool(manager, &data)?;
                 Ok((buf, lease.disarm()))
             }
             AcquireResponse::Rdma {
@@ -305,7 +311,7 @@ impl Consumer {
                     Ok(buf) => Ok((buf, lease.map_or(lease_id, super::LeaseGuard::disarm))),
                     Err(reason) => {
                         // The fallback returns a *fresh* lease, and the copy
-                        // below can still fail — a pool under pressure, a
+                        // below can still fail — a full arena, a
                         // registry that has gone away. Guard it, or the failure
                         // holds a chunked lease until the owner reaps it.
                         let (data, lease_id) = fallback_chunked(
@@ -323,7 +329,7 @@ impl Consumer {
                         .await?;
                         let lease =
                             manager.lease_guard_on(handle, lease_id, Some(client), Some(route));
-                        let buf = copy_into_pool(manager, &data).await?;
+                        let buf = copy_into_pool(manager, &data)?;
                         Ok((buf, lease.disarm()))
                     }
                 }
@@ -351,7 +357,7 @@ impl Consumer {
                 .await
                 {
                     Ok(data) => {
-                        let buf = copy_into_pool(manager, &data).await?;
+                        let buf = copy_into_pool(manager, &data)?;
                         Ok((buf, lease.disarm()))
                     }
                     Err(e) => {
@@ -380,7 +386,9 @@ impl Consumer {
     ) -> Result<u64> {
         let client = &manager.client()?;
         let target_worker = handle.owner().worker_id();
-        let offer = rdma_offer(manager, target_worker, &route);
+        // No room check: the destination may be the caller's own registered
+        // writer, which needs no arena space.
+        let offer = rdma_offer(manager, target_worker, &route, None);
         let offered = offer.is_some();
         let response = acquire(client, handle, route, offer, None).await?;
         let lease = manager.lease_guard_on(handle, response.lease_id(), Some(client), Some(route));
@@ -684,29 +692,40 @@ fn rdma_offer(
     _manager: &RendezvousManager,
     _target: WorkerId,
     _route: &TransferRoute,
+    _room_for: Option<u64>,
 ) -> Option<RdmaOffer> {
     None
 }
 
 /// What this consumer can pull with, for an acquire aimed at `target` (D6).
 ///
+/// `room_for` is the length the GET's destination will take from the arena,
+/// or `None` when the caller brings its own destination.
+///
 /// Computed per get rather than cached: peer registration changes over a
 /// process's life, and an offer that outlived the endpoint it was based on
 /// would send the owner down a path this side can no longer walk. See the
-/// module docs for why the three conditions are the whole of eligibility.
+/// module docs for the conditions.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 fn rdma_offer(
     manager: &RendezvousManager,
     target: WorkerId,
     route: &TransferRoute,
+    room_for: Option<u64>,
 ) -> Option<RdmaOffer> {
     let store = manager.data_store();
-    let Some(ctx) = store.rdma() else {
+    let Some(ctx) = store.rdma().filter(|ctx| ctx.registry.has_arena()) else {
         store.record_path(RdmaPathReason::NotConfigured);
         return None;
     };
     if !ctx.config.enabled {
         store.record_path(RdmaPathReason::KillSwitch);
+        return None;
+    }
+    if let Some(len) = room_for
+        && !ctx.registry.could_fit(len)
+    {
+        store.record_path(RdmaPathReason::PoolExhausted);
         return None;
     }
     let messenger = manager.messenger().ok()?;
@@ -816,7 +835,7 @@ impl RdmaFallback {
     }
 }
 
-/// Read the range the owner's descriptor names into a pooled buffer.
+/// Read the range the owner's descriptor names into a arena buffer.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 async fn rdma_pull(
     manager: &RendezvousManager,
@@ -826,8 +845,6 @@ async fn rdma_pull(
     descriptor: &[u8],
     lease_timeout_ms: u64,
 ) -> Result<crate::rendezvous::rdma::PinnedBuf, RdmaFallback> {
-    use crate::rendezvous::rdma::RdmaError;
-
     let (ctx, desc) = decode_for(manager, descriptor)?;
     let len = usize::try_from(desc.len).map_err(|_| {
         RdmaFallback::new(
@@ -839,19 +856,16 @@ async fn rdma_pull(
         )
     })?;
 
-    let buf = ctx.registry.alloc_pinned(len).await.map_err(|e| {
-        let reason = match e {
-            RdmaError::BudgetExceeded { .. } => RdmaPathReason::Budget,
-            _ => RdmaPathReason::PoolExhausted,
-        };
-        RdmaFallback::new(reason, e.to_string())
-    })?;
+    let buf = ctx
+        .registry
+        .alloc_pinned(len)
+        .map_err(|e| RdmaFallback::new(super::rdma::refusal_reason(&e), e.to_string()))?;
 
     let dest = crate::rendezvous::write::RdmaDestination::held(
         buf.backend_region_id(),
         buf.arena_offset(),
         buf.len() as u64,
-        // The transfer's claim on the pool space. If this future is dropped
+        // The transfer's claim on the arena space. If this future is dropped
         // mid-flight, `buf` goes with it but the space does not come back until
         // the backend has finished writing into it.
         buf.hold(),
@@ -908,7 +922,7 @@ async fn rdma_pull_into(
         .await;
     }
 
-    // Otherwise the GET lands in a pooled buffer and is copied once. This is
+    // Otherwise the GET lands in a arena buffer and is copied once. This is
     // still the RDMA path — one memcpy against the several `_rv_pull` round
     // trips the chunked path would have cost — and the destination's own
     // semantics are exactly what they were. A `Vec`, a `BytesMut` and a
@@ -1338,10 +1352,10 @@ async fn chunked_only(
     }
 }
 
-/// Copy bytes the chunked path produced into a pooled buffer, so
+/// Copy bytes the chunked path produced into an arena buffer, so
 /// [`Consumer::get_pinned`] returns the same type whichever way it got them.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
-async fn copy_into_pool(
+fn copy_into_pool(
     manager: &RendezvousManager,
     data: &[u8],
 ) -> Result<crate::rendezvous::rdma::PinnedBuf> {
@@ -1349,7 +1363,7 @@ async fn copy_into_pool(
         .data_store()
         .rdma()
         .ok_or_else(|| anyhow::anyhow!("get_pinned needs an rdma registry on this instance"))?;
-    let mut buf = ctx.registry.alloc_pinned(data.len()).await?;
+    let mut buf = ctx.registry.alloc_pinned(data.len())?;
     buf.copy_from_slice(data);
     Ok(buf)
 }

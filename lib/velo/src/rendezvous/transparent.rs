@@ -7,7 +7,7 @@
 //! A payload over [`DEFAULT_THRESHOLD`] is staged by the sender, replaced in
 //! the frame by a handle, and resolved by the receiver before the handler is
 //! called — so handler code never sees the difference. Where both ends have the
-//! RDMA path and the sender's pool is warm, that resolution is a single GET;
+//! RDMA path and the sender's arena has room, that resolution is a single GET;
 //! otherwise it is the chunked pull it has always been.
 
 use std::sync::Arc;
@@ -56,19 +56,14 @@ impl RendezvousStager {
 impl LargePayloadStager for RendezvousStager {
     /// Stage the payload and return its handle.
     ///
-    /// # Synchronous, and therefore never grows the pool
+    /// # Synchronous, and so it maps nothing
     ///
     /// This runs inside the messenger's `send_message`, which is not `async`.
-    /// Where an RDMA registry exists, the payload is staged in pool memory that
-    /// is *already mapped*, so a consumer can read it with one GET; where no
-    /// mapped arena has room it is staged in plain memory instead, and the
-    /// consumer pulls chunks exactly as before.
-    ///
-    /// Mapping a fresh arena is an `ibv_reg_mr` whose cost is linear in its
-    /// size, so doing one here would put a multi-millisecond stall in the
-    /// middle of a send. A process whose *only* staging is transparent
-    /// therefore never maps an arena and never rides the RDMA path; the pool is
-    /// grown by [`RendezvousManager::register_data_pinned`], which can await.
+    /// Where an RDMA arena exists, the payload is staged in it, so a consumer
+    /// can read it with one GET. The arena is mapped and registered at build,
+    /// because a mapping is an `ibv_reg_mr` whose cost is linear in its size,
+    /// and one here would stall the send. Where the arena has no room, the
+    /// payload is staged in plain memory, and the consumer pulls chunks.
     ///
     /// # Ordering caveat (unchanged)
     ///

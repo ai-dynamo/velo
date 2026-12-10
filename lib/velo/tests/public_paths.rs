@@ -36,7 +36,7 @@ use velo::discovery::{PeerDiscovery, ServiceDiscovery, ServiceEvent};
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 use velo::PinnedWriter;
 #[cfg(all(target_os = "linux", feature = "ucx"))]
-use velo::rendezvous::rdma::{RdmaConfig, RdmaPoolConfig, RdmaRendezvousConfig, RegionGuard};
+use velo::rendezvous::rdma::{PinnedBuf, RdmaConfig, RdmaPoolConfig, RdmaRendezvousConfig};
 use velo::{DataHandle, RdmaDestination, RendezvousWrite};
 
 // Metrics, at its one path.
@@ -67,12 +67,15 @@ fn velo_methods(velo: &velo::Velo, handle: DataHandle) -> (bool, usize, usize) {
     )
 }
 
+/// Staging in the RDMA arena, which replaced the caller's own regions in
+/// 0.23.0. The arena's size is the one pool field left besides the budget.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
-fn region_staging(
-    velo: &velo::Velo,
-    guard: &RegionGuard,
-) -> Result<DataHandle, velo::rendezvous::rdma::RdmaError> {
-    velo.register_data_in_region(guard, 0..1)
+fn arena_staging(builder: velo::VeloBuilder, bytes: u64) -> (velo::VeloBuilder, RdmaPoolConfig) {
+    let pool = RdmaPoolConfig {
+        arena_bytes: bytes,
+        registered_bytes_budget: bytes,
+    };
+    (builder.rdma_arena_bytes(bytes), pool)
 }
 
 #[test]
@@ -80,7 +83,7 @@ fn consumer_paths_resolve() {
     let _ = ticket_fields as fn(&StreamOpenTicket) -> _;
     let _ = velo_methods as fn(&velo::Velo, DataHandle) -> _;
     #[cfg(all(target_os = "linux", feature = "ucx"))]
-    let _ = region_staging as fn(&velo::Velo, &RegionGuard) -> _;
+    let _ = arena_staging as fn(velo::VeloBuilder, u64) -> _;
 
     let handle: Result<DataHandle, velo::ParseHandleError> = "7".parse();
     assert!(matches!(handle, Err(velo::ParseHandleError::Legacy(_))));

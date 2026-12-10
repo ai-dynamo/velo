@@ -4683,6 +4683,7 @@ async fn renewal_rig(messenger_transport: Arc<dyn Transport>) -> RenewalRig {
     let owner = crate::Velo::builder()
         .add_transport(loopback_tcp())
         .add_ucx_transport(src.clone())
+        .rdma_arena_bytes(8 << 20)
         .rdma_config(RdmaConfig {
             rendezvous: RdmaRendezvousConfig {
                 lease_timeout: Duration::from_secs(10),
@@ -4696,6 +4697,7 @@ async fn renewal_rig(messenger_transport: Arc<dyn Transport>) -> RenewalRig {
     let consumer = crate::Velo::builder()
         .add_transport(messenger_transport)
         .add_ucx_transport(dst.clone())
+        .rdma_arena_bytes(8 << 20)
         .build()
         .await
         .unwrap();

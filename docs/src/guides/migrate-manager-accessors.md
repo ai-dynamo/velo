@@ -26,7 +26,7 @@ SPDX-License-Identifier: Apache-2.0
 | Before | After |
 |---|---|
 | `velo.rendezvous_manager().data_store()`, then `ref_decrement(id)` and `try_free(id)` | `velo.unregister_data(handle)` |
-| `velo.rendezvous_manager().register_data_in_region(&guard, range)` | `velo.register_data_in_region(&guard, range)` |
+| `velo.rendezvous_manager().register_data_in_region(&guard, range)` | `velo.register_data_in_region(&guard, range)`. 0.23.0 removes it: see [Move to the fixed RDMA arena of 0.23.0](migrate-rdma-arena.md). |
 | `rendezvous::transparent::DEFAULT_THRESHOLD` as the size above which a payload is staged | `velo.staging_threshold()` |
 | `velo.rendezvous_manager().register_data(bytes)`, `get`, `detach`, `release`, `ref_handle`, `metadata` | the `Velo` method of the same name |
 
@@ -60,7 +60,7 @@ impl Drop for Staged {
 }
 ```
 
-For a slot staged with `register_data_in_region`, freeing the slot gives back its hold on the region. `RegionGuard::unregister` then does not wait for that slot.
+For a slot staged with `register_data_in_region` (removed in 0.23.0), freeing the slot gives back its hold on the region. `RegionGuard::unregister` then does not wait for that slot.
 
 ### The staging threshold
 

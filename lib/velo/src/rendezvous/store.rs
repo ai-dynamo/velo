@@ -101,8 +101,8 @@ pub(crate) enum StageMode {
 ///
 /// # Why the pinned variant is feature-gated rather than always present
 ///
-/// `PinnedSlot` owns a pool allocation or an external-region guard, both of
-/// which only exist when there is an RDMA backend to have registered them. A
+/// `PinnedSlot` owns an arena allocation, which exists only when there is an
+/// RDMA backend to have registered the arena. A
 /// variant that could never be constructed would still force every match here
 /// to carry an arm for it, and every one of those arms would be dead code
 /// asserting something impossible. Gating the variant instead means the
@@ -616,8 +616,8 @@ impl DataStore {
     /// Register an already-built body and return its handle, with a new
     /// anchor id.
     ///
-    /// The staging path — pool, external region, or plain bytes — decides the
-    /// body; everything after that is the same slot.
+    /// The staging path, arena or plain bytes, decides the body. Everything
+    /// after that is the same slot.
     pub(crate) fn register_body(
         &self,
         body: SlotBody,
@@ -1230,85 +1230,6 @@ impl DataStore {
         let chunk = self.get_chunk(transfer_id, chunk_index)?;
         self.renew_lease(lease_id);
         Some(chunk)
-    }
-
-    /// Move every slot out of registered memory and into the heap, releasing
-    /// what the registration layer is waiting on.
-    ///
-    /// Called once, from `RendezvousManager::shutdown`, before the registration
-    /// sweep. A pinned body holds a pool suballocation and, for an anchor
-    /// inside a caller's region, the in-flight guard that region's
-    /// deregistration waits on. Without releasing those, a single long-lived
-    /// anchor burns the *entire* shutdown budget on a drain that can never
-    /// finish, and every unmap behind it — and the messenger phase after that —
-    /// is starved.
-    ///
-    /// # Demoted, not dropped
-    ///
-    /// The body is replaced with a heap copy of the same bytes rather than
-    /// removed. The messenger has only just gated *new* inbound requests; a
-    /// chunked pull admitted before that gate is still entitled to finish, and
-    /// dropping the slot underneath it would turn a completion into "chunk not
-    /// found" mid-transfer. Demotion keeps the slot, its transfer state and its
-    /// data exactly where the puller expects them, and still hands the sweep
-    /// back everything it was waiting for.
-    ///
-    /// A slot whose region has already gone is dropped, because there is
-    /// nothing left to copy — an in-flight pull against it was going to fail
-    /// either way.
-    ///
-    /// # It costs memory, once
-    ///
-    /// Every staged pinned byte is copied to the heap here. That is the price
-    /// of not breaking an admitted pull, it is bounded by what was staged, and
-    /// it is transient: the copies go when the slots do.
-    ///
-    /// Returns `(demoted, dropped)`.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub(crate) fn demote_pinned_slots(&self) -> (usize, usize) {
-        // Collected first: the copy below happens under a *read* guard on the
-        // slot, and taking that while iterating the same map would hold a shard
-        // lock across every copy in it.
-        let pinned: Vec<AnchorId> = self
-            .slots
-            .iter()
-            .filter(|entry| matches!(entry.value().body, SlotBody::Pinned(_)))
-            .map(|entry| *entry.key())
-            .collect();
-
-        let (mut demoted, mut dropped) = (0usize, 0usize);
-        for local_id in pinned {
-            // Read under a shared guard, so a concurrent `get_chunk` on the
-            // same shard is not blocked by the copy. Chunk-gated, so a large
-            // anchor does not park a deregistration either.
-            let copied = self.slots.get(&local_id).and_then(|slot| match &slot.body {
-                SlotBody::Pinned(pinned) => Some(pinned.to_bytes()),
-                SlotBody::InMemory(_) => None,
-            });
-            match copied {
-                Some(Some(bytes)) => {
-                    if let Some(mut slot) = self.slots.get_mut(&local_id)
-                        && matches!(slot.body, SlotBody::Pinned(_))
-                    {
-                        // The pinned body drops here, which is what releases
-                        // the pool suballocation and the region's in-flight
-                        // guard.
-                        slot.body = SlotBody::InMemory(bytes);
-                        demoted += 1;
-                    }
-                }
-                // The region behind it is already released, so there is nothing
-                // to preserve and nothing an in-flight pull could have read.
-                Some(None) => {
-                    if self.slots.remove(&local_id).is_some() {
-                        self.note_slot_removed();
-                        dropped += 1;
-                    }
-                }
-                None => {}
-            }
-        }
-        (demoted, dropped)
     }
 
     /// Remove all transfers associated with a given lease ID.

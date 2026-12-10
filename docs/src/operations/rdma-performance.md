@@ -96,7 +96,7 @@ Two caveats limit the comparison:
 | 1 MiB | 50.27 / 49.82 / 49.92 µs | about 19.6 GiB/s |
 | 16 MiB | 443.2 / 441.9 / 442.1 µs | about 35.3 GiB/s |
 
-Registration costs 43 to 266 µs. It is not the bottleneck of a warm transfer, because the pool registers an arena once and many transfers use it. A registration per transfer adds this cost to every transfer, so pre-registered arenas stay the right design.
+Registration costs 43 to 266 µs. It is not the bottleneck of a warm transfer, because the arena is registered once and many transfers use it. A registration per transfer adds this cost to every transfer, so pre-registered arenas stay the right design.
 
 An earlier probe measured `ucp_mem_map` much higher on a different host: 161 to 805 µs for 4 KiB to 16 MiB, and 3.2 ms at 100 MiB. That probe ran on x86_64 (DGX B200, ConnectX-7 InfiniBand, MLNX OFED 25.07) with UCX 1.22.0 built on the node. The two results use different hosts, CPU architectures, driver stacks, and memory domains. They are not reconciled.
 

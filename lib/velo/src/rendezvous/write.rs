@@ -33,7 +33,7 @@ pub trait RendezvousWrite {
     /// Defaulted to `None`, and every ordinary destination keeps the default: a
     /// `Vec<u8>` is not registered memory and cannot become registered memory
     /// by being asked nicely. Those destinations still benefit from the RDMA
-    /// path — `get_into` reads into a pooled buffer and copies once, which is
+    /// path — `get_into` reads into a arena buffer and copies once, which is
     /// one memcpy against several chunk round trips — they just do not get the
     /// zero-copy version.
     ///
@@ -65,7 +65,7 @@ pub struct RdmaDestination<'a> {
     region_id: u64,
     offset: u64,
     capacity: u64,
-    /// Keeps the destination's suballocation out of the pool's free list until
+    /// Keeps the destination's suballocation out of the arena's free list until
     /// the *backend* reports the transfer finished.
     ///
     /// Without it, a caller that drops its `get_into` future would return the
@@ -91,7 +91,7 @@ impl RdmaDestination<'_> {
     /// backend would refuse — but only after the acquire had already committed
     /// to the RDMA path.
     /// Describe a registered destination, and hand the transfer the
-    /// reservation that keeps it out of the pool's free list.
+    /// reservation that keeps it out of the arena's free list.
     ///
     /// There is deliberately no unheld constructor: every destination velo
     /// builds is one an outstanding transfer must be able to outlive, and a
@@ -199,7 +199,7 @@ impl RendezvousWrite for Vec<u8> {
     }
 }
 
-/// A [`RendezvousWrite`] destination cut from the RDMA pool, so a
+/// A [`RendezvousWrite`] destination cut from the RDMA arena, so a
 /// `get_into` lands the bytes without a copy.
 ///
 /// Obtained from [`Velo::alloc_pinned_writer`](crate::Velo::alloc_pinned_writer).
@@ -208,14 +208,14 @@ impl RendezvousWrite for Vec<u8> {
 /// still implements the chunked path, so the same value works whichever way the
 /// owner answers.
 ///
-/// Holding one holds pool space; drop it or take the buffer with
+/// Holding one holds arena space; drop it or take the buffer with
 /// [`into_inner`](Self::into_inner) once the bytes have been consumed.
 ///
 /// # Dropping it does not cancel a transfer into it
 ///
 /// If a `get_into` future is dropped while its transfer is outstanding, the
 /// transfer still completes — that is UCX's contract, not a choice — and the
-/// destination's pool space stays reserved until it does. What the writer holds
+/// destination's arena space stays reserved until it does. What the writer holds
 /// is one claim among two; releasing it early is safe and simply does not free
 /// anything yet. The bytes may still change after the future is dropped, so a
 /// writer recovered from a cancelled transfer must be treated as having
@@ -236,7 +236,7 @@ impl PinnedWriter {
         self.buf.len()
     }
 
-    /// Whether the destination is empty. Never true: the pool refuses
+    /// Whether the destination is empty. Never true: the arena refuses
     /// zero-length allocations.
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
@@ -273,7 +273,7 @@ impl std::fmt::Debug for PinnedWriter {
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 impl RendezvousWrite for PinnedWriter {
-    /// Fixed-size, like `&mut [u8]`: the destination is a pool allocation and
+    /// Fixed-size, like `&mut [u8]`: the destination is an arena allocation and
     /// cannot grow, so a chunk past the end is an error rather than a resize.
     fn write_chunk(&mut self, offset: usize, data: &[u8]) -> Result<()> {
         let end = offset

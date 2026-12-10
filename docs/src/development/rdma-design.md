@@ -53,7 +53,7 @@ Notifications arrived byte-exact up to 8 MiB, so NIXL works. It has the wrong sh
 
 An earlier rendezvous prototype on NIXL had these faults. The current design avoids each one:
 
-- A 64 MiB arena that returned a hard error when full. Now, pool exhaustion falls back to chunked.
+- A 64 MiB arena that returned a hard error when full. Now, a full arena falls back to chunked.
 - Three slot fields (a mode flag, an optional descriptor, an optional buffer) for one fact. Every combination was representable, and one was meaningful. Now, `SlotBody` is an enum and `StageMode` derives from it.
 - Pinned slots refused non-RDMA readers. Now, every pinned slot serves the chunked path.
 - `velo_nixl::MemType` on the wire. Now, no backend type crosses the wire. The descriptor carries a backend discriminator and opaque key bytes.
@@ -83,7 +83,7 @@ Letting UCX move large Active Messages with its internal rendezvous speeds up pu
 ### Other rejected choices
 
 - **`rdma_cm` for connection setup** (ibverbs design). It needs IPoIB or ibacm for address resolution on native InfiniBand, caps private data at 56 B, and brings its own event state machine. A 50-line exchange over the TCP infrastructure that velo already has is simpler.
-- **Inactivity timers on memory registrations.** A timer that evicts a registration while a peer holds its descriptor creates a stale key. UCX rcache, libfabric, MPICH, and NCCL all evict by byte or count ceiling. Timers apply only to empty arenas and to endpoints.
+- **Inactivity timers on memory registrations.** A timer that evicts a registration while a peer holds its descriptor creates a stale key. UCX rcache, libfabric, MPICH, and NCCL all evict by byte or count ceiling. The arena is never evicted, and the one timer applies to endpoints.
 - **`moka` for a future registration cache.** Since 0.12 it has no background threads, so time-to-idle eviction and eviction listeners fire only when something touches the cache. An idle process never evicts. `quick_cache` with a byte weigher and a pinned-while-in-flight lifecycle fits.
 - **Per-slot registration by default.** Registering arbitrary caller `Bytes` in place is unsound as a default. The provenance is unknown, UCX pins outward past what the caller owns, and `from_static` and sub-slices exist.
 - **`--disable-logging` in the UCX build.** It does not remove logging, it only lowers the maximum level. `UCX_LOG_LEVEL=debug` is the only field diagnostic for a half-initialized link.
@@ -225,9 +225,9 @@ Two things keep it out of reach, and the syntactic rkey pre-parse is not one of 
 
 The pre-parse checks framing. A stale rkey with perfect framing passes it. Consequences:
 
-- The shutdown straggler, the reaper force-release, and shutdown demotion all release memory under a peer that can still hold a descriptor. On InfiniBand that peer's GET can abort the peer's process, not only fail.
+- The reaper force-release frees a slot's arena space under a peer that can still hold a descriptor. The arena stays registered, so that peer's GET reads mapped memory, which by then can hold another slot's bytes.
 - The reaper force-release also frees a slot whose owner has already dropped its reference, when it reaps the slot's last lease. A reaped lease does not prove that the GET finished, so the same risk applies.
-- A consumer-side rkey cache removes both safety legs at once. It makes an rkey outlive its operation, and it skips revalidation. Arena reclamation is safe only because an empty arena has no live descriptor, and a cached rkey breaks that too. An rkey cache is a safety change, not a profile-gated optimization.
+- A consumer-side rkey cache removes both safety legs at once. It makes an rkey outlive its operation, and it skips revalidation. An rkey cache is a safety change, not a profile-gated optimization.
 - The `mlx5` completion path differs from `rc_verbs`. This finding needs a rerun on the accelerated lane.
 
 ## The mlx5 link-order defect
@@ -360,7 +360,7 @@ Registration against `memcpy`, B200, median of 101, memory touched first:
 | 1 MiB | 36.3 µs | 18.7 µs | 12.5 µs | 27.5 to 35.8 µs |
 | 8 MiB | 250.9 µs | 36.5 µs | 12.9 µs | 486 to 494 µs |
 
-Copying into a pre-registered pool beats register-then-transfer below about 0.5 MiB for a cold source and about 2 MiB for a cache-resident source. The `memcpy` cache cliff (76 to 17 GB/s) sets that crossover, not the registration cost. With 4 KiB pages, deregistration grows to 561 µs at 64 MiB, so pools use huge pages. UCX's cost model (16 µs plus 0.06 ns per byte) is about 2x pessimistic on this hardware.
+Copying into a pre-registered arena beats register-then-transfer below about 0.5 MiB for a cold source and about 2 MiB for a cache-resident source. The `memcpy` cache cliff (76 to 17 GB/s) sets that crossover, not the registration cost. With 4 KiB pages, deregistration grows to 561 µs at 64 MiB, so the arena uses huge pages. UCX's cost model (16 µs plus 0.06 ns per byte) is about 2x pessimistic on this hardware.
 
 Other measured facts: one queue pair costs 8.2 KB of host memory at depth 4 or less, and 16.2 KB at depth 16 (12.2 KB with an SRQ). Implicit on-demand paging (one key for the whole address space) works on CX-7 with an 11 ms one-time cost. It is a capability probe only, never the default.
 

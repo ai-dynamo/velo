@@ -49,7 +49,7 @@ Where an item had several paths, the path that consumers use stays. The others a
 |---|---|---|
 | `DataHandle`, `DataMetadata`, `RegisterOptions`, `RendezvousWrite` | `velo::X` | `velo::rendezvous::X`, and `velo::rendezvous::{handle, protocol, store, write}::X` |
 | `PinnedWriter`, `RdmaDestination` | `velo::X` | `velo::rendezvous::write::X` |
-| `RegionGuard`, `RegionWatch`, `Deregistered`, `PinnedBuf`, `RdmaConfig`, `RdmaError`, `RdmaPoolConfig`, `RdmaRendezvousConfig`, `RegisterOwnedError` | `velo::rendezvous::rdma::X` | `velo::X` |
+| `PinnedBuf`, `RdmaConfig`, `RdmaError`, `RdmaPoolConfig`, `RdmaRendezvousConfig` | `velo::rendezvous::rdma::X` | `velo::X` |
 | `VeloMetrics` | `velo::observability::VeloMetrics` | `velo::VeloMetrics` |
 | `Transport`, `ShutdownPolicy`, `AdmissionState` | `velo::X` | `velo::transports::X` |
 | `InterfaceEndpoint`, `InterfaceFilter`, `parse_endpoints` and the other interface helpers | `velo::transports::utils::interfaces::X` | `velo::transports::X`, `velo::transports::utils::X` |
@@ -65,7 +65,7 @@ Where an item had several paths, the path that consumers use stays. The others a
 | Item | Use instead |
 |---|---|
 | `AnchorManager`, `AnchorManagerBuilder`, `Velo::anchor_manager()` | The anchor methods on `Velo`. See [Move off the manager accessors](migrate-manager-accessors.md). |
-| `RendezvousManager`, `Velo::rendezvous_manager()`, `rendezvous::store::DataStore` | The rendezvous methods on `Velo`, such as `unregister_data` and `register_data_in_region`. |
+| `RendezvousManager`, `Velo::rendezvous_manager()`, `rendezvous::store::DataStore` | The rendezvous methods on `Velo`, such as `unregister_data` and `register_data_pinned`. |
 | `rendezvous::transparent::DEFAULT_THRESHOLD` | `Velo::staging_threshold()` |
 | `StageMode` | `DataMetadata::pinned`. Nothing public took or returned `StageMode`. |
 | `TcpFrameTransport`, `GrpcFrameTransport` | `StreamConfig` with `VeloBuilder::stream_config`, or `VeloBuilder::stream_bind_addr`. Nothing public took either type. |
@@ -91,4 +91,4 @@ The moves below come from the consumer trees as of 0.22.1. They cover the paths 
 | dynamo-http-endpoints | Nothing in the map. Its `velo_hub::velo` paths stay. |
 | kvbm | Nothing in the map. It keeps `velo::discovery::PeerDiscovery` and the root stream types. It implements only `PeerDiscovery` from velo-ext, which 0.6.0 does not change. |
 | rhino | `crates/rhino-bootstrap/tests/velo_world.rs`: `velo::streaming::{StreamAnchorHandle, StreamFrame}` to `velo::X`. It keeps `velo::discovery::PeerDiscovery`. |
-| deepseek-ultrafast | `crates/kv-transfer/src/rdma.rs`: `velo::rendezvous::store::DataStore` is gone. Use `Velo::unregister_data` for the owner's release. A test that built a handle from a store must stage its bytes with `Velo::register_data` and use the handle that it returns, because 0.23.0 removes `DataHandle::pack`. See [Move to the rendezvous handle of 0.23.0](migrate-rendezvous-handle.md). The RDMA types keep `velo::rendezvous::rdma::X`, and `PinnedWriter`, `RendezvousWrite` and `RdmaDestination` keep `velo::X`. |
+| deepseek-ultrafast | `crates/kv-transfer/src/rdma.rs`: `velo::rendezvous::store::DataStore` is gone. Use `Velo::unregister_data` for the owner's release. A test that built a handle from a store must stage its bytes with `Velo::register_data` and use the handle that it returns, because 0.23.0 removes `DataHandle::pack`. See [Move to the rendezvous handle of 0.23.0](migrate-rendezvous-handle.md). The RDMA types keep `velo::rendezvous::rdma::X`, and `PinnedWriter`, `RendezvousWrite` and `RdmaDestination` keep `velo::X`. 0.23.0 removes the caller regions (`RegionGuard`, `register_data_in_region`): see [Move to the fixed RDMA arena of 0.23.0](migrate-rdma-arena.md). |
