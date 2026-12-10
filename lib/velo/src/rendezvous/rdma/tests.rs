@@ -213,6 +213,47 @@ async fn alloc_refuses_zero_length() {
     assert_eq!(registry.alloc_pinned(0).err(), Some(RdmaError::OutOfRange));
 }
 
+/// The default arena is 64 MiB. A transfer that does not fit goes chunked,
+/// which took 3.1x the time of RDMA at 1 MiB and 5.0x at 4 MiB on the
+/// InfiniBand pair in rdma-performance.md. So the size decides which transfers
+/// are fast. Time both paths on InfiniBand before you change it.
+#[test]
+fn the_default_arena_is_64_mib() {
+    assert_eq!(RdmaPoolConfig::default().arena_bytes, 64 << 20);
+}
+
+/// One payload can take a whole power-of-two arena, but not always the whole
+/// of an arena of another size.
+///
+/// `offset-allocator` rounds a request up to a size class, and files a free
+/// range under the class at or below its size. The classes near 1 MiB are
+/// 1 MiB and 1,152 KiB. So an arena of 17 x 64 KiB (1,088 KiB) holds one
+/// payload of 1 MiB, but refuses one granule more while 64 KiB is still free.
+/// That size is a multiple of 64 KiB and under one huge page, so the arena maps
+/// at exactly this size on hosts with 4 KiB or 64 KiB pages.
+#[tokio::test]
+async fn one_payload_fills_a_power_of_two_arena_but_not_any_other_size() {
+    {
+        let (_backend, registry) = mock_registry(SMALL_ARENA).await;
+        assert!(
+            registry.alloc_pinned(SMALL_ARENA as usize).is_ok(),
+            "a power-of-two arena refused one payload of its own size"
+        );
+    }
+
+    let (_backend, registry) = mock_registry(17 * 64 * 1024).await;
+    let one_granule_more = (1 << 20) + GRANULE;
+    assert!(!registry.could_fit(one_granule_more as u64));
+    assert!(matches!(
+        registry.alloc_pinned(one_granule_more),
+        Err(RdmaError::ArenaFull { .. })
+    ));
+    assert!(registry.could_fit(1 << 20));
+    registry
+        .alloc_pinned(1 << 20)
+        .expect("1 MiB is a size class");
+}
+
 /// The arena does not grow: once full it refuses with `ArenaFull`, and space
 /// a dropped buffer gives back is reused with no new registration.
 ///

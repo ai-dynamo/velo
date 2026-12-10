@@ -27,7 +27,7 @@ This chapter records measured numbers for the rendezvous RDMA path, with the set
 
 ## Cold pair: one transfer per process pair
 
-Each rep started a fresh owner process and a fresh consumer process, one on each node, with the `rendezvous_rdma_two_proc` example. There were 5 reps per cell. The time is the example's own `velo.get()` measurement: the acquire round trip, the transfer, and the copy out of registered memory. `release` is not included. The chunked baseline ran with `VELO_RDMA_RENDEZVOUS_DISABLE=1`.
+Each rep started a fresh owner process and a fresh consumer process, one on each node, with the `rendezvous_rdma_two_proc` example. There were 5 reps per cell. The time is the example's own `velo.get()` measurement: the acquire round trip, the transfer, and the copy out of registered memory. `release` is not included. The chunked baseline ran with `VELO_RDMA_RENDEZVOUS_DISABLE=1`. These runs predate the fixed arena. The example now sizes each side's arena for the payload: a power of two, and at least 64 MiB. With the default 64 MiB arena, the 256 MiB row would go chunked.
 
 | Payload | RDMA `get()` median | Chunked `get()` median |
 |---|---|---|

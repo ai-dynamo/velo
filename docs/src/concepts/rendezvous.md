@@ -287,8 +287,9 @@ Velo sets `UCX_RCACHE_ENABLE=n` and `UCX_MEM_EVENTS=n` by default, so UCX instal
 
 - Each instance maps one arena at build, of `arena_bytes` (64 MiB by default), and registers it once: one `ucp_mem_map` and one packed rkey. `VeloBuilder::rdma_arena_bytes` sets the size. Zero maps no arena and turns RDMA staging off.
 - The arena does not grow, and nothing unmaps it before teardown. A request that it has no room for is refused with `RdmaError::ArenaFull`. Staging then goes to the heap, and the read goes chunked.
-- Inside the arena, `offset-allocator` hands out 4 KiB granules in O(1). Its float bins waste at most about 12.5%.
-- The suballocator node pool is sized to the granule count, about 28 bytes per granule (0.7% of the arena). A smaller node pool makes a fragmented arena report "full" while it still has room.
+- Inside the arena, `offset-allocator` hands out 4 KiB granules in O(1). It counts granules in a `u32`, so an arena can be at most 16 TiB.
+- The suballocator rounds a request up to a size class, and the classes are 7% to 12.5% apart. So one payload needs a free range up to 12.5% larger than itself. An arena whose size is a power of two, as the default is, holds one payload as large as the arena. A 100 MiB arena holds one payload of at most 96 MiB.
+- The suballocator node pool is sized to the granule count, about 32 bytes per granule (0.8% of the arena). A smaller node pool makes a fragmented arena report "full" while it still has room.
 - The free token (the private `Allocation` inside a `PinnedBuf`) and the wire descriptor are different values. A peer with a descriptor can read the range. It cannot free it, and the descriptor does not keep it alive.
 
 A stable registration keeps the arena's key valid while the UCX worker runs. A late GET then reads mapped memory, not a deregistered range, which on InfiniBand aborts the process (see [RDMA design](../development/rdma-design.md#a-stale-rkey-aborts-the-process-on-infiniband)). Rejected: a pool that grows by arenas and unmaps empty ones after an idle time. Each unmap could come under a late GET.

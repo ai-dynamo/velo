@@ -70,8 +70,13 @@ pub struct RdmaPoolConfig {
     /// [`Velo::alloc_pinned_writer`](crate::Velo::alloc_pinned_writer))
     /// fail with [`RdmaError::NotConfigured`].
     ///
-    /// The suballocator keeps about 28 bytes of metadata per 4 KiB granule,
-    /// about 0.7% of the arena.
+    /// The suballocator rounds a request up to a size class, and the classes
+    /// are 7% to 12.5% apart. So one payload needs a free range up to 12.5%
+    /// larger than itself. An arena whose size is a power of two holds one
+    /// payload as large as the arena.
+    ///
+    /// The suballocator keeps about 32 bytes of metadata per 4 KiB granule
+    /// (a node and a free-list entry), about 0.8% of the arena.
     pub arena_bytes: u64,
     /// Ceiling on registered bytes. The arena counts against it, so an arena
     /// larger than this is not mapped.

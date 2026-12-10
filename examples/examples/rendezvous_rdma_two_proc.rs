@@ -57,6 +57,8 @@ use velo::transports::tcp::TcpTransportBuilder;
 use velo::{DataHandle, PeerInfo, ShutdownPolicy, Velo};
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
+use velo::rendezvous::rdma::{RdmaConfig, RdmaPoolConfig};
+#[cfg(all(target_os = "linux", feature = "ucx"))]
 use velo::transports::ucx::UcxTransportBuilder;
 
 /// How long either side waits for the other to appear.
@@ -92,7 +94,7 @@ struct Args {
 #[derive(Serialize, Deserialize)]
 struct OwnerCard {
     peer: PeerInfo,
-    /// The staged payload's handle, as its `u128` decimal form.
+    /// The staged payload's handle, in its `Display` form.
     handle: String,
     size: usize,
 }
@@ -163,11 +165,11 @@ async fn run(args: Args) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 async fn owner(args: Args) -> Result<()> {
-    let (velo, registry) = build().await?;
+    let (velo, registry) = build(args.size).await?;
 
     // Staged in registered memory, so a capable consumer can read it with one
-    // GET. This never fails: under pool pressure it stages in plain memory and
-    // the consumer pulls chunks instead.
+    // GET. This never fails: when the arena has no room it stages in plain
+    // memory and the consumer pulls chunks instead.
     let payload = pattern(args.size);
     let handle = velo.register_data_pinned(&payload).await;
     let staged_pinned = velo.metadata(handle).await?.pinned;
@@ -219,7 +221,7 @@ async fn owner(args: Args) -> Result<()> {
 
 async fn consumer(args: Args) -> Result<()> {
     let card: OwnerCard = await_card(&args.dir.join("owner.json")).await?;
-    let (velo, registry) = build().await?;
+    let (velo, registry) = build(args.size).await?;
 
     let owner_instance = card.peer.instance_id();
     velo.register_peer(card.peer)?;
@@ -283,7 +285,10 @@ async fn consumer(args: Args) -> Result<()> {
 /// messages; the RDMA path only needs UCX to be *registered* for the peer,
 /// which is what makes "control plane on TCP" a supported deployment rather
 /// than a compromise.
-async fn build() -> Result<(Velo, Registry)> {
+///
+/// Each side sizes its RDMA arena for the one payload, so a payload larger than
+/// the default arena still takes the fast path.
+async fn build(size: usize) -> Result<(Velo, Registry)> {
     let registry = Registry::new();
     let metrics = Arc::new(VeloMetrics::register(&registry)?);
 
@@ -296,13 +301,24 @@ async fn build() -> Result<(Velo, Registry)> {
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     let velo = {
         let ucx = Arc::new(UcxTransportBuilder::new().build()?);
+        let arena = arena_for(size);
+        let pool = RdmaPoolConfig {
+            arena_bytes: arena,
+            registered_bytes_budget: arena.max(RdmaPoolConfig::default().registered_bytes_budget),
+        };
         Velo::builder()
             .metrics(metrics)
             .add_transport(tcp)
             .add_ucx_transport(ucx)
+            .rdma_config(RdmaConfig {
+                pool,
+                ..RdmaConfig::default()
+            })
             .build()
             .await?
     };
+    #[cfg(not(all(target_os = "linux", feature = "ucx")))]
+    let _ = size;
     #[cfg(not(all(target_os = "linux", feature = "ucx")))]
     let velo = {
         // Without the feature there is no RDMA path to demonstrate; the example
@@ -316,6 +332,16 @@ async fn build() -> Result<(Velo, Registry)> {
     };
 
     Ok((velo, registry))
+}
+
+/// An arena for one payload of `size` bytes: at least the default 64 MiB, and a
+/// power of two. The suballocator rounds a request up to a size class, so an
+/// arena of exactly `size` bytes can be too small for a payload of that size.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+fn arena_for(size: usize) -> u64 {
+    (size as u64)
+        .next_power_of_two()
+        .max(RdmaPoolConfig::default().arena_bytes)
 }
 
 // ---------------------------------------------------------------------------
