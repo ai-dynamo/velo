@@ -33,7 +33,7 @@ pub trait RendezvousWrite {
     /// Defaulted to `None`, and every ordinary destination keeps the default: a
     /// `Vec<u8>` is not registered memory and cannot become registered memory
     /// by being asked nicely. Those destinations still benefit from the RDMA
-    /// path — `get_into` reads into a arena buffer and copies once, which is
+    /// path — `get_into` reads into an arena buffer and copies once, which is
     /// one memcpy against several chunk round trips — they just do not get the
     /// zero-copy version.
     ///

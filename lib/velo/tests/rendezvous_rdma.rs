@@ -1241,6 +1241,42 @@ async fn a_reader_with_a_full_arena_reads_chunked() {
     shutdown(pair).await;
 }
 
+/// A `get_into` a plain `Vec` needs arena room too. Its GET lands in an arena
+/// buffer and is copied out, so a reader with a full arena must not offer RDMA.
+/// If it does, the owner grants a descriptor, the reader finds no buffer, gives
+/// the lease back and acquires again for the chunked read: one more round trip
+/// and a payload-sized copy on every such transfer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_with_a_full_arena_reads_into_a_vec_chunked() {
+    let pair = Pair::with_configs(None, Some(one_cut_arena())).await;
+    let _full = pair
+        .consumer
+        .velo
+        .alloc_pinned_writer(CUT)
+        .await
+        .expect("fill the arena");
+
+    let payload = pattern(512 * 1024);
+    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    let mut dest: Vec<u8> = Vec::new();
+    let lease = pair
+        .consumer
+        .velo
+        .get_into(handle, &mut dest)
+        .await
+        .expect("get_into a Vec");
+    assert_pattern(&dest, payload.len());
+    assert_eq!(pair.consumer.path_count("pool_exhausted"), 1);
+    assert_eq!(pair.owner.path_count("no_offer"), 1);
+    assert_eq!(
+        pair.owner.path_count("ok"),
+        0,
+        "the owner must not grant an RDMA read the reader has no room for"
+    );
+    pair.consumer.velo.release(handle, lease).await.unwrap();
+    shutdown(pair).await;
+}
+
 /// A `get` that fails after taking the lease still gives the lease back.
 ///
 /// The failure here is the *documented* one: `get_pinned` needs a registry to

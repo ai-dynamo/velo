@@ -778,7 +778,7 @@ impl RendezvousManager {
         let started = Instant::now();
         let result = if self.is_local(&handle) {
             // Local: there is no transfer to make zero-copy, so this is an
-            // acquire plus a copy into a arena buffer. Offered anyway so a
+            // acquire plus a copy into an arena buffer. Offered anyway so a
             // caller can use one code path for handles that may be either.
             let local_id = self.store.check_handle(&handle)?;
             let lease_id = self

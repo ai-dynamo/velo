@@ -258,7 +258,7 @@ impl Consumer {
     /// When the owner answers with a descriptor the NIC writes into the
     /// returned buffer and nothing is copied at all. When it answers chunked —
     /// an in-memory slot, a payload under the threshold, a kill switch — the
-    /// chunks are pulled and then copied into a arena buffer, so the return
+    /// chunks are pulled and then copied into an arena buffer, so the return
     /// type is the same either way and the caller does not branch.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub(crate) async fn get_pinned(
@@ -386,9 +386,10 @@ impl Consumer {
     ) -> Result<u64> {
         let client = &manager.client()?;
         let target_worker = handle.owner().worker_id();
-        // No room check: the destination may be the caller's own registered
-        // writer, which needs no arena space.
-        let offer = rdma_offer(manager, target_worker, &route, None);
+        // A registered destination needs no arena space. Any other lands the
+        // GET in an arena buffer first, so it needs room for the payload.
+        let room_for = dest.rdma_destination().is_none().then_some(handle.len());
+        let offer = rdma_offer(manager, target_worker, &route, room_for);
         let offered = offer.is_some();
         let response = acquire(client, handle, route, offer, None).await?;
         let lease = manager.lease_guard_on(handle, response.lease_id(), Some(client), Some(route));
@@ -835,7 +836,7 @@ impl RdmaFallback {
     }
 }
 
-/// Read the range the owner's descriptor names into a arena buffer.
+/// Read the range the owner's descriptor names into an arena buffer.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 async fn rdma_pull(
     manager: &RendezvousManager,
@@ -922,7 +923,7 @@ async fn rdma_pull_into(
         .await;
     }
 
-    // Otherwise the GET lands in a arena buffer and is copied once. This is
+    // Otherwise the GET lands in an arena buffer and is copied once. This is
     // still the RDMA path — one memcpy against the several `_rv_pull` round
     // trips the chunked path would have cost — and the destination's own
     // semantics are exactly what they were. A `Vec`, a `BytesMut` and a

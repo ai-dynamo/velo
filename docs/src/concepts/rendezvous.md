@@ -107,7 +107,7 @@ A lease answered with a descriptor always gets a deadline. A chunked lease gets 
 
 The consumer builds its offer from three local facts. It asks the owner nothing.
 
-- This instance has an RDMA arena. For `get` and `get_pinned`, the arena also has room for the payload now, or the consumer counts `pool_exhausted`. A `get_into` destination can be the caller's own `PinnedWriter`, so `get_into` does not check for room.
+- This instance has an RDMA arena, and the arena has room for the payload now, or the consumer counts `pool_exhausted`. A `get_into` a `PinnedWriter` skips the room check, because the GET lands in the writer's own arena space. A `get_into` any other destination lands the GET in an arena buffer first, so it checks for room.
 - The kill switch on this instance is off.
 - For an unnamed fetch, the owner is registered on the transport that owns the RDMA registry. For a named fetch, the named transport is that exact transport. Any other named transport records `no_offer` and pulls chunks over the named transport.
 
