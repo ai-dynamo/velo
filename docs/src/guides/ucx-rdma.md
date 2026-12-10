@@ -98,7 +98,7 @@ Velo reads the UCX variables from the environment. **The environment wins over t
 | `UCX_PROTO_INFO` | `y` | Prints the protocol table, with the device for each range. |
 | `UCX_LOG_LEVEL` | `debug` | Shows which memory domain opened. |
 | `UCX_IB_MLX5_DEVX` | `y` | Forces the DEVX memory domain open. See the failures table. |
-| `VELO_RDMA_RENDEZVOUS_DISABLE` | `1` | Turns the RDMA path off with no rebuild. |
+| `VELO_RDMA_RENDEZVOUS_DISABLE` | `1` | Turns the RDMA path off with no rebuild. The arena stays mapped. See [The kill switch](../concepts/rendezvous.md#the-kill-switch). |
 
 NOTE: No hardware run has used velo's build on `rc_mlx5` yet. All two-node results so far are on `rc_verbs` (see [RDMA performance](../operations/rdma-performance.md)). On `rc_mlx5`, do all steps in [Verify the lane](#verify-the-lane).
 

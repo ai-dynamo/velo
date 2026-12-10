@@ -411,6 +411,8 @@ The defaults keep the order `rdma_min_bytes <= DEFAULT_THRESHOLD < DEFAULT_CHUNK
 
 The switch acts on both roles. An owner with it on never answers `Rdma` and stages new slots in plain memory. The arena stays mapped, so `get_pinned` and `alloc_pinned_writer` keep working. A consumer with it on never sends an offer. Either side alone turns the path off, so a rollback works one node at a time. Pinned slots keep answering the chunked path, so no staged data becomes unreachable.
 
+Neither the switch nor `enabled = false` gives the arena's memory back: the arena stays mapped and registered. To free it, build the instance with `VeloBuilder::rdma_arena_bytes(0)`. No arena is mapped then, and staging and reads go chunked.
+
 ## Metrics
 
 | Series | Type | Meaning |
