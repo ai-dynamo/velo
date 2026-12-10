@@ -1523,7 +1523,7 @@ async fn reap_expired_leases(
             registry.reclaim_idle_arenas().await;
         }
 
-        // Warns about and counts each lease it reaps, as the store's own
+        // Counts the leases it reaps and warns once, as the store's own
         // sweep does: either one can take a lease's bucket.
         store.reap_expired_leases(Instant::now());
         if let Some(m) = store.metrics() {

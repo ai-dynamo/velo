@@ -218,7 +218,7 @@ struct LeaseDeadline {
     /// An RDMA lease: its reap is counted on
     /// `velo_rendezvous_rdma_leases_reaped_total`, whichever sweep reaps it. A
     /// chunked lease's reap is counted on
-    /// `velo_rendezvous_chunked_leases_reaped_total`. Both are warned about.
+    /// `velo_rendezvous_chunked_leases_reaped_total`.
     rdma: bool,
     /// Set, under this record's shard lock, by the sweep that found the lease
     /// due. A renewal refuses a marked lease, so a renewal that returns true
@@ -425,6 +425,9 @@ pub struct DataStore {
     /// Lease ids the sweeps took from the wheel.
     #[cfg(test)]
     wheel_reads: AtomicU64,
+    /// Warnings the sweeps logged about reaps.
+    #[cfg(test)]
+    reap_warnings: AtomicU64,
     /// Observability, for the decisions taken inside the handlers this store
     /// backs. `None` when the instance was built without metrics.
     metrics: Option<Arc<VeloMetrics>>,
@@ -477,6 +480,8 @@ impl DataStore {
             between_take_and_reap: std::sync::OnceLock::new(),
             #[cfg(test)]
             wheel_reads: AtomicU64::new(0),
+            #[cfg(test)]
+            reap_warnings: AtomicU64::new(0),
             metrics: None,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             rdma: std::sync::OnceLock::new(),
@@ -851,7 +856,8 @@ impl DataStore {
     }
 
     /// End every lease whose deadline has passed at `now`. Returns how many
-    /// it ended.
+    /// it ended. A call that ends leases logs one warning, with the counts by
+    /// kind.
     ///
     /// The store's sweep and the RDMA reaper both call this. Each takes the
     /// buckets that are due when it runs, so a bucket goes to one of them,
@@ -865,35 +871,36 @@ impl DataStore {
             hook(self);
         }
         self.wheel.file_all(&later);
-        let mut reaped = 0;
         let mut chunked_reaped = 0;
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
         let mut rdma_reaped = 0;
         for lease in due {
             if !self.force_release_lease(lease.lease_id, lease.local_id) {
                 continue;
             }
-            reaped += 1;
             if lease.rdma {
-                #[cfg(all(target_os = "linux", feature = "ucx"))]
-                {
-                    rdma_reaped += 1;
-                }
-                tracing::warn!(
-                    lease = lease.lease_id,
-                    slot = lease.local_id,
-                    "rendezvous: force-releasing an RDMA lease past its deadline; the consumer \
-                     did not release it and stopped renewing it"
-                );
+                rdma_reaped += 1;
             } else {
                 chunked_reaped += 1;
-                tracing::warn!(
-                    lease = lease.lease_id,
-                    slot = lease.local_id,
-                    "rendezvous: force-releasing a chunked lease past its deadline; no pull \
-                     renewed it and the consumer did not end it"
-                );
             }
+            tracing::debug!(
+                lease = lease.lease_id,
+                slot = lease.local_id,
+                rdma = lease.rdma,
+                "rendezvous: force-released a lease past its deadline"
+            );
+        }
+        let reaped = chunked_reaped + rdma_reaped;
+        // One line for the sweep: a consumer that dies with many leases has
+        // them reaped together.
+        if reaped != 0 {
+            #[cfg(test)]
+            self.reap_warnings.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                chunked = chunked_reaped,
+                rdma = rdma_reaped,
+                "rendezvous: force-released leases past their deadline; their consumers \
+                 neither renewed nor ended them"
+            );
         }
         if chunked_reaped != 0
             && let Some(m) = &self.metrics
@@ -934,6 +941,12 @@ impl DataStore {
     #[cfg(test)]
     pub(crate) fn wheel_reads(&self) -> u64 {
         self.wheel_reads.load(Ordering::Relaxed)
+    }
+
+    /// Warnings the sweeps have logged about reaps so far.
+    #[cfg(test)]
+    pub(crate) fn reap_warnings(&self) -> u64 {
+        self.reap_warnings.load(Ordering::Relaxed)
     }
 
     /// End a lease the consumer never ended itself.
@@ -1773,6 +1786,37 @@ mod tests {
         assert_eq!(
             snapshot.counter("velo_rendezvous_chunked_leases_reaped_total", &[]),
             1.0
+        );
+        assert_eq!(
+            store.reap_warnings(),
+            1,
+            "a sweep warns once for both kinds"
+        );
+    }
+
+    /// A sweep logs one warning for all the leases it reaps, with the counts
+    /// by kind, and each lease at debug. A consumer that dies with many leases
+    /// has them reaped together, and a warning for each lease gave the owner's
+    /// log one line per lease.
+    #[test]
+    fn a_sweep_warns_once_however_many_leases_it_reaps() {
+        let store = DataStore::new();
+        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        assert!(store.ref_increment(id));
+        assert!(store.ref_increment(id));
+        for _ in 0..3 {
+            let lease = store.acquire_read_lock(id).unwrap();
+            assert!(store.set_lease_deadline(lease, id, Duration::from_secs(1)));
+        }
+
+        let later = Instant::now() + Duration::from_secs(2);
+        assert_eq!(store.sweep_expired(later), (3, 0));
+        assert_eq!(store.reap_warnings(), 1);
+        assert_eq!(store.sweep_expired(later), (0, 0));
+        assert_eq!(
+            store.reap_warnings(),
+            1,
+            "a sweep that reaps nothing does not warn"
         );
     }
 

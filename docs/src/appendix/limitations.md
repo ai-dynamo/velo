@@ -159,9 +159,10 @@ that time.
 **What happens.** The owner reaps a reader's lease, and the reap drops the
 owner's own reference. The owner's data is freed while the owner still holds
 its handle. A later `get` of the handle fails, and the owner's
-`unregister_data` returns `false`. The owner logs a warning for each reap,
-and counts it on `velo_rendezvous_chunked_leases_reaped_total` or
-`velo_rendezvous_rdma_leases_reaped_total`.
+`unregister_data` returns `false`. The owner counts each reap on
+`velo_rendezvous_chunked_leases_reaped_total` or
+`velo_rendezvous_rdma_leases_reaped_total`, and logs one warning for each
+sweep that reaps leases.
 
 **When.** A reader holds a remote lease idle past its deadline and took no
 reference with `ref_handle`. The deadline of a chunked lease is the owner's
