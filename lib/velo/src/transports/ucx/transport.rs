@@ -222,6 +222,8 @@ impl UcxTransport {
             map_replies_delivered: AtomicU64::new(0),
             #[cfg(test)]
             progress_passes: AtomicU64::new(0),
+            #[cfg(test)]
+            teardown_log: parking_lot::Mutex::new(Vec::new()),
         });
         Self {
             key,
@@ -472,6 +474,32 @@ impl UcxTransport {
         {
             warn!("ucx progress thread panicked during shutdown");
         }
+    }
+}
+
+impl Drop for UcxTransport {
+    /// Stop the progress thread of a transport dropped without `shutdown`.
+    ///
+    /// The ring never closes on its own: `WorkerShared` holds a sender, and the
+    /// progress thread holds `WorkerShared`. Without this, the thread would run
+    /// for the life of the process and keep every region it maps registered.
+    /// The flag ends the loop at its next pass, and the doorbell wakes a parked
+    /// thread. The thread is detached, not joined, so a drop never waits for
+    /// teardown. A transport that never started, or that `shutdown` already
+    /// joined, has no thread to stop.
+    fn drop(&mut self) {
+        let thread = self
+            .join
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if thread.is_none() {
+            return;
+        }
+        self.shared
+            .shutdown_requested
+            .store(true, Ordering::Release);
+        self.shared.doorbell.ring_force();
     }
 }
 

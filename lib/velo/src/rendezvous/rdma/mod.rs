@@ -675,8 +675,8 @@ impl RdmaRegistry {
     ///
     /// The call site is nonetheless what *makes* the answer none:
     /// `Velo::shutdown` runs this after transport teardown, and
-    /// teardown force-unmaps every region the progress thread holds and joins
-    /// that thread before returning. The check is there so a future caller
+    /// teardown destroys the worker, unmaps every region the progress thread
+    /// still holds, and joins that thread before returning. The check is there so a future caller
     /// cannot quietly move this earlier — under a `Timeout` policy the
     /// messenger phase can be handed a budget of zero and return without
     /// finishing — and turn a latch into a use-after-free.

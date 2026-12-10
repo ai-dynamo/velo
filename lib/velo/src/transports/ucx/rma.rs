@@ -272,11 +272,13 @@ impl RdmaEndpoint {
 
     /// Register `[ptr, ptr + len)` for RMA and pack a remote key for it.
     ///
-    /// The memory must stay allocated and un-freed until the matching
-    /// [`unmap_region`](Self::unmap_region) resolves (or the transport has shut
-    /// down): UCX holds the pages pinned and a peer holding the packed rkey can
-    /// read them at any time. The registration layer in `rendezvous::rdma` owns
-    /// that contract for callers outside this module; nothing here can enforce it.
+    /// The memory must stay allocated while UCX has it registered: a peer
+    /// holding the packed rkey can read it at any time. `keepalive` carries
+    /// that duty when it owns the memory. The progress thread holds it until
+    /// `ucp_mem_unmap` succeeds, at [`unmap_region`](Self::unmap_region) or at
+    /// teardown after the worker is destroyed, and leaks it if the unmap fails.
+    /// A caller whose keepalive does not own the memory must keep the memory
+    /// itself until the region is unmapped.
     ///
     /// **Cancellation rolls the registration back.** Dropping this future means
     /// no region exists under the id it was minting — the progress thread either
@@ -287,6 +289,7 @@ impl RdmaEndpoint {
         &self,
         ptr: usize,
         len: usize,
+        keepalive: super::worker::RegionKeepalive,
     ) -> Result<MappedRegion, RmaError> {
         if ptr == 0 || len == 0 || ptr.checked_add(len).is_none() {
             return Err(RmaError::OutOfRange);
@@ -301,6 +304,7 @@ impl RdmaEndpoint {
                 ptr,
                 len,
                 region_id,
+                keepalive,
                 reply: tx,
             })
             .await

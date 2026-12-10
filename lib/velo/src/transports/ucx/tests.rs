@@ -12,6 +12,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+/// A keepalive that owns nothing: each test keeps its buffer alive until its
+/// region is unmapped.
+fn keeps_nothing() -> crate::transports::ucx::worker::RegionKeepalive {
+    std::sync::Arc::new(())
+}
+
 use bytes::Bytes;
 
 use super::{UcxConfig, UcxTransport, UcxTransportBuilder};
@@ -25,7 +31,7 @@ use crate::transports::ucx::rma::{
     preparse_packed_rkey,
 };
 use crate::transports::ucx::worker::{
-    Cmd, EP_SETUP_BOUND, PARK_MS, SENDER_SLOTS, SenderSightings, ep_scan_period,
+    Cmd, EP_SETUP_BOUND, PARK_MS, SENDER_SLOTS, SenderSightings, TeardownStep, ep_scan_period,
 };
 use velo_ext::{InstanceId, MessageType, PeerInfo};
 
@@ -906,12 +912,12 @@ async fn map_get_roundtrip() {
     let pair = start_rma_pair().await;
     let remote = pair
         .owner_rma
-        .map_region(src.addr(), LEN)
+        .map_region(src.addr(), LEN, keeps_nothing())
         .await
         .expect("map source region");
     let local = pair
         .puller_rma
-        .map_region(dst.addr(), LEN)
+        .map_region(dst.addr(), LEN, keeps_nothing())
         .await
         .expect("map destination region");
 
@@ -962,8 +968,16 @@ async fn a_get_over_a_tcp_only_lane_is_refused_not_emulated() {
 
     // Default nodes: nothing here asks for software RMA.
     let pair = start_rma_pair_with(|b| b).await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
 
     let outcome = tokio::time::timeout(
         T,
@@ -1005,8 +1019,16 @@ async fn unregister_reclaims_a_peers_get_refusal() {
     let src = PageBuf::new(LEN);
     let dst = PageBuf::new(LEN);
     let pair = start_rma_pair_with(|b| b).await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
 
     for index in 0..PEERS {
         let peer = if index == 0 {
@@ -1054,8 +1076,16 @@ async fn an_unregister_outlives_a_get_already_preparing_its_endpoint() {
     let src = PageBuf::new(LEN);
     let dst = PageBuf::new(LEN);
     let pair = start_rma_pair_with(|b| b).await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
     let shared = &pair.puller.transport.shared;
     let hold = hold_at(&shared.progress_hold, &shared.progress_held, "the puller").await;
     shared.ep_create_delay_ms.store(1000, Ordering::Relaxed);
@@ -1112,8 +1142,16 @@ async fn a_failed_endpoint_drops_its_peers_get_refusal() {
     let src = PageBuf::new(LEN);
     let dst = PageBuf::new(LEN);
     let pair = start_rma_pair_with(|b| b).await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
     let outcome = pair
         .puller_rma
         .get(get_request(&pair, &src, &remote, &local))
@@ -1155,8 +1193,16 @@ async fn get_zero_length() {
     src.fill_pattern();
 
     let pair = start_rma_pair().await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
 
     let mut req = get_request(&pair, &src, &remote, &local);
     req.len = 0;
@@ -1178,8 +1224,16 @@ async fn get_out_of_range() {
     let dst = PageBuf::new(LEN);
 
     let pair = start_rma_pair().await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
 
     // One byte past the end of the mapped range.
     let mut req = get_request(&pair, &src, &remote, &local);
@@ -1230,8 +1284,16 @@ async fn unmap_waits_for_inflight() {
     src.fill_pattern();
 
     let pair = start_rma_pair().await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
 
     let mut gets = Vec::with_capacity(CHUNKS);
     for i in 0..CHUNKS {
@@ -1308,8 +1370,16 @@ async fn get_unknown_peer() {
     let dst = PageBuf::new(LEN);
 
     let pair = start_rma_pair().await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
 
     let mut req = get_request(&pair, &src, &remote, &local);
     req.peer = InstanceId::new_v4();
@@ -1353,7 +1423,10 @@ async fn rkey_pack_canary() {
     let node = start_node().await;
     let rma = node.transport.rdma_endpoint();
 
-    let a = rma.map_region(first.addr(), LEN).await.expect("map first");
+    let a = rma
+        .map_region(first.addr(), LEN, keeps_nothing())
+        .await
+        .expect("map first");
     println!(
         "ucp_rkey_pack under UCX_TLS=tcp: {} bytes",
         a.packed_rkey.len()
@@ -1365,7 +1438,7 @@ async fn rkey_pack_canary() {
     );
 
     let b = rma
-        .map_region(second.addr(), LEN)
+        .map_region(second.addr(), LEN, keeps_nothing())
         .await
         .expect("map second");
     assert!(!b.packed_rkey.is_empty(), "second pack must also succeed");
@@ -1408,8 +1481,16 @@ async fn get_cancelled_by_endpoint_replacement() {
     // Exists only to supply a worker address with a different incarnation.
     let decoy = start_node().await;
 
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
 
     let endpoint = pair.puller_rma.clone();
     let req = get_request(&pair, &src, &remote, &local);
@@ -1469,8 +1550,16 @@ async fn shutdown_with_inflight_get() {
     src.fill_pattern();
 
     let pair = start_rma_pair().await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
 
     let endpoint = pair.puller_rma.clone();
     let req = get_request(&pair, &src, &remote, &local);
@@ -1565,8 +1654,16 @@ async fn rma_teardown_child() {
     src.fill_pattern();
 
     let pair = start_rma_pair().await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
     let mut warm_up = get_request(&pair, &src, &remote, &local);
     warm_up.len = 4096;
     pair.puller_rma.get(warm_up).await.expect("warm-up get");
@@ -1745,8 +1842,16 @@ async fn owner_abort_child() {
 
     // Velo's defaults: no builder opt-in.
     let pair = start_rma_pair_with(|b| b).await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
     let mut warm_up = get_request(&pair, &src, &remote, &local);
     warm_up.len = 4096;
     let warmed = pair.puller_rma.get(warm_up).await;
@@ -1816,8 +1921,16 @@ async fn worker_rejects_bad_get_commands() {
     let dst = PageBuf::new(LEN);
 
     let pair = start_rma_pair().await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
     let puller = &*pair.puller.transport;
 
     // Past the end of the *requested* range — the check that keeps a caller
@@ -1909,8 +2022,16 @@ async fn out_of_range_mem_type_is_refused_before_ucx() {
     let dst = PageBuf::new(LEN);
 
     let pair = start_rma_pair().await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
 
     // md_map = 1, mem_type = 0xFF, one zero-length entry, sys_dev = UNKNOWN.
     let mut blob = 1u64.to_le_bytes().to_vec();
@@ -1979,8 +2100,16 @@ async fn unusable_rkey_is_refused_by_ucx_over_tcp() {
     let dst = PageBuf::new(LEN);
 
     let pair = start_rma_pair().await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
 
     let mut well_formed = 1u64.to_le_bytes().to_vec();
     well_formed.push(0); // mem_type
@@ -2025,6 +2154,7 @@ async fn refused_rma_commands_answer_their_callers() {
         ptr: 0x1000,
         len: 4096,
         region_id: 1,
+        keepalive: keeps_nothing(),
         reply: map_tx,
     }
     .refuse_for_shutdown();
@@ -2089,6 +2219,7 @@ async fn map_region_cancel_rolls_back() {
             ptr: buf.addr(),
             len: LEN,
             region_id: u64::MAX / 2,
+            keepalive: keeps_nothing(),
             reply: tx,
         })
         .await
@@ -2100,7 +2231,10 @@ async fn map_region_cancel_rolls_back() {
     );
     // The same buffer maps fine, so the command above really did register and
     // roll back rather than failing on its way in.
-    let probe = rma.map_region(buf.addr(), LEN).await.expect("map succeeds");
+    let probe = rma
+        .map_region(buf.addr(), LEN, keeps_nothing())
+        .await
+        .expect("map succeeds");
     assert_eq!(live(), 1);
     rma.unmap_region(probe.region_id).await.expect("unmap");
     assert_eq!(live(), 0);
@@ -2121,7 +2255,7 @@ async fn map_region_cancel_rolls_back() {
         "the progress thread never stopped at the hold"
     );
     let delivered = shared.map_replies_delivered.load(Ordering::Acquire);
-    let mut pending = Box::pin(rma.map_region(buf.addr(), LEN));
+    let mut pending = Box::pin(rma.map_region(buf.addr(), LEN, keeps_nothing()));
     assert!(
         futures::poll!(pending.as_mut()).is_pending(),
         "the first poll should submit and then await the reply"
@@ -2160,8 +2294,16 @@ async fn unmap_cancel_then_retry() {
     src.fill_pattern();
 
     let pair = start_rma_pair().await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
 
     let endpoint = pair.puller_rma.clone();
     let req = get_request(&pair, &src, &remote, &local);
@@ -2246,8 +2388,16 @@ async fn shutdown_resolves_parked_unmap_and_get() {
     src.fill_pattern();
 
     let pair = start_rma_pair().await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
 
     let endpoint = pair.puller_rma.clone();
     let req = get_request(&pair, &src, &remote, &local);
@@ -2312,8 +2462,16 @@ async fn get_cancel_still_releases_the_region() {
     // Pinned to tcp: the hold below stops a GET only where it needs the
     // owner's progress thread.
     let pair = start_rma_pair_with(|b| software_rma(b).tls("tcp")).await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
     // Wires up the endpoint, so the held GET below is a transfer waiting on
     // the owner and not a connection waiting on it.
     let mut warm_up = get_request(&pair, &src, &remote, &local);
@@ -2475,7 +2633,10 @@ async fn preparse_accepts_real_packed_rkeys() {
     let rma = node.transport.rdma_endpoint();
 
     for len in [4096usize, LEN] {
-        let region = rma.map_region(buf.addr(), len).await.expect("map");
+        let region = rma
+            .map_region(buf.addr(), len, keeps_nothing())
+            .await
+            .expect("map");
         preparse_packed_rkey(&region.packed_rkey).unwrap_or_else(|e| {
             panic!(
                 "a genuine {}-byte rkey was rejected: {e}",
@@ -2502,8 +2663,16 @@ async fn truncated_rkey_is_refused_before_ucx() {
     let dst = PageBuf::new(LEN);
 
     let pair = start_rma_pair().await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
 
     let mut hostile = vec![0xFFu8; 8];
     hostile.push(0);
@@ -2559,8 +2728,16 @@ async fn peer_shutdown_during_get_answers_caller() {
     src.fill_pattern();
 
     let pair = start_rma_pair().await;
-    let remote = pair.owner_rma.map_region(src.addr(), LEN).await.unwrap();
-    let local = pair.puller_rma.map_region(dst.addr(), LEN).await.unwrap();
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
 
     let endpoint = pair.puller_rma.clone();
     let req = get_request(&pair, &src, &remote, &local);
@@ -3777,11 +3954,11 @@ async fn an_endpoint_with_an_inflight_get_is_not_reaped() {
     let puller_rma = puller.transport.rdma_endpoint();
 
     let remote = owner_rma
-        .map_region(src.addr(), LEN)
+        .map_region(src.addr(), LEN, keeps_nothing())
         .await
         .expect("map src");
     let local = puller_rma
-        .map_region(dst.addr(), LEN)
+        .map_region(dst.addr(), LEN, keeps_nothing())
         .await
         .expect("map dst");
 
@@ -3892,11 +4069,11 @@ async fn an_rma_get_slower_than_the_timeout_restarts_the_idle_clock() {
     let owner_rma = owner.transport.rdma_endpoint();
     let puller_rma = puller.transport.rdma_endpoint();
     let remote = owner_rma
-        .map_region(src.addr(), LEN)
+        .map_region(src.addr(), LEN, keeps_nothing())
         .await
         .expect("map src");
     let local = puller_rma
-        .map_region(dst.addr(), LEN)
+        .map_region(dst.addr(), LEN, keeps_nothing())
         .await
         .expect("map dst");
     let req = RmaGetRequest {
@@ -4146,12 +4323,12 @@ async fn rma_lifecycle_soak() {
     for cycle in 0..CYCLES {
         let remote = pair
             .owner_rma
-            .map_region(src.addr(), LEN)
+            .map_region(src.addr(), LEN, keeps_nothing())
             .await
             .unwrap_or_else(|e| panic!("cycle {cycle}: map src: {e}"));
         let local = pair
             .puller_rma
-            .map_region(dst.addr(), LEN)
+            .map_region(dst.addr(), LEN, keeps_nothing())
             .await
             .unwrap_or_else(|e| panic!("cycle {cycle}: map dst: {e}"));
 
@@ -4237,7 +4414,11 @@ async fn bench_rma() {
     println!("-- ucp_mem_map latency (UCX_TLS=tcp) --");
     for len in MAP_SIZES {
         let started = std::time::Instant::now();
-        let region = pair.owner_rma.map_region(src.addr(), len).await.unwrap();
+        let region = pair
+            .owner_rma
+            .map_region(src.addr(), len, keeps_nothing())
+            .await
+            .unwrap();
         let mapped = started.elapsed();
         let started = std::time::Instant::now();
         pair.owner_rma.unmap_region(region.region_id).await.unwrap();
@@ -4252,12 +4433,12 @@ async fn bench_rma() {
 
     let remote = pair
         .owner_rma
-        .map_region(src.addr(), largest)
+        .map_region(src.addr(), largest, keeps_nothing())
         .await
         .unwrap();
     let local = pair
         .puller_rma
-        .map_region(dst.addr(), largest)
+        .map_region(dst.addr(), largest, keeps_nothing())
         .await
         .unwrap();
     println!("-- ucp_get_nbx latency (UCX_TLS=tcp) --");
@@ -4821,4 +5002,179 @@ async fn a_get_outlives_a_renewal_that_panics() {
         .expect("the GET's caller panicked")
         .expect("the GET failed");
     assert_eq!(data[0], 17);
+}
+
+/// Probe for the arena teardown order: UCX accepts `ucp_mem_unmap` after
+/// `ucp_worker_destroy` and before `ucp_cleanup`, for a region with an
+/// rkey packed from it.
+#[test]
+fn a_region_unmaps_after_its_worker_is_destroyed() {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::raw::c_void;
+    use ucx_rs::{status_string, sys};
+    const OK: sys::ucs_status_t = sys::ucs_status_t_UCS_OK;
+    const LEN: usize = 2 << 20;
+    // SAFETY: every handle is created, used and released on this thread, in
+    // the order UCX documents, apart from the late unmap this probe checks.
+    unsafe {
+        let mut cfg: *mut sys::ucp_config_t = std::ptr::null_mut();
+        assert_eq!(
+            sys::ucp_config_read(std::ptr::null(), std::ptr::null(), &mut cfg),
+            OK
+        );
+        for (k, v) in [("TLS", "tcp"), ("RCACHE_ENABLE", "n"), ("MEM_EVENTS", "n")] {
+            let (k, v) = (CString::new(k).unwrap(), CString::new(v).unwrap());
+            assert_eq!(sys::ucp_config_modify(cfg, k.as_ptr(), v.as_ptr()), OK);
+        }
+        let mut params: sys::ucp_params_t = MaybeUninit::zeroed().assume_init();
+        params.field_mask = sys::ucp_params_field_UCP_PARAM_FIELD_FEATURES as u64;
+        params.features =
+            (sys::ucp_feature_UCP_FEATURE_AM | sys::ucp_feature_UCP_FEATURE_RMA) as u64;
+        let mut ctx: sys::ucp_context_h = std::ptr::null_mut();
+        assert_eq!(
+            sys::ucp_init_version(
+                sys::UCP_API_MAJOR,
+                sys::UCP_API_MINOR,
+                &params,
+                cfg,
+                &mut ctx
+            ),
+            OK
+        );
+        sys::ucp_config_release(cfg);
+
+        let mut wparams: sys::ucp_worker_params_t = MaybeUninit::zeroed().assume_init();
+        wparams.field_mask = sys::ucp_worker_params_field_UCP_WORKER_PARAM_FIELD_THREAD_MODE as u64;
+        wparams.thread_mode = sys::ucs_thread_mode_t_UCS_THREAD_MODE_SINGLE;
+        let mut worker: sys::ucp_worker_h = std::ptr::null_mut();
+        assert_eq!(sys::ucp_worker_create(ctx, &wparams, &mut worker), OK);
+
+        let layout = std::alloc::Layout::from_size_align(LEN, 4096).unwrap();
+        let mem = std::alloc::alloc_zeroed(layout);
+        assert!(!mem.is_null());
+        let mut mp: sys::ucp_mem_map_params_t = MaybeUninit::zeroed().assume_init();
+        mp.field_mask = (sys::ucp_mem_map_params_field_UCP_MEM_MAP_PARAM_FIELD_ADDRESS
+            | sys::ucp_mem_map_params_field_UCP_MEM_MAP_PARAM_FIELD_LENGTH)
+            as u64;
+        mp.address = mem as *mut c_void;
+        mp.length = LEN;
+        let mut memh: sys::ucp_mem_h = std::ptr::null_mut();
+        assert_eq!(sys::ucp_mem_map(ctx, &mp, &mut memh), OK);
+        let mut rkey_buf: *mut c_void = std::ptr::null_mut();
+        let mut rkey_len: usize = 0;
+        assert_eq!(
+            sys::ucp_rkey_pack(ctx, memh, &mut rkey_buf, &mut rkey_len),
+            OK
+        );
+        assert!(rkey_len > 0);
+        sys::ucp_rkey_buffer_release(rkey_buf);
+
+        sys::ucp_worker_destroy(worker);
+        let st = sys::ucp_mem_unmap(ctx, memh);
+        assert_eq!(st, OK, "late ucp_mem_unmap: {}", status_string(st));
+        sys::ucp_cleanup(ctx);
+        std::alloc::dealloc(mem, layout);
+    }
+}
+
+/// Memory a test hands the worker as a region's keepalive, so the worker's hold
+/// on it shows through a `Weak`.
+struct HeldPages(PageBuf);
+
+// SAFETY: `PageBuf` owns a unique heap allocation with no thread affinity, and
+// these tests read it only through `&self`.
+unsafe impl Send for HeldPages {}
+// SAFETY: as above.
+unsafe impl Sync for HeldPages {}
+
+/// The last steps of teardown, in the order they must run.
+const TEARDOWN_ORDER: [TeardownStep; 3] = [
+    TeardownStep::WorkerDestroyed,
+    TeardownStep::RegionUnmapped,
+    TeardownStep::ContextCleaned,
+];
+
+/// Teardown destroys the worker, then unmaps each region, then cleans up the
+/// context. A region's keepalive goes only after its unmap succeeds.
+///
+/// While the worker runs, a peer's GET can read a region, and the owner cannot
+/// see that GET. An unmap before `ucp_worker_destroy` can therefore pull memory
+/// from under a read in flight. The log seam records the order. The second
+/// holder shows that the memory outlives its registration, and the reference
+/// count shows that the worker let its own reference go.
+#[tokio::test(flavor = "multi_thread")]
+async fn teardown_unmaps_a_region_after_the_worker_and_lets_its_memory_go() {
+    const LEN: usize = 64 * 1024;
+    let node = start_node().await;
+    let rma = node.transport.rdma_endpoint();
+    let mut pages = PageBuf::new(LEN);
+    pages.fill_pattern();
+    let addr = pages.addr();
+    let reader = Arc::new(HeldPages(pages));
+    let held = Arc::downgrade(&reader);
+    rma.map_region(addr, LEN, reader.clone())
+        .await
+        .expect("map");
+    assert_eq!(
+        Arc::strong_count(&reader),
+        2,
+        "the worker must hold the memory while the region is mapped"
+    );
+
+    node.transport.shutdown();
+
+    assert_eq!(*node.transport.shared.teardown_log.lock(), TEARDOWN_ORDER);
+    assert_rma_balanced(&node);
+    assert_eq!(
+        Arc::strong_count(&reader),
+        1,
+        "the worker kept the memory after its unmap"
+    );
+    assert!(
+        reader
+            .0
+            .as_slice()
+            .iter()
+            .enumerate()
+            .all(|(i, byte)| *byte == (i % 251) as u8),
+        "the memory changed under its other holder"
+    );
+    drop(reader);
+    assert!(held.upgrade().is_none());
+}
+
+/// A transport dropped without `shutdown` stops its progress thread, which
+/// tears UCX down and lets the memory under each region go.
+///
+/// The ring never closes by itself: the progress thread holds `WorkerShared`,
+/// which holds a ring sender. Without the stop in `UcxTransport::drop`, the
+/// thread runs for the life of the process and each region it holds stays
+/// registered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transport_dropped_without_shutdown_releases_its_regions() {
+    const LEN: usize = 64 * 1024;
+    let node = start_node().await;
+    let shared = Arc::clone(&node.transport.shared);
+    let rma = node.transport.rdma_endpoint();
+    let pages = Arc::new(HeldPages(PageBuf::new(LEN)));
+    let held = Arc::downgrade(&pages);
+    rma.map_region(pages.0.addr(), LEN, pages)
+        .await
+        .expect("map");
+    drop(rma);
+    drop(node);
+
+    assert!(
+        wait_until(T, || shared.teardown_log.lock().len()
+            == TEARDOWN_ORDER.len())
+        .await,
+        "the dropped transport's progress thread never finished teardown"
+    );
+    assert_eq!(*shared.teardown_log.lock(), TEARDOWN_ORDER);
+    assert_eq!(shared.live_regions.load(Ordering::SeqCst), 0);
+    assert!(
+        held.upgrade().is_none(),
+        "the worker kept the memory after its unmap"
+    );
 }

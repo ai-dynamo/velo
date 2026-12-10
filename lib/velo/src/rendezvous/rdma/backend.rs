@@ -257,9 +257,11 @@ impl RdmaBackend for UcxBackend {
 
     fn map(&self, ptr: usize, len: usize) -> BoxFuture<'_, Result<BackendRegion, RdmaError>> {
         Box::pin(async move {
+            // The registration layer keeps the memory until it confirms the
+            // unmap, so the worker's keepalive owns nothing.
             let region = self
                 .endpoint
-                .map_region(ptr, len)
+                .map_region(ptr, len, Arc::new(()))
                 .await
                 .map_err(rma_error)?;
             Ok(BackendRegion {

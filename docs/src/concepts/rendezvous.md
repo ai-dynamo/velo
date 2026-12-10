@@ -396,7 +396,7 @@ sequenceDiagram
     Velo->>Reg: 3. Deregister: unmap every region and arena
     Reg->>UCX: unmap (regions before endpoints)
     Velo->>Velo: messenger drain, teardown and close (remaining budget)
-    UCX->>UCX: teardown force-unmaps anything left
+    UCX->>UCX: teardown destroys the worker, then unmaps anything left
     Velo->>Reg: latch deregistered() for every region
 ```
 

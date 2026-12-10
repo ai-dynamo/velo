@@ -157,9 +157,21 @@ Teardown first gives RMA operations up to one second to finish while every endpo
 
 A flush close would not do for that endpoint. It waits for the GET, and nothing can cancel the GET afterwards: a later FORCE close is a no-op, because `ucp_ep_close_nbx` returns `UCS_ERR_NOT_CONNECTED` for an endpoint already closed. `ucp_worker_destroy` then deletes the endpoint without completing the GET, so its rkey and request leak. Under load this happened to a peer that was only slow: 48 copies of the UCX test module at once on 8 CPUs failed about 1 run in 30 with "an unpacked rkey outlived the transport".
 
-The FORCE close discards the lanes and then purges the endpoint's requests with `UCS_ERR_CANCELED`. The callback runs, the caller gets `RmaError::Ucx`, and the rkey is destroyed while the worker still exists. The purge needs the discard to finish, which takes worker progress; over TCP it finishes at once. A discard that does not finish within the next bounded drain completes inside `ucp_worker_destroy`, after the forced unmap. On InfiniBand that straggler could complete with an access error. That case needs a hardware run. The caller is answered either way.
+The FORCE close discards the lanes and then purges the endpoint's requests with `UCS_ERR_CANCELED`. The callback runs, the caller gets `RmaError::Ucx`, and the rkey is destroyed while the worker still exists. The purge needs the discard to finish, which takes worker progress; over TCP it finishes at once. A discard that does not finish within the next bounded drain completes inside `ucp_worker_destroy`. Its destination is still registered then, because teardown unmaps regions only after the worker is gone (see [Regions outlive the worker](#regions-outlive-the-worker)). The caller is answered either way.
 
 The rejected alternative was to keep the flush close and only lengthen its deadline. That cannot end a GET to a peer that stopped answering, and a peer can stop answering for any length of time.
+
+### Regions outlive the worker
+
+Teardown unmaps no region before `ucp_worker_destroy`. A peer's GET reads the owner's memory through the owner's NIC, so the owner's counters never see it, and an unmap while the worker runs can pull memory out from under that GET. Once the worker is destroyed, no GET can be served. So teardown destroys the worker, unmaps every region through the context, which is still alive, and then calls `ucp_cleanup`. UCX 1.22 accepts `ucp_mem_unmap` in that window (`a_region_unmaps_after_its_worker_is_destroyed`).
+
+Each region carries a keepalive, a reference to whatever owns its memory. The progress thread drops it only after `ucp_mem_unmap` succeeds, and leaks it if the unmap fails. The memory therefore lives at least as long as its registration (`teardown_unmaps_a_region_after_the_worker_and_lets_its_memory_go`).
+
+A transport dropped without `shutdown` stops its progress thread too. The thread holds a sender of its own command ring, so the ring never closes by itself, and without the stop the thread and its regions would live as long as the process (`a_transport_dropped_without_shutdown_releases_its_regions`).
+
+Rejected: unmap each region before the endpoints close. A FORCE close whose discard has not finished completes inside `ucp_worker_destroy`, and that completion would then meet a deregistered destination.
+
+This order is checked over TCP only. On InfiniBand, a hardware run must still show that destroying the worker stops a peer's late GET before the memory is deregistered.
 
 ### A puller that goes away can abort the owner over TCP
 
