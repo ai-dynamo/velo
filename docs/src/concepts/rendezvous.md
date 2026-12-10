@@ -221,7 +221,7 @@ The GET runs on a spawned task that owns the destination reservation (a `Transfe
 
 ## Leases and deadlines
 
-Every remote lease carries a deadline, and the owner reaps a lease that nobody renews before it. A reap ends the lease as a release: it drops the read lock and one reference. A lease on the owner's own data, which a local `get` takes, has no deadline.
+Every remote lease carries a deadline, and the owner reaps a lease that nobody renews before it. A reap ends the lease as a release: it drops the read lock and one reference. The owner logs a warning for each reap. It counts a chunked lease's reap on `velo_rendezvous_chunked_leases_reaped_total`, and an RDMA lease's reap on `velo_rendezvous_rdma_leases_reaped_total`. A lease on the owner's own data, which a local `get` takes, has no deadline.
 
 A chunked lease has the deadline its fetch asked for (`_rv_lease_ms`), or else the owner's `VeloBuilder::chunked_lease_timeout`, 30 s by default. Each `_rv_pull` renews it. A consumer that stopped, that gave up before it learned its lease id, or whose acquire answer was lost cannot end its lease. The deadline ends it one deadline after its last pull.
 
@@ -434,6 +434,7 @@ The switch acts on both roles. An owner with it on never answers `Rdma` and stag
 |---|---|---|
 | `velo_rendezvous_rdma_path_total{path, reason}` | counter | Path decisions, with the reason. `reason="ok"` is the only `path="rdma"` label. |
 | `velo_rendezvous_rdma_get_duration_seconds` | histogram | GET time, without the acquire round trip. |
+| `velo_rendezvous_chunked_leases_reaped_total` | counter | Chunked leases the owner force-released past their deadline. |
 | `velo_rendezvous_rdma_leases_reaped_total` | counter | RDMA leases the owner reaper force-released. |
 | `velo_rdma_registered_bytes` | gauge | Mapped bytes, pool and external. |
 | `velo_rdma_registrations_total{kind}` | counter | Registrations, `kind` = `arena` or `external`. |

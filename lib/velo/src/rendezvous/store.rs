@@ -215,8 +215,10 @@ struct LeaseDeadline {
     /// between grant and renewal — would silently change the contract the
     /// consumer is pacing its keepalives against.
     timeout: Duration,
-    /// An RDMA lease: its reap is warned about and counted on
-    /// `velo_rendezvous_rdma_leases_reaped_total`, whichever sweep reaps it.
+    /// An RDMA lease: its reap is counted on
+    /// `velo_rendezvous_rdma_leases_reaped_total`, whichever sweep reaps it. A
+    /// chunked lease's reap is counted on
+    /// `velo_rendezvous_chunked_leases_reaped_total`. Both are warned about.
     rdma: bool,
     /// Set, under this record's shard lock, by the sweep that found the lease
     /// due. A renewal refuses a marked lease, so a renewal that returns true
@@ -732,7 +734,7 @@ impl DataStore {
 
     /// Give an RDMA lease a deadline. As
     /// [`set_lease_deadline`](Self::set_lease_deadline), and its reap is
-    /// warned about and counted.
+    /// counted on the RDMA counter.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub(crate) fn set_rdma_lease_deadline(
         &self,
@@ -864,6 +866,7 @@ impl DataStore {
         }
         self.wheel.file_all(&later);
         let mut reaped = 0;
+        let mut chunked_reaped = 0;
         #[cfg(all(target_os = "linux", feature = "ucx"))]
         let mut rdma_reaped = 0;
         for lease in due {
@@ -883,18 +886,25 @@ impl DataStore {
                      did not release it and stopped renewing it"
                 );
             } else {
-                tracing::debug!(
+                chunked_reaped += 1;
+                tracing::warn!(
                     lease = lease.lease_id,
                     slot = lease.local_id,
-                    "rendezvous: ended a chunked lease past its deadline"
+                    "rendezvous: force-releasing a chunked lease past its deadline; no pull \
+                     renewed it and the consumer did not end it"
                 );
             }
+        }
+        if chunked_reaped != 0
+            && let Some(m) = &self.metrics
+        {
+            m.record_rendezvous_chunked_leases_reaped(chunked_reaped);
         }
         #[cfg(all(target_os = "linux", feature = "ucx"))]
         if rdma_reaped != 0
             && let Some(m) = &self.metrics
         {
-            m.record_rendezvous_leases_reaped(rdma_reaped);
+            m.record_rendezvous_rdma_leases_reaped(rdma_reaped);
         }
         #[cfg(feature = "test-helpers")]
         self.reaped_leases
@@ -1755,9 +1765,36 @@ mod tests {
             store.sweep_expired(Instant::now() + Duration::from_secs(2)),
             (2, 0)
         );
+        let snapshot = MetricSnapshot::from_registry(&registry);
+        assert_eq!(
+            snapshot.counter("velo_rendezvous_rdma_leases_reaped_total", &[]),
+            1.0
+        );
+        assert_eq!(
+            snapshot.counter("velo_rendezvous_chunked_leases_reaped_total", &[]),
+            1.0
+        );
+    }
+
+    /// A reaped chunked lease is counted on
+    /// `velo_rendezvous_chunked_leases_reaped_total`, once. The reap can free
+    /// the owner's data, and it was counted nowhere.
+    #[test]
+    fn a_reaped_chunked_lease_is_counted() {
+        use crate::observability::test_helpers::MetricSnapshot;
+        let registry = prometheus::Registry::new();
+        let metrics = Arc::new(VeloMetrics::register(&registry).unwrap());
+        let store = DataStore::with_metrics(Some(metrics));
+        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let lease = store.acquire_read_lock(id).unwrap();
+        assert!(store.set_lease_deadline(lease, id, Duration::from_secs(1)));
+
+        let later = Instant::now() + Duration::from_secs(2);
+        assert_eq!(store.sweep_expired(later), (1, 0));
+        assert_eq!(store.sweep_expired(later), (0, 0));
         assert_eq!(
             MetricSnapshot::from_registry(&registry)
-                .counter("velo_rendezvous_rdma_leases_reaped_total", &[]),
+                .counter("velo_rendezvous_chunked_leases_reaped_total", &[]),
             1.0
         );
     }

@@ -1201,6 +1201,7 @@ pub struct VeloMetrics {
     rendezvous_operation_duration_seconds: HistogramVec,
     rendezvous_bytes_total: CounterVec,
     rendezvous_active_slots: Gauge,
+    rendezvous_chunked_leases_reaped_total: Counter,
     // RDMA registration metrics. Gated with the backend that can emit them, so
     // a build without `ucx` carries neither the fields nor the series.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -1989,6 +1990,14 @@ impl VeloMetrics {
                 "Number of data slots currently staged in the rendezvous registry.",
             )?,
         )?;
+        let rendezvous_chunked_leases_reaped_total = register_collector(
+            registry,
+            Counter::new(
+                "velo_rendezvous_chunked_leases_reaped_total",
+                "Chunked leases force-released after their deadline passed, because no pull \
+                 renewed them and their consumer did not end them.",
+            )?,
+        )?;
 
         #[cfg(all(target_os = "linux", feature = "ucx"))]
         let rdma_registered_bytes = register_collector(
@@ -2112,6 +2121,7 @@ impl VeloMetrics {
             rendezvous_operation_duration_seconds,
             rendezvous_bytes_total,
             rendezvous_active_slots,
+            rendezvous_chunked_leases_reaped_total,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             rdma_registered_bytes,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -2555,6 +2565,17 @@ impl VeloMetrics {
         self.rendezvous_active_slots.sub(slots as f64);
     }
 
+    /// Count chunked leases a sweep had to force-release.
+    ///
+    /// Non-zero means consumers stopped pulling without ending their leases:
+    /// the acquire answer was lost, the `get` was cancelled before it, the
+    /// consumer stopped, or it kept the lease idle. The reap is a release, so
+    /// it can free the owner's data.
+    pub(crate) fn record_rendezvous_chunked_leases_reaped(&self, leases: usize) {
+        self.rendezvous_chunked_leases_reaped_total
+            .inc_by(leases as f64);
+    }
+
     /// Publish how many regions the backend currently holds registered.
     ///
     /// The backend's own count, not this side's bookkeeping — the same number
@@ -2599,7 +2620,7 @@ impl VeloMetrics {
     /// is reclaiming slots somebody else believes they still hold, which is a
     /// fact worth alerting on rather than one to find in a log.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub(crate) fn record_rendezvous_leases_reaped(&self, leases: usize) {
+    pub(crate) fn record_rendezvous_rdma_leases_reaped(&self, leases: usize) {
         self.rendezvous_rdma_leases_reaped_total
             .inc_by(leases as f64);
     }
