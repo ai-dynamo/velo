@@ -1387,7 +1387,7 @@ fn copy_into_pool(
     let ctx = manager
         .data_store()
         .rdma()
-        .ok_or_else(|| anyhow::anyhow!("get_pinned needs an rdma registry on this instance"))?;
+        .ok_or(crate::rendezvous::rdma::RdmaError::NotConfigured)?;
     let mut buf = ctx.registry.alloc_pinned(data.len())?;
     buf.copy_from_slice(data);
     Ok(buf)

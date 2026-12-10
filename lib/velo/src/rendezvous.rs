@@ -798,6 +798,13 @@ impl RendezvousManager {
             let mut buf = ctx.registry.alloc_pinned(data.len())?;
             buf.copy_from_slice(&data);
             Ok((buf, lease.disarm()))
+        } else if !self
+            .store
+            .rdma()
+            .is_some_and(|ctx| ctx.registry.has_arena())
+        {
+            // No arena means no buffer to return, so no byte moves.
+            Err(rdma::RdmaError::NotConfigured.into())
         } else {
             match self.transfer_route(handle.owner().worker_id(), None).await {
                 Ok(route) => consumer::Consumer::get_pinned(self, handle, route).await,

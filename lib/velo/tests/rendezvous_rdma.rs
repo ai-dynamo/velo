@@ -1529,6 +1529,28 @@ async fn get_pinned_returns_the_bytes_without_a_copy_out() {
     shutdown(pair).await;
 }
 
+/// A remote `get_pinned` on an instance with no arena fails with the typed
+/// `NotConfigured`, as a local one does. It read the payload chunked first
+/// and then failed with a message a caller could not match.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_get_pinned_without_an_arena_fails_with_not_configured() {
+    let pair = Pair::with_incapable_consumer().await;
+    let handle = pair.owner.velo.register_data_pinned(&pattern(4096)).await;
+
+    let err = pair
+        .consumer
+        .velo
+        .get_pinned(handle)
+        .await
+        .expect_err("the consumer has no arena");
+    assert_eq!(
+        err.downcast_ref::<RdmaError>(),
+        Some(&RdmaError::NotConfigured),
+        "{err:#}"
+    );
+    shutdown(pair).await;
+}
+
 /// `get_into` a [`PinnedWriter`] lands the transfer in the caller's own
 /// registered memory, with no copy at any point.
 #[tokio::test(flavor = "multi_thread")]
