@@ -133,21 +133,17 @@ down when nobody fetches and releases it, and nothing gives it a deadline.
 
 **When.** The message of a send without a `.timeout` never reaches a
 receiver (including a send whose `SendOutcome::Pending` admission later
-fails), or the receiver stops before it releases the payload. Also a fetch
-that gives up against a sender from before the `_rv_lease_ms` header, a
-consumer whose `get` is cancelled after it sent `_rv_acquire` and before the
-answer arrived, or an RDMA backend GET with no timeout of its own (which
-keeps renewing its lease while the GET task runs).
+fails), or the receiver stops before it sends `_rv_acquire`. Also an RDMA
+backend GET with no timeout of its own, which keeps renewing its lease while
+the GET task runs. Also a lease that nobody ends on a sender whose chunked
+leases have no deadline: a sender older than velo 0.23.0 gives none to a
+fetch without a bound, and `chunked_lease_timeout(Duration::MAX)` gives
+none at all. A fetch that gives up, a `get` cancelled before its acquire
+answer, and a lost acquire answer each leave such a lease.
 
-An `_rv_acquire` whose answer does not reach the consumer also leaves its
-lease: the owner gave a lease that nobody ends. A named fetch adds one such
-case. The owner checks the named route, gives the lease, and then loses that
-route before it sends the answer. The consumer gets a short error that
-carries no lease.
-
-**Why.** Only the receiver's `release` frees a transparently staged payload.
-A time-to-live comes only from a call's `.timeout`, and a chunked lease gets a
-deadline only when a fetch with a bound asks for one.
+**Why.** Only the receiver's `release`, or the reap of its lease, frees a
+transparently staged payload. A time-to-live comes only from a call's
+`.timeout`, and a lease exists only once the receiver sends `_rv_acquire`.
 
 **Workaround.** Give large calls a `.timeout`. It gives their payloads a
 time-to-live. A fire-and-forget send has no response to time out, so a
@@ -158,9 +154,39 @@ must not stay staged as a call with a `.timeout`.
 payloads would lift it, but it would also fail a fetch that is slower than
 that time.
 
+## A reap can free the owner's data
+
+**What happens.** The owner reaps a reader's lease, and the reap drops the
+owner's own reference. The owner's data is freed while the owner still holds
+its handle. A later `get` of the handle fails, and the owner's
+`unregister_data` returns `false`.
+
+**When.** A reader holds a remote lease idle past its deadline and took no
+reference with `ref_handle`. The deadline of a chunked lease is the owner's
+`chunked_lease_timeout`, 30 s by default, after the last pull. The deadline
+of an RDMA lease is the RDMA config's `lease_timeout` after the last
+renewal. It happens to a `get` caller that keeps its lease, and to a lease
+whose reader stopped or never got the acquire answer.
+
+**Why.** A reap ends a lease as a release: it drops the read lock and one
+reference. The owner does not record who took each reference, so the reap
+cannot drop the reader's own. A reap that detached instead would leave the
+reference of a reader that called `ref_handle` and then stopped, and that
+slot would outlive the owner. See
+[Leases and deadlines](../concepts/rendezvous.md#leases-and-deadlines).
+
+**Workaround.** End a lease soon after `get` returns. The bytes that `get`
+returned are the reader's copy, and a reap does not change them. A reader
+that must keep a lease idle takes a reference with `ref_handle` first. An
+owner can give chunked leases no deadline with
+`chunked_lease_timeout(Duration::MAX)`.
+
+**Lifted by.** Not scheduled. An owner that records which worker took each
+reference could make a reap drop only that worker's reference.
+
 ## A reply that its transport refuses is not answered
 
-**What happens.** A responder's transport refuses a reply frame at the responder and tells only the send's error handler, which logs it. Nothing reaches the caller. A call without a `.timeout` then waits for ever. When the reply was the answer to an `_rv_acquire`, the lease it granted also stays, as in [A staged payload without a deadline can stay staged](#a-staged-payload-without-a-deadline-can-stay-staged).
+**What happens.** A responder's transport refuses a reply frame at the responder and tells only the send's error handler, which logs it. Nothing reaches the caller. A call without a `.timeout` then waits for ever.
 
 **When.** In three cases. The transport reports no frame limit (`Transport::max_message_size` returns `None`) and then refuses a frame for its size: gRPC and ZMQ report none. Or the transport's limit falls after the responder checked the reply against it: NATS reads a new limit from the server when it reconnects, and UCX takes a peer's limit from the peer's newest registration. Or the transport has a second limit that it does not report: UCX also caps the header alone (`max_am_header`, about 8 KiB), and a reply echoes its request's headers in its header.
 

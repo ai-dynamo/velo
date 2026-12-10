@@ -94,7 +94,8 @@ pub fn acquire_lease(
 
 /// The room an `_rv_acquire` answer needs after its reply header: the most
 /// bytes the chunked answer encodes to, which a test below pins. The RDMA
-/// answer is not counted: its lease always has a deadline.
+/// answer is not counted: its lease always has a deadline, and a chunked
+/// lease has none when the owner's default cannot be held by `Instant`.
 pub(crate) const ACQUIRE_ANSWER_ROOM: usize = 160;
 
 /// The largest chunk one `_rv_pull` reply to `worker` can carry over the
@@ -106,7 +107,8 @@ pub(crate) const ACQUIRE_ANSWER_ROOM: usize = 160;
 /// A transport with less than [`ACQUIRE_ANSWER_ROOM`] after the header is
 /// refused. The acquire's answer goes back over the same transport with the
 /// same header. An answer over the limit is replaced by an error reply that
-/// names no lease, and the consumer cannot end a lease it never saw.
+/// names no lease, and the consumer cannot end a lease it never saw. The
+/// lease would hold the slot until its deadline.
 ///
 /// [`VeloBackend::reply_capacity`]: crate::transports::VeloBackend::reply_capacity
 pub(crate) fn pull_chunk_limit(
@@ -174,13 +176,12 @@ fn serve_acquire(
     let (transfer_id, chunk_size, chunk_count) = store
         .create_transfer(local_id, lease_id, max_chunk)
         .ok_or_else(|| anyhow::anyhow!("slot vanished after lock acquire"))?;
-    // A consumer whose fetch has a bound gives up at it and says nothing.
-    // Granted late, after it gave up, this lease would hold the slot until
-    // this owner tears down; with a deadline, the reaper ends it once no pull
-    // renews it.
-    if let Some(timeout) = lease_timeout
-        && store.set_lease_deadline(lease_id, local_id, timeout)
-    {
+    // The deadline the consumer asked for, or this owner's default. A
+    // consumer that gave up, stopped, or never got this answer says nothing,
+    // and without a deadline the lease would hold the slot until this owner
+    // tears down. The reaper ends it once no pull renews it.
+    let timeout = lease_timeout.unwrap_or_else(|| store.chunked_lease_timeout());
+    if store.set_lease_deadline(lease_id, local_id, timeout) {
         ensure_reaper(store);
     }
     Ok(AcquireResponse::Ready {
@@ -224,7 +225,8 @@ fn serve_acquire(
 ///    the acquire's point of view that is what it now is.
 ///
 /// A lease that *is* answered with a descriptor always gets a deadline. A
-/// chunked lease gets one in `serve_acquire`, when its consumer asks.
+/// chunked lease gets one in `serve_acquire`: the deadline its consumer asks
+/// for, or else the store's default.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 fn rdma_response(
     store: &Arc<DataStore>,
@@ -476,6 +478,117 @@ pub fn create_rv_release_handler(store: Arc<DataStore>) -> crate::Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::time::Instant;
+
+    use bytes::Bytes;
+
+    use crate::rendezvous::DataHandle;
+    use crate::rendezvous::protocol::RvHandleWire;
+    use crate::rendezvous::store::{DEFAULT_CHUNKED_LEASE_TIMEOUT, SlotBody};
+
+    /// One 4 KiB slot in `store`, and the acquire a consumer sends for it.
+    fn staged(store: &DataStore) -> (u64, RvAcquireRequest) {
+        let id = store.register_body(SlotBody::InMemory(Bytes::from(vec![7u8; 4096])), None);
+        let handle = DataHandle::pack(velo_ext::WorkerId::from_u64(1), id);
+        let request = RvAcquireRequest {
+            handle: RvHandleWire::from_handle(handle),
+            rdma: None,
+        };
+        (id, request)
+    }
+
+    /// The lease and the transfer of a chunked answer.
+    fn granted(answer: AcquireResponse) -> (u64, u64) {
+        match answer {
+            AcquireResponse::Ready {
+                lease_id,
+                transfer_id,
+                ..
+            } => (lease_id, transfer_id),
+            AcquireResponse::Rdma { .. } => panic!("an acquire with no offer got an RDMA answer"),
+        }
+    }
+
+    /// Every chunked lease gets a deadline: the one its consumer asks for,
+    /// longer than the owner's default or not, and otherwise the owner's
+    /// default. A consumer that cannot end its lease, because it stopped or
+    /// never got the answer, then does not hold the slot until the owner
+    /// shuts down.
+    #[test]
+    fn every_chunked_lease_gets_a_deadline() {
+        let store = Arc::new(DataStore::new());
+        for (asked, expected) in [
+            (None, DEFAULT_CHUNKED_LEASE_TIMEOUT),
+            (Some(Duration::from_secs(5)), Duration::from_secs(5)),
+            (Some(Duration::from_secs(600)), Duration::from_secs(600)),
+        ] {
+            let (_, request) = staged(&store);
+            let answer = serve_acquire(&store, &request, asked, false, DEFAULT_CHUNK_SIZE).unwrap();
+            let (lease, _) = granted(answer);
+            assert_eq!(
+                store.lease_timeout(lease),
+                Some(expected),
+                "asked for {asked:?}"
+            );
+        }
+    }
+
+    /// A lease that a `get` caller holds after its last pull is reaped one
+    /// default deadline after that pull, as an RDMA lease is. The pull renews
+    /// the lease, so the deadline counts from the pull.
+    #[test]
+    fn a_lease_held_after_its_last_pull_is_reaped_one_deadline_later() {
+        let store = Arc::new(DataStore::new());
+        let (_, request) = staged(&store);
+        let answer = serve_acquire(&store, &request, None, false, DEFAULT_CHUNK_SIZE).unwrap();
+        let (lease, transfer) = granted(answer);
+        let pulled = Instant::now();
+        assert!(store.pull_chunk(transfer, 0).is_some());
+
+        let early = pulled + DEFAULT_CHUNKED_LEASE_TIMEOUT - Duration::from_millis(1);
+        assert_eq!(
+            store.sweep_expired(early),
+            (0, 0),
+            "reaped before one deadline after its last pull"
+        );
+        assert_eq!(
+            store.sweep_expired(Instant::now() + DEFAULT_CHUNKED_LEASE_TIMEOUT),
+            (1, 0),
+            "an idle lease outlived its deadline"
+        );
+        assert_eq!(store.lease_slot(lease), None);
+    }
+
+    /// A default too large to add to the clock gives no deadline, so a lease
+    /// is never reaped. It is the setting that lets a `get` caller hold its
+    /// lease for as long as it likes.
+    #[test]
+    fn a_default_past_what_instant_holds_gives_no_deadline() {
+        let store = Arc::new(DataStore::new().with_chunked_lease_timeout(Duration::MAX));
+        let (id, request) = staged(&store);
+        let answer = serve_acquire(&store, &request, None, false, DEFAULT_CHUNK_SIZE).unwrap();
+        let (lease, _) = granted(answer);
+        assert_eq!(store.lease_timeout(lease), None);
+        assert_eq!(
+            store.sweep_expired(Instant::now() + Duration::from_secs(3600)),
+            (0, 0)
+        );
+        assert_eq!(store.lease_slot(lease), Some(id));
+    }
+
+    /// A zero default reaps a lease at the first sweep after its last pull.
+    /// It is not clamped: the deadline of a chunked lease never goes on the
+    /// wire, so zero cannot be read as "no deadline" anywhere.
+    #[test]
+    fn a_zero_default_reaps_a_lease_at_the_next_sweep() {
+        let store = Arc::new(DataStore::new().with_chunked_lease_timeout(Duration::ZERO));
+        let (_, request) = staged(&store);
+        let answer = serve_acquire(&store, &request, None, false, DEFAULT_CHUNK_SIZE).unwrap();
+        let (lease, _) = granted(answer);
+        assert_eq!(store.lease_timeout(lease), Some(Duration::ZERO));
+        assert_eq!(store.sweep_expired(Instant::now()), (1, 0));
+    }
 
     /// [`ACQUIRE_ANSWER_ROOM`] covers the chunked answer with every field at
     /// its largest value, in the encoding a typed handler replies with. If a

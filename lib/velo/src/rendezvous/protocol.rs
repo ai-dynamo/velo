@@ -50,10 +50,12 @@
 //! A consumer whose fetch has a bound sends [`RV_LEASE_HEADER_KEY`] with its
 //! `_rv_acquire`, asking the owner to end a chunked lease that no pull renews
 //! for that long. It is a header, not a field of [`RvAcquireRequest`], so that
-//! the request type stays as it is for code that builds one. The skew story is
-//! the same: an old owner ignores a header it does not know and grants the
-//! lease it always granted, and an acquire without the header, from an old
-//! consumer or a new one without a bound, gets a lease with no deadline.
+//! the request type stays as it is for code that builds one. An old owner
+//! ignores a header it does not know and grants a lease with no deadline. An
+//! acquire without the header, from an old consumer or a new one without a
+//! bound, gets the owner's own default deadline. That changes what an old
+//! consumer's lease does on a new owner: a lease it holds idle past that
+//! deadline is reaped.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -66,7 +68,8 @@ use serde::{Deserialize, Serialize};
 /// The messenger's resolver sends its fetch bound. It gives up at that bound
 /// and tells the owner nothing, so without a deadline the owner would keep
 /// the payload, and the read lock, until it tears down. Absent, or not a
-/// number, means no deadline: what every acquire meant before the header. An
+/// number, means the owner's default deadline (`chunked_lease_timeout` on
+/// its builder). A requested deadline can be longer than that default. An
 /// RDMA lease has its own deadline and ignores this one.
 pub const RV_LEASE_HEADER_KEY: &str = "_rv_lease_ms";
 

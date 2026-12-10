@@ -29,13 +29,19 @@
 //!
 //! An RDMA GET is issued by the *consumer's* NIC and the owner sees nothing at
 //! all, so an RDMA lease carries a deadline and a reaper force-releases it
-//! (D8). A chunked lease has one only when its consumer asks for one in its
-//! acquire, and each pull renews it. The messenger's resolver asks when its
-//! fetch has a bound: it gives up at that bound, sends nothing to say so, and
-//! the lease would otherwise hold the slot until the owner tears down. A
-//! consumer that does not ask, such as one of the public `get` calls, keeps
-//! the no-deadline lease it always had, so a lease it holds after its last
-//! pull is never reaped.
+//! (D8). A chunked lease carries one too, and each pull renews it. It is the
+//! deadline the consumer asks for in its acquire, or else this store's
+//! `chunked_lease_timeout`, 30 s by default. The messenger's resolver asks
+//! for its fetch's bound. A consumer that gave up, stopped, or never got the
+//! acquire's answer sends nothing to say so, and the lease would otherwise
+//! hold the slot until the owner tears down.
+//!
+//! So a lease that a `get` caller holds after its last pull is reaped one
+//! deadline later, and a reap drops one reference. A caller that took no
+//! reference gives up the owner's, and the slot is freed under the owner
+//! (`tests::reaping_a_readers_lease_takes_the_owners_reference`). A lease
+//! that the store grants directly, as for a `get` of the node's own data,
+//! has no deadline.
 //!
 //! # Time-to-live
 //!
@@ -70,6 +76,10 @@ use crate::rendezvous::protocol::DataMetadata;
 
 /// Default chunk size for chunked transfers (512 KiB).
 pub const DEFAULT_CHUNK_SIZE: u32 = 512 * 1024;
+
+/// The deadline of a chunked lease whose consumer asks for none, unless the
+/// builder sets another one.
+pub(crate) const DEFAULT_CHUNKED_LEASE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How data is staged in memory.
 ///
@@ -385,14 +395,17 @@ pub struct DataStore {
     next_lease_id: AtomicU64,
     /// Outstanding leases: lease_id → local_id. Consumed on detach/release.
     active_leases: DashMap<u64, u64>,
-    /// Deadlines for the leases that carry one: RDMA leases, and chunked
-    /// leases whose consumer asked for one. Entries are removed by the same
+    /// Deadlines for the leases that carry one: every lease that an
+    /// `_rv_acquire` granted, unless the chunked default cannot be held by
+    /// `Instant`. Entries are removed by the same
     /// [`consume_lease`](Self::consume_lease) that ends the lease, so a
     /// deadline never outlives the thing it bounds.
     lease_deadlines: DashMap<u64, LeaseDeadline>,
     /// The ids of the leases in `lease_deadlines`, by the bucket of their
     /// deadline, so a sweep reads only the leases that are due.
     wheel: DeadlineWheel,
+    /// The deadline of a chunked lease whose consumer asks for none.
+    chunked_lease_timeout: Duration,
     /// When each slot registered with a time-to-live expires. Only those
     /// slots are here, so the reaper never walks the whole table.
     expiring: DashMap<u64, Instant>,
@@ -437,6 +450,9 @@ pub struct DataStore {
     /// reap only after it removed the slot.
     #[cfg(feature = "test-helpers")]
     remote_detaches: AtomicU64,
+    /// Leases a sweep reaped, so a test can tell a reap from a detach.
+    #[cfg(feature = "test-helpers")]
+    reaped_leases: AtomicU64,
 }
 
 impl DataStore {
@@ -450,6 +466,7 @@ impl DataStore {
             active_leases: DashMap::new(),
             lease_deadlines: DashMap::new(),
             wheel: DeadlineWheel::new(),
+            chunked_lease_timeout: DEFAULT_CHUNKED_LEASE_TIMEOUT,
             expiring: DashMap::new(),
             reaper: Reaper::default(),
             #[cfg(test)]
@@ -465,7 +482,21 @@ impl DataStore {
             answer_without_offer: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-helpers")]
             remote_detaches: AtomicU64::new(0),
+            #[cfg(feature = "test-helpers")]
+            reaped_leases: AtomicU64::new(0),
         }
+    }
+
+    /// This store, with `timeout` as the deadline of a chunked lease whose
+    /// consumer asks for none.
+    pub(crate) fn with_chunked_lease_timeout(mut self, timeout: Duration) -> Self {
+        self.chunked_lease_timeout = timeout;
+        self
+    }
+
+    /// The deadline of a chunked lease whose consumer asks for none.
+    pub(crate) fn chunked_lease_timeout(&self) -> Duration {
+        self.chunked_lease_timeout
     }
 
     #[cfg(feature = "test-helpers")]
@@ -476,6 +507,11 @@ impl DataStore {
     #[cfg(feature = "test-helpers")]
     pub(crate) fn remote_detaches(&self) -> u64 {
         self.remote_detaches.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "test-helpers")]
+    pub(crate) fn reaped_leases(&self) -> u64 {
+        self.reaped_leases.load(Ordering::SeqCst)
     }
 
     #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
@@ -860,6 +896,9 @@ impl DataStore {
         {
             m.record_rendezvous_leases_reaped(rdma_reaped);
         }
+        #[cfg(feature = "test-helpers")]
+        self.reaped_leases
+            .fetch_add(reaped as u64, Ordering::SeqCst);
         reaped
     }
 
@@ -867,6 +906,12 @@ impl DataStore {
     #[cfg(test)]
     pub(crate) fn deadline_count(&self) -> usize {
         self.lease_deadlines.len()
+    }
+
+    /// The timeout a lease's deadline was granted under, if it has one.
+    #[cfg(test)]
+    pub(crate) fn lease_timeout(&self, lease_id: u64) -> Option<Duration> {
+        self.lease_deadlines.get(&lease_id).map(|d| d.timeout)
     }
 
     /// Lease ids filed in the wheel, a stale id or a second filing included.
@@ -887,6 +932,10 @@ impl DataStore {
     /// mid-transfer also never sent `_rv_release`, so its refcount contribution
     /// would leak with the read lock and the slot would be immortal. That
     /// compounding leak is what the reaper exists to prevent (D8).
+    ///
+    /// The reap cannot tell whose reference it drops. A reader that took no
+    /// reference, as a `get` takes none, gives up the owner's, so the owner's
+    /// data can be freed while the owner still holds its handle.
     ///
     /// Returns whether it ended the lease: `false` if a detach or release that
     /// raced the reaper had already ended it.
@@ -1275,11 +1324,12 @@ struct Reaper {
 /// Make sure a task sweeps `store` while a lease deadline or a time-to-live
 /// is pending. Call it after setting either.
 ///
-/// The task exits when nothing is pending, so an instance that stages nothing
-/// with a deadline arms no timer at all. It holds the store weakly, so it
-/// never keeps a dropped instance alive. It runs on the instance's runtime
-/// ([`DataStore::set_runtime`]), or else on the caller's. With neither, it
-/// does not start, and the deadline waits for the next call that has one.
+/// The task exits when nothing is pending, so an instance that has no lease
+/// with a deadline and no time-to-live arms no timer at all. It holds the
+/// store weakly, so it never keeps a dropped instance alive. It runs on the
+/// instance's runtime ([`DataStore::set_runtime`]), or else on the caller's.
+/// With neither, it does not start, and the deadline waits for the next call
+/// that has one.
 ///
 /// In a UCX build with RDMA configured, the RDMA reaper sweeps the same
 /// deadlines. See [`DataStore::reap_expired_leases`] for why the two can
@@ -1456,13 +1506,17 @@ mod tests {
         assert!(store.transfers.get(&transfer_id).is_none());
     }
 
-    /// A lease with no deadline is invisible to the reaper, however long it is
-    /// held. Chunked leases must keep exactly the behaviour they had.
+    /// A lease that the store grants directly has no deadline, and no sweep
+    /// reaps it, however long it is held after its last pull. A `get` of the
+    /// node's own data takes such a lease. A remote lease gets its deadline
+    /// from the `_rv_acquire` handler.
     #[test]
-    fn chunked_leases_never_expire() {
+    fn a_lease_the_store_grants_directly_has_no_deadline() {
         let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let id = store.register_body(SlotBody::InMemory(Bytes::from(vec![7u8; 4096])), None);
         let lease = store.acquire_read_lock(id).unwrap();
+        let (transfer, _, _) = store.create_transfer(id, lease, 4096).unwrap();
+        assert!(store.pull_chunk(transfer, 0).is_some());
 
         assert_eq!(store.deadline_count(), 0);
         assert_eq!(
@@ -1860,20 +1914,55 @@ mod tests {
         assert!(!store.has_pending_expiry());
     }
 
-    /// A lease without a deadline, as a public `get` takes, is never reaped,
-    /// however long its holder keeps it after the last pull.
+    /// A reap ends a lease as a release: it drops the read lock and one
+    /// reference. A reader's `get` takes no reference, so the reap of its
+    /// idle lease drops the owner's reference from `register`, and the slot
+    /// is freed under the owner. The owner's own release then finds nothing.
+    ///
+    /// This pins the reap rule, which is the same for RDMA and chunked
+    /// leases. It flips if a reap ever takes only the reference that its
+    /// reader holds.
     #[test]
-    fn a_lease_without_a_deadline_is_never_reaped() {
+    fn reaping_a_readers_lease_takes_the_owners_reference() {
         let store = DataStore::new();
         let id = store.register_body(SlotBody::InMemory(Bytes::from(vec![7u8; 4096])), None);
         let lease = store.acquire_read_lock(id).unwrap();
         let (transfer, _, _) = store.create_transfer(id, lease, 4096).unwrap();
+        assert!(store.set_lease_deadline(lease, id, Duration::from_secs(1)));
         assert!(store.pull_chunk(transfer, 0).is_some());
-        assert_eq!(
-            store.sweep_expired(Instant::now() + Duration::from_secs(3600)),
-            (0, 0)
+
+        let (leases, _) = store.sweep_expired(Instant::now() + Duration::from_secs(2));
+        assert_eq!(leases, 1, "the idle lease is reaped");
+        assert_eq!(store.lease_slot(lease), None);
+        assert!(
+            store.metadata(id).is_none(),
+            "the reap took the owner's reference and freed the slot"
         );
-        assert_eq!(store.lease_slot(lease), Some(id));
+        assert!(!store.release_owner_reference(id));
+    }
+
+    /// A reader that took a reference with `_rv_ref` and then vanished holds
+    /// that reference and a lease. The reap of the lease takes the reference
+    /// back too, so the slot does not outlive the owner's release. A reap that
+    /// ended the lease as a detach would leave the reference, and the slot
+    /// would stay until the owner shuts down.
+    #[test]
+    fn reaping_a_vanished_referencing_readers_lease_takes_its_reference() {
+        let store = DataStore::new();
+        let id = store.register_body(SlotBody::InMemory(Bytes::from(vec![7u8; 4096])), None);
+        assert!(store.ref_increment(id));
+        let lease = store.acquire_read_lock(id).unwrap();
+        let (transfer, _, _) = store.create_transfer(id, lease, 4096).unwrap();
+        assert!(store.set_lease_deadline(lease, id, Duration::from_secs(1)));
+        assert!(store.pull_chunk(transfer, 0).is_some());
+
+        let (leases, _) = store.sweep_expired(Instant::now() + Duration::from_secs(2));
+        assert_eq!(leases, 1, "the idle lease is reaped");
+        assert!(store.release_owner_reference(id));
+        assert!(
+            store.metadata(id).is_none(),
+            "the reap left the vanished reader's reference, so the slot leaked"
+        );
     }
 
     /// A slot past its time-to-live is freed with every lease on it, deadlines
@@ -1944,7 +2033,7 @@ mod tests {
     }
 
     /// The reaper sweeps while something is pending and stops when nothing
-    /// is, so an instance that stages nothing with a deadline arms no timer.
+    /// is, so an instance with no deadline and no time-to-live arms no timer.
     /// A deadline set after it stopped starts it again.
     ///
     /// Real time, not a paused clock: expiry is measured on `std`'s clock,

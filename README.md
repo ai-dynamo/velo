@@ -23,12 +23,13 @@ Velo 0.21 makes `Velo` a handle. `VeloBuilder::build()` returns `Velo`, not `Arc
 
 Velo 0.22.1 deprecates `Velo::anchor_manager()` and `Velo::rendezvous_manager()`, and 0.23.0 removes them. Their methods are on `Velo`, with three new ones: `create_anchor_with_config`, `active_anchor_count`, `renew_reservations`. Also new: `staging_threshold` and the owner's `unregister_data`. See [Move off the manager accessors](docs/src/guides/migrate-manager-accessors.md).
 
-Velo 0.23.0 makes four breaking changes:
+Velo 0.23.0 makes five breaking changes:
 
 - It opens no per-stream listener by default: the messenger mux carries every remote stream. Call `stream_config` or `stream_bind_addr` to serve peers without the mux, or to turn the mux off. See [0.23.0: the per-stream listener is opt-in](docs/src/guides/migrate-services.md#0230-the-per-stream-listener-is-opt-in).
 - It removes the `Messenger` front door that 0.22.1 deprecated: `Messenger::builder`, `MessengerBuilder`, the peer, drain and shutdown methods of `Messenger`, and `Velo::graceful_shutdown`. Build and manage an instance through `Velo`. `Velo::shutdown` is the one shutdown. See [Move off the Messenger front door](docs/src/guides/migrate-messenger-front-door.md).
 - Each public item has one path. The anchor and rendezvous managers, the wire messages, and `FrameTransport` are no longer public; velo-ext 0.6.0 drops `FrameTransport`, so stream transports are in-tree only. See [Move to the public paths of 0.23.0](docs/src/guides/migrate-public-paths.md).
 - `velo-ext` 0.6.0 adds `PeerInfo.capabilities` and marks `PeerInfo` `#[non_exhaustive]`. A `PeerInfo` with capabilities, sent in compact MessagePack (as the queue and stream senders do), cannot be read by an app built on an older `velo-ext`. Upgrade both ends together.
+- An owner reaps a chunked lease that no pull renews for 30 s, as it reaps an RDMA lease. Set the time with `VeloBuilder::chunked_lease_timeout`. A `get` caller that holds a lease idle past it loses the lease, and the reap can free the owner's data. See [A reap can free the owner's data](docs/src/appendix/limitations.md#a-reap-can-free-the-owners-data).
 
 velo-hub 0.23.0 changes how a hub extension and its client are written: the name and the payload move to a protocol type, `commit` returns a reply, and `Extensions` is a struct. See [Move a hub extension to 0.23.0](docs/src/guides/migrate-hub-extensions.md).
 

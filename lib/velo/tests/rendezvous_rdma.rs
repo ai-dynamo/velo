@@ -1324,8 +1324,8 @@ async fn a_get_that_fails_after_taking_the_lease_returns_it() {
 ///
 /// A failed GET detaches its lease and re-acquires a fresh one; the copy into
 /// the caller's destination happens after that, and a destination too small to
-/// take the payload fails there. The fresh lease is the one at risk, and it is
-/// as deadline-free as any other chunked lease.
+/// take the payload fails there. The fresh lease is the one at risk: without
+/// the guard, it holds the slot until the owner's deadline reaps it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_write_after_the_fallback_returns_its_fresh_lease() {
     let pair = Pair::new().await;

@@ -1410,10 +1410,9 @@ async fn a_peer_forgotten_during_the_hello_preflight_is_reported_as_unregistered
 /// An acquire is refused when the transport its answer takes leaves less
 /// room than the chunked answer can need. The refusal comes before the read
 /// lock. Without it, an answer over the limit is replaced by an error reply
-/// that names no lease: the consumer cannot end a lease it never saw, and a
-/// chunked lease has no deadline unless the consumer asked for one, so the
-/// lease holds the payload until the owner tears down. At exactly that room,
-/// the acquire goes on, with chunks of that size.
+/// that names no lease: the consumer cannot end a lease it never saw, so the
+/// lease holds the payload until its deadline, 30 s by default. At exactly
+/// that room, the acquire goes on, with chunks of that size.
 #[tokio::test]
 async fn an_acquire_needs_room_for_its_answer_on_the_reply_transport() {
     use crate::rendezvous::handlers::{ACQUIRE_ANSWER_ROOM, pull_chunk_limit};

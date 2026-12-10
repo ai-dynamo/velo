@@ -337,6 +337,8 @@ pub struct VeloBuilder {
     /// See [`staged_payload_max`](Self::staged_payload_max).
     staged_payload_max: Option<usize>,
     staged_fetch_timeout: Option<std::time::Duration>,
+    /// See [`chunked_lease_timeout`](Self::chunked_lease_timeout).
+    chunked_lease_timeout: std::time::Duration,
     /// The concrete UCX transport, kept beside the type-erased one so the
     /// registration layer can reach its RMA endpoint. `Arc<dyn Transport>`
     /// cannot be downcast, and adding an RDMA accessor to the `velo-ext` trait
@@ -366,6 +368,7 @@ impl VeloBuilder {
             metrics: None,
             staged_payload_max: None,
             staged_fetch_timeout: None,
+            chunked_lease_timeout: crate::rendezvous::store::DEFAULT_CHUNKED_LEASE_TIMEOUT,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             ucx_transport: None,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -553,6 +556,34 @@ impl VeloBuilder {
         self
     }
 
+    /// How long this instance keeps a chunked lease on its data when no pull
+    /// renews it.
+    ///
+    /// A consumer that fetches data from this instance holds a lease on it,
+    /// and each pull renews the lease. A lease that nothing renews for this
+    /// long is reaped as a release: its read lock and one reference are
+    /// dropped. So a consumer that stopped, or that gave up before it learned
+    /// its lease id, does not hold the data until this instance shuts down.
+    ///
+    /// A lease that a `get` caller holds after its last pull is reaped too,
+    /// and the caller's later `detach` or `release` changes nothing. If the
+    /// caller took no reference with `ref_handle`, the reap drops the owner's
+    /// reference, so the owner's data can be freed. End a lease soon after
+    /// `get` returns.
+    ///
+    /// A consumer whose fetch has a bound asks for that bound instead, which
+    /// can be longer. An RDMA lease has its own deadline, and a `get` of this
+    /// instance's own data takes a lease with none.
+    ///
+    /// Default 30 s. A timeout too large to add to the clock, such as
+    /// `Duration::MAX`, gives no deadline. A timeout shorter than the pause
+    /// between two pulls reaps live transfers, and zero reaps a lease at the
+    /// first sweep after its last pull.
+    pub fn chunked_lease_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.chunked_lease_timeout = timeout;
+        self
+    }
+
     /// Bound how long a reply waits for discovery to find the peer it answers.
     ///
     /// A reply goes back through this node's peer table. When the table has
@@ -713,10 +744,11 @@ impl VeloBuilder {
         anchor_manager.register_handlers(Arc::clone(&messenger))?;
 
         // Create RendezvousManager and register handlers
-        let rendezvous_manager = Arc::new(match self.metrics.as_ref() {
-            Some(m) => crate::rendezvous::RendezvousManager::with_metrics(worker_id, Arc::clone(m)),
-            None => crate::rendezvous::RendezvousManager::new(worker_id),
-        });
+        let rendezvous_manager = Arc::new(crate::rendezvous::RendezvousManager::build(
+            worker_id,
+            self.metrics.clone(),
+            self.chunked_lease_timeout,
+        ));
         rendezvous_manager.register_handlers(Arc::clone(&messenger))?;
 
         // Enable transparent large payload support
@@ -1779,6 +1811,12 @@ impl Velo {
     ///
     /// Returns `(data, lease_id)`. The `lease_id` must be passed to
     /// [`detach()`](Self::detach) or [`release()`](Self::release) when done.
+    ///
+    /// End the lease soon. The owner of a remote handle reaps a lease that
+    /// is held idle past its deadline, 30 s by default
+    /// ([`VeloBuilder::chunked_lease_timeout`]). The reap drops the owner's
+    /// own reference unless this instance took one with
+    /// [`ref_handle`](Self::ref_handle), so the owner's data can be freed.
     pub async fn get(&self, handle: DataHandle) -> Result<(bytes::Bytes, u64)> {
         self.inner.rendezvous_manager.get(handle).await
     }
@@ -1803,8 +1841,10 @@ impl Velo {
     /// The lease is a separate matter, and this does **not** hold it open for
     /// you: the renewal ticker is scoped to the transfer, so a caller that
     /// keeps the buffer past the lease deadline will find the owner has
-    /// force-released the lease. Release it as soon as the transfer is done —
-    /// the returned buffer stays valid, because it is this instance's memory.
+    /// force-released the lease, as [`get`](Self::get) describes. This holds
+    /// for an RDMA lease and a chunked one. Release it as soon as the transfer
+    /// is done — the returned buffer stays valid, because it is this
+    /// instance's memory.
     ///
     /// # Errors
     ///
@@ -1847,7 +1887,7 @@ impl Velo {
 
     /// Pull data from a handle into an explicit destination buffer.
     ///
-    /// Returns `lease_id`.
+    /// Returns `lease_id`. End the lease soon, as for [`get`](Self::get).
     pub async fn get_into(
         &self,
         handle: DataHandle,
@@ -1948,6 +1988,17 @@ impl Velo {
     #[doc(hidden)]
     pub fn rendezvous_detached_leases(&self) -> u64 {
         self.inner.rendezvous_manager.data_store().remote_detaches()
+    }
+
+    /// How many leases on this instance's data a sweep has reaped because no
+    /// pull renewed them before their deadline.
+    ///
+    /// Exposed for tests only, to tell a reap from a detach: both free a
+    /// slot. The sweep raises it after it ended the lease.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub fn rendezvous_reaped_leases(&self) -> u64 {
+        self.inner.rendezvous_manager.data_store().reaped_leases()
     }
 
     /// How many response slots this instance holds right now: one for each

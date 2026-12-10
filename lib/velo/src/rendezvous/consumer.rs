@@ -308,7 +308,7 @@ impl Consumer {
                         // The fallback returns a *fresh* lease, and the copy
                         // below can still fail — a pool under pressure, a
                         // registry that has gone away. Guard it, or the failure
-                        // strands a chunked lease the reaper cannot reclaim.
+                        // holds a chunked lease until the owner reaps it.
                         let (data, lease_id) = fallback_chunked(
                             manager,
                             client,

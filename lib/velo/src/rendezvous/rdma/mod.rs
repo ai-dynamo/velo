@@ -134,8 +134,9 @@ pub struct RdmaRendezvousConfig {
     ///
     /// It can stay tight because a live transfer renews: the consumer tickets
     /// a keepalive every half-deadline for as long as its GET is running, so
-    /// only a *silent* consumer is reaped. Chunked leases have no deadline at
-    /// all and are unaffected.
+    /// only a *silent* consumer is reaped. A chunked lease does not use this
+    /// value: its deadline is `VeloBuilder::chunked_lease_timeout`, and each
+    /// pull renews it.
     ///
     /// # There is a floor, and a range that actually works
     ///

@@ -605,7 +605,7 @@ async fn a_get_cancelled_during_a_pull_ends_its_lease() {
     shutdown([&owner, &reader]).await;
     assert!(
         removed,
-        "owner retained a deadline-free lease after the reader dropped get during pull"
+        "owner retained the lease after the reader dropped get during pull"
     );
 }
 
@@ -650,6 +650,6 @@ async fn a_get_into_cancelled_during_a_pull_ends_its_lease() {
     shutdown([&owner, &reader]).await;
     assert!(
         removed,
-        "owner retained a deadline-free lease after the reader dropped get_into during pull"
+        "owner retained the lease after the reader dropped get_into during pull"
     );
 }

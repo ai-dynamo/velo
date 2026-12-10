@@ -11,10 +11,15 @@
 //! the `ucx` feature. Everything here is the path that is always available, and
 //! it stays correct whether or not that feature is on.
 
+#[path = "support/staged_fetch.rs"]
+mod staged_fetch;
+
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use staged_fetch::{Stall, stall_fetches};
 use velo::transports::tcp::TcpTransportBuilder;
 use velo::*;
 
@@ -40,10 +45,15 @@ struct VeloPair {
 
 impl VeloPair {
     async fn new() -> Self {
+        Self::with_owner(Velo::builder()).await
+    }
+
+    /// A pair whose owner is built from `owner`.
+    async fn with_owner(owner: VeloBuilder) -> Self {
         let t1 = new_tcp_transport();
         let t2 = new_tcp_transport();
 
-        let owner = Velo::builder().add_transport(t1).build().await.unwrap();
+        let owner = owner.add_transport(t1).build().await.unwrap();
 
         tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -580,4 +590,133 @@ async fn a_staged_request_from_an_owner_with_bad_chunks_gets_an_error() {
         err.downcast_ref::<RequestTimeout>().is_none(),
         "the receiver never answered: {err:#}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Leases that the consumer cannot end
+// ---------------------------------------------------------------------------
+
+/// The owner's chunked lease deadline in the tests whose lease nobody can
+/// end. It is short so that a test does not wait long. It is safe on a slow
+/// host, because no live transfer in these tests has to outlast it.
+const IDLE_LEASE: Duration = Duration::from_millis(200);
+
+/// How long a test waits for its owner to reap a lease or free a slot.
+const REAP_WAIT: Duration = Duration::from_secs(10);
+
+/// Wait until `owner` has reaped `n` leases. Fail after [`REAP_WAIT`].
+async fn wait_for_reaps(owner: &Velo, n: u64) {
+    let reaped = tokio::time::timeout(REAP_WAIT, async {
+        while owner.rendezvous_reaped_leases() < n {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        reaped.is_ok(),
+        "the owner reaped {} of {n} leases",
+        owner.rendezvous_reaped_leases()
+    );
+}
+
+/// The owner lets go of `handle`, and the slot goes, so no lease holds it.
+/// The reap may already have freed the slot: a reap drops one reference,
+/// and the reader of these tests holds none, so it drops the owner's
+/// (`store::tests::reaping_a_readers_lease_takes_the_owners_reference`).
+/// `unregister_data` then finds nothing. This check does not depend on that
+/// rule.
+async fn freed_once_the_owner_lets_go(owner: &Velo, handle: DataHandle) {
+    let _ = owner.unregister_data(handle);
+    let freed = tokio::time::timeout(REAP_WAIT, async {
+        while owner.metadata(handle).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        freed.is_ok(),
+        "a lease still holds the slot after the owner let go"
+    );
+}
+
+/// Make `owner` grant each lease through its real `_rv_acquire` path and then
+/// answer with an error, as it does when the answer is over the limit of the
+/// transport it takes. The consumer never learns the lease id. Returns the
+/// count of leases granted.
+fn lose_acquire_answers(owner: &Velo) -> Arc<AtomicUsize> {
+    use velo::test_helpers::{AcquireResponse, RvAcquireRequest};
+    let granted = Arc::new(AtomicUsize::new(0));
+    let count = granted.clone();
+    // Weak: the handler lives on the owner's messenger.
+    let node = owner.downgrade();
+    owner
+        .messenger()
+        .register_streaming_handler(
+            Handler::typed_unary(
+                "_rv_acquire",
+                move |ctx: TypedContext<RvAcquireRequest>| -> anyhow::Result<AcquireResponse> {
+                    let node = node
+                        .upgrade()
+                        .ok_or_else(|| anyhow::anyhow!("owner dropped"))?;
+                    node.serve_rv_acquire(&ctx.input, ctx.headers.as_ref())?;
+                    count.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("the acquire answer is lost")
+                },
+            )
+            .build(),
+        )
+        .unwrap();
+    granted
+}
+
+/// An owner that grants a lease whose answer never reaches the consumer reaps
+/// the lease once no pull renews it. The consumer cannot end a lease it never
+/// saw. Without a deadline, the lease would hold the payload until the owner
+/// shuts down.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_whose_acquire_answer_is_lost_is_reaped() {
+    let pair = VeloPair::with_owner(Velo::builder().chunked_lease_timeout(IDLE_LEASE)).await;
+    let granted = lose_acquire_answers(&pair.owner);
+    let handle = pair.owner.register_data(Bytes::from(vec![7; 4096]));
+
+    let error = pair
+        .consumer
+        .get(handle)
+        .await
+        .expect_err("the consumer got an answer that was lost");
+    assert!(error.to_string().contains("lost"), "{error:#}");
+    assert_eq!(granted.load(Ordering::SeqCst), 1);
+
+    wait_for_reaps(&pair.owner, 1).await;
+    assert_eq!(pair.owner.rendezvous_detached_leases(), 0);
+    freed_once_the_owner_lets_go(&pair.owner, handle).await;
+}
+
+/// A `get` cancelled after its `_rv_acquire` left and before the answer
+/// arrived cannot end its lease, because it never learned the lease id. The
+/// owner reaps the lease once no pull renews it. Here the owner holds the
+/// acquire until the `get` is cancelled, and then grants the lease through
+/// its real path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_get_cancelled_before_its_acquire_answer_has_its_lease_reaped() {
+    let pair = VeloPair::with_owner(Velo::builder().chunked_lease_timeout(IDLE_LEASE)).await;
+    let stall = Stall::new();
+    stall_fetches(&pair.owner, &stall);
+    let handle = pair.owner.register_data(Bytes::from(vec![7; 4096]));
+
+    let read = tokio::spawn({
+        let consumer = pair.consumer.clone();
+        async move { consumer.get(handle).await }
+    });
+    tokio::time::timeout(REAP_WAIT, stall.entered.notified())
+        .await
+        .expect("the acquire did not reach the owner");
+    read.abort();
+    assert!(read.await.unwrap_err().is_cancelled());
+    stall.gate.add_permits(1);
+
+    wait_for_reaps(&pair.owner, 1).await;
+    assert_eq!(stall.asked().len(), 1);
+    assert_eq!(pair.owner.rendezvous_detached_leases(), 0);
+    freed_once_the_owner_lets_go(&pair.owner, handle).await;
 }

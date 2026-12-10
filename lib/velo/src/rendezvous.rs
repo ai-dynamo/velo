@@ -49,13 +49,16 @@
 //! # Leases
 //!
 //! A `get` returns a lease the caller passes back to `detach` or `release`.
-//! Chunked leases live until one of those arrives. **RDMA leases carry a
-//! deadline**, because the transfer is issued by the consumer's NIC and the
-//! owner cannot see it finish, fail, or never start: an owner-side reaper
-//! force-releases a lease whose deadline passed, and a consumer with a slow
-//! transfer keeps its lease alive with `_rv_lease_renew` for as long as the
-//! transfer is running. Holding an RDMA lease idle past its deadline is not
-//! supported in v1 — hold it briefly, or take the data and release.
+//! **A remote lease carries a deadline**, and the owner force-releases a
+//! lease whose deadline passed. A chunked lease has the deadline its fetch
+//! asked for, or else the owner's `chunked_lease_timeout`, and each pull
+//! renews it. An RDMA lease has the RDMA config's `lease_timeout`, because the
+//! transfer is issued by the consumer's NIC and the owner cannot see it
+//! finish, fail, or never start: a consumer with a slow transfer keeps its
+//! lease alive with `_rv_lease_renew` for as long as the transfer is running.
+//! Holding a lease idle past its deadline is not supported. Hold it briefly,
+//! or take the data and release. A lease on this node's own data has no
+//! deadline.
 
 #[cfg(test)]
 mod active_slots_tests;
@@ -292,19 +295,34 @@ pub(crate) struct RdmaContext {
 
 impl RendezvousManager {
     /// Create a new `RendezvousManager` for the given worker.
+    #[cfg(test)]
     pub fn new(worker_id: WorkerId) -> Self {
-        Self::build(worker_id, None)
+        Self::build(worker_id, None, store::DEFAULT_CHUNKED_LEASE_TIMEOUT)
     }
 
     /// Create a new `RendezvousManager` with metrics.
+    #[cfg(test)]
     pub fn with_metrics(worker_id: WorkerId, metrics: Arc<VeloMetrics>) -> Self {
-        Self::build(worker_id, Some(metrics))
+        Self::build(
+            worker_id,
+            Some(metrics),
+            store::DEFAULT_CHUNKED_LEASE_TIMEOUT,
+        )
     }
 
-    fn build(worker_id: WorkerId, metrics: Option<Arc<VeloMetrics>>) -> Self {
+    /// A manager whose store gives `chunked_lease_timeout` to a chunked lease
+    /// whose consumer asks for no deadline.
+    pub(crate) fn build(
+        worker_id: WorkerId,
+        metrics: Option<Arc<VeloMetrics>>,
+        chunked_lease_timeout: std::time::Duration,
+    ) -> Self {
         Self {
             worker_id,
-            store: Arc::new(store::DataStore::with_metrics(metrics.clone())),
+            store: Arc::new(
+                store::DataStore::with_metrics(metrics.clone())
+                    .with_chunked_lease_timeout(chunked_lease_timeout),
+            ),
             messenger_lock: OnceLock::new(),
             metrics,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -1250,8 +1268,9 @@ fn normalize_lease_timeout(configured: std::time::Duration) -> std::time::Durati
 ///
 /// For a lease with no deadline that is worse than an ordinary leak: the
 /// reaper cannot reclaim it, so the slot lives for ever
-/// (`store::tests::chunked_leases_never_expire`). The failure modes that
-/// produce one are the unlucky paths, so it would be invisible.
+/// (`store::tests::a_lease_the_store_grants_directly_has_no_deadline`). A
+/// local lease has none. The failure modes that produce one are the unlucky
+/// paths, so it would be invisible.
 ///
 /// Hand-written cleanup on each arm is what let four of them drift apart in the
 /// first place, and it cannot survive a fifth step being added later. The guard
@@ -1282,13 +1301,14 @@ fn normalize_lease_timeout(configured: std::time::Duration) -> std::time::Durati
 ///   when the arena sweep needs it. A busy runtime can delay a sweep further,
 ///   so this is not a hard bound. For a 1 ms lease the normal bound is 11 ms.
 /// - A chunked lease, taken by the fallback or by a `Ready` answer, has a
-///   deadline only when its fetch had a bound (`_rv_lease_ms`). Without one,
-///   the reaper never sees it, and it stays on the owner for the life of the
-///   slot. Nothing reclaims it.
+///   deadline too: the bound its fetch asked for (`_rv_lease_ms`), or else
+///   the owner's `chunked_lease_timeout`, 30 s by default. The owner ends the
+///   lease no earlier than one deadline after its last pull, and normally
+///   within one sweep period, 100 ms, more. An owner whose default gives no
+///   deadline, or an owner from before the default, keeps the lease for the
+///   life of the slot.
 ///
 /// The spawn fails only on an error path taken while the runtime shuts down.
-/// The fix for the second case is an owner-side deadline on every chunked
-/// lease.
 #[must_use = "the lease is released when this is dropped; call disarm() to keep it"]
 pub(crate) struct LeaseGuard {
     store: Arc<store::DataStore>,
@@ -1436,8 +1456,8 @@ impl Drop for LeaseGuard {
             tracing::warn!(
                 %handle,
                 lease = lease_id,
-                "rendezvous: the runtime is gone, so this lease was not detached; the owner's \
-                 reaper reclaims it if it was an RDMA lease"
+                "rendezvous: the runtime is gone, so this lease was not detached; the owner \
+                 reclaims it when its deadline passes"
             );
         }
     }
@@ -1451,16 +1471,18 @@ impl Drop for LeaseGuard {
 /// backstop. The tick period is the faster of what the two ask for; see
 /// `set_rdma_context`.
 ///
-/// # Why only RDMA leases have deadlines
+/// # Why an RDMA lease has its own deadline
 ///
 /// A chunked transfer is *visible*: every chunk is an inbound request, and a
-/// consumer that died stops sending them, so the owner could in principle
-/// notice. An RDMA GET is issued by the consumer's NIC into the owner's memory
-/// without the owner's CPU being involved at all — there is no completion the
-/// owner sees, no error it is told about, and nothing to time out. Without this
-/// task, a consumer that crashes between `_rv_acquire` and `_rv_release` leaves
-/// the read lock and its reference held forever, and the slot becomes immortal.
-/// That compounding leak is the failure an earlier version shipped.
+/// consumer that died stops sending them, so the owner notices once no pull
+/// renews the lease. An RDMA GET is issued by the consumer's NIC into the
+/// owner's memory without the owner's CPU being involved at all — there is no
+/// completion the owner sees, no error it is told about, and nothing to time
+/// out. Only the consumer's renewals tell the owner that a GET still runs.
+/// Without a deadline, a consumer that crashes between `_rv_acquire` and
+/// `_rv_release` leaves the read lock and its reference held forever, and the
+/// slot becomes immortal. That compounding leak is the failure an earlier
+/// version shipped.
 ///
 /// # Why the store's sweep shares the work
 ///
