@@ -2731,6 +2731,12 @@ async fn watched_anchor<T: serde::de::DeserializeOwned>(
 /// no doorbell visit runs either (the same setup as
 /// `a_busy_tick_returns_credit_no_doorbell_asked_for`). The control returns
 /// the credit with one sweep.
+///
+/// The watchdog is held until the records are in the buffer. Between its
+/// attach and its sends the sender holds credit, so a stall of three 50 ms
+/// windows there let the watchdog fire, which is correct, and the test
+/// failed on its own send: `SendError`. It is released before the silence,
+/// so both checks run with a live watchdog.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_watchdog_does_not_fire_while_its_sender_is_parked() {
     const CREDIT: u32 = 8;
@@ -2755,6 +2761,7 @@ async fn the_watchdog_does_not_fire_while_its_sender_is_parked() {
         .ingress
         .pending_wake(lane0(pair.producer_worker))
         .store(true, std::sync::atomic::Ordering::Release);
+    drain.hold_watchdog(true);
     let tx = pair
         .producer
         .connect(pair.consumer_worker, local_id, session_id, None)
@@ -2765,6 +2772,7 @@ async fn the_watchdog_does_not_fire_while_its_sender_is_parked() {
         tx.send_async(item(n)).await.expect("send item");
     }
     eventually(|| drain.arrivals() == u64::from(CREDIT)).await;
+    drain.hold_watchdog(false);
 
     // Twenty windows of silence, with the whole window unread.
     tokio::time::sleep(heartbeat * 20).await;
