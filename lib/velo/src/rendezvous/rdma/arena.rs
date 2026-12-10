@@ -243,6 +243,7 @@ impl Arena {
     }
 
     /// Suballocations an in-flight transfer is still writing into.
+    #[cfg(any(test, feature = "test-helpers"))]
     pub(crate) fn in_flight(&self) -> usize {
         self.in_flight.load(Ordering::Acquire)
     }
