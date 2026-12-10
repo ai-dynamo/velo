@@ -94,8 +94,8 @@ pub enum RdmaError {
     Backend(String),
 
     /// This instance has no RDMA arena: the UCX transport was never installed
-    /// through `VeloBuilder::add_ucx_transport`, the arena size is zero, or
-    /// the arena failed to map at build.
+    /// through `VeloBuilder::add_ucx_transport`, the arena size is zero, the
+    /// arena failed to map at build, or the instance has shut down.
     ///
     /// A deployment fact, not a failure. Retrying cannot change it, and a
     /// caller with a chunked fallback should take it permanently.

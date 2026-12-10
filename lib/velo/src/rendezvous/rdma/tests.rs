@@ -169,7 +169,7 @@ async fn wait_until(budget: Duration, mut cond: impl FnMut() -> bool) -> bool {
 #[tokio::test]
 async fn alloc_roundtrip() {
     let (backend, registry) = mock_registry(SMALL_ARENA).await;
-    let arena = Arc::clone(registry.arena().expect("arena"));
+    let arena = registry.arena().expect("arena");
 
     let mut buf = registry.alloc_pinned(4000).expect("alloc");
     assert_eq!(buf.len(), 4000, "the exact requested length is handed out");
@@ -327,7 +327,7 @@ async fn every_granule_can_be_held_at_once() {
 #[tokio::test]
 async fn a_hold_outliving_its_buffer_keeps_the_space() {
     let (_backend, registry) = mock_registry(SMALL_ARENA).await;
-    let arena = Arc::clone(registry.arena().expect("arena"));
+    let arena = registry.arena().expect("arena");
 
     let buf = registry.alloc_pinned(GRANULE).expect("alloc");
     let hold = buf.hold();
@@ -576,6 +576,39 @@ fn rdma_gets(registry: &prometheus::Registry) -> f64 {
         .sum()
 }
 
+/// `velo_rdma_arena_bytes`, summed over its tiers.
+fn arena_bytes(registry: &prometheus::Registry) -> f64 {
+    registry
+        .gather()
+        .iter()
+        .filter(|family| family.name() == "velo_rdma_arena_bytes")
+        .flat_map(|family| family.get_metric())
+        .map(|metric| metric.get_gauge().value())
+        .sum()
+}
+
+/// The arena gauge reads zero once shutdown closes the arena.
+///
+/// The gauge was set at build and never cleared. A scrape after shutdown,
+/// or from a later instance on the same `VeloMetrics`, reported an arena
+/// that no longer existed.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_arena_gauge_reads_zero_after_shutdown() {
+    let registry = prometheus::Registry::new();
+    let metrics =
+        Arc::new(crate::observability::VeloMetrics::register(&registry).expect("register metrics"));
+    let transport = ucx_transport();
+    let velo = ucx_velo_with(&transport, Some(metrics)).await;
+    assert_eq!(arena_bytes(&registry), SMALL_ARENA as f64);
+
+    velo.shutdown(ShutdownPolicy::Timeout(T)).await;
+    assert_eq!(
+        arena_bytes(&registry),
+        0.0,
+        "a closed arena still reads as mapped"
+    );
+}
+
 /// A probe on `velo`'s arena pages.
 fn velo_pages(velo: &crate::Velo) -> Weak<ArenaMemory> {
     pages(velo.rdma().expect("registry"))
@@ -630,12 +663,17 @@ async fn the_ucx_arena_is_one_registration() {
 
 /// Test 7. Teardown destroys the UCX worker before it deregisters the arena,
 /// and a buffer held across shutdown stays readable. Its drop is what unmaps
-/// the pages.
+/// the pages, while the shut-down instance still lives, and that instance
+/// hands out no new buffer.
 ///
 /// A peer's NIC issues a GET, so no count on the owner can see it end. Only
 /// after `ucp_worker_destroy` can no GET be served, so the arena must stay
 /// registered until then. The seam records the order. The pages must also
 /// outlive the registration, because a local reader may still hold a buffer.
+/// The registry kept its own reference to the arena after teardown, so the
+/// pages stayed mapped until the instance dropped, and a new writer could
+/// be cut from deregistered pages. The test once dropped the instance first,
+/// which hid that reference.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_buffer_held_across_shutdown_stays_readable_and_its_drop_unmaps_the_arena() {
     const LEN: usize = 16 * GRANULE;
@@ -663,8 +701,13 @@ async fn a_buffer_held_across_shutdown_stays_readable_and_its_drop_unmaps_the_ar
         buf.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8),
         "a buffer held across shutdown lost its bytes"
     );
-    drop(velo);
-    drop(transport);
+    assert!(
+        matches!(
+            velo.alloc_pinned_writer(GRANULE).await,
+            Err(RdmaError::NotConfigured)
+        ),
+        "a shut-down instance hands out no new buffer"
+    );
     assert!(
         probe.upgrade().is_some(),
         "the buffer still holds the pages"
@@ -672,8 +715,10 @@ async fn a_buffer_held_across_shutdown_stays_readable_and_its_drop_unmaps_the_ar
     drop(buf);
     assert!(
         wait_until(T, || probe.upgrade().is_none()).await,
-        "the last buffer dropped, but the pages stayed mapped"
+        "the last buffer dropped, but the pages stayed mapped while the instance lived"
     );
+    drop(velo);
+    drop(transport);
 }
 
 /// Test 8. An instance dropped without `shutdown` frees its arena, every

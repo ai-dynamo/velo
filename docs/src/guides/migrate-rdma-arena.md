@@ -16,7 +16,7 @@ velo 0.23.0 maps one RDMA arena per instance at build and registers it once. The
 | `RdmaError::BudgetExceeded` from `alloc_pinned_writer` when the pool could not grow | `RdmaError::ArenaFull { requested, arena_bytes }` |
 | `RdmaError::NotOwned` | None. |
 
-`RdmaError::NotConfigured` now also means that the arena size is zero, or that the arena did not map.
+`RdmaError::NotConfigured` now also means that the arena size is zero, that the arena did not map, or that the instance has shut down.
 
 ## Configuration
 

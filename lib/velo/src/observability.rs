@@ -2615,7 +2615,9 @@ impl VeloMetrics {
     }
 
     /// Publish the arena's size under the pages it asked for, and the bytes
-    /// huge pages back. Set once, when the arena is mapped.
+    /// huge pages back. Set when the arena is mapped. The other tier's
+    /// series goes, so a `VeloMetrics` a later instance reuses shows one
+    /// arena.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub(crate) fn set_rdma_arena(
         &self,
@@ -2623,10 +2625,26 @@ impl VeloMetrics {
         bytes: u64,
         huge_page_bytes: u64,
     ) {
+        use crate::rendezvous::rdma::memory::PageTier;
+        for other in [PageTier::Thp, PageTier::Base] {
+            if other != tier {
+                // Absent unless an earlier instance set it.
+                let _ = self.rdma_arena_bytes.remove_label_values(&[other.as_str()]);
+            }
+        }
         self.rdma_arena_bytes
             .with_label_values(&[tier.as_str()])
             .set(bytes as f64);
         self.rdma_arena_huge_page_bytes.set(huge_page_bytes as f64);
+    }
+
+    /// Zero the arena's gauges: the arena is closed.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub(crate) fn clear_rdma_arena(&self, tier: crate::rendezvous::rdma::memory::PageTier) {
+        self.rdma_arena_bytes
+            .with_label_values(&[tier.as_str()])
+            .set(0.0);
+        self.rdma_arena_huge_page_bytes.set(0.0);
     }
 
     /// Count one rendezvous transfer by the path it took and what decided it.

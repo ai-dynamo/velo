@@ -144,10 +144,14 @@ pub(crate) struct RdmaRegistry {
     /// that does not depend on whoever awaits it.
     runtime: tokio::runtime::Handle,
     budget: Arc<Budget>,
-    /// `None` when the arena size is zero or the arena failed to map.
-    arena: Option<Arc<Arena>>,
+    /// `None` when the arena size is zero, the arena failed to map, or
+    /// teardown closed it. A buffer cut from it holds its own reference.
+    arena: parking_lot::RwLock<Option<Arc<Arena>>>,
+    /// The arena's budget charge, given back once after teardown.
+    charge: u64,
     /// Set once the arena's budget charge has been given back after teardown.
     released: AtomicBool,
+    metrics: Option<Arc<VeloMetrics>>,
 }
 
 impl RdmaRegistry {
@@ -185,8 +189,10 @@ impl RdmaRegistry {
             backend,
             runtime,
             budget,
-            arena,
+            charge: arena.as_ref().map_or(0, |arena| arena.charged()),
+            arena: parking_lot::RwLock::new(arena),
             released: AtomicBool::new(false),
+            metrics,
         }
     }
 
@@ -194,11 +200,12 @@ impl RdmaRegistry {
     ///
     /// # Errors
     ///
-    /// [`RdmaError::NotConfigured`] without an arena,
+    /// [`RdmaError::NotConfigured`] without an arena or after teardown,
     /// [`RdmaError::OutOfRange`] for a zero length, and
     /// [`RdmaError::ArenaFull`] when no free range is large enough.
     pub(crate) fn alloc_pinned(&self, len: usize) -> Result<PinnedBuf, RdmaError> {
-        let arena = self.arena.as_ref().ok_or(RdmaError::NotConfigured)?;
+        let arena = self.arena.read();
+        let arena = arena.as_ref().ok_or(RdmaError::NotConfigured)?;
         if len == 0 {
             return Err(RdmaError::OutOfRange);
         }
@@ -210,7 +217,7 @@ impl RdmaRegistry {
 
     /// Whether this instance has an arena.
     pub(crate) fn has_arena(&self) -> bool {
-        self.arena.is_some()
+        self.arena.read().is_some()
     }
 
     /// Whether `dest` lies in this instance's arena.
@@ -220,6 +227,7 @@ impl RdmaRegistry {
     /// can name a region here by accident.
     pub(crate) fn owns(&self, dest: &crate::rendezvous::write::RdmaDestination<'_>) -> bool {
         self.arena
+            .read()
             .as_ref()
             .is_some_and(|arena| arena.generation() == dest.generation())
     }
@@ -227,7 +235,7 @@ impl RdmaRegistry {
     /// Whether `len` bytes would fit in the arena now. A hint: see
     /// [`Arena::could_fit`].
     pub(crate) fn could_fit(&self, len: u64) -> bool {
-        self.arena.as_ref().is_some_and(|a| a.could_fit(len))
+        self.arena.read().as_ref().is_some_and(|a| a.could_fit(len))
     }
 
     /// Read remote memory into a locally registered destination, from an
@@ -254,18 +262,27 @@ impl RdmaRegistry {
         self.backend.live_registrations()
     }
 
-    /// Give the arena's budget charge back, once transport teardown has
-    /// deregistered it.
+    /// Close the arena after transport teardown, and give its budget charge
+    /// back once the backend has deregistered it.
     ///
-    /// Called by `Velo::shutdown` after the transports are torn down. It acts
-    /// only when the backend reports no registration left, so a teardown that
-    /// could not confirm the deregistration keeps the charge.
+    /// Called by `Velo::shutdown` after the transports are torn down. The
+    /// registry lets its reference to the arena go at once, so the last
+    /// buffer cut from it frees the pages, and a later allocation gets
+    /// `NotConfigured`. The worker holds its own reference until its unmap
+    /// succeeds. The charge goes back only when the backend reports no
+    /// registration left, so a teardown that could not confirm the
+    /// deregistration keeps it.
     pub(crate) fn note_teardown(&self) {
-        let Some(arena) = &self.arena else { return };
-        if self.backend.live_registrations() == Some(0)
+        let closed = self.arena.write().take();
+        if let (Some(arena), Some(m)) = (&closed, &self.metrics) {
+            m.clear_rdma_arena(arena.tier());
+        }
+        drop(closed);
+        if self.charge != 0
+            && self.backend.live_registrations() == Some(0)
             && !self.released.swap(true, Ordering::AcqRel)
         {
-            self.budget.release(arena.charged());
+            self.budget.release(self.charge);
         }
     }
 
@@ -277,19 +294,29 @@ impl RdmaRegistry {
     /// Transfers still writing into the arena.
     #[cfg(any(test, feature = "test-helpers"))]
     pub(crate) fn in_flight_transfers(&self) -> usize {
-        self.arena.as_ref().map_or(0, |a| a.in_flight())
+        self.arena.read().as_ref().map_or(0, |a| a.in_flight())
     }
 
     /// The arena, for tests that observe it directly.
     #[cfg(test)]
-    pub(crate) fn arena(&self) -> Option<&Arc<Arena>> {
-        self.arena.as_ref()
+    pub(crate) fn arena(&self) -> Option<Arc<Arena>> {
+        self.arena.read().clone()
     }
 
     /// Wire discriminator of the backend: it goes in the descriptor and is
     /// matched against the consumer's offer.
     pub(crate) fn backend_key(&self) -> &str {
         self.backend.key()
+    }
+}
+
+impl Drop for RdmaRegistry {
+    /// An instance dropped without `shutdown` never closed its arena. Its
+    /// gauge must not outlive it on a `VeloMetrics` a later instance reuses.
+    fn drop(&mut self) {
+        if let (Some(arena), Some(m)) = (self.arena.get_mut().as_ref(), &self.metrics) {
+            m.clear_rdma_arena(arena.tier());
+        }
     }
 }
 
