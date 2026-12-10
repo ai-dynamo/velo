@@ -566,3 +566,90 @@ async fn a_peer_learned_by_hello_keeps_its_routed_fetch_support() {
     assert_eq!(seen.transports(), vec!["uds".to_string()]);
     shutdown([&a, &b]).await;
 }
+
+/// Cancelling a public `get` after it has learned its lease id (while a chunk
+/// pull is in flight) drops the armed `LeaseGuard` and ends the lease on the
+/// owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_cancelled_during_a_pull_ends_its_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
+    let owner = node_with_transports(vec![uds.clone()]).await;
+    let reader = node(&dir, &[Kind::Uds]).await;
+    owner.velo.register_peer(reader.velo.peer_info()).unwrap();
+    reader.velo.register_peer(owner.velo.peer_info()).unwrap();
+    let handle = owner.velo.register_data(Bytes::from(vec![1; 300 * 1024]));
+    let (reached, started) = tokio::sync::oneshot::channel();
+    let (resume, pause) = std::sync::mpsc::channel();
+    *uds.hold_chunk.lock() = Some(Box::new(move || {
+        reached.send(()).unwrap();
+        pause.recv_timeout(Duration::from_secs(8)).unwrap();
+    }));
+    let client = reader.velo.clone();
+    let read = tokio::spawn(async move { client.get(handle).await });
+    tokio::time::timeout(DEADLINE, started)
+        .await
+        .unwrap()
+        .unwrap();
+    read.abort();
+    assert!(read.await.unwrap_err().is_cancelled());
+    resume.send(()).unwrap();
+    assert!(owner.velo.unregister_data(handle));
+    let removed = tokio::time::timeout(DEADLINE, async {
+        while owner.velo.metadata(handle).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    shutdown([&owner, &reader]).await;
+    assert!(
+        removed,
+        "owner retained a deadline-free lease after the reader dropped get during pull"
+    );
+}
+
+/// Cancelling a public `get_into` after it has learned its lease id (while a
+/// chunk pull is in flight) drops the armed `LeaseGuard` and ends the lease on
+/// the owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_into_cancelled_during_a_pull_ends_its_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
+    let owner = node_with_transports(vec![uds.clone()]).await;
+    let reader = node(&dir, &[Kind::Uds]).await;
+    owner.velo.register_peer(reader.velo.peer_info()).unwrap();
+    reader.velo.register_peer(owner.velo.peer_info()).unwrap();
+    let handle = owner.velo.register_data(Bytes::from(vec![1; 300 * 1024]));
+    let (reached, started) = tokio::sync::oneshot::channel();
+    let (resume, pause) = std::sync::mpsc::channel();
+    *uds.hold_chunk.lock() = Some(Box::new(move || {
+        reached.send(()).unwrap();
+        pause.recv_timeout(Duration::from_secs(8)).unwrap();
+    }));
+    let client = reader.velo.clone();
+    let read = tokio::spawn(async move {
+        let mut dest = Vec::new();
+        client.get_into(handle, &mut dest).await
+    });
+    tokio::time::timeout(DEADLINE, started)
+        .await
+        .unwrap()
+        .unwrap();
+    read.abort();
+    assert!(read.await.unwrap_err().is_cancelled());
+    resume.send(()).unwrap();
+    assert!(owner.velo.unregister_data(handle));
+    let removed = tokio::time::timeout(DEADLINE, async {
+        while owner.velo.metadata(handle).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    shutdown([&owner, &reader]).await;
+    assert!(
+        removed,
+        "owner retained a deadline-free lease after the reader dropped get_into during pull"
+    );
+}

@@ -59,8 +59,6 @@ use crate::transports::choice::TransportRoute;
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 use crate::observability::RdmaPathReason;
-#[cfg(all(target_os = "linux", feature = "ucx"))]
-use crate::rendezvous::protocol::RvLeaseRenewRequest;
 
 /// The transport route pinned once at the start of a remote transfer.
 #[derive(Clone, Copy, Debug)]
@@ -128,6 +126,7 @@ impl Consumer {
         let offer = rdma_offer(manager, target_worker, &route);
         let offered = offer.is_some();
         let response = acquire(client, handle, route, offer, lease_timeout).await?;
+        let lease = manager.lease_guard_on(handle, response.lease_id(), Some(client), Some(route));
 
         match response {
             AcquireResponse::Ready {
@@ -151,19 +150,21 @@ impl Consumer {
                 )
                 .await
                 {
-                    Ok(data) => Ok((data.freeze(), lease_id)),
+                    Ok(data) => Ok((data.freeze(), lease.disarm())),
                     Err(e) => {
                         abandon(client, handle, lease_id, route, &e).await;
+                        lease.disarm();
                         Err(e)
                     }
                 }
             }
             #[cfg(all(target_os = "linux", feature = "ucx"))]
-            AcquireResponse::Rdma { lease_id, .. } if !offered => {
+            AcquireResponse::Rdma { .. } if !offered => {
                 unsolicited_rdma(
+                    manager,
                     client,
                     handle,
-                    lease_id,
+                    lease,
                     route,
                     FetchLimits {
                         limit,
@@ -188,12 +189,14 @@ impl Consumer {
                 {
                     let refused = PayloadTooLarge { len, limit }.into();
                     abandon(client, handle, lease_id, route, &refused).await;
+                    lease.disarm();
                     return Err(refused);
                 }
+                let mut lease = Some(lease);
                 match rdma_pull(
                     manager,
                     handle,
-                    lease_id,
+                    &mut lease,
                     route,
                     &descriptor,
                     lease_timeout_ms,
@@ -204,13 +207,16 @@ impl Consumer {
                     // ordinary `Bytes` with no relationship to the pool and the
                     // space goes back immediately. `get_pinned` is the version
                     // that skips this copy.
-                    Ok(buf) => Ok((Bytes::copy_from_slice(&buf), lease_id)),
+                    Ok(buf) => Ok((
+                        Bytes::copy_from_slice(&buf),
+                        lease.map_or(lease_id, super::LeaseGuard::disarm),
+                    )),
                     Err(reason) => {
                         fallback_chunked(
                             manager,
                             client,
                             handle,
-                            lease_id,
+                            lease,
                             route,
                             reason,
                             FetchLimits {
@@ -223,12 +229,13 @@ impl Consumer {
                 }
             }
             #[cfg(not(all(target_os = "linux", feature = "ucx")))]
-            AcquireResponse::Rdma { lease_id, .. } => {
+            AcquireResponse::Rdma { .. } => {
                 let _ = offered;
                 unsolicited_rdma(
+                    manager,
                     client,
                     handle,
-                    lease_id,
+                    lease,
                     route,
                     FetchLimits {
                         limit,
@@ -259,13 +266,15 @@ impl Consumer {
         let offer = rdma_offer(manager, target_worker, &route);
         let offered = offer.is_some();
         let response = acquire(client, handle, route, offer, None).await?;
+        let lease = manager.lease_guard_on(handle, response.lease_id(), Some(client), Some(route));
 
         match response {
-            AcquireResponse::Rdma { lease_id, .. } if !offered => {
+            AcquireResponse::Rdma { .. } if !offered => {
                 let (data, lease_id) = unsolicited_rdma(
+                    manager,
                     client,
                     handle,
-                    lease_id,
+                    lease,
                     route,
                     FetchLimits {
                         limit: u64::MAX,
@@ -283,17 +292,18 @@ impl Consumer {
                 lease_timeout_ms,
             } => {
                 let descriptor = with_descriptor_hook(manager, descriptor);
+                let mut lease = Some(lease);
                 match rdma_pull(
                     manager,
                     handle,
-                    lease_id,
+                    &mut lease,
                     route,
                     &descriptor,
                     lease_timeout_ms,
                 )
                 .await
                 {
-                    Ok(buf) => Ok((buf, lease_id)),
+                    Ok(buf) => Ok((buf, lease.map_or(lease_id, super::LeaseGuard::disarm))),
                     Err(reason) => {
                         // The fallback returns a *fresh* lease, and the copy
                         // below can still fail — a pool under pressure, a
@@ -303,7 +313,7 @@ impl Consumer {
                             manager,
                             client,
                             handle,
-                            lease_id,
+                            lease,
                             route,
                             reason,
                             FetchLimits {
@@ -341,8 +351,6 @@ impl Consumer {
                 .await
                 {
                     Ok(data) => {
-                        let lease =
-                            manager.lease_guard_on(handle, lease_id, Some(client), Some(route));
                         let buf = copy_into_pool(manager, &data).await?;
                         Ok((buf, lease.disarm()))
                     }
@@ -352,6 +360,7 @@ impl Consumer {
                                 "Failed to detach lease {lease_id} after pull failure: {cleanup_err}"
                             );
                         }
+                        lease.disarm();
                         Err(e)
                     }
                 }
@@ -374,6 +383,7 @@ impl Consumer {
         let offer = rdma_offer(manager, target_worker, &route);
         let offered = offer.is_some();
         let response = acquire(client, handle, route, offer, None).await?;
+        let lease = manager.lease_guard_on(handle, response.lease_id(), Some(client), Some(route));
 
         match response {
             AcquireResponse::Ready {
@@ -397,7 +407,7 @@ impl Consumer {
                 )
                 .await
                 {
-                    Ok(()) => Ok(lease_id),
+                    Ok(()) => Ok(lease.disarm()),
                     Err(e) => {
                         // Best-effort cleanup: release read lock to prevent owner-side leak
                         if let Err(cleanup_err) = detach(client, handle, lease_id, route).await {
@@ -405,16 +415,18 @@ impl Consumer {
                                 "Failed to detach lease {lease_id} after pull failure: {cleanup_err}"
                             );
                         }
+                        lease.disarm();
                         Err(e)
                     }
                 }
             }
             #[cfg(all(target_os = "linux", feature = "ucx"))]
-            AcquireResponse::Rdma { lease_id, .. } if !offered => {
+            AcquireResponse::Rdma { .. } if !offered => {
                 let (data, lease_id) = unsolicited_rdma(
+                    manager,
                     client,
                     handle,
-                    lease_id,
+                    lease,
                     route,
                     FetchLimits {
                         limit: u64::MAX,
@@ -433,10 +445,11 @@ impl Consumer {
                 lease_timeout_ms,
             } => {
                 let descriptor = with_descriptor_hook(manager, descriptor);
+                let mut lease = Some(lease);
                 match rdma_pull_into(
                     manager,
                     handle,
-                    lease_id,
+                    &mut lease,
                     route,
                     &descriptor,
                     lease_timeout_ms,
@@ -444,13 +457,13 @@ impl Consumer {
                 )
                 .await
                 {
-                    Ok(()) => Ok(lease_id),
+                    Ok(()) => Ok(lease.map_or(lease_id, super::LeaseGuard::disarm)),
                     Err(reason) => {
                         let (data, lease_id) = fallback_chunked(
                             manager,
                             client,
                             handle,
-                            lease_id,
+                            lease,
                             route,
                             reason,
                             FetchLimits {
@@ -470,12 +483,13 @@ impl Consumer {
                 }
             }
             #[cfg(not(all(target_os = "linux", feature = "ucx")))]
-            AcquireResponse::Rdma { lease_id, .. } => {
+            AcquireResponse::Rdma { .. } => {
                 let _ = offered;
                 let (data, lease_id) = unsolicited_rdma(
+                    manager,
                     client,
                     handle,
-                    lease_id,
+                    lease,
                     route,
                     FetchLimits {
                         limit: u64::MAX,
@@ -808,7 +822,7 @@ impl RdmaFallback {
 async fn rdma_pull(
     manager: &RendezvousManager,
     handle: DataHandle,
-    lease_id: u64,
+    lease: &mut Option<super::LeaseGuard>,
     route: TransferRoute,
     descriptor: &[u8],
     lease_timeout_ms: u64,
@@ -843,16 +857,7 @@ async fn rdma_pull(
         // the backend has finished writing into it.
         buf.hold(),
     );
-    run_get(
-        manager,
-        handle,
-        lease_id,
-        route,
-        &desc,
-        dest,
-        lease_timeout_ms,
-    )
-    .await?;
+    run_get(manager, handle, lease, route, &desc, dest, lease_timeout_ms).await?;
     Ok(buf)
 }
 
@@ -862,7 +867,7 @@ async fn rdma_pull(
 async fn rdma_pull_into(
     manager: &RendezvousManager,
     handle: DataHandle,
-    lease_id: u64,
+    lease: &mut Option<super::LeaseGuard>,
     route: TransferRoute,
     descriptor: &[u8],
     lease_timeout_ms: u64,
@@ -895,7 +900,7 @@ async fn rdma_pull_into(
         return run_get(
             manager,
             handle,
-            lease_id,
+            lease,
             route,
             &desc,
             target,
@@ -917,15 +922,7 @@ async fn rdma_pull_into(
     // nothing about whether the write would have succeeded. The registered
     // branch above does need its check, because the NIC writes without asking.
     let _ = len;
-    let buf = rdma_pull(
-        manager,
-        handle,
-        lease_id,
-        route,
-        descriptor,
-        lease_timeout_ms,
-    )
-    .await?;
+    let buf = rdma_pull(manager, handle, lease, route, descriptor, lease_timeout_ms).await?;
     // A destination that refuses the write refuses it on the chunked path too,
     // so this reaches the caller as an error either way — one extra round trip
     // for a destination that was never going to work.
@@ -979,8 +976,8 @@ fn decode_for<'a>(
 async fn run_get(
     manager: &RendezvousManager,
     handle: DataHandle,
-    lease_id: u64,
-    route: TransferRoute,
+    lease: &mut Option<super::LeaseGuard>,
+    _route: TransferRoute,
     desc: &crate::rendezvous::descriptor::RdmaDescriptor,
     mut dest: crate::rendezvous::write::RdmaDestination<'_>,
     lease_timeout_ms: u64,
@@ -1024,48 +1021,44 @@ async fn run_get(
         None => None,
     };
 
-    // The transfer is *spawned*, not awaited in place, and the destination's
-    // reservation moves into it.
+    // The transfer is *spawned*, not awaited in place, and both the
+    // destination's reservation and the owner's `LeaseGuard` move into it,
+    // along with the lease-renewal loop.
     //
-    // Dropping a `get_pinned` or `get_into` future must not free the
-    // destination's granules: the backend's cancel-safety is arena-granular —
-    // the transfer completes and the arena stays mapped — but the
-    // suballocation would go back on the free list and the next allocation
-    // would be handed memory a still-running NIC write is about to overwrite.
-    //
-    // A detached task is exactly the tool for that. Dropping a `JoinHandle`
-    // detaches the task rather than cancelling it, so the caller going away
-    // leaves the transfer running with its reservation intact, and the space
-    // comes back when the backend says the write is over. The Phase-1 contract
-    // is what makes that terminate: every submitted RMA op completes or is
-    // cancelled, and either way the completion fires.
+    // Dropping a `get`, `get_pinned`, or `get_into` future must neither free
+    // the destination's granules nor stop renewing or detach the owner's pinned
+    // slot while the NIC is still reading from it. Running `with_lease_renewal`
+    // inside the spawned task keeps the lease alive until `registry.get(req)`
+    // completes or is cancelled at the UCX level ("cancel before drop").
     let hold = dest.take_hold();
+    let lease_guard = lease.take().expect("lease guard armed");
     let registry = Arc::clone(&ctx.registry);
     let transfer = ctx.registry.runtime().spawn(async move {
-        if let Some(wait) = wait {
-            wait.await;
-        }
-        let outcome = registry.get(req).await;
+        let outcome = with_lease_renewal(&lease_guard, lease_timeout_ms, async {
+            if let Some(wait) = wait {
+                wait.await;
+            }
+            registry.get(req).await
+        })
+        .await;
         // Released here and nowhere else: after the backend has finished with
         // the range, whether it succeeded or failed.
         drop(hold);
-        outcome
+        (outcome, lease_guard)
     });
 
     let started = std::time::Instant::now();
-    let waited = async move {
-        match transfer.await {
-            Ok(outcome) => outcome,
-            // The task panicked or the runtime is going down. The reservation
-            // went with it either way, so this is a failed transfer and not a
-            // leak.
-            Err(join) => Err(crate::rendezvous::rdma::RdmaError::Backend(format!(
-                "rdma transfer task: {join}"
-            ))),
+    let outcome = match transfer.await {
+        Ok((outcome, lease_guard)) => {
+            *lease = Some(lease_guard);
+            outcome
         }
+        // The task panicked or the runtime is going down. The reservation
+        // and lease guard went with it either way.
+        Err(join) => Err(crate::rendezvous::rdma::RdmaError::Backend(format!(
+            "rdma transfer task: {join}"
+        ))),
     };
-    let outcome =
-        with_lease_renewal(manager, handle, lease_id, route, lease_timeout_ms, waited).await;
 
     match outcome {
         Ok(()) => {
@@ -1081,11 +1074,15 @@ async fn run_get(
 
 /// Run `transfer` while keeping its lease alive with `_rv_lease_renew` (D8).
 ///
-/// The renewal is transfer-scoped and nothing else. It exists so a *slow link*
-/// is not mistaken for a dead consumer, and it stops the moment the transfer
-/// resolves — by completion, by failure, or by this future being dropped, since
-/// the ticker is a `select!` arm rather than a spawned task and so cannot
-/// outlive the thing it is renewing for.
+/// The renewal is GET-scoped and nothing else. It runs inside the spawned GET
+/// task and stops when the GET ends — not when the caller's future is dropped,
+/// because the NIC may still be reading the source until the backend finishes.
+///
+/// The GET's end stops it at once, also while a renewal waits for admission
+/// on a full send channel. So the task polls the GET beside the whole renewal
+/// loop. A renewal in a `select!` arm's body would run alone: the task would
+/// not see the GET finish, and would keep the destination pinned and the
+/// caller waiting until the renewal was admitted.
 ///
 /// **Holding a lease idle is not supported in v1.** Once the transfer is done
 /// the standing deadline applies and the reaper is the backstop, so a caller
@@ -1098,10 +1095,7 @@ async fn run_get(
 /// nothing to renew, and the transfer runs unwrapped.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 async fn with_lease_renewal<F, T>(
-    manager: &RendezvousManager,
-    handle: DataHandle,
-    lease_id: u64,
-    route: TransferRoute,
+    guard: &super::LeaseGuard,
     lease_timeout_ms: u64,
     transfer: F,
 ) -> T
@@ -1116,65 +1110,75 @@ where
     // if one is lost.
     let period = std::time::Duration::from_millis(lease_timeout_ms / 2)
         .max(std::time::Duration::from_millis(5));
-    let mut transfer = std::pin::pin!(transfer);
+    tokio::select! {
+        biased;
+        out = transfer => out,
+        never = renew_every(guard, period) => match never {},
+    }
+}
+
+/// Renew `guard`'s lease every `period`, until dropped.
+///
+/// No panic leaves a renewal: it is logged, and the loop goes on. This runs
+/// in the task that owns the GET's destination and its lease guard. A panic
+/// that left that task would drop both while UCX can still write into the
+/// destination and read the source. A lost renewal is harmless: the standing
+/// deadline still applies.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+async fn renew_every(
+    guard: &super::LeaseGuard,
+    period: std::time::Duration,
+) -> std::convert::Infallible {
     loop {
-        tokio::select! {
-            out = &mut transfer => return out,
-            _ = tokio::time::sleep(period) => {
-                send_lease_renewal(manager, handle, lease_id, route).await;
-            }
+        tokio::time::sleep(period).await;
+        // `AssertUnwindSafe`: a renewal only reads the guard.
+        let renewal = std::panic::AssertUnwindSafe(guard.renew());
+        if let Err(panic) = futures::FutureExt::catch_unwind(renewal).await {
+            // The line runs a subscriber, which can panic too.
+            contain_panic(|| {
+                tracing::error!(
+                    lease = guard.lease_id,
+                    panic = panic_message(&*panic),
+                    "rendezvous: a lease renewal panicked; the GET goes on and the standing \
+                     deadline still applies"
+                )
+            });
+            drop_panic(panic);
         }
     }
 }
 
-/// Fire one keepalive, as [`send_lease_frame`] sends it. Losing it is benign —
-/// the standing deadline still applies and the next tick is half a deadline
-/// away — so a failure is a debug line rather than something that interrupts
-/// the transfer.
+/// Run `f`, and drop a panic that it raises. No panic leaves this function.
+/// For a log line on a path that must not unwind: the line runs a subscriber,
+/// which is the application's code and can panic.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
-async fn send_lease_renewal(
-    manager: &RendezvousManager,
-    handle: DataHandle,
-    lease_id: u64,
-    route: TransferRoute,
-) {
-    let payload = match serde_json::to_vec(&RvLeaseRenewRequest {
-        handle: RvHandleWire::from_handle(handle),
-        lease_id,
-    }) {
-        Ok(payload) => Bytes::from(payload),
-        Err(e) => {
-            tracing::debug!(error = %e, "rendezvous: could not encode a lease renewal");
-            return;
-        }
-    };
-    let sent = send_lease_frame(
-        Some(route),
-        |route| {
-            let send = AmSendBuilder::new_unchecked(manager.client()?, "_rv_lease_renew")
-                .raw_payload(payload.clone())
-                .worker(handle.worker_id());
-            Ok(match route {
-                Some(route) => send.route(route.route),
-                None => send,
-            })
-        },
-        |error| {
-            tracing::debug!(
-                lease = lease_id,
-                %error,
-                "rendezvous: lease renewal failed on its pinned route; sending it with no route"
-            )
-        },
-    )
-    .await;
-    if let Err(e) = sent {
-        tracing::debug!(
-            lease = lease_id,
-            error = %e,
-            "rendezvous: lease renewal not delivered; the standing deadline still applies"
-        );
+#[cold]
+fn contain_panic(f: impl FnOnce()) {
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        drop_panic(panic);
     }
+}
+
+/// Drop a caught panic's payload. No panic leaves this function: a payload's
+/// drop can panic, so it runs in `catch_unwind`. That panic's own payload is
+/// leaked, because its drop could panic as well.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cold]
+fn drop_panic(panic: Box<dyn std::any::Any + Send>) {
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(panic)));
+    if let Err(second) = dropped {
+        std::mem::forget(second);
+    }
+}
+
+/// The text of a panic's payload, for a log line.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("non-string panic payload")
 }
 
 struct FetchLimits {
@@ -1188,7 +1192,7 @@ async fn fallback_chunked(
     manager: &RendezvousManager,
     client: &Arc<ActiveMessageClient>,
     handle: DataHandle,
-    lease_id: u64,
+    lease: Option<super::LeaseGuard>,
     route: TransferRoute,
     fallback: RdmaFallback,
     limits: FetchLimits,
@@ -1197,7 +1201,7 @@ async fn fallback_chunked(
     store.record_path(fallback.reason);
     tracing::warn!(
         %handle,
-        lease = lease_id,
+        lease = lease.as_ref().map(|g| g.lease_id),
         reason = fallback.reason.as_str(),
         detail = %fallback.detail,
         "rendezvous: falling back to the chunked path for this transfer"
@@ -1206,10 +1210,22 @@ async fn fallback_chunked(
     // The owner's lease is tied to a transfer that will never happen. Detach it
     // before asking for another, or the slot carries two read locks and the
     // first is released only when its deadline passes.
-    if let Err(e) = detach(client, handle, lease_id, route).await {
-        tracing::warn!(%handle, error = %e, "rendezvous: could not detach before falling back");
+    if let Some(lease) = lease {
+        let lease_id = lease.lease_id;
+        if let Err(e) = detach(client, handle, lease_id, route).await {
+            tracing::warn!(%handle, error = %e, "rendezvous: could not detach before falling back");
+        }
+        lease.disarm();
     }
-    chunked_only(client, handle, route, limits.limit, limits.lease_timeout).await
+    chunked_only(
+        manager,
+        client,
+        handle,
+        route,
+        limits.limit,
+        limits.lease_timeout,
+    )
+    .await
 }
 
 /// An owner answered `Rdma` to an acquire that carried no offer.
@@ -1218,12 +1234,14 @@ async fn fallback_chunked(
 /// that ignored a missing offer (for example on a non-UCX named route). Detach
 /// that lease and re-acquire chunked with no offer.
 async fn unsolicited_rdma(
+    manager: &RendezvousManager,
     client: &Arc<ActiveMessageClient>,
     handle: DataHandle,
-    lease_id: u64,
+    lease: super::LeaseGuard,
     route: TransferRoute,
     limits: FetchLimits,
 ) -> Result<(Bytes, u64)> {
+    let lease_id = lease.lease_id;
     tracing::warn!(
         %handle,
         "rendezvous: owner answered with an RDMA descriptor for an acquire that offered \
@@ -1232,7 +1250,16 @@ async fn unsolicited_rdma(
     if let Err(e) = detach(client, handle, lease_id, route).await {
         tracing::warn!(%handle, error = %e, "rendezvous: could not detach before falling back");
     }
-    chunked_only(client, handle, route, limits.limit, limits.lease_timeout).await
+    lease.disarm();
+    chunked_only(
+        manager,
+        client,
+        handle,
+        route,
+        limits.limit,
+        limits.lease_timeout,
+    )
+    .await
 }
 
 /// Acquire with no offer and pull the chunks.
@@ -1242,6 +1269,7 @@ async fn unsolicited_rdma(
 /// than recursing — a retry loop here would turn one such owner into an
 /// unbounded storm of round trips.
 async fn chunked_only(
+    manager: &RendezvousManager,
     client: &Arc<ActiveMessageClient>,
     handle: DataHandle,
     route: TransferRoute,
@@ -1249,7 +1277,9 @@ async fn chunked_only(
     lease_timeout: Option<std::time::Duration>,
 ) -> Result<(Bytes, u64)> {
     let target_worker = handle.worker_id();
-    match acquire(client, handle, route, None, lease_timeout).await? {
+    let response = acquire(client, handle, route, None, lease_timeout).await?;
+    let lease = manager.lease_guard_on(handle, response.lease_id(), Some(client), Some(route));
+    match response {
         AcquireResponse::Ready {
             lease_id,
             transfer_id,
@@ -1271,9 +1301,10 @@ async fn chunked_only(
             )
             .await
             {
-                Ok(data) => Ok((data.freeze(), lease_id)),
+                Ok(data) => Ok((data.freeze(), lease.disarm())),
                 Err(e) => {
                     abandon(client, handle, lease_id, route, &e).await;
+                    lease.disarm();
                     Err(e)
                 }
             }
@@ -1286,6 +1317,7 @@ async fn chunked_only(
                     "rendezvous: could not detach an unusable lease"
                 );
             }
+            lease.disarm();
             anyhow::bail!(
                 "rendezvous owner answered {handle} with an RDMA descriptor for an acquire that \
                  carried no offer; refusing to retry"

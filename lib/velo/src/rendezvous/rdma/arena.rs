@@ -1435,7 +1435,7 @@ impl ArenaSet {
     /// requested — the caller's future being slow proves nothing about whether
     /// the backend was ever handed the op. Shutdown reads each arena's counter
     /// directly, so this rollup exists only for the observer.
-    #[cfg(feature = "test-helpers")]
+    #[cfg(any(test, feature = "test-helpers"))]
     pub(crate) fn in_flight_transfers(&self) -> usize {
         self.arenas.read().iter().map(|a| a.in_flight()).sum()
     }

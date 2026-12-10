@@ -1239,6 +1239,7 @@ fn normalize_lease_timeout(configured: std::time::Duration) -> std::time::Durati
 }
 
 /// Releases a lease a `get` acquired but never handed back to its caller.
+/// It is armed from the acquire answer, so a dropped future ends the lease.
 ///
 /// # Why a guard rather than cleanup on each error arm
 ///
@@ -1248,11 +1249,10 @@ fn normalize_lease_timeout(configured: std::time::Duration) -> std::time::Durati
 /// the caller's buffer was too small — and each failure that returns without
 /// the lease leaves the owner holding a read lock nobody will ever release.
 ///
-/// That is worse than an ordinary leak. A leaked lease is by construction a
-/// *chunked or local* lease, and those carry no deadline (see
-/// `store::tests::chunked_leases_never_expire`, which pins that guarantee
-/// down), so the reaper cannot reclaim it and the slot is immortal. The failure
-/// modes that produce one are the unlucky paths, so it would be invisible.
+/// For a lease with no deadline that is worse than an ordinary leak: the
+/// reaper cannot reclaim it, so the slot lives for ever
+/// (`store::tests::chunked_leases_never_expire`). The failure modes that
+/// produce one are the unlucky paths, so it would be invisible.
 ///
 /// Hand-written cleanup on each arm is what let four of them drift apart in the
 /// first place, and it cannot survive a fifth step being added later. The guard
@@ -1270,21 +1270,26 @@ fn normalize_lease_timeout(configured: std::time::Duration) -> std::time::Durati
 /// runtime that has already shut down and a panic inside `Drop` during an
 /// unwind aborts the process.
 ///
-/// # The residual, stated plainly
+/// # When the detach does not land
 ///
-/// If that spawn does not land, a **remote** lease is not detached — and every
-/// lease this guard wraps on the remote path is a *chunked* lease, taken by the
-/// fallback or by a `Ready` response, which means it carries no deadline and
-/// the owner's reaper will never see it. It leaks owner-side for the life of
-/// that slot. There is no backstop for this case, and saying "the reaper covers
-/// it" would be false: the reaper covers RDMA leases, which are exactly the
-/// ones this guard is not holding by the time it fires.
+/// If that spawn does not land, a remote lease is not detached. What happens
+/// next depends on the lease:
 ///
-/// The window is narrow — an error path taken while the runtime is being torn
-/// down — and it is strictly better than what preceded it, where *no* path
-/// released a lease it failed to return. It is a real gap nonetheless, and the
-/// honest fix is an owner-side TTL on chunked leases, which is named as future
-/// work in the milestone plan rather than smuggled into this phase.
+/// - An RDMA lease has a deadline. An RDMA GET whose caller was cancelled
+///   drops this guard holding one when the GET ends. If the detach does not
+///   land, the owner's reaper ends the lease no earlier than one timeout
+///   after its last renewal, and normally within one timeout plus one reaper
+///   period. The period is half the timeout, but at least 10 ms, and shorter
+///   when the arena sweep needs it. A busy runtime can delay a sweep further,
+///   so this is not a hard bound. For a 1 ms lease the normal bound is 11 ms.
+/// - A chunked lease, taken by the fallback or by a `Ready` answer, has a
+///   deadline only when its fetch had a bound (`_rv_lease_ms`). Without one,
+///   the reaper never sees it, and it stays on the owner for the life of the
+///   slot. Nothing reclaims it.
+///
+/// The spawn fails only on an error path taken while the runtime shuts down.
+/// The fix for the second case is an owner-side deadline on every chunked
+/// lease.
 #[must_use = "the lease is released when this is dropped; call disarm() to keep it"]
 pub(crate) struct LeaseGuard {
     store: Arc<store::DataStore>,
@@ -1312,6 +1317,62 @@ impl LeaseGuard {
     pub(crate) fn disarm(mut self) -> u64 {
         self.armed = false;
         self.lease_id
+    }
+
+    /// Fire one `_rv_lease_renew` keepalive from the guard's own client so
+    /// renewal does not keep the `Messenger` alive. It goes as
+    /// [`consumer::send_lease_frame`] sends it.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub(crate) async fn renew(&self) {
+        let (client, route) = match &self.lease {
+            Lease::Remote(Some(client), route) => (client, *route),
+            Lease::Remote(None, _) => {
+                tracing::debug!(
+                    handle = %self.handle,
+                    lease = self.lease_id,
+                    "rendezvous: skipping lease renewal because no client was given"
+                );
+                return;
+            }
+            Lease::Local => {
+                debug_assert!(false, "RDMA GET lease guard should never be Local");
+                return;
+            }
+        };
+        let sent = consumer::send_lease_frame(
+            route,
+            |route| {
+                let payload = serde_json::to_vec(&protocol::RvLeaseRenewRequest {
+                    handle: protocol::RvHandleWire::from_handle(self.handle),
+                    lease_id: self.lease_id,
+                })?;
+                let builder = crate::messenger::client::builders::AmSendBuilder::new_unchecked(
+                    Arc::clone(client),
+                    "_rv_lease_renew",
+                )
+                .raw_payload(Bytes::from(payload))
+                .worker(self.handle.worker_id());
+                Ok(match route {
+                    Some(route) => builder.route(route.route),
+                    None => builder,
+                })
+            },
+            |error| {
+                tracing::debug!(
+                    lease = self.lease_id,
+                    %error,
+                    "rendezvous: lease renewal failed on its pinned route; sending it with no route"
+                )
+            },
+        )
+        .await;
+        if let Err(e) = sent {
+            tracing::debug!(
+                lease = self.lease_id,
+                error = %e,
+                "rendezvous: lease renewal not delivered; the standing deadline still applies"
+            );
+        }
     }
 }
 

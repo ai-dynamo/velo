@@ -1673,6 +1673,95 @@ async fn a_cancelled_transfer_does_not_release_its_destination() {
     shutdown(pair).await;
 }
 
+/// Cancelling a `get_pinned` future while an RDMA GET is in flight must not
+/// detach the owner's lease until the GET has finished (cancel before drop):
+/// the owner's pinned slot stays live while `rdma_in_flight_transfers() > 0`,
+/// and is freed once the GET completes and drops its lease guard.
+///
+/// The GET waits at a gate, and the test opens the gate after its check. A
+/// GET that only waits a fixed time can end before the check: with a 700 ms
+/// delay, a test thread that ran 550 ms late found the GET finished and the
+/// slot freed, and the test failed though nothing was wrong.
+///
+/// The owner counts the detach as it takes it. A reap frees the slot too, so
+/// a freed slot alone does not show that the guard detached the lease.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_rdma_get_keeps_the_owner_slot_until_the_get_finishes() {
+    let pair = Pair::new().await;
+    let payload = pattern(512 * 1024);
+    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    let gate = RdmaGetGate::default();
+    arm_rdma_hook(&pair.consumer.velo, RdmaTestHook::HoldGet(gate.clone()));
+    let detached = pair.owner.velo.rendezvous_detached_leases();
+
+    let consumer = pair.consumer.velo.clone();
+    let getter = tokio::spawn(async move { consumer.get_pinned(handle).await });
+    wait_until(
+        "the RDMA GET is in flight",
+        || async { pair.consumer.velo.rdma_in_flight_transfers() > 0 },
+        || {
+            format!(
+                "in_flight={}",
+                pair.consumer.velo.rdma_in_flight_transfers()
+            )
+        },
+    )
+    .await;
+
+    getter.abort();
+    assert!(getter.await.unwrap_err().is_cancelled());
+
+    // Owner drops its own reference while the GET is still held.
+    assert!(pair.owner.velo.unregister_data(handle));
+    // A detach that the cancel sent frees the slot well inside this time.
+    // The clock is read before each check, so the last check starts at or
+    // after `end`, however late this thread runs.
+    let end = tokio::time::Instant::now() + Duration::from_millis(200);
+    loop {
+        let waited = tokio::time::Instant::now() >= end;
+        let running = pair.consumer.velo.rdma_in_flight_transfers() > 0;
+        let freed_early = slot_is_gone(&pair.owner, handle).await;
+        assert!(
+            running && !freed_early,
+            "owner freed pinned slot while RDMA GET was still running (running={running}, freed_early={freed_early})"
+        );
+        if waited {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Once the GET finishes, the lease guard drops and the owner frees the slot.
+    gate.open();
+    wait_until(
+        "the owner takes the cancelled GET's detach",
+        || async { pair.owner.velo.rendezvous_detached_leases() == detached + 1 },
+        || {
+            format!(
+                "detached={}",
+                pair.owner.velo.rendezvous_detached_leases() - detached
+            )
+        },
+    )
+    .await;
+    wait_until(
+        "the owner frees the slot after the cancelled GET completes",
+        || async {
+            pair.consumer.velo.rdma_in_flight_transfers() == 0
+                && pair.owner.velo.metadata(handle).await.is_err()
+        },
+        || {
+            format!(
+                "in_flight={}",
+                pair.consumer.velo.rdma_in_flight_transfers()
+            )
+        },
+    )
+    .await;
+
+    shutdown(pair).await;
+}
+
 /// Shutdown waits for a live transfer before unmapping the arena under it.
 ///
 /// The arena counterpart of `reads_refuse_once_the_region_behind_them_is_gone`.
@@ -2263,6 +2352,72 @@ async fn a_named_fetch_renews_its_lease_on_the_named_transport() {
         "expected an acquire, release, and at least one renewal on UCX, saw {messages} messages"
     );
     shutdown(pair).await;
+}
+
+/// A cancelled RDMA GET keeps renewing its lease from the spawned GET task
+/// until the GET finishes, so the owner does not reap the lease while the NIC
+/// still reads the source.
+///
+/// The GET waits at a gate. Once the caller is cancelled, the consumer sends
+/// the owner nothing but renewals. So the test waits for three `Message`
+/// frames on the owner's UCX transport: the third comes after the lease would
+/// have run out. A renewal that runs in the caller's future stops with it, and
+/// the wait fails. The test counts renewals, not reaps: on a loaded host a
+/// renewal can arrive after its deadline, and the owner then reaps a lease
+/// that is still renewed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_rdma_get_renews_its_lease_while_the_get_runs() {
+    let pair = Pair::with_configs(
+        Some(RdmaConfig {
+            rendezvous: RdmaRendezvousConfig {
+                lease_timeout: Duration::from_millis(500),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        None,
+    )
+    .await;
+    let payload = pattern(512 * 1024);
+    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    let gate = RdmaGetGate::default();
+    arm_rdma_hook(&pair.consumer.velo, RdmaTestHook::HoldGet(gate.clone()));
+
+    let consumer = pair.consumer.velo.clone();
+    let getter = tokio::spawn(async move { consumer.get_pinned(handle).await });
+    wait_until(
+        "the RDMA GET is in flight",
+        || async { pair.consumer.velo.rdma_in_flight_transfers() > 0 },
+        || {
+            format!(
+                "in_flight={}",
+                pair.consumer.velo.rdma_in_flight_transfers()
+            )
+        },
+    )
+    .await;
+
+    getter.abort();
+    assert!(getter.await.unwrap_err().is_cancelled());
+    let renewals = || inbound_messages(&pair.owner, "ucx");
+    let before = renewals();
+    wait_until(
+        "three renewals reach the owner after the caller was cancelled",
+        || async { renewals() >= before + 3 },
+        || format!("renewals={}", renewals() - before),
+    )
+    .await;
+    let running = pair.consumer.velo.rdma_in_flight_transfers();
+
+    gate.open();
+    wait_until(
+        "GET finished",
+        || async { pair.consumer.velo.rdma_in_flight_transfers() == 0 },
+        || format!("active={}", pair.consumer.velo.rdma_in_flight_transfers()),
+    )
+    .await;
+    shutdown(pair).await;
+    assert!(running > 0, "test did not hold GET open");
 }
 
 /// A lease renewal leaves its pinned route when the owner is no longer on it.

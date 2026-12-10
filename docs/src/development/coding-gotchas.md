@@ -159,6 +159,27 @@ callee that must not block or call back (rule 2).
   send. Registration and the heartbeat handler set `HubClient::recovered()`
   under the state lock, and deadlocked an observer that held a borrow and
   called `ext_typed()`.
+- A task that releases a guard when its work ends must keep polling that
+  work while it waits on anything else. A `tokio::select!` arm's body runs
+  alone: no other branch is polled until it returns. An RDMA GET's task
+  renewed its lease in an arm's body. While a renewal waited for admission on
+  a full send channel, the task did not see the GET finish, and kept the
+  destination reserved and the caller waiting. Select the work against the
+  whole side loop (`renew_every` in `rendezvous/consumer.rs`):
+  `a_cancelled_get_releases_its_destination_while_its_renewal_waits`
+  (`lib/velo/src/transports/ucx/tests.rs`).
+- Such a task must also keep a panic of its side work to itself. A panic in
+  a renewal's send, for example from a transport's `send_message`, unwound
+  the GET's task. That dropped the destination's reservation while UCX still
+  ran the GET. Catch the side work's panic where the loop calls it:
+  `a_renewal_that_panics_keeps_the_destination_of_a_running_get` (same
+  file).
+- A log line is a call out too: it runs the subscriber, which is the
+  application's code and can panic. On a path that must not unwind, run the
+  line in `contain_panic`. The line for a renewal's panic ran outside it, and
+  a subscriber's panic unwound the GET's task as the renewal's panic had:
+  `a_subscriber_that_panics_on_a_renewals_panic_keeps_the_destination_of_a_running_get`
+  (same file).
 
 **Failure.** A peer-table mutex around route writes deadlocked. An unregister
 held it and waited for the shard that a failing send held, and the send's error
@@ -176,7 +197,10 @@ last client. For a vacant entry, find a peer on the same shard with
 runs under no entry, look from inside the callee: `try_get_mut` returns
 `Locked` for a shard that any guard holds, also a guard of the calling
 thread. Check that each callee ran, or a path that the test never took
-passes it.
+passes it. For a task that waits on a side effect, hold the side effect at a
+gate whose channel nobody reads, let the work finish, and check that the task
+releases within 1 s. Run a test that needs a subscriber that panics again in
+a child process (`run_child_test`).
 
 Test: `transports::tests::unregister_does_not_block_registration_from_an_active_send_error_handler`
 and `transports::tests::no_transport_call_runs_under_the_route`
@@ -292,6 +316,13 @@ ends by itself.
   which a loaded host delays. In the mux tests that first tick, the only
   one in an hour, retires every idle batcher. Wait for `MuxCore::ticks` (test
   builds) before you set up state that a tick changes.
+- A fact that another path also moves is no proof. A lease ends by a detach
+  or by the reaper, and the reaper frees the slot before it counts the reap.
+  A test waited for the slot to go, then read the reap count, and passed with
+  the detach removed. Count the detach where the owner takes it
+  (`rendezvous_detached_leases`, `test-helpers`):
+  `a_cancelled_rdma_get_keeps_the_owner_slot_until_the_get_finishes`
+  (`lib/velo/tests/rendezvous_rdma.rs`).
 
 **Failure.** The mux control inbox dropped a reply for an ended session. The
 batcher woke, found nothing, and returned to its select before the barrier.
@@ -357,6 +388,15 @@ work, a short timeout, or an arranged wake.
   `record_frame` left the sender's `stopped()` waiting for an acknowledgement.
 - Hold a watchdog with `DrainSignal::hold_watchdog` (test builds) until the
   records the test needs have arrived, or in a byte-budget test have been read.
+- A watch for an event that must not happen makes its last check at or
+  after its deadline. A `while now < end` loop makes no check when the
+  thread runs late after it set `end`. A test of a cancelled GET watched the
+  owner's slot for 200 ms in such a loop. With the thread held for 250 ms it
+  opened its gate unchecked, and passed with a detach that the cancel had
+  sent. Read the clock, check, and leave only after a check that started at
+  or after `end`:
+  `a_cancelled_rdma_get_keeps_the_owner_slot_until_the_get_finishes`
+  (`lib/velo/tests/rendezvous_rdma.rs`).
 
 **Failure.** The UCX reaper test sent 64 MiB over the tcp lane to keep GETs in
 flight through a 10 ms idle window. Under load the transfer finished first. A
