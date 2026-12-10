@@ -590,9 +590,8 @@ impl RendezvousManager {
         // reaper period. The period is half the timeout, but at least 10 ms,
         // and shorter when the arena sweep below needs it. A busy runtime can
         // delay a sweep further, so this is not a hard bound. For a 1 ms lease
-        // the normal bound is 11 ms. A renewal that arrives after the deadline
-        // can come too late: a sweep that has already listed the lease still
-        // releases it.
+        // the normal bound is 11 ms. A renewal that arrives after a sweep
+        // found the lease due is refused, and the sweep releases the lease.
         let lease_period = (config.lease_timeout / 2).max(std::time::Duration::from_millis(10));
         // The same task also sweeps the arena pool, so it ticks at
         // whichever of the two duties needs it sooner. One task rather than two
@@ -1463,13 +1462,11 @@ impl Drop for LeaseGuard {
 /// the read lock and its reference held forever, and the slot becomes immortal.
 /// That compounding leak is the failure an earlier version shipped.
 ///
-/// # Why the scan collects before it acts
+/// # Why the store's sweep shares the work
 ///
-/// Force-releasing removes from `lease_deadlines`, `active_leases`, `transfers`
-/// and `slots`, all `DashMap`s. Doing any of that while an iterator holds a
-/// shard lock deadlocks rather than fails, so
-/// [`expired_leases`](store::DataStore::expired_leases) returns an owned `Vec`
-/// and nothing here iterates while it mutates.
+/// The store's own sweep reads the same deadlines. Both call
+/// [`reap_expired_leases`](store::DataStore::reap_expired_leases), which says
+/// how a lease that one of them takes is never lost to the other.
 ///
 /// # Why the handles are weak
 ///
@@ -1504,26 +1501,10 @@ async fn reap_expired_leases(
             registry.reclaim_idle_arenas().await;
         }
 
-        let expired = store.expired_leases(Instant::now());
-        let mut reaped = 0usize;
-        for (lease_id, local_id) in expired {
-            // `None` means a detach, release, or a previous sweep got there
-            // first, which is the ordinary outcome of racing a consumer that
-            // finished just in time. Only an actually-forced release counts.
-            if store.force_release_lease(lease_id, local_id) {
-                reaped += 1;
-                tracing::warn!(
-                    lease = lease_id,
-                    slot = local_id,
-                    "rendezvous: force-releasing an RDMA lease past its deadline; the consumer \
-                     did not release it and stopped renewing it"
-                );
-            }
-        }
+        // Warns about and counts each RDMA lease it reaps, as the store's
+        // own sweep does: either one can take a lease's bucket.
+        store.reap_expired_leases(Instant::now());
         if let Some(m) = store.metrics() {
-            if reaped != 0 {
-                m.record_rendezvous_leases_reaped(reaped);
-            }
             // Sampled on the tick rather than pushed from the registration
             // paths, so the gauge reads current at scrape time instead of
             // freezing at whatever the last registration left behind. Read

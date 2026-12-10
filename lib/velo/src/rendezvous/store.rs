@@ -46,7 +46,18 @@
 //!
 //! Both are enforced by `ensure_reaper`, which runs only while a deadline or
 //! a time-to-live is pending.
+//!
+//! # How a sweep finds the leases that are due
+//!
+//! A lease's deadline lives in `lease_deadlines`, and its id is also filed in
+//! a wheel of 10 ms time buckets, at the bucket of its deadline. A sweep takes
+//! every bucket at or before now, whole, and reads only the leases in them.
+//! A renewal writes the new deadline into the record and leaves the wheel
+//! alone, so a pull costs no more than it did. A sweep that meets a renewed
+//! lease files it again at its new deadline, and drops the id of a lease that
+//! has ended. Before the wheel, each sweep read every deadline.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -194,6 +205,100 @@ struct LeaseDeadline {
     /// between grant and renewal — would silently change the contract the
     /// consumer is pacing its keepalives against.
     timeout: Duration,
+    /// An RDMA lease: its reap is warned about and counted on
+    /// `velo_rendezvous_rdma_leases_reaped_total`, whichever sweep reaps it.
+    rdma: bool,
+    /// Set, under this record's shard lock, by the sweep that found the lease
+    /// due. A renewal refuses a marked lease, so a renewal that returns true
+    /// is never followed by a reap at the old deadline.
+    reaping: bool,
+}
+
+/// A lease a sweep found due and marked, for the reap that follows.
+struct DueLease {
+    lease_id: u64,
+    local_id: u64,
+    rdma: bool,
+}
+
+/// How much time one bucket of the deadline wheel covers.
+const BUCKET_WIDTH: Duration = Duration::from_millis(10);
+
+/// Lease ids filed by the bucket of their deadline.
+///
+/// An index, not a record: the sweep reads each lease's deadline from
+/// `lease_deadlines`, so an id filed at an old deadline, or filed twice, or
+/// left by a lease that ended, costs one lookup and is never reaped early.
+struct DeadlineWheel {
+    /// Bucket 0 starts here.
+    epoch: Instant,
+    buckets: parking_lot::Mutex<BTreeMap<u64, Vec<u64>>>,
+}
+
+impl DeadlineWheel {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            buckets: parking_lot::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The bucket `at` falls in. An instant before the epoch is bucket 0.
+    fn bucket_of(&self, at: Instant) -> u64 {
+        let ticks = at.saturating_duration_since(self.epoch).as_nanos() / BUCKET_WIDTH.as_nanos();
+        u64::try_from(ticks).unwrap_or(u64::MAX)
+    }
+
+    fn file(&self, lease_id: u64, at: Instant) {
+        let bucket = self.bucket_of(at);
+        self.buckets
+            .lock()
+            .entry(bucket)
+            .or_default()
+            .push(lease_id);
+    }
+
+    fn file_all(&self, leases: &[(u64, Instant)]) {
+        if leases.is_empty() {
+            return;
+        }
+        let mut buckets = self.buckets.lock();
+        for &(lease_id, at) in leases {
+            buckets
+                .entry(self.bucket_of(at))
+                .or_default()
+                .push(lease_id);
+        }
+    }
+
+    /// Take every bucket at or before the one `now` falls in, in one step.
+    /// A lease that is not yet due is filed again by the caller, after this
+    /// returns. Taking bucket by bucket while filing would take that lease
+    /// again, without end.
+    fn take_due(&self, now: Instant) -> BTreeMap<u64, Vec<u64>> {
+        let due = self.bucket_of(now);
+        let mut buckets = self.buckets.lock();
+        // A split builds new tree nodes even when it takes nothing.
+        if buckets
+            .first_key_value()
+            .is_none_or(|(&first, _)| first > due)
+        {
+            return BTreeMap::new();
+        }
+        match due.checked_add(1) {
+            Some(next) => {
+                let later = buckets.split_off(&next);
+                std::mem::replace(&mut *buckets, later)
+            }
+            None => std::mem::take(&mut *buckets),
+        }
+    }
+
+    /// Ids filed, counting an id filed twice twice.
+    #[cfg(test)]
+    fn filed(&self) -> usize {
+        self.buckets.lock().values().map(Vec::len).sum()
+    }
 }
 
 /// What [`DataStore::consume_lease`] found.
@@ -233,9 +338,9 @@ enum Count {
     References,
 }
 
-/// A test's code to run inside `DataStore::register_body`.
+/// A test's code to run at a fixed point inside a store call.
 #[cfg(test)]
-type RegisterHook = Box<dyn Fn(&DataStore) + Send + Sync>;
+type StoreHook = Box<dyn Fn(&DataStore) + Send + Sync>;
 
 /// Options for registering data.
 #[derive(Debug, Clone)]
@@ -285,6 +390,9 @@ pub struct DataStore {
     /// [`consume_lease`](Self::consume_lease) that ends the lease, so a
     /// deadline never outlives the thing it bounds.
     lease_deadlines: DashMap<u64, LeaseDeadline>,
+    /// The ids of the leases in `lease_deadlines`, by the bucket of their
+    /// deadline, so a sweep reads only the leases that are due.
+    wheel: DeadlineWheel,
     /// When each slot registered with a time-to-live expires. Only those
     /// slots are here, so the reaper never walks the whole table.
     expiring: DashMap<u64, Instant>,
@@ -293,7 +401,15 @@ pub struct DataStore {
     /// Runs inside `register_body`, between its two inserts, so a test can
     /// put a sweep in that window.
     #[cfg(test)]
-    between_inserts: std::sync::OnceLock<RegisterHook>,
+    between_inserts: std::sync::OnceLock<StoreHook>,
+    /// Runs inside a sweep after it marked the due leases and before it
+    /// files the rest again and reaps, so a test can put a renewal or a
+    /// second sweep in that window.
+    #[cfg(test)]
+    between_take_and_reap: std::sync::OnceLock<StoreHook>,
+    /// Lease ids the sweeps took from the wheel.
+    #[cfg(test)]
+    wheel_reads: AtomicU64,
     /// Observability, for the decisions taken inside the handlers this store
     /// backs. `None` when the instance was built without metrics.
     metrics: Option<Arc<VeloMetrics>>,
@@ -333,10 +449,15 @@ impl DataStore {
             next_lease_id: AtomicU64::new(1),
             active_leases: DashMap::new(),
             lease_deadlines: DashMap::new(),
+            wheel: DeadlineWheel::new(),
             expiring: DashMap::new(),
             reaper: Reaper::default(),
             #[cfg(test)]
             between_inserts: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            between_take_and_reap: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            wheel_reads: AtomicU64::new(0),
             metrics: None,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             rdma: std::sync::OnceLock::new(),
@@ -560,55 +681,204 @@ impl DataStore {
             .map(|entry| *entry.value())
     }
 
-    /// Give a lease a deadline, after which the reaper force-releases it.
+    /// Give a chunked lease a deadline, after which a sweep reaps it.
     ///
-    /// RDMA leases, and chunked leases whose consumer asked: see the module
-    /// docs.
-    pub(crate) fn set_lease_deadline(&self, lease_id: u64, local_id: u64, timeout: Duration) {
+    /// Returns false, and sets nothing, when `Instant` cannot hold the
+    /// deadline.
+    pub(crate) fn set_lease_deadline(
+        &self,
+        lease_id: u64,
+        local_id: u64,
+        timeout: Duration,
+    ) -> bool {
+        self.grant_deadline(lease_id, local_id, timeout, false, Instant::now())
+    }
+
+    /// Give an RDMA lease a deadline. As
+    /// [`set_lease_deadline`](Self::set_lease_deadline), and its reap is
+    /// warned about and counted.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub(crate) fn set_rdma_lease_deadline(
+        &self,
+        lease_id: u64,
+        local_id: u64,
+        timeout: Duration,
+    ) -> bool {
+        self.grant_deadline(lease_id, local_id, timeout, true, Instant::now())
+    }
+
+    /// A chunked deadline granted at `granted`, for a test that sets the
+    /// clock.
+    #[cfg(test)]
+    pub(crate) fn set_lease_deadline_at(
+        &self,
+        lease_id: u64,
+        local_id: u64,
+        timeout: Duration,
+        granted: Instant,
+    ) -> bool {
+        self.grant_deadline(lease_id, local_id, timeout, false, granted)
+    }
+
+    /// The record first, then the wheel. A sweep that takes the bucket in
+    /// between finds no id there yet, and the id filed next is taken by a
+    /// later sweep, so the lease is not lost.
+    fn grant_deadline(
+        &self,
+        lease_id: u64,
+        local_id: u64,
+        timeout: Duration,
+        rdma: bool,
+        granted: Instant,
+    ) -> bool {
+        let Some(expires_at) = granted.checked_add(timeout) else {
+            return false;
+        };
         self.lease_deadlines.insert(
             lease_id,
             LeaseDeadline {
                 local_id,
-                expires_at: Instant::now() + timeout,
+                expires_at,
                 timeout,
+                rdma,
+                reaping: false,
             },
         );
+        self.wheel.file(lease_id, expires_at);
+        true
     }
 
     /// Push a lease's deadline out by the timeout it was granted under.
     ///
-    /// Returns whether the lease still had a deadline to push. A renewal for a
-    /// lease that has already been released or reaped is not an error — the
-    /// keepalive is fire-and-forget and races the release it is renewing past
-    /// by construction — so the caller logs at most a debug line.
+    /// Returns whether it did. False for a lease with no deadline, and for one
+    /// a sweep has already marked for its reap. A renewal for a lease that
+    /// has already been released or reaped is not an error — the keepalive is
+    /// fire-and-forget and races the release it is renewing past by
+    /// construction — so the caller logs at most a debug line.
+    ///
+    /// The record only: the lease stays filed at its old bucket, and the
+    /// sweep that takes that bucket files it again.
     pub(crate) fn renew_lease(&self, lease_id: u64) -> bool {
-        match self.lease_deadlines.get_mut(&lease_id) {
-            Some(mut entry) => {
-                entry.expires_at = Instant::now() + entry.timeout;
-                true
-            }
-            None => false,
-        }
+        self.renew_lease_at(lease_id, Instant::now())
     }
 
-    /// Leases whose deadline has passed, as `(lease_id, local_id)`.
+    /// [`renew_lease`](Self::renew_lease) at `now`. A deadline never moves
+    /// earlier, so a lease is never filed after its own deadline.
+    pub(crate) fn renew_lease_at(&self, lease_id: u64, now: Instant) -> bool {
+        let Some(mut entry) = self.lease_deadlines.get_mut(&lease_id) else {
+            return false;
+        };
+        if entry.reaping {
+            return false;
+        }
+        if let Some(at) = now.checked_add(entry.timeout) {
+            entry.expires_at = entry.expires_at.max(at);
+        }
+        true
+    }
+
+    /// Take the leases whose deadline has passed at `now`, marked for their
+    /// reap, and the leases taken that are not due yet, with their deadline.
     ///
-    /// Collected into a `Vec` and returned rather than acted on in place. The
-    /// forced release that follows removes from `lease_deadlines`,
-    /// `active_leases`, `transfers` and `slots`, and doing any of that while a
-    /// `DashMap` iterator holds a shard lock deadlocks rather than fails.
-    pub(crate) fn expired_leases(&self, now: Instant) -> Vec<(u64, u64)> {
-        self.lease_deadlines
-            .iter()
-            .filter(|entry| entry.value().expires_at <= now)
-            .map(|entry| (*entry.key(), entry.value().local_id))
-            .collect()
+    /// Each record is read and marked under its shard lock, which is dropped
+    /// before the next. The reap that follows removes from
+    /// `lease_deadlines`, and a `DashMap` that is asked for a shard it already
+    /// holds deadlocks rather than fails.
+    fn take_due_leases(&self, now: Instant) -> (Vec<DueLease>, Vec<(u64, Instant)>) {
+        let mut due = Vec::new();
+        let mut later = Vec::new();
+        for lease_id in self.wheel.take_due(now).into_values().flatten() {
+            #[cfg(test)]
+            self.wheel_reads.fetch_add(1, Ordering::Relaxed);
+            // No record: the lease ended, and this id was left behind.
+            let Some(mut record) = self.lease_deadlines.get_mut(&lease_id) else {
+                continue;
+            };
+            // Marked: another sweep, or this id's second filing, has it.
+            if record.reaping {
+                continue;
+            }
+            if record.expires_at > now {
+                later.push((lease_id, record.expires_at));
+                continue;
+            }
+            record.reaping = true;
+            due.push(DueLease {
+                lease_id,
+                local_id: record.local_id,
+                rdma: record.rdma,
+            });
+        }
+        (due, later)
+    }
+
+    /// End every lease whose deadline has passed at `now`. Returns how many
+    /// it ended.
+    ///
+    /// The store's sweep and the RDMA reaper both call this. Each takes the
+    /// buckets that are due when it runs, so a bucket goes to one of them,
+    /// and each files again every lease it took and did not reap. A lease
+    /// filed again into a bucket the other one has already taken waits for
+    /// the next sweep: it is reaped one sweep later, and it is not lost.
+    pub(crate) fn reap_expired_leases(&self, now: Instant) -> usize {
+        let (due, later) = self.take_due_leases(now);
+        #[cfg(test)]
+        if let Some(hook) = self.between_take_and_reap.get() {
+            hook(self);
+        }
+        self.wheel.file_all(&later);
+        let mut reaped = 0;
+        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        let mut rdma_reaped = 0;
+        for lease in due {
+            if !self.force_release_lease(lease.lease_id, lease.local_id) {
+                continue;
+            }
+            reaped += 1;
+            if lease.rdma {
+                #[cfg(all(target_os = "linux", feature = "ucx"))]
+                {
+                    rdma_reaped += 1;
+                }
+                tracing::warn!(
+                    lease = lease.lease_id,
+                    slot = lease.local_id,
+                    "rendezvous: force-releasing an RDMA lease past its deadline; the consumer \
+                     did not release it and stopped renewing it"
+                );
+            } else {
+                tracing::debug!(
+                    lease = lease.lease_id,
+                    slot = lease.local_id,
+                    "rendezvous: ended a chunked lease past its deadline"
+                );
+            }
+        }
+        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        if rdma_reaped != 0
+            && let Some(m) = &self.metrics
+        {
+            m.record_rendezvous_leases_reaped(rdma_reaped);
+        }
+        reaped
     }
 
     /// Leases currently carrying a deadline.
     #[cfg(test)]
     pub(crate) fn deadline_count(&self) -> usize {
         self.lease_deadlines.len()
+    }
+
+    /// Lease ids filed in the wheel, a stale id or a second filing included.
+    #[cfg(test)]
+    pub(crate) fn filed_count(&self) -> usize {
+        self.wheel.filed()
+    }
+
+    /// Lease ids the sweeps have taken from the wheel so far.
+    #[cfg(test)]
+    pub(crate) fn wheel_reads(&self) -> u64 {
+        self.wheel_reads.load(Ordering::Relaxed)
     }
 
     /// End a lease the consumer never ended itself.
@@ -621,19 +891,21 @@ impl DataStore {
     /// Returns whether it ended the lease: `false` if a detach or release that
     /// raced the reaper had already ended it.
     ///
-    /// A lease that is already gone has its deadline dropped. Ending a lease
-    /// drops its deadline, so one left behind was set after the lease ended:
-    /// the `_rv_acquire` handler sets it after creating the transfer, and a
-    /// slot whose time-to-live runs out in between ends the lease first. Kept,
-    /// it would hold the sweep running for the life of the process.
+    /// When it did not end the lease, it drops the lease's deadline. The sweep
+    /// marked the record, so it would refuse every renewal, it is filed
+    /// nowhere, and it would keep the sweep running for the life of the
+    /// process. A lease that is already gone can still have one: ending a
+    /// lease drops its deadline, but the `_rv_acquire` handler sets it after
+    /// creating the transfer, and a slot whose time-to-live runs out in
+    /// between ends the lease first. A deadline that names another slot than
+    /// its lease is set by no caller.
     pub(crate) fn force_release_lease(&self, lease_id: u64, local_id: u64) -> bool {
         match self.end_lease(lease_id, local_id, LeaseEnd::Release) {
             LeaseOutcome::Consumed => true,
-            LeaseOutcome::Unknown => {
+            LeaseOutcome::Unknown | LeaseOutcome::Mismatch { .. } => {
                 self.lease_deadlines.remove(&lease_id);
                 false
             }
-            LeaseOutcome::Mismatch { .. } => false,
         }
     }
 
@@ -921,14 +1193,9 @@ impl DataStore {
     /// Returns `(leases, slots)`, the leases force-released and the slots
     /// freed by expiry. A slot that a lease's release frees counts as a lease.
     pub fn sweep_expired(&self, now: Instant) -> (usize, usize) {
-        let mut leases = 0;
-        for (lease_id, local_id) in self.expired_leases(now) {
-            if self.force_release_lease(lease_id, local_id) {
-                leases += 1;
-            }
-        }
-        // Collected first, as `expired_leases` is: freeing a slot touches
-        // the maps this iterator would be holding a shard of.
+        let leases = self.reap_expired_leases(now);
+        // Collected first: freeing a slot touches the maps this iterator
+        // would be holding a shard of.
         let due: Vec<u64> = self
             .expiring
             .iter()
@@ -1015,7 +1282,8 @@ struct Reaper {
 /// does not start, and the deadline waits for the next call that has one.
 ///
 /// In a UCX build with RDMA configured, the RDMA reaper sweeps the same
-/// deadlines; the two racing is harmless, because a lease is consumed once.
+/// deadlines. See [`DataStore::reap_expired_leases`] for why the two can
+/// share them.
 pub(crate) fn ensure_reaper(store: &Arc<DataStore>) {
     // Pairs with the fence in `sweep_while_pending`: either that sweep sees
     // the deadline just set, or this swap sees the sweep has stopped.
@@ -1197,40 +1465,279 @@ mod tests {
         let lease = store.acquire_read_lock(id).unwrap();
 
         assert_eq!(store.deadline_count(), 0);
-        assert!(
-            store
-                .expired_leases(Instant::now() + Duration::from_secs(3600))
-                .is_empty(),
-            "a lease with no deadline must never be reported expired"
+        assert_eq!(
+            store.sweep_expired(Instant::now() + Duration::from_secs(3600)),
+            (0, 0),
+            "a lease with no deadline must never be reaped"
         );
+        assert_eq!(store.lease_slot(lease), Some(id));
         assert!(!store.renew_lease(lease));
     }
 
+    /// A renewal moves the deadline and leaves the lease filed at its old
+    /// bucket. The sweep that takes that bucket files the lease again at its
+    /// new deadline, and a later sweep reaps it there, not before.
     #[test]
-    fn a_deadline_expires_and_renewal_pushes_it_out() {
+    fn a_renewed_lease_is_filed_again_and_reaped_at_its_new_deadline() {
         let store = DataStore::new();
         let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
         let lease = store.acquire_read_lock(id).unwrap();
-        store.set_lease_deadline(lease, id, Duration::from_secs(3600));
-        assert!(
-            store.expired_leases(Instant::now()).is_empty(),
-            "a fresh deadline is not expired"
+        let t0 = Instant::now();
+        assert!(store.set_lease_deadline_at(lease, id, Duration::from_secs(1), t0));
+        assert_eq!(
+            store.sweep_expired(t0 + Duration::from_millis(500)),
+            (0, 0),
+            "a fresh deadline is not due"
         );
 
-        // Expire it by re-granting under a zero timeout, which is what a
-        // deadline that has passed looks like from the reaper's side.
-        store.set_lease_deadline(lease, id, Duration::from_millis(0));
-        assert_eq!(store.expired_leases(Instant::now()), vec![(lease, id)]);
-
-        // A renewal pushes the deadline out by the timeout the lease was
-        // granted under, which is now zero — so re-grant under a real one and
-        // check that renewal keeps it alive.
-        store.set_lease_deadline(lease, id, Duration::from_secs(3600));
-        assert!(store.renew_lease(lease));
-        assert!(
-            store.expired_leases(Instant::now()).is_empty(),
-            "renewal must push the deadline past now"
+        assert!(store.renew_lease_at(lease, t0 + Duration::from_millis(900)));
+        assert_eq!(
+            store.sweep_expired(t0 + Duration::from_millis(1500)),
+            (0, 0),
+            "the renewal moved the deadline to t0 + 1.9 s"
         );
+        assert_eq!(store.filed_count(), 1, "the sweep filed the lease again");
+        assert_eq!(
+            store.sweep_expired(t0 + Duration::from_millis(1800)),
+            (0, 0),
+            "reaped before its new deadline"
+        );
+        assert_eq!(
+            store.sweep_expired(t0 + Duration::from_millis(1900)),
+            (1, 0),
+            "reaped at its new deadline"
+        );
+        assert_eq!(store.lease_slot(lease), None);
+        assert_eq!((store.deadline_count(), store.filed_count()), (0, 0));
+    }
+
+    /// A sweep reads the leases in the buckets that are due, and no others.
+    /// A scan of every deadline on each sweep read each live lease about 300
+    /// times per 30 s deadline.
+    #[test]
+    fn a_sweep_reads_only_the_leases_that_are_due() {
+        let store = DataStore::new();
+        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            let lease = store.acquire_read_lock(id).unwrap();
+            assert!(store.set_lease_deadline_at(lease, id, Duration::from_secs(30), t0));
+        }
+        let soon = store.acquire_read_lock(id).unwrap();
+        assert!(store.set_lease_deadline_at(soon, id, Duration::from_secs(1), t0));
+
+        let before = store.wheel_reads();
+        assert_eq!(store.sweep_expired(t0 + Duration::from_secs(2)), (1, 0));
+        assert_eq!(
+            store.wheel_reads() - before,
+            1,
+            "the sweep read leases that were not due"
+        );
+        assert_eq!(store.lease_slot(soon), None);
+        assert_eq!(store.filed_count(), 100);
+    }
+
+    /// A lease that ends leaves its id in its bucket. The sweep that takes
+    /// the bucket drops the id, so ended leases do not pile up.
+    #[test]
+    fn an_ended_lease_leaves_the_wheel_when_its_bucket_is_due() {
+        let store = DataStore::new();
+        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let lease = store.acquire_read_lock(id).unwrap();
+        let t0 = Instant::now();
+        assert!(store.set_lease_deadline_at(lease, id, Duration::from_secs(1), t0));
+        assert_eq!(
+            store.end_lease(lease, id, LeaseEnd::Detach),
+            LeaseOutcome::Consumed
+        );
+        assert_eq!((store.deadline_count(), store.filed_count()), (0, 1));
+
+        assert_eq!(store.sweep_expired(t0 + Duration::from_secs(2)), (0, 0));
+        assert_eq!(
+            store.filed_count(),
+            0,
+            "the sweep kept the id of an ended lease"
+        );
+    }
+
+    /// A lease given a deadline twice is filed twice, and reaped once.
+    #[test]
+    fn a_lease_filed_twice_is_reaped_once() {
+        let store = DataStore::new();
+        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let lease = store.acquire_read_lock(id).unwrap();
+        let t0 = Instant::now();
+        assert!(store.set_lease_deadline_at(lease, id, Duration::from_secs(1), t0));
+        assert!(store.set_lease_deadline_at(lease, id, Duration::from_secs(2), t0));
+        assert_eq!(store.filed_count(), 2);
+
+        assert_eq!(
+            store.sweep_expired(t0 + Duration::from_millis(1500)),
+            (0, 0),
+            "the second deadline replaced the first"
+        );
+        assert_eq!(store.sweep_expired(t0 + Duration::from_secs(3)), (1, 0));
+        assert_eq!((store.deadline_count(), store.filed_count()), (0, 0));
+    }
+
+    /// A renewal that arrives after the sweep found the lease due is refused,
+    /// and the lease is reaped. A renewal that returned true and was then
+    /// reaped at the old deadline told the consumer its lease was safe: the
+    /// sweep listed the expired leases first and reaped them after, and a
+    /// renewal in between pushed the deadline and was ignored.
+    #[test]
+    fn a_renewal_after_the_sweep_found_the_lease_due_is_refused() {
+        let store = DataStore::new();
+        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let lease = store.acquire_read_lock(id).unwrap();
+        let t0 = Instant::now();
+        assert!(store.set_lease_deadline_at(lease, id, Duration::from_secs(1), t0));
+        let renewed = Arc::new(parking_lot::Mutex::new(None));
+        let seen = Arc::clone(&renewed);
+        let _ = store
+            .between_take_and_reap
+            .set(Box::new(move |store: &DataStore| {
+                let accepted = store.renew_lease_at(lease, t0 + Duration::from_millis(1100));
+                seen.lock().get_or_insert(accepted);
+            }));
+
+        let (reaped, _) = store.sweep_expired(t0 + Duration::from_millis(1050));
+        let accepted = renewed.lock().expect("the hook ran");
+        assert!(
+            !(accepted && reaped == 1),
+            "a renewal the owner accepted was reaped at the old deadline"
+        );
+        assert!(!accepted, "the renewal after the mark was accepted");
+        assert_eq!(reaped, 1);
+        assert_eq!(store.lease_slot(lease), None);
+    }
+
+    /// Two sweeps run at once, the store's and the RDMA reaper's. A lease the
+    /// first one takes and files again is out of the wheel while the second
+    /// one runs, so the second one cannot see it. It must come back, and be
+    /// reaped at its own deadline by a later sweep, not be lost.
+    #[test]
+    fn a_lease_one_sweep_holds_is_not_lost_to_another() {
+        let store = DataStore::new();
+        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let lease = store.acquire_read_lock(id).unwrap();
+        let t0 = Instant::now();
+        assert!(store.set_lease_deadline_at(lease, id, Duration::from_secs(1), t0));
+        assert!(store.renew_lease_at(lease, t0 + Duration::from_millis(900)));
+
+        let fired = AtomicBool::new(false);
+        let inner = Arc::new(parking_lot::Mutex::new(None));
+        let seen = Arc::clone(&inner);
+        let _ = store
+            .between_take_and_reap
+            .set(Box::new(move |store: &DataStore| {
+                if fired.swap(true, Ordering::Relaxed) {
+                    return;
+                }
+                let swept = store.sweep_expired(t0 + Duration::from_millis(2500));
+                *seen.lock() = Some(swept);
+            }));
+
+        assert_eq!(
+            store.sweep_expired(t0 + Duration::from_millis(1500)),
+            (0, 0),
+            "the renewed lease is not due at 1.5 s"
+        );
+        assert_eq!(
+            *inner.lock(),
+            Some((0, 0)),
+            "the second sweep saw a lease the first one held"
+        );
+        assert_eq!(store.filed_count(), 1, "the first sweep lost the lease");
+        assert_eq!(store.lease_slot(lease), Some(id));
+        assert_eq!(
+            store.sweep_expired(t0 + Duration::from_millis(1800)),
+            (0, 0),
+            "reaped before its new deadline"
+        );
+        assert_eq!(
+            store.sweep_expired(t0 + Duration::from_millis(2500)),
+            (1, 0),
+            "not reaped after its new deadline"
+        );
+    }
+
+    /// A deadline whose record names another slot than its lease holds is
+    /// dropped by the sweep that marks it. Kept, it was marked and filed
+    /// nowhere: it refused every renewal and kept the sweep running for good.
+    #[test]
+    fn a_deadline_that_names_the_wrong_slot_is_dropped() {
+        let store = DataStore::new();
+        let mine = store.register_body(SlotBody::InMemory(Bytes::from("mine")), None);
+        let theirs = store.register_body(SlotBody::InMemory(Bytes::from("theirs")), None);
+        let lease = store.acquire_read_lock(mine).unwrap();
+        let t0 = Instant::now();
+        assert!(store.set_lease_deadline_at(lease, theirs, Duration::from_secs(1), t0));
+
+        assert_eq!(store.sweep_expired(t0 + Duration::from_secs(2)), (0, 0));
+        assert_eq!(store.deadline_count(), 0);
+        assert!(!store.has_pending_expiry());
+        assert_eq!(store.lease_slot(lease), Some(mine), "no lease was ended");
+    }
+
+    /// Whichever sweep reaps an RDMA lease counts it on
+    /// `velo_rendezvous_rdma_leases_reaped_total`, and a chunked lease is not
+    /// counted there. The store's own sweep reaped RDMA leases without the
+    /// count, and the RDMA reaper counted the chunked leases it reaped.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[test]
+    fn only_an_rdma_lease_counts_as_an_rdma_reap() {
+        use crate::observability::test_helpers::MetricSnapshot;
+        let registry = prometheus::Registry::new();
+        let metrics = Arc::new(VeloMetrics::register(&registry).unwrap());
+        let store = DataStore::with_metrics(Some(metrics));
+        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let rdma = store.acquire_read_lock(id).unwrap();
+        let chunked = store.acquire_read_lock(id).unwrap();
+        assert!(store.set_rdma_lease_deadline(rdma, id, Duration::from_secs(1)));
+        assert!(store.set_lease_deadline(chunked, id, Duration::from_secs(1)));
+
+        assert_eq!(
+            store.sweep_expired(Instant::now() + Duration::from_secs(2)),
+            (2, 0)
+        );
+        assert_eq!(
+            MetricSnapshot::from_registry(&registry)
+                .counter("velo_rendezvous_rdma_leases_reaped_total", &[]),
+            1.0
+        );
+    }
+
+    /// A sweep with nothing due allocates nothing. The RDMA reaper ticks for
+    /// the life of the process, and splitting the wheel when no bucket was
+    /// due built new tree nodes on every tick.
+    #[test]
+    fn a_sweep_with_nothing_due_allocates_nothing() {
+        let store = DataStore::new();
+        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let t0 = Instant::now();
+        for i in 0..64u32 {
+            let lease = store.acquire_read_lock(id).unwrap();
+            let timeout = Duration::from_secs(30) + BUCKET_WIDTH * i;
+            assert!(store.set_lease_deadline_at(lease, id, timeout, t0));
+        }
+        let (reaped, allocations) = crate::test_alloc::allocations_in(|| {
+            store.reap_expired_leases(t0 + Duration::from_secs(1))
+        });
+        assert_eq!(reaped, 0);
+        assert_eq!(allocations, 0, "a sweep with nothing due allocated");
+        assert_eq!(store.filed_count(), 64);
+    }
+
+    /// A deadline that `Instant` cannot hold is not set, rather than
+    /// panicking in the handler that grants it.
+    #[test]
+    fn a_deadline_past_what_instant_holds_is_not_set() {
+        let store = DataStore::new();
+        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
+        let lease = store.acquire_read_lock(id).unwrap();
+        assert!(!store.set_lease_deadline(lease, id, Duration::MAX));
+        assert_eq!((store.deadline_count(), store.filed_count()), (0, 0));
     }
 
     /// Ending a lease drops its deadline, so the reaper cannot resurrect a
@@ -1281,8 +1788,11 @@ mod tests {
         );
 
         // The backstop still works, which is the property the whole fix is for.
-        assert_eq!(store.expired_leases(Instant::now()), vec![(lease, mine)]);
-        assert!(store.force_release_lease(lease, mine));
+        assert_eq!(
+            store.sweep_expired(Instant::now() + Duration::from_secs(1)),
+            (1, 0)
+        );
+        assert_eq!(store.lease_slot(lease), None);
         assert!(
             store.metadata(mine).is_none(),
             "the reaper must free the slot"

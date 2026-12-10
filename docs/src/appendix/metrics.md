@@ -92,4 +92,4 @@ This page lists every Prometheus metric family that `VeloMetrics` registers. The
 | `velo_rdma_live_regions` | gauge | — | Memory regions the RDMA backend currently holds registered. |
 | `velo_rendezvous_rdma_path_total` | counter | `path`, `reason` | Rendezvous path decisions, by the path chosen and the reason. Owner and consumer both record, so one transfer can count more than once. |
 | `velo_rendezvous_rdma_get_duration_seconds` | histogram | — | Duration of the RDMA GET inside a rendezvous get, excluding the acquire round trip. |
-| `velo_rendezvous_rdma_leases_reaped_total` | counter | — | RDMA leases force-released by the owner-side reaper after their deadline passed. |
+| `velo_rendezvous_rdma_leases_reaped_total` | counter | — | RDMA leases force-released after their deadline passed, by the owner-side RDMA reaper or by the store's sweep. A chunked lease's reap is not counted here. |

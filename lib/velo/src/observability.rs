@@ -2045,7 +2045,8 @@ impl VeloMetrics {
             registry,
             Counter::new(
                 "velo_rendezvous_rdma_leases_reaped_total",
-                "RDMA leases force-released by the owner-side reaper after their deadline passed.",
+                "RDMA leases force-released after their deadline passed, by the owner-side RDMA \
+                 reaper or by the store's sweep.",
             )?,
         )?;
 

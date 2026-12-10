@@ -178,10 +178,9 @@ fn serve_acquire(
     // Granted late, after it gave up, this lease would hold the slot until
     // this owner tears down; with a deadline, the reaper ends it once no pull
     // renews it.
-    if let Some(timeout) =
-        lease_timeout.filter(|t| std::time::Instant::now().checked_add(*t).is_some())
+    if let Some(timeout) = lease_timeout
+        && store.set_lease_deadline(lease_id, local_id, timeout)
     {
-        store.set_lease_deadline(lease_id, local_id, timeout);
         ensure_reaper(store);
     }
     Ok(AcquireResponse::Ready {
@@ -224,8 +223,8 @@ fn serve_acquire(
 ///    or the descriptor would not encode. Counted as `not_pinned`, because from
 ///    the acquire's point of view that is what it now is.
 ///
-/// A lease that *is* answered with a descriptor gets a deadline, and that is
-/// the only place one is set. Chunked leases stay deadline-free.
+/// A lease that *is* answered with a descriptor always gets a deadline. A
+/// chunked lease gets one in `serve_acquire`, when its consumer asks.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 fn rdma_response(
     store: &Arc<DataStore>,
@@ -307,7 +306,7 @@ fn rdma_response(
     if lease_timeout_ms != 0 {
         // The lease is now the owner's only handle on a transfer it cannot
         // observe.
-        store.set_lease_deadline(lease_id, local_id, rdma.config.lease_timeout);
+        store.set_rdma_lease_deadline(lease_id, local_id, rdma.config.lease_timeout);
     }
     store.record_path(RdmaPathReason::Ok);
     Some(AcquireResponse::Rdma {
@@ -383,7 +382,7 @@ pub fn create_rv_lease_renew_handler(store: Arc<DataStore>) -> crate::Handler {
                     tracing::debug!(
                         lease = req.lease_id,
                         %handle,
-                        "_rv_lease_renew: lease carries no deadline to renew"
+                        "_rv_lease_renew: lease carries no deadline to renew, or its reap has begun"
                     );
                 }
             }
