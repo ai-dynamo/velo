@@ -333,8 +333,6 @@ pub struct VeloBuilder {
     /// See [`staged_payload_max`](Self::staged_payload_max).
     staged_payload_max: Option<usize>,
     staged_fetch_timeout: Option<std::time::Duration>,
-    /// See [`chunked_lease_timeout`](Self::chunked_lease_timeout).
-    chunked_lease_timeout: std::time::Duration,
     /// The concrete UCX transport, kept beside the type-erased one so the
     /// registration layer can reach its RMA endpoint. `Arc<dyn Transport>`
     /// cannot be downcast, and adding an RDMA accessor to the `velo-ext` trait
@@ -374,7 +372,6 @@ impl VeloBuilder {
             metrics: None,
             staged_payload_max: None,
             staged_fetch_timeout: None,
-            chunked_lease_timeout: crate::rendezvous::store::DEFAULT_CHUNKED_LEASE_TIMEOUT,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             ucx_transport: None,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -600,34 +597,6 @@ impl VeloBuilder {
         self
     }
 
-    /// How long this instance keeps a chunked lease on its data when no pull
-    /// renews it.
-    ///
-    /// A consumer that fetches data from this instance holds a lease on it,
-    /// and each pull renews the lease. A lease that nothing renews for this
-    /// long is reaped as a release: its read lock and one reference are
-    /// dropped. So a consumer that stopped, or that gave up before it learned
-    /// its lease id, does not hold the data until this instance shuts down.
-    ///
-    /// A lease that a `get` caller holds after its last pull is reaped too,
-    /// and the caller's later `detach` or `release` changes nothing. If the
-    /// caller took no reference with `ref_handle`, the reap drops the owner's
-    /// reference, so the owner's data can be freed. End a lease soon after
-    /// `get` returns.
-    ///
-    /// A consumer whose fetch has a bound asks for that bound instead, which
-    /// can be longer. An RDMA lease has its own deadline, and a `get` of this
-    /// instance's own data takes a lease with none.
-    ///
-    /// Default 30 s. A timeout too large to add to the clock, such as
-    /// `Duration::MAX`, gives no deadline. A timeout shorter than the pause
-    /// between two pulls reaps live transfers, and zero reaps a lease at the
-    /// first sweep after its last pull.
-    pub fn chunked_lease_timeout(mut self, timeout: std::time::Duration) -> Self {
-        self.chunked_lease_timeout = timeout;
-        self
-    }
-
     /// How long a read's attach lives at this instance without a renewal
     /// or a chunk pull.
     ///
@@ -788,7 +757,6 @@ impl VeloBuilder {
         let rendezvous_manager = Arc::new(crate::rendezvous::RendezvousManager::build(
             messenger.instance_id(),
             self.metrics.clone(),
-            self.chunked_lease_timeout,
             self.hold_timeouts,
         ));
         #[cfg_attr(
@@ -893,20 +861,17 @@ impl VeloBuilder {
                     crate::rendezvous::rdma::RdmaRegistry::new(
                         crate::rendezvous::rdma::UcxBackend::new(transport.rdma_endpoint()),
                         &config.pool,
-                        messenger.runtime().clone(),
                         self.metrics.clone(),
                     )
                     .await,
                 );
                 // Hand the rendezvous manager the registry it was built too
                 // early to be given: the registry wraps an RMA endpoint on a
-                // transport that has to have started first. This also starts
-                // the lease reaper.
+                // transport that has to have started first.
                 rendezvous_manager.set_rdma_context(
                     Arc::clone(&registry),
                     rendezvous_config,
                     transport.key(),
-                    messenger.runtime(),
                 )?;
                 Some(registry)
             }
@@ -1086,9 +1051,9 @@ impl Velo {
             panic!("transport teardown failed: {error}");
         }
 
-        // Stop the lease reapers before the drain. The arena stays registered
-        // until transport teardown destroys the UCX worker, so nothing else
-        // needs to happen first.
+        // Stop the rendezvous sweep before the drain. The arena stays
+        // registered until transport teardown destroys the UCX worker, so
+        // nothing else needs to happen first.
         #[cfg(all(target_os = "linux", feature = "ucx"))]
         if self.inner.rdma.is_some() {
             self.inner.rendezvous_manager.shutdown();
@@ -1177,8 +1142,8 @@ impl Velo {
     ///
     /// # The RDMA arena is deregistered by teardown
     ///
-    /// With a UCX transport, shutdown first stops the rendezvous lease
-    /// reapers. The arena stays registered through the drain. Teardown
+    /// With a UCX transport, shutdown first stops the rendezvous sweep of
+    /// hold deadlines. The arena stays registered through the drain. Teardown
     /// destroys the UCX worker, then deregisters the arena, then cleans up the
     /// UCX context. A peer's NIC issues an RDMA GET, so no count on this side
     /// can see it end, and a destroyed worker serves no GET. This order was
@@ -1854,30 +1819,6 @@ impl Velo {
             .map(|key| key.as_str().to_string())
     }
 
-    /// How many leases on this instance's data a consumer has ended with a
-    /// detach (`_rv_detach`).
-    ///
-    /// Exposed for tests only. A detach and a reap both free a slot, and the
-    /// reaper removes the slot before it counts the reap. So a test that must
-    /// tell the two apart reads this count, which the owner raises as it
-    /// takes the detach.
-    #[cfg(feature = "test-helpers")]
-    #[doc(hidden)]
-    pub fn rendezvous_detached_leases(&self) -> u64 {
-        self.inner.rendezvous_manager.data_store().remote_detaches()
-    }
-
-    /// How many leases on this instance's data a sweep has reaped because no
-    /// pull renewed them before their deadline.
-    ///
-    /// Exposed for tests only, to tell a reap from a detach: both free a
-    /// slot. The sweep raises it after it ended the lease.
-    #[cfg(feature = "test-helpers")]
-    #[doc(hidden)]
-    pub fn rendezvous_reaped_leases(&self) -> u64 {
-        self.inner.rendezvous_manager.data_store().reaped_leases()
-    }
-
     /// How many response slots this instance holds right now: one for each
     /// request that is still waiting for its answer.
     ///
@@ -1954,13 +1895,10 @@ impl Velo {
     #[cfg(feature = "test-helpers")]
     #[doc(hidden)]
     pub fn staged_payload_len(&self, handle: DataHandle) -> Option<u64> {
-        let store = self.inner.rendezvous_manager.data_store();
-        if let Some(len) = store.held_anchor_len(&handle) {
-            return Some(len);
-        }
-        // The whole handle, as the owner's handlers check it.
-        let id = store.check_handle(&handle).ok()?;
-        store.get_total_len(id)
+        self.inner
+            .rendezvous_manager
+            .data_store()
+            .held_anchor_len(&handle)
     }
 
     /// What holds the payload this instance staged under `handle`, or
@@ -1984,29 +1922,7 @@ impl Velo {
     #[cfg(feature = "test-helpers")]
     #[doc(hidden)]
     pub fn staged_payload_lens(&self) -> Vec<u64> {
-        let store = self.inner.rendezvous_manager.data_store();
-        let mut lens: Vec<u64> = store.slots.iter().map(|slot| slot.total_len).collect();
-        lens.extend(store.anchor_lens());
-        lens
-    }
-
-    /// What this instance's `_rv_acquire` handler answers to `request` and
-    /// `headers`, as an owner that is not draining.
-    ///
-    /// Exposed for tests only, for a test that wraps the handler, for example
-    /// to stall a fetch.
-    #[cfg(feature = "test-helpers")]
-    #[doc(hidden)]
-    pub fn serve_rv_acquire(
-        &self,
-        request: &crate::test_helpers::RvAcquireRequest,
-        headers: Option<&std::collections::HashMap<String, String>>,
-    ) -> Result<crate::test_helpers::AcquireResponse> {
-        crate::rendezvous::handlers::acquire_lease(
-            self.inner.rendezvous_manager.data_store(),
-            request,
-            headers,
-        )
+        self.inner.rendezvous_manager.data_store().anchor_lens()
     }
 
     /// What this instance's `_rv_attach` handler answers to `request`, as an
@@ -2057,7 +1973,7 @@ impl Velo {
     ///
     /// Exposed for tests only. A test that wants to act *while* a transfer is
     /// in flight has to be able to see that it started; timing the caller's
-    /// future instead races the acquire round trip, and a cancelled future
+    /// future instead races the attach round trip, and a cancelled future
     /// looks identical whether the transfer began or never did. The UCX unit
     /// tests read it too, so it is also there in a test build of the library
     /// without `test-helpers`.
@@ -3433,11 +3349,11 @@ mod tests {
         (messenger, peer_instance, sends)
     }
 
-    /// The detach a dropped lease guard sends must not hold the Messenger
-    /// either. A guard drops armed when a get fails or is cancelled, which is
-    /// most likely when the payload's owner has stopped answering.
+    /// The reference drop that a reader sends from a task of its own, when
+    /// it gives up a take, must not hold the Messenger either. A reader gives
+    /// up most often when the payload's owner has stopped answering.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_stalled_lease_detach_does_not_hold_the_messenger() {
+    async fn a_stalled_reference_drop_does_not_hold_the_messenger() {
         let (messenger, peer_instance) = stalled_messenger().await;
         let rendezvous = Arc::new(RendezvousManager::new(messenger.instance_id()));
         rendezvous
@@ -3445,15 +3361,19 @@ mod tests {
             .unwrap();
         let weak = Arc::downgrade(&messenger);
         let backend = Arc::clone(messenger.backend());
-        // The gate holds one frame: the first detach is admitted at once, the
+        // The gate holds one frame: the first drop is admitted at once, the
         // second waits on admission for as long as the peer stays stalled.
-        for lease in 1..=2 {
+        for _ in 0..2 {
             let handle = crate::DataHandle::new(
                 peer_instance,
                 crate::rendezvous::handle::new_anchor_id(),
                 64,
             );
-            drop(rendezvous.lease_guard(handle, lease, Some(messenger.client())));
+            rendezvous.drop_ref_detached(
+                handle,
+                crate::rendezvous::store::holds::new_hold_id(),
+                None,
+            );
         }
         drop(messenger);
         let gone = tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -3467,14 +3387,14 @@ mod tests {
         let _ = backend.request_teardown().await;
         assert!(
             gone.is_ok() && !still_alive,
-            "a detach parked in admission kept the Messenger alive after its final drop"
+            "a reference drop parked in admission kept the Messenger alive after its final drop"
         );
     }
 
     /// No remote rendezvous call may hold the Messenger while it waits on the
-    /// owner. The large-payload resolver is an internal task that runs `get`
-    /// and then `release`, so an owner that stops answering would otherwise
-    /// keep the Messenger, and so its transport teardown, alive forever.
+    /// owner. The large-payload resolver is an internal task that runs a
+    /// take, so an owner that stops answering would otherwise keep the
+    /// Messenger, and so its transport teardown, alive forever.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stalled_rendezvous_call_does_not_hold_the_messenger() {
         let (messenger, peer_instance, sends) = counted_stalled_messenger().await;
@@ -3498,26 +3418,29 @@ mod tests {
             crate::rendezvous::handle::new_anchor_id(),
             64,
         );
+        let owned =
+            || crate::OwnedHandle::new(handle, crate::rendezvous::store::holds::new_hold_id());
+        let ttl = std::time::Duration::from_secs(60);
         let calls: Vec<tokio::task::JoinHandle<()>> = vec![
             tokio::spawn({
-                let rendezvous = Arc::clone(&rendezvous);
-                async move { drop(rendezvous.get(handle).await) }
+                let get = crate::rendezvous::read::Get::new(Arc::clone(&rendezvous), handle);
+                async move { drop(get.bytes().await) }
+            }),
+            tokio::spawn({
+                let take = crate::rendezvous::read::Take::new(Arc::clone(&rendezvous), owned());
+                async move { drop(take.bytes().await) }
             }),
             tokio::spawn({
                 let rendezvous = Arc::clone(&rendezvous);
-                async move { drop(rendezvous.metadata(handle).await) }
+                async move { drop(rendezvous.add_ref(handle, ttl).await) }
             }),
             tokio::spawn({
-                let rendezvous = Arc::clone(&rendezvous);
-                async move { drop(rendezvous.ref_handle(handle).await) }
+                let (rendezvous, owned) = (Arc::clone(&rendezvous), owned());
+                async move { drop(rendezvous.renew(&owned, ttl).await) }
             }),
             tokio::spawn({
-                let rendezvous = Arc::clone(&rendezvous);
-                async move { drop(rendezvous.detach(handle, 1).await) }
-            }),
-            tokio::spawn({
-                let rendezvous = Arc::clone(&rendezvous);
-                async move { drop(rendezvous.release(handle, 1).await) }
+                let (rendezvous, owned) = (Arc::clone(&rendezvous), owned());
+                async move { drop(rendezvous.release_ref(owned).await) }
             }),
         ];
         // Every call has reached its wait once the fill and all five sends

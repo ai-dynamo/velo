@@ -10,9 +10,7 @@
 //! names the wrong kind of anchor, a cancel for an unknown sender. They are
 //! not part of the release API, and they change without a version bump.
 
-pub use crate::rendezvous::protocol::{
-    AcquireResponse, Answer, AttachGrant, Refusal, RvAcquireRequest, RvAttachRequest,
-};
+pub use crate::rendezvous::protocol::{Answer, AttachGrant, Refusal, RvAttachRequest};
 pub use crate::rendezvous::store::holds::StagedHolds;
 pub use crate::streaming::control::{
     AnchorAttachRequest, AnchorAttachResponse, StreamCancelHandle, StreamCancelRequest,

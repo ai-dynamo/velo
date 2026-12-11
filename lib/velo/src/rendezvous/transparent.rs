@@ -29,8 +29,8 @@ use crate::messenger::large_payload::{
 };
 use crate::rendezvous::RendezvousManager;
 use crate::rendezvous::anchor::OwnedHandle;
-use crate::rendezvous::consumer::TransferRoute;
 use crate::rendezvous::handle::DataHandle;
+use crate::rendezvous::reader::TransferRoute;
 use crate::rendezvous::reader::{self, Destination, ReadError, ReadSpec};
 use crate::rendezvous::store::holds::HoldId;
 
@@ -85,11 +85,11 @@ impl LargePayloadStager for RendezvousStager {
     /// # Synchronous, and so it maps nothing
     ///
     /// This runs inside the messenger's `send_message`, which is not `async`.
-    /// Where an RDMA arena exists, the payload is staged in it, so a consumer
+    /// Where an RDMA arena exists, the payload is staged in it, so a reader
     /// can read it with one GET. The arena is mapped and registered at build,
     /// because a mapping is an `ibv_reg_mr` whose cost is linear in its size,
     /// and one here would stall the send. Where the arena has no room, the
-    /// payload is staged in plain memory, and the consumer pulls chunks.
+    /// payload is staged in plain memory, and the reader reads it in chunks.
     ///
     /// # Ordering caveat (unchanged)
     ///

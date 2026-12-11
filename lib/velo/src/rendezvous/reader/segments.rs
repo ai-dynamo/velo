@@ -18,10 +18,14 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use tokio::sync::oneshot;
 
-use super::{ArenaCache, Buffer, ReadError, ReadSpec, Rebuild, Reply, Transfer, chunks::ChunkPlan};
+use velo_ext::WorkerId;
+
+use super::{
+    ArenaCache, Buffer, ReadError, ReadSpec, Rebuild, Reply, Transfer, TransferRoute,
+    chunks::ChunkPlan,
+};
 use crate::observability::RdmaPathReason;
 use crate::rendezvous::RendezvousManager;
-use crate::rendezvous::consumer::rdma_offer;
 use crate::rendezvous::handle::DataHandle;
 use crate::rendezvous::protocol::{
     ArenaMeta, AttachGrant, MemType, RdmaOffer, ReadOutcome, Verdict,
@@ -100,6 +104,81 @@ impl RdmaReader {
             _ => None,
         }
     }
+}
+
+/// What this reader can GET with, for an attach aimed at `target` (D6).
+///
+/// `room_for` is the length the GET's destination will take from the arena,
+/// or `None` when the caller brings its own destination.
+///
+/// Built from facts this side already knows, so nothing is asked of the
+/// owner: this instance has an arena and its kill switch is off, the arena
+/// has room for `room_for` now, the owner is registered on the transport
+/// that owns the arena (for a named read, the read names that transport),
+/// and no GET to the owner was refused before. UCX does not have to be the
+/// primary transport. The room check is a hint: another caller can take the
+/// space before the destination is cut, and the read then falls back to
+/// chunks.
+///
+/// Computed per read rather than cached: peer registration changes over a
+/// process's life, and an offer that outlived the endpoint it was based on
+/// would send the owner down a path this side can no longer walk.
+fn rdma_offer(
+    manager: &RendezvousManager,
+    target: WorkerId,
+    route: &TransferRoute,
+    room_for: Option<u64>,
+) -> Option<RdmaOffer> {
+    let store = manager.data_store();
+    let Some(ctx) = store.rdma().filter(|ctx| ctx.registry.has_arena()) else {
+        store.record_path(RdmaPathReason::NotConfigured);
+        return None;
+    };
+    if !ctx.config.enabled {
+        store.record_path(RdmaPathReason::KillSwitch);
+        return None;
+    }
+    if let Some(len) = room_for
+        && !ctx.registry.could_fit(len)
+    {
+        store.record_path(RdmaPathReason::PoolExhausted);
+        return None;
+    }
+    let messenger = manager.messenger().ok()?;
+    let backend = messenger.backend();
+    // An owner this instance has never registered has no endpoint to GET over,
+    // whatever transports it advertises.
+    let Ok(instance) = backend.try_translate_worker_id(target) else {
+        store.record_path(RdmaPathReason::NoOffer);
+        return None;
+    };
+    // A named fetch uses RDMA only when it names the transport that owns the
+    // RDMA registry. An unnamed fetch keeps "registered is enough", checked
+    // against that same transport rather than the backend kind string.
+    let serves = if route.named {
+        backend.transport_key(route.route.origin) == ctx.transport
+    } else {
+        backend
+            .transport_route(&ctx.transport)
+            .and_then(|r| {
+                backend.check_served(instance, crate::transports::choice::Route::Named(r.origin))
+            })
+            .is_ok()
+    };
+    if !serves {
+        store.record_path(RdmaPathReason::NoOffer);
+        return None;
+    }
+    // A GET to this owner was refused before: over a tcp-only lane velo does
+    // not use UCX's software GET. Offering again would cost an arena place
+    // and a refused GET per transfer, for the same chunks.
+    if ctx.registry.refuses_get(instance) {
+        store.record_path(RdmaPathReason::NoNativeGet);
+        return None;
+    }
+    Some(RdmaOffer {
+        backends: vec![ctx.backend.key().to_string()],
+    })
 }
 
 /// An arena place, as the owner's answer states it.
@@ -283,7 +362,7 @@ impl Transfer {
                     local_region_id: target.dest.backend_region_id(),
                     local_offset: get.local_offset,
                     len: get.len,
-                    incarnation: Some(target.incarnation),
+                    incarnation: target.incarnation,
                     endpoint: target.endpoint,
                 };
                 rdma.backend.get(request, hold)

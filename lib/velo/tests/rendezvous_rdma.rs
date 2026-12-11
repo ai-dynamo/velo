@@ -984,7 +984,7 @@ async fn an_attach_without_the_offer_field_is_answered_chunked() {
 /// whole claim. The ordinary read runs first, against its own anchor, so the
 /// raised timeout has not quietly turned the path off.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_sub_millisecond_lease_timeout_is_clamped_before_it_reaches_the_wire() {
+async fn a_sub_millisecond_attach_timeout_is_clamped_before_it_reaches_the_wire() {
     let owner = Node::start_on(
         Velo::builder().rendezvous_attach_timeout(Duration::from_micros(300)),
         None,

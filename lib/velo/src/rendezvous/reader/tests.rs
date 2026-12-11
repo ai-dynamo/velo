@@ -233,7 +233,7 @@ impl Pair {
             let grant = self.attach(handle, None).await;
             let route = self.spec(handle).await.route;
             let route = if named {
-                crate::rendezvous::consumer::TransferRoute::named(route.route)
+                crate::rendezvous::reader::TransferRoute::named(route.route)
             } else {
                 route
             };
@@ -767,7 +767,7 @@ async fn renew_budget(pair: &Pair, named: bool) -> usize {
         owner,
         crate::transports::choice::Route::Named(route.route.origin),
         RENEW,
-        crate::rendezvous::protocol::transfer_headers(named, None).as_ref(),
+        crate::rendezvous::protocol::transfer_headers(named).as_ref(),
     )
 }
 
@@ -848,7 +848,7 @@ async fn renewals_past_the_staging_threshold_go_in_calls_under_it() {
     }
     assert_eq!(pair.renewer().failed(), 0, "a renewal call failed");
     let reader_store = pair.reader.inner.rendezvous_manager.data_store();
-    assert_eq!(reader_store.slots.len(), 0, "a renewal was staged");
+    assert_eq!(reader_store.anchor_count(), 0, "a renewal was staged");
 }
 
 /// Test 50, the request way. After the attaches, the reader's route to
@@ -882,7 +882,7 @@ async fn renewal_calls_fit_a_small_request_route() {
     assert_eq!(owner_tcp.refused(), 0);
     assert_eq!(pair.renewer().failed(), 0, "a renewal call failed");
     let reader_store = pair.reader.inner.rendezvous_manager.data_store();
-    assert_eq!(reader_store.slots.len(), 0, "a renewal was staged");
+    assert_eq!(reader_store.anchor_count(), 0, "a renewal was staged");
 }
 
 /// Test 50, the request way on a named route. A named read's renewals

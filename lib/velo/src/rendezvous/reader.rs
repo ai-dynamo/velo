@@ -56,7 +56,6 @@ use velo_ext::InstanceId;
 use crate::TypedUnaryBuilder;
 use crate::messenger::ActiveMessageClient;
 use crate::rendezvous::RendezvousManager;
-use crate::rendezvous::consumer::TransferRoute;
 use crate::rendezvous::handle::DataHandle;
 use crate::rendezvous::handlers::holds::{ATTACH, DONE};
 use crate::rendezvous::protocol::{
@@ -64,6 +63,7 @@ use crate::rendezvous::protocol::{
     Verdict, transfer_headers,
 };
 use crate::rendezvous::store::holds::HoldId;
+use crate::transports::choice::TransportRoute;
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 use crate::rendezvous::rdma::PinnedBuf;
@@ -176,6 +176,29 @@ pub(crate) fn route_lost(error: &anyhow::Error) -> bool {
         error.downcast_ref::<crate::transports::choice::TransportChoiceError>(),
         Some(crate::transports::choice::TransportChoiceError::NotServedByPeer { .. })
     )
+}
+
+/// The transport route pinned once at the start of a remote transfer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TransferRoute {
+    /// The route every call of the transfer takes first.
+    pub(crate) route: TransportRoute,
+    /// The caller named the transport, rather than taking the owner's
+    /// primary. The owner then replies on the transport a call arrived on.
+    pub(crate) named: bool,
+}
+
+impl TransferRoute {
+    pub(crate) fn named(route: TransportRoute) -> Self {
+        Self { route, named: true }
+    }
+
+    pub(crate) fn primary(route: TransportRoute) -> Self {
+        Self {
+            route,
+            named: false,
+        }
+    }
 }
 
 /// What to read, and how.
@@ -344,7 +367,7 @@ pub(crate) async fn read(
     let (reply, mut answer) = oneshot::channel();
     let transfer = Transfer {
         client,
-        headers: transfer_headers(spec.route.named, None),
+        headers: transfer_headers(spec.route.named),
         spec,
         deadline,
         decision: Arc::clone(&decision),

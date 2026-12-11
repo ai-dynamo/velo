@@ -206,9 +206,8 @@ pub(crate) struct RmaGetRequest {
     pub len: u64,
     /// The peer incarnation that granted the read. The worker refuses the
     /// GET, before it unpacks the key, unless the peer is registered under
-    /// this incarnation and the endpoint was made for it. `None` skips the
-    /// check: only the lease path, which predates attaches, sends it.
-    pub incarnation: Option<u64>,
+    /// this incarnation and the endpoint was made for it.
+    pub incarnation: u64,
     /// The endpoint every segment of the read goes over, as
     /// [`RdmaEndpoint::endpoint`] answered it. The worker refuses the GET
     /// unless that endpoint is still the peer's, and makes no endpoint for
@@ -636,11 +635,14 @@ pub(crate) fn validate_packed_rkey(packed: &[u8]) -> Result<(), RmaError> {
 /// ordinary `Err`, so no tcp-only test can reach the class (see
 /// `docs/src/operations/rdma-performance.md`).
 ///
-/// What keeps that unreachable is D3 — single-use rkeys plus revalidation at
-/// every acquire — not this function. Anything that lets an rkey outlive its
-/// op, a consumer-side rkey cache or an arena reclaimed under a live
-/// descriptor, removes the only guard there is, and this pre-parse is what
-/// stands between a bad descriptor and `ucs_fatal` after that.
+/// This function does not keep that unreachable. A reader uses an owner's
+/// arena key only for an attach answer that names the worker incarnation it
+/// keeps the key under (`rendezvous::reader::arena_cache`), and a GET whose
+/// incarnation is not the one registered for the peer is refused before UCX
+/// sees it. The owner's arena is one registration from build until teardown,
+/// and teardown destroys the UCX worker before it deregisters the arena. A
+/// change that lets a key outlive its registration removes that guard, and
+/// this pre-parse checks only the framing.
 pub(crate) fn preparse_packed_rkey(packed: &[u8]) -> Result<(), RmaError> {
     let bad = || RmaError::InvalidRkey;
 

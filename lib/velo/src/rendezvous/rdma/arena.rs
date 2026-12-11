@@ -20,13 +20,13 @@
 //! after it has destroyed the worker and before it cleans up the context,
 //! which also covers an instance dropped without `shutdown`.
 //!
-//! # A remote descriptor is not a free token
+//! # A remote address is not a free token
 //!
 //! The free token is the private `offset_allocator::Allocation` inside a
 //! [`PinnedBuf`]: returning it makes the space reusable. A [`RemoteRef`]
-//! (address, length, packed key, generation) only says where some bytes are.
-//! A peer holding one can read the range. It cannot free it, and holding one
-//! does not keep it alive.
+//! (address, length, generation) only says where some bytes are. A peer that
+//! knows the range and the arena's key can read it. It cannot free it, and
+//! knowing it does not keep it alive.
 //!
 //! # Registered means remotely writable
 //!
@@ -36,9 +36,8 @@
 //! rests on the trust domain, the peers this instance talks to, and not on the
 //! borrow checker, which cannot see the NIC.
 //!
-//! A GET destination is borrowed with `&mut` (see `rdma_destination` in
-//! `rendezvous::write`), so the borrow checker keeps local readers out while
-//! the NIC fills it.
+//! A GET destination is a buffer the read owns until every GET has let go of
+//! it, so no local reader sees it while the NIC fills it.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -96,16 +95,12 @@ impl Default for RdmaPoolConfig {
 }
 
 /// Where some registered bytes are, as a peer would address them.
-///
-/// Not `Serialize`: the wire descriptor belongs to `rendezvous::descriptor`.
 #[derive(Debug, Clone)]
 pub(crate) struct RemoteRef {
     /// Absolute address in this process's address space.
     pub addr: u64,
     /// Length of the described range.
     pub len: u64,
-    /// The backend's packed key covering `addr`.
-    pub packed_key: Bytes,
     /// Generation of the registration behind `addr`.
     pub generation: u64,
 }
@@ -127,12 +122,13 @@ pub(crate) struct Arena {
     /// The pages. The worker holds another reference until it has
     /// deregistered them.
     memory: Arc<ArenaMemory>,
-    /// Packed key covering the whole arena. Every [`RemoteRef`] cut from it
-    /// carries a clone (a reference count, not a copy).
+    /// Packed key covering the whole arena. Its [`ArenaRegion`] carries a
+    /// clone (a reference count, not a copy).
     packed_key: Bytes,
     /// Id for a GET into the arena.
     backend_region_id: u64,
-    /// Process-wide registration number, carried in each descriptor.
+    /// Process-wide registration number. A buffer from another instance's
+    /// arena has another.
     generation: u64,
     /// Bytes charged against the budget: the backend's effective range.
     charged: u64,
@@ -262,7 +258,7 @@ impl Arena {
     /// take the space before the allocation, and the size bins make the answer
     /// approximate both ways: the largest free region is rounded down to its
     /// bin, and `allocate` rounds a request up to its bin. A wrong yes costs
-    /// the reader one fallback to chunks after the descriptor.
+    /// the reader one fallback to chunks after the attach.
     pub(crate) fn could_fit(&self, len: u64) -> bool {
         let Ok(granules) = u32::try_from(len.div_ceil(GRANULE as u64)) else {
             return false;
@@ -332,7 +328,7 @@ impl Drop for Suballoc {
 /// Keeps a suballocation out of the free list while a transfer into it may
 /// still be running.
 ///
-/// UCX cannot recall a submitted GET. A cancelled `get_pinned` drops its
+/// UCX cannot recall a submitted GET. A cancelled read drops its
 /// `PinnedBuf`, and without this hold the next allocation could get the same
 /// granules while the NIC still writes into them.
 ///
@@ -383,7 +379,6 @@ impl PinnedBuf {
         RemoteRef {
             addr: self.addr(),
             len: self.inner.len as u64,
-            packed_key: self.inner.arena.packed_key.clone(),
             generation: self.inner.arena.generation,
         }
     }

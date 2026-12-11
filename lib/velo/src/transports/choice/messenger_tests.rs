@@ -1407,50 +1407,6 @@ async fn a_peer_forgotten_during_the_hello_preflight_is_reported_as_unregistered
     );
 }
 
-/// An acquire is refused when the transport its answer takes leaves less
-/// room than the chunked answer can need. The refusal comes before the read
-/// lock. Without it, an answer over the limit is replaced by an error reply
-/// that names no lease: the consumer cannot end a lease it never saw, so the
-/// lease holds the payload until its deadline, 30 s by default. At exactly
-/// that room, the acquire goes on, with chunks of that size.
-#[tokio::test]
-async fn an_acquire_needs_room_for_its_answer_on_the_reply_transport() {
-    use crate::rendezvous::handlers::{ACQUIRE_ANSWER_ROOM, pull_chunk_limit};
-
-    let header = crate::messenger::common::responses::encode_response_header(
-        ResponseId::from_u128(0),
-        crate::messenger::common::events::Outcome::Ok,
-        None,
-    )
-    .unwrap()
-    .len();
-    let narrow = Some(velo_ext::TransportOrigin::new(1));
-
-    let short = node_with_narrow(&["wide", "narrow"], header + ACQUIRE_ANSWER_ROOM - 1).await;
-    let error = pull_chunk_limit(
-        short.messenger.backend(),
-        short.peer.worker_id(),
-        narrow,
-        false,
-        None,
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains("narrow"), "{error}");
-
-    let enough = node_with_narrow(&["wide", "narrow"], header + ACQUIRE_ANSWER_ROOM).await;
-    assert_eq!(
-        pull_chunk_limit(
-            enough.messenger.backend(),
-            enough.peer.worker_id(),
-            narrow,
-            false,
-            None,
-        )
-        .unwrap(),
-        ACQUIRE_ANSWER_ROOM as u32
-    );
-}
-
 /// A handoff is refused before its reference exists when the reply route
 /// has no room for the grant. The transport's limit covers the grant reply
 /// too. The handler added the reference first, the messenger then replaced

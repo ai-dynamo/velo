@@ -139,8 +139,8 @@
 //! visible to the peer, and the ~14 ms of lazy wireup the next use pays back is
 //! a real cost to trade against idle NIC resources. D9 also draws the line this
 //! reaper sits on — memory registrations are evicted by *byte budget*, never by
-//! a timer, because timer-evicting a registration a peer still holds a
-//! descriptor for is the stale-rkey hazard; endpoints are where an inactivity
+//! a timer, because timer-evicting a registration whose key a peer still
+//! holds is the stale-rkey hazard; endpoints are where an inactivity
 //! timer is legitimate, because an endpoint is not something a peer holds a
 //! reference to.
 //!
@@ -640,7 +640,7 @@ pub(crate) struct WorkerShared {
     /// transport one, and the seams that could carry it (`velo-ext`, or the
     /// `RdmaBackend` trait D12 keeps backend-agnostic) are both places a
     /// UCX-specific endpoint count has no business appearing. That is the same
-    /// argument `VeloMetrics::set_rdma_live_regions` already makes for the
+    /// argument `VeloMetrics::add_rdma_live_region` already makes for the
     /// unpacked-rkey count. So: a counter, a `debug!` per close, and no series.
     pub eps_closed_idle: Arc<AtomicU64>,
     /// Sender incarnations observed by the AM recv trampoline, awaiting the
@@ -1766,10 +1766,10 @@ struct WorkerState {
 ///
 /// Half the timeout, capped at one second, so an endpoint is closed between one
 /// timeout and one timeout plus one scan period after its last use (plus up to
-/// one [`PARK_MS`] on an idle worker) — the same shape (and the same reasoning)
-/// as the rendezvous lease reaper. The ceiling keeps a generous production
-/// timeout from costing more than one scan a second; the floor keeps a tiny
-/// test-sized timeout from turning the scan into a spin on every loop pass.
+/// one [`PARK_MS`] on an idle worker). The ceiling keeps a generous
+/// production timeout from costing more than one scan a second; the floor
+/// keeps a tiny test-sized timeout from turning the scan into a spin on every
+/// loop pass.
 pub(super) fn ep_scan_period(timeout: Duration) -> Duration {
     (timeout / 2).clamp(Duration::from_millis(10), Duration::from_secs(1))
 }
@@ -3259,7 +3259,7 @@ impl WorkerState {
         }
         // Before `ensure_ep`, which for another incarnation would make an
         // endpoint only for the GET to be refused.
-        if req.incarnation.is_some_and(|granted| granted != registered) {
+        if req.incarnation != registered {
             return Err(RmaError::PeerChanged(req.peer));
         }
         validate_packed_rkey(&req.packed_rkey)?;
@@ -3296,10 +3296,7 @@ impl WorkerState {
         // any thread. This one reads the endpoint the GET goes over. Only a
         // registration that lands between the two reaches it, so no test
         // does.
-        if req
-            .incarnation
-            .is_some_and(|granted| granted != incarnation)
-        {
+        if req.incarnation != incarnation {
             return Err(RmaError::PeerChanged(req.peer));
         }
 

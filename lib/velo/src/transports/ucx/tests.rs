@@ -789,7 +789,7 @@ fn get_request(
         len: src.len as u64,
         // Every GET built here names the owner's incarnation, so the worker's
         // check runs in every test that reads.
-        incarnation: Some(pair.owner_rma.incarnation()),
+        incarnation: pair.owner_rma.incarnation(),
         endpoint: None,
     }
 }
@@ -1333,7 +1333,7 @@ async fn unmap_waits_for_inflight() {
             local_region: local.region_id,
             local_offset: (i * CHUNK) as u64,
             len: CHUNK as u64,
-            incarnation: None,
+            incarnation: pair.owner_rma.incarnation(),
             endpoint: None,
         };
         gets.push(tokio::spawn(async move {
@@ -1707,7 +1707,7 @@ async fn a_segment_is_refused_when_its_reads_endpoint_was_replaced() {
         local_region: local.region_id,
         local_offset: (index * SEG) as u64,
         len: SEG as u64,
-        incarnation: Some(owner_rma.incarnation()),
+        incarnation: owner_rma.incarnation(),
         endpoint,
     };
 
@@ -1957,7 +1957,7 @@ async fn every_get_unpacks_its_key_once_and_destroys_it_once() {
     assert_eq!(rkey_counts(&pair.puller), (before.0 + 3, before.1 + 3));
 
     let mut stale = get_request(&pair, &src, &remote, &local);
-    stale.incarnation = Some(pair.owner_rma.incarnation() ^ 1);
+    stale.incarnation = pair.owner_rma.incarnation() ^ 1;
     assert_eq!(
         ring_get(&pair.puller.transport, stale, keeps_nothing()).await,
         Err(RmaError::PeerChanged(pair.owner.instance_id))
@@ -2855,7 +2855,7 @@ async fn refused_rma_commands_answer_their_callers() {
             local_region: 1,
             local_offset: 0,
             len: 16,
-            incarnation: None,
+            incarnation: 1,
             endpoint: None,
         },
         hold,
@@ -4665,7 +4665,7 @@ async fn an_endpoint_with_an_inflight_get_is_not_reaped() {
             local_region: local.region_id,
             local_offset: (i * CHUNK) as u64,
             len: CHUNK as u64,
-            incarnation: None,
+            incarnation: owner_rma.incarnation(),
             endpoint: None,
         };
         gets.push(tokio::spawn(async move {
@@ -4778,7 +4778,7 @@ async fn an_rma_get_slower_than_the_timeout_restarts_the_idle_clock() {
         local_region: local.region_id,
         local_offset: 0,
         len: LEN as u64,
-        incarnation: None,
+        incarnation: owner_rma.incarnation(),
         endpoint: None,
     };
 
@@ -5152,7 +5152,7 @@ async fn bench_rma() {
                         local_region: local.region_id,
                         local_offset: 0,
                         len: len as u64,
-                        incarnation: None,
+                        incarnation: pair.owner_rma.incarnation(),
                         endpoint: None,
                     },
                     keeps_nothing(),
@@ -5543,14 +5543,14 @@ async fn a_waiting_caller_gets_its_data_while_its_renewal_waits() {
 /// A renewal whose send panics does not end the GET's task.
 ///
 /// The task that runs an RDMA GET owns the destination's reservation
-/// (`TransferHold`). When that task also renewed the lease, a panic in the
+/// (`TransferHold`). When that task also renewed the attach, a panic in the
 /// renewal's send unwound it. That dropped the reservation while UCX still
 /// wrote into the destination, so the next allocation could get memory that
-/// a GET was still filling. It also ended the lease while the NIC still read
+/// a GET was still filling. It also ended the attach while the NIC still read
 /// the source. Dropping the GET's future does not stop UCX: it only drops the
 /// completion receiver.
 ///
-/// The consumer's messenger transport panics in `send_message` for every
+/// The reader's messenger transport panics in `send_message` for every
 /// `_rv_renew` frame. The owner's progress thread is held, so the GET cannot
 /// finish before a renewal is sent. See [`renewal_rig`] for the attach
 /// timeout.

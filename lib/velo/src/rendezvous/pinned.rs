@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Slot bodies a peer can read with an RDMA GET.
+//! Anchor bodies a peer can read with an RDMA GET.
 //!
 //! A [`PinnedSlot`] holds a [`PinnedBuf`] cut from the arena and the remote
 //! description of where those bytes are. The buffer keeps the range reserved.
@@ -9,18 +9,17 @@
 
 use bytes::Bytes;
 
-use super::descriptor::{DescriptorBackend, RdmaDescriptor};
+use super::descriptor::DescriptorBackend;
 use super::protocol::{ArenaMeta, MemType};
 use super::rdma::PinnedBuf;
+#[cfg(test)]
 use super::store::StageMode;
 
-/// Where a peer would address some staged bytes, and with what key.
-///
-/// Everything an [`RdmaDescriptor`] needs, so the descriptor is built at
-/// acquire time and never cached on the wire.
+/// Where some staged bytes are in this process, and which provider
+/// registered them.
 #[derive(Clone, Debug)]
 pub(crate) struct PinnedRemote {
-    /// Which provider's key material [`packed_key`](Self::packed_key) holds.
+    /// The provider that registered the arena.
     pub backend: DescriptorBackend,
     /// Absolute address of the first staged byte in this process.
     pub addr: u64,
@@ -28,8 +27,6 @@ pub(crate) struct PinnedRemote {
     pub len: u64,
     /// Generation of the registration behind `addr`.
     pub generation: u64,
-    /// The backend's packed key covering `addr`.
-    pub packed_key: Bytes,
 }
 
 /// Staged data that lives in the registered arena.
@@ -48,7 +45,6 @@ impl PinnedSlot {
                 addr: r.addr,
                 len: r.len,
                 generation: r.generation,
-                packed_key: r.packed_key,
             },
             buf,
         }
@@ -59,22 +55,7 @@ impl PinnedSlot {
         self.remote.len
     }
 
-    /// The wire descriptor for the whole staged range.
-    ///
-    /// The arena stays registered until the UCX worker is destroyed at
-    /// teardown, so the descriptor names registered memory for as long as a
-    /// peer can use it.
-    pub(crate) fn descriptor(&self) -> RdmaDescriptor {
-        RdmaDescriptor {
-            backend: self.remote.backend,
-            generation: self.remote.generation,
-            addr: self.remote.addr,
-            len: self.remote.len,
-            packed_key: self.remote.packed_key.clone(),
-        }
-    }
-
-    /// Which backend serves this slot, for matching a consumer's offer.
+    /// Which backend serves this anchor, for matching a reader's offer.
     pub(crate) fn backend(&self) -> DescriptorBackend {
         self.remote.backend
     }
@@ -130,7 +111,8 @@ impl PinnedSlot {
         }
     }
 
-    /// Reporting mode for [`DataMetadata`](super::protocol::DataMetadata).
+    /// Where the body is staged, for a test.
+    #[cfg(test)]
     pub(crate) fn stage_mode(&self) -> StageMode {
         StageMode::Pinned
     }

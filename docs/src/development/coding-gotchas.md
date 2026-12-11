@@ -90,8 +90,8 @@ check that must run under a map entry, try the entry from inside the check:
 Then send after an unregister, and count the state that is left
 (`a_send_after_unregister_leaves_no_gate`, ZMQ).
 
-Test: `rendezvous::reclaim_tests::an_owner_and_its_last_reader_leaving_together_free_the_slot`
-(`lib/velo/src/rendezvous/reclaim_tests.rs`).
+Test: `rendezvous::owner_release_tests::the_owner_drop_and_the_last_done_together_free_the_anchor`
+(`lib/velo/src/rendezvous/owner_release_tests.rs`).
 
 ## 2. Change linked state in one critical section
 

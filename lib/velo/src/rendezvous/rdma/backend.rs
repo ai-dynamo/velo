@@ -8,7 +8,7 @@
 //! impl, not a reshaping of the layer. Nothing backend-specific (a
 //! `ucp_mem_h`, a `ucs_memory_type_t`, a NIXL `MemType`) crosses it: what
 //! [`RdmaBackend::map`] returns is an opaque id, a byte range, and a *packed*
-//! key as plain [`Bytes`], which is what the wire descriptor carries.
+//! key as plain [`Bytes`], which is what an owner's arena metadata carries.
 //!
 //! The trait is `pub(crate)` and lives in `velo`, not `velo-ext` (D10). It
 //! returns [`BoxFuture`] rather than using RPITIT, because the registry holds
@@ -47,10 +47,10 @@ pub(crate) type Keepalive = Arc<dyn std::any::Any + Send + Sync>;
 /// [`RdmaError::Backend`]'s string. Callers switch on the variant; humans read
 /// the string.
 ///
-/// `#[non_exhaustive]`: this enum is explicitly evolutionary. D12 admits later
-/// NIXL and libfabric backends, and Phases 3 to 5 add lease, descriptor and
-/// direction failures. Matching it exhaustively from outside the crate would
-/// make each of those a breaking change, so callers must carry a `_` arm.
+/// `#[non_exhaustive]`: this enum is explicitly evolutionary. A later NIXL or
+/// libfabric backend can add failures. Matching it exhaustively from outside
+/// the crate would make each of those a breaking change, so callers must
+/// carry a `_` arm.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RdmaError {
@@ -136,9 +136,9 @@ pub(crate) struct BackendRegion {
 /// One remote read: `len` bytes at `remote_addr` on `peer`, landing at
 /// `local_offset` inside a locally registered region.
 ///
-/// The consumer builds these from an owner-authored wire descriptor. It
-/// never computes `remote_addr` itself — that is the property that makes
-/// software-emulated RMA (which validates nothing) safe over `UCX_TLS=tcp`.
+/// The reader builds these from the owner's arena metadata and the place an
+/// attach grants, and checks every address against that arena before any
+/// GET posts. Over `UCX_TLS=tcp`, software-emulated RMA validates nothing.
 #[derive(Debug, Clone)]
 pub(crate) struct BackendGet {
     /// Instance to read from.
@@ -155,9 +155,8 @@ pub(crate) struct BackendGet {
     /// Bytes to read.
     pub len: u64,
     /// The owner incarnation that granted the read. The backend refuses the
-    /// GET unless the peer is still that incarnation. `None` skips the check:
-    /// only the lease path, which predates attaches, sends it.
-    pub incarnation: Option<u64>,
+    /// GET unless the peer is still that incarnation.
+    pub incarnation: u64,
     /// The connection every segment of the read goes over, as the backend
     /// named it before the read posted. The backend refuses the GET unless
     /// that connection is still the peer's. `None` lets a read of one
@@ -169,7 +168,7 @@ pub(crate) struct BackendGet {
 /// remote memory through. See the module docs for the contract.
 pub(crate) trait RdmaBackend: Send + Sync {
     /// Wire-level discriminator for this backend (`"ucx"`). It goes in the
-    /// descriptor and in the consumer's capability offer.
+    /// reader's offer.
     fn key(&self) -> &str;
 
     /// Register `[ptr, ptr + len)` and pack a key for it. `keepalive` owns
@@ -201,14 +200,14 @@ pub(crate) trait RdmaBackend: Send + Sync {
     /// How many registrations this backend still holds, if it can say.
     ///
     /// The backend's own count, not the registry's bookkeeping. The registry
-    /// gives the arena's budget charge back after teardown only when this
-    /// reads `Some(0)`, and samples it for the `velo_rdma_live_regions`
-    /// gauge. `None`, the default, keeps the charge.
+    /// gives the arena's budget charge back after teardown, and takes the
+    /// arena out of the `velo_rdma_live_regions` gauge, only when this reads
+    /// `Some(0)`. `None`, the default, keeps both.
     fn live_registrations(&self) -> Option<usize> {
         None
     }
 
-    /// Whether a GET to `peer` is known to be refused, so the consumer should
+    /// Whether a GET to `peer` is known to be refused, so a reader should
     /// not offer this backend for a transfer from it.
     ///
     /// A hint, not a guarantee in either direction: `false` means "not known

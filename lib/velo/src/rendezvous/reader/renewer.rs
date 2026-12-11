@@ -56,12 +56,12 @@ use velo_ext::InstanceId;
 use super::{contain_panic, drop_panic, panic_message};
 use crate::TypedUnaryBuilder;
 use crate::messenger::{ActiveMessageClient, Messenger};
-use crate::rendezvous::consumer::TransferRoute;
 use crate::rendezvous::handle::{AnchorId, DataHandle};
 use crate::rendezvous::handlers::holds::RENEW;
 use crate::rendezvous::protocol::{
     Answer, AttachGrant, RenewAnswer, RenewEntry, RvRenewRequest, transfer_headers,
 };
+use crate::rendezvous::reader::TransferRoute;
 use crate::rendezvous::store::holds::{Clock, HoldId};
 use crate::transports::choice::{Route, TransportRoute};
 
@@ -355,7 +355,7 @@ impl Renewer {
         } = plan;
         #[cfg(test)]
         let deadline = self.call_deadline.lock().unwrap_or(deadline);
-        let headers = transfer_headers(key.named, None);
+        let headers = transfer_headers(key.named);
         let budget = client.effective_eager_payload(
             key.owner,
             Route::Named(key.route.origin),

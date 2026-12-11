@@ -287,15 +287,15 @@ required-features = ["ucx", "test-helpers"]
 [[test]]
 name = "rendezvous_rdma"
 path = "tests/rendezvous_rdma.rs"
-# `test-helpers` carries the fault-injection hook: a malformed descriptor and a
-# failing GET cannot be produced over `UCX_TLS=tcp`, and the fallbacks they
-# drive are exactly the code that must not rot.
+# `test-helpers` carries the fault-injection hook: a failing GET cannot be
+# produced over `UCX_TLS=tcp`, and the fallback it drives is exactly the code
+# that must not rot.
 required-features = ["ucx", "test-helpers"]
 
 [[test]]
 name = "rendezvous_integration"
 path = "tests/rendezvous_integration.rs"
-# test-helpers: the acquire wire messages in `velo::test_helpers`, sent by hand.
+# test-helpers: the attach wire messages in `velo::test_helpers`, sent by hand.
 required-features = ["test-helpers"]
 
 [[test]]

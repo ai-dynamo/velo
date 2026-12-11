@@ -346,10 +346,10 @@ async fn the_receivers_bound_ends_a_stalled_fetch_and_the_caller_hears_why() {
 /// When the fetch had no bound, the receiver kept waiting on a slow sender,
 /// then pulled and released, and the payload was freed. With the bound, the
 /// receiver drops the fetch at the caller's deadline and tells the sender
-/// nothing, so a payload whose fetch never got a lease stayed staged until
+/// nothing, so a payload whose fetch never attached stayed staged until
 /// the sender shut down: one payload for each call that timed out. Its
 /// time-to-live, the caller's own deadline, now frees it, and the late
-/// acquire finds nothing to lease.
+/// attach finds nothing to read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_timed_out_staged_call_leaves_nothing_staged_on_a_slow_sender() {
     let (client, server, _echoes) = connected_pair(Arc::new(Semaphore::new(0))).await;

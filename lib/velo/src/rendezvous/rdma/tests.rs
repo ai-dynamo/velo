@@ -171,10 +171,32 @@ async fn mock_registry_over(
             arena_bytes,
             registered_bytes_budget,
         },
-        tokio::runtime::Handle::current(),
         None,
     )
     .await
+}
+
+/// A registry over `backend`, with an arena of `SMALL_ARENA`, that counts
+/// into `metrics`.
+async fn metered_registry(
+    backend: &Arc<MockBackend>,
+    metrics: Arc<crate::observability::VeloMetrics>,
+) -> RdmaRegistry {
+    RdmaRegistry::new(
+        Arc::clone(backend) as Arc<dyn RdmaBackend>,
+        &RdmaPoolConfig {
+            arena_bytes: SMALL_ARENA,
+            registered_bytes_budget: 1 << 30,
+        },
+        Some(metrics),
+    )
+    .await
+}
+
+/// `velo_rdma_live_regions`.
+fn live_regions(registry: &prometheus::Registry) -> f64 {
+    crate::observability::test_helpers::MetricSnapshot::from_registry(registry)
+        .gauge("velo_rdma_live_regions", &[])
 }
 
 /// A probe that fails once the arena's pages are unmapped.
@@ -213,7 +235,7 @@ async fn alloc_roundtrip() {
     let remote = buf.remote();
     assert_eq!(remote.addr, buf.addr());
     assert_eq!(remote.len, 4000);
-    assert_eq!(&remote.packed_key[..], b"mock-packed-key");
+    assert_eq!(&buf.arena_region().packed_key[..], b"mock-packed-key");
     let base = pages(&registry).upgrade().unwrap().addr() as u64;
     assert!(buf.addr() >= base && buf.addr() + 4000 <= base + arena.len() as u64);
 
@@ -330,7 +352,7 @@ async fn a_full_arena_refuses_and_reuses_what_comes_back() {
 ///
 /// At teardown the UCX worker answers `ShuttingDown` before UCX has finished
 /// a GET, and UCX can still write the destination after that answer. The
-/// registry hands the hold to the backend with the GET. If anything above the
+/// reader hands the hold to the backend with the GET. If anything above the
 /// backend dropped it on the answer, the next allocation would get the range
 /// while it may still be written.
 #[tokio::test]
@@ -342,6 +364,7 @@ async fn a_get_answered_before_its_transfer_is_done_keeps_its_destination() {
     backend.answer_before_quiet.store(true, Ordering::SeqCst);
 
     let answer = registry
+        .backend()
         .get(
             BackendGet {
                 peer: velo_ext::InstanceId::new_v4(),
@@ -350,7 +373,7 @@ async fn a_get_answered_before_its_transfer_is_done_keeps_its_destination() {
                 local_region_id: buf.backend_region_id(),
                 local_offset: buf.arena_offset(),
                 len: SMALL_ARENA,
-                incarnation: Some(MOCK_INCARNATION),
+                incarnation: MOCK_INCARNATION,
                 endpoint: None,
             },
             Arc::new(buf.hold()),
@@ -523,6 +546,64 @@ async fn the_arena_charge_comes_back_after_teardown_once() {
     assert_eq!(registry.registered_bytes(), 0);
     registry.note_teardown();
     assert_eq!(registry.registered_bytes(), 0, "released twice");
+}
+
+/// The region gauge counts the arena in when it maps, and out once the
+/// backend holds no registration, the rule the budget charge follows. A
+/// teardown that could not confirm the deregistration, as after a failed
+/// unmap, keeps it counted, and a second teardown takes nothing more out.
+///
+/// A gauge set from a sample of one instance's backend is wrong: it reads
+/// 0 until the first sample, and an instance that closes hides the arenas
+/// of every other instance on the same `VeloMetrics`.
+#[tokio::test]
+async fn the_region_gauge_counts_the_arena_until_the_backend_lets_it_go() {
+    let registry = prometheus::Registry::new();
+    let metrics = Arc::new(crate::observability::VeloMetrics::register(&registry).unwrap());
+    let backend = MockBackend::new();
+    let rdma = metered_registry(&backend, metrics).await;
+    assert_eq!(live_regions(&registry), 1.0, "the mapped arena is counted");
+
+    rdma.note_teardown();
+    assert_eq!(
+        live_regions(&registry),
+        1.0,
+        "the backend still holds the arena"
+    );
+
+    backend.teardown();
+    rdma.note_teardown();
+    assert_eq!(live_regions(&registry), 0.0);
+    rdma.note_teardown();
+    assert_eq!(live_regions(&registry), 0.0, "taken out twice");
+}
+
+/// A registry dropped while its arena is still counted takes it out, as it
+/// takes out the arena's bytes. A registry whose teardown already took the
+/// arena out takes nothing more at its drop.
+#[tokio::test]
+async fn a_dropped_registry_takes_its_arena_out_of_the_region_gauge_once() {
+    let registry = prometheus::Registry::new();
+    let metrics = Arc::new(crate::observability::VeloMetrics::register(&registry).unwrap());
+    let holding = MockBackend::new();
+    let released = MockBackend::new();
+    let first = metered_registry(&holding, Arc::clone(&metrics)).await;
+    let second = metered_registry(&released, metrics).await;
+    assert_eq!(live_regions(&registry), 2.0);
+
+    first.note_teardown();
+    drop(first);
+    assert_eq!(
+        live_regions(&registry),
+        1.0,
+        "the drop takes out what the teardown could not"
+    );
+
+    released.teardown();
+    second.note_teardown();
+    assert_eq!(live_regions(&registry), 0.0);
+    drop(second);
+    assert_eq!(live_regions(&registry), 0.0, "taken out again at the drop");
 }
 
 /// The pages outlive the registry until the backend lets its keepalive go,
@@ -714,7 +795,8 @@ async fn the_arena_gauge_reads_zero_after_shutdown() {
 /// and closing one takes out only its own. Closing set the gauges to zero,
 /// so a scrape missed the arena of every instance still running. The two
 /// arenas differ in size, so a close that set the gauges to the other
-/// instance's values would fail too.
+/// instance's values would fail too. The region gauge counts each arena
+/// as one region: 2, then 1, then 0.
 ///
 /// An arena below one huge page gets none, so the huge-page gauge moves
 /// only when the arenas are one and two huge pages. Where THP is off, or
@@ -733,17 +815,27 @@ async fn closing_an_instance_keeps_the_live_arena_gauges() {
     let second = ucx_velo_sized(&ucx_transport(), Some(metrics), 2 * unit).await;
     let huge_both = huge_page_bytes(&registry);
     assert_eq!(arena_bytes(&registry), 3.0 * unit as f64);
+    assert_eq!(live_regions(&registry), 2.0);
 
     first.shutdown(ShutdownPolicy::Timeout(T)).await;
     let charged = second.rdma_registered_bytes();
-    let (bytes, huge) = (arena_bytes(&registry), huge_page_bytes(&registry));
+    let (bytes, huge, regions) = (
+        arena_bytes(&registry),
+        huge_page_bytes(&registry),
+        live_regions(&registry),
+    );
     second.shutdown(ShutdownPolicy::Timeout(T)).await;
     assert_eq!(charged, 2 * unit);
     assert_eq!(bytes, 2.0 * unit as f64);
     assert_eq!(huge, huge_both - huge_first);
+    assert_eq!(regions, 1.0, "the close hid the other instance's arena");
     assert_eq!(
-        (arena_bytes(&registry), huge_page_bytes(&registry)),
-        (0.0, 0.0)
+        (
+            arena_bytes(&registry),
+            huge_page_bytes(&registry),
+            live_regions(&registry)
+        ),
+        (0.0, 0.0, 0.0)
     );
 }
 
@@ -808,7 +900,6 @@ async fn the_ucx_arena_is_one_registration() {
             ..RdmaConfig::default()
         }
         .pool,
-        tokio::runtime::Handle::current(),
         None,
     )
     .await;
@@ -823,7 +914,7 @@ async fn the_ucx_arena_is_one_registration() {
 
     transport.shutdown();
     assert_eq!(transport.live_regions(), 0);
-    assert_eq!(registry.live_regions(), Some(0));
+    assert_eq!(registry.backend().live_registrations(), Some(0));
 }
 
 /// Test 7. Teardown destroys the UCX worker before it deregisters the arena,

@@ -346,6 +346,41 @@ fn the_last_attach_frees_an_anchor_with_no_reference() {
     assert_eq!(store.anchor_count(), 0, "the last attach freed it");
 }
 
+/// A second attach keeps an anchor whose owner has let go after the first
+/// attach's done, and its reader can still pull. Only the last done frees
+/// the anchor.
+#[test]
+fn a_second_attach_keeps_the_anchor_after_the_first_done() {
+    let store = store();
+    let handle = stage(&store, 4096);
+    let first = terms(false);
+    let second = terms(false);
+    store.attach(&handle, first).unwrap();
+    store.attach(&handle, second).unwrap();
+    assert!(store.release_owner_hold(handle.id()));
+
+    assert_eq!(
+        store
+            .done(&handle, first.id, done(ReadOutcome::Read, None))
+            .unwrap(),
+        Verdict::Alive
+    );
+    assert!(
+        store.holds_anchor(handle.id()),
+        "the second attach keeps the anchor"
+    );
+    let chunk = store.chunk(&handle, second.id, 0).expect("a live attach");
+    assert_eq!(chunk.read().as_deref(), Some(&pattern(4096)[..]));
+
+    assert_eq!(
+        store
+            .done(&handle, second.id, done(ReadOutcome::Read, None))
+            .unwrap(),
+        Verdict::Alive
+    );
+    assert!(!store.holds_anchor(handle.id()), "the last done freed it");
+}
+
 /// Test 17. The sweep ends an attach at its deadline and never ends a
 /// reference for it. A reference past its deadline admits no attach, even
 /// before the sweep.
@@ -394,6 +429,84 @@ fn the_sweep_ends_an_expired_attach_and_never_a_reference() {
     assert_eq!(store.anchor_count(), 0);
 }
 
+/// A store that counts into a registry of its own. Its attaches live
+/// `ATTACH`, set here and not taken from the default.
+fn metered_store() -> (Arc<DataStore>, prometheus::Registry) {
+    let registry = prometheus::Registry::new();
+    let metrics = Arc::new(crate::observability::VeloMetrics::register(&registry).unwrap());
+    let store = DataStore::with_metrics(InstanceId::new_v4(), Some(metrics)).with_hold_timeouts(
+        crate::rendezvous::store::HoldTimeouts {
+            attach: ATTACH,
+            ..Default::default()
+        },
+    );
+    (Arc::new(store), registry)
+}
+
+/// `velo_rendezvous_attaches_expired_total`.
+fn attaches_expired(registry: &prometheus::Registry) -> f64 {
+    crate::observability::test_helpers::MetricSnapshot::from_registry(registry)
+        .counter("velo_rendezvous_attaches_expired_total", &[])
+}
+
+/// The sweep counts each attach it ends at its deadline, a chunk read's and
+/// an arena read's, and logs one warning for the sweep however many it
+/// ended. A reader that stops without its done leaves an attach that only
+/// its deadline ends, and the owner must be able to see that without a
+/// line in its log for each one.
+#[test]
+fn the_sweep_counts_the_attaches_it_ends_and_warns_once() {
+    let (store, registry) = metered_store();
+    let handle = stage(&store, 4096);
+    let quiet = [terms(false), terms(true), terms(true)];
+    for attach in quiet {
+        store.attach(&handle, attach).unwrap();
+    }
+
+    store.clock().advance(ATTACH + MS);
+    sweep(&store);
+    assert_eq!(attaches_expired(&registry), 3.0);
+    assert_eq!(store.reap_warnings(), 1, "one warning for the sweep");
+
+    sweep(&store);
+    assert_eq!(attaches_expired(&registry), 3.0, "an attach ends once");
+    assert_eq!(
+        store.reap_warnings(),
+        1,
+        "a sweep that ends nothing does not warn"
+    );
+}
+
+/// An attach that its done ended before the deadline is not counted, and
+/// neither is a reference that runs out. A sweep that ends only a reference
+/// does not warn.
+#[test]
+fn a_done_attach_and_an_expired_reference_count_nothing() {
+    let (store, registry) = metered_store();
+    let handle = stage(&store, 4096);
+    let read = terms(true);
+    store.attach(&handle, read).unwrap();
+    store
+        .add_ref(&handle, new_hold_id(), ATTACH)
+        .expect("a reference");
+    assert_eq!(
+        store
+            .done(&handle, read.id, done(ReadOutcome::Read, None))
+            .unwrap(),
+        Verdict::Alive
+    );
+
+    store.clock().advance(ATTACH + MS);
+    sweep(&store);
+    assert_eq!(
+        store.ref_count(handle.id()),
+        0,
+        "the sweep ended the reference"
+    );
+    assert_eq!(attaches_expired(&registry), 0.0);
+    assert_eq!(store.reap_warnings(), 0);
+}
+
 /// A reference released long before its deadline leaves no work behind. Its
 /// key stayed in the wheel until the deadline it was filed at, a year here,
 /// and kept the reaper of an empty store running.
@@ -409,7 +522,7 @@ fn an_idle_store_forgets_a_released_reference() {
     store.clock().advance(Duration::from_secs(24 * 3600));
     sweep(&store);
     assert_eq!(
-        (store.hold_wheel.filed(), store.has_pending_expiry()),
+        (store.hold_wheel.filed(), store.holds_pending()),
         (0, false),
         "an idle store has no more expiry work"
     );

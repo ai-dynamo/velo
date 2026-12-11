@@ -167,13 +167,13 @@ impl Anchor {
             }
             let receipt = attach.rdma;
             self.attaches.remove(&hold);
-            return Due::Ended { receipt };
+            return Due::AttachEnded { receipt };
         }
         match self.refs.get(&hold) {
             Some(&deadline) if deadline > now => Due::Later(deadline),
             Some(_) => {
                 self.refs.remove(&hold);
-                Due::Ended { receipt: false }
+                Due::RefEnded
             }
             None => Due::Gone,
         }
@@ -184,8 +184,10 @@ impl Anchor {
 enum Due {
     /// The hold lives on: renewed since its key was filed.
     Later(Instant),
-    /// The hold ended now. An arena attach leaves a receipt.
-    Ended { receipt: bool },
+    /// The attach ended now. An arena attach leaves a receipt.
+    AttachEnded { receipt: bool },
+    /// The reference ended now.
+    RefEnded,
     /// A done, a release or an earlier key already ended it.
     Gone,
 }
@@ -305,6 +307,9 @@ pub(crate) enum ChunkRefusal {
 pub(crate) struct HoldSweep {
     /// Anchors freed because their last hold ended.
     pub(crate) freed: usize,
+    /// Attaches ended at their deadline. A reference that ends at its
+    /// deadline is not counted: that is how a hand-off nobody took ends.
+    pub(crate) expired_attaches: usize,
 }
 
 /// The receipts of ended attaches, and when each is evicted.
@@ -825,10 +830,13 @@ impl DataStore {
                                 filed_at(deadline, now),
                             ));
                         }
-                        Due::Ended { receipt: true } => {
-                            self.record_receipt(hold, &handle, None, now);
+                        Due::AttachEnded { receipt } => {
+                            sweep.expired_attaches += 1;
+                            if receipt {
+                                self.record_receipt(hold, &handle, None, now);
+                            }
                         }
-                        Due::Ended { receipt: false } | Due::Gone => {}
+                        Due::RefEnded | Due::Gone => {}
                     }
                 }
             }
@@ -837,7 +845,27 @@ impl DataStore {
             }
         }
         self.hold_wheel.file_all(&later);
+        if sweep.expired_attaches != 0 {
+            self.note_expired_attaches(sweep.expired_attaches);
+        }
         sweep
+    }
+
+    /// Count the attaches a sweep ended at their deadline, and log one line
+    /// for the sweep: a reader that stops with many attaches has them end
+    /// together.
+    fn note_expired_attaches(&self, attaches: usize) {
+        #[cfg(test)]
+        self.reap_warnings
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::warn!(
+            attaches,
+            "rendezvous: ended attaches past their deadline; their readers neither renewed \
+             nor ended them"
+        );
+        if let Some(m) = &self.metrics {
+            m.record_rendezvous_attaches_expired(attaches);
+        }
     }
 
     /// Evict the receipts whose window has passed at `now`. Returns how many.
