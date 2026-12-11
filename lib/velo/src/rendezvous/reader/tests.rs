@@ -2858,6 +2858,24 @@ mod over_ucx {
         replies.open();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "review: the done retry misses a short advertised receipt window"]
+    async fn review_a_lost_done_reply_is_retried_inside_a_short_receipt_window() {
+        let pair = ucx_pair_window(Duration::from_millis(500)).await;
+        let data = pattern(256 << 10);
+        let handle = pair.stage_pinned(&data);
+        let gate = Blocker::default();
+        pair.store().on_done(hold_first_reply(&gate));
+
+        let result = pair.reader.get(handle).bytes().await;
+        gate.open();
+        assert_eq!(
+            pair.store().dones(),
+            [(ReadOutcome::Read, Verdict::Alive); 2]
+        );
+        assert!(result.unwrap() == data);
+    }
+
     /// Test 45, a receipt evicted before the retry. While the owner holds
     /// the first reply, its clock passes the receipt window and the receipt
     /// is evicted. The retry gets `Unknown`, and the take fails
