@@ -1146,6 +1146,26 @@ fn the_drain_waits_for_live_attaches_and_sent_references_only() {
     assert_eq!(store.drain_wait(store.clock().now()), DrainWait::default());
 }
 
+#[test]
+#[ignore = "review: shutdown counts application references on a sent anchor"]
+fn review_a_read_sent_payload_leaves_no_send_for_the_drain_to_wait_for() {
+    let store = store();
+    let handle = stage(&store, 4);
+    let (sent, _) = store.add_sent_ref(&handle, new_hold_id(), ATTACH).unwrap();
+    store.release_owner_hold(handle.id());
+    let (app, _) = store.add_ref(&handle, new_hold_id(), ATTACH * 4).unwrap();
+    let read = terms(false);
+    store.attach(&handle, read).unwrap();
+    let verdict = store
+        .done(&handle, read.id, done(ReadOutcome::Chunks, Some(sent)))
+        .unwrap();
+
+    assert_eq!(verdict, Verdict::Alive);
+    assert!(!store.holds_ref(handle.id(), sent));
+    assert!(store.holds_ref(handle.id(), app));
+    assert_eq!(store.drain_wait(store.clock().now()), DrainWait::default());
+}
+
 /// The lock order holds under load: done, renewal, pulls, sweeps and
 /// evictions on many threads all finish. A call that took a receipt and then
 /// an anchor's entry, against one that took them the other way, would
