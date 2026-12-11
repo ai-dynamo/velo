@@ -155,7 +155,7 @@ One task per instance renews every live attach, at 30% of the deadline that its 
 
 The task renews the attaches of one owner over one route in one round. A round splits them into calls that fit the route both ways. A request fits the route's eager budget, so it is never staged. A reply fits the room that the owner stated for the attach's answers, even when it names every attach ended. No call passes 64 KiB. Each call has a deadline of one interval, and the next round of a group starts once each call of the last one is answered or timed out. A stalled owner therefore holds up only its own group. When not even one attach fits a call, the round sends nothing, and the task warns once for the group. A read by chunks then keeps its attach alive with its pulls.
 
-A renewal answer that says an attach ended stops that read's chunk pulls. The read then fails with `AttachLapsed` when its done gets `Ended`.
+A renewal answer that says an attach ended stops that read's chunk pulls. A read whose pulls stopped short sends an `Abandoned` done and waits for its answer. `Ended` or `Unknown` fails the read with `AttachLapsed`. `Alive`, or no answer, fails it with `ReadError::Transport` and the pull's error. The owner keeps no receipt for a chunked attach, so a done after the sweep ended the attach gets `Unknown`.
 
 The task runs only while an attach is live or a call is out.
 
