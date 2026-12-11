@@ -78,6 +78,35 @@ impl VeloPair {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "review: the local take consumes a reference with no read budget"]
+async fn review_an_expired_take_budget_keeps_the_reference_locally_too() {
+    let pair = VeloPair::new().await;
+    let anchor = pair.owner.data_anchor(Bytes::from_static(b"deadline"));
+    let owned = anchor.hand_off(TTL);
+    let handle = anchor.handle();
+    drop(anchor);
+    let remote = pair
+        .consumer
+        .take(owned)
+        .timeout(Duration::ZERO)
+        .bytes()
+        .await
+        .unwrap_err();
+    assert!(matches!(remote.error, ReadError::TimedOut(h) if h == handle));
+
+    let local = pair
+        .owner
+        .take(remote.owned.unwrap())
+        .timeout(Duration::ZERO)
+        .bytes()
+        .await;
+    assert!(
+        matches!(local, Err(TakeError { error: ReadError::TimedOut(h), owned: Some(_), .. }) if h == handle),
+        "the local take should preserve the reference after the same timeout, got {local:?}"
+    );
+}
+
 /// What holds `handle` at `owner`. Panics when nothing does.
 fn holds(owner: &Velo, handle: DataHandle) -> StagedHolds {
     owner
