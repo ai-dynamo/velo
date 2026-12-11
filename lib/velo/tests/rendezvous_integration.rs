@@ -572,6 +572,23 @@ async fn test_transparent_large_payload_am_send() {
     assert_eq!(received_len.load(Ordering::SeqCst), size);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "review: a local public ref_handle bypasses the drain gate"]
+async fn review_the_gate_closes_public_ref_handle_on_the_owner_too() {
+    let pair = VeloPair::new().await;
+    let anchor = pair.owner.data_anchor(Bytes::from_static(b"held"));
+    let handle = anchor.handle();
+    pair.owner.begin_drain();
+
+    assert!(pair.consumer.ref_handle(handle, TTL).await.is_err());
+    assert_eq!(holds(&pair.owner, handle).refs, 0);
+    let local = pair.owner.ref_handle(handle, TTL).await;
+    assert!(
+        local.is_err() && holds(&pair.owner, handle).refs == 0,
+        "the same public call on the owner minted a reference during the drain"
+    );
+}
+
 /// A draining owner still serves a read of a payload staged before the
 /// drain. It refuses `ref_handle`, because a new reference is new work.
 #[tokio::test(flavor = "multi_thread")]
