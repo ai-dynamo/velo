@@ -542,6 +542,11 @@ the clock, wait for work in flight that reads it.
   go, so the owner's drop freed the anchor with no sweep, and the test saw
   it gone. The test now moves the clock past the deadline after the owner
   lets go (`lib/velo/src/rendezvous/store.rs`).
+- The shutdown cutoff reads the same clock. A test that held each pull
+  400 ms against a 1 s budget failed when the next pull came after the
+  cutoff. `a_bounded_shutdown_serves_a_read_until_its_cutoff` now holds the
+  pulls at gates and moves the clock past the cutoff
+  (`lib/velo/src/rendezvous/shutdown_tests.rs`).
 
 **Failure.** On the real clock a stall ends a timer inside the check. UCX
 tests that count a peer's frames as use failed under load, though each reap was
