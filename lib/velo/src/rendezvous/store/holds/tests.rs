@@ -157,6 +157,28 @@ fn a_retried_done_gets_the_recorded_verdict() {
     );
 }
 
+#[test]
+#[ignore = "a conflicting chunk completion still releases its reference"]
+fn review_a_conflicting_done_preserves_the_reference() {
+    let store = store();
+    let handle = stage(&store, 1);
+    let (reference, _) = store.add_ref(&handle, ATTACH * 6).unwrap();
+    let attach = terms(true);
+    store.attach(&handle, attach).unwrap();
+
+    let abandoned = done(ReadOutcome::Abandoned, None);
+    assert_eq!(
+        store.done(&handle, attach.id, abandoned).unwrap(),
+        Verdict::Alive
+    );
+    let conflict = done(ReadOutcome::Chunks, Some(reference));
+    assert_eq!(
+        store.done(&handle, attach.id, conflict).unwrap(),
+        Verdict::Unknown
+    );
+    assert_eq!(store.ref_count(handle.id()), 1);
+}
+
 /// A receipt answers only for the anchor it was written for.
 #[test]
 fn a_receipt_does_not_answer_for_another_anchor() {
