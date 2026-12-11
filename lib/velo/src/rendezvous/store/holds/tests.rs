@@ -452,6 +452,26 @@ fn a_complete_chunk_read_drops_its_reference_after_its_attach_expired() {
     );
 }
 
+#[test]
+#[ignore = "renew_ref keeps the old deadline when the requested TTL is shorter"]
+fn review_renewing_a_reference_resets_its_ttl() {
+    let store = store();
+    let handle = stage(&store, 1);
+    let (reference, _) = store.add_ref(&handle, ATTACH * 6).unwrap();
+    store.release_owner_hold(handle.id());
+    assert!(
+        store
+            .renew_ref(&handle, reference, ATTACH)
+            .unwrap()
+            .is_some()
+    );
+    store.clock().advance(ATTACH * 2);
+    assert!(matches!(
+        store.view_anchor(&handle),
+        Err(HandleRefusal::NotFound { .. })
+    ));
+}
+
 /// An abandoned read never drops a reference.
 #[test]
 fn an_abandoned_read_keeps_its_reference() {
