@@ -1975,9 +1975,12 @@ mod over_ucx {
         );
     }
 
+    /// A read that times out before its attach is granted gives its writer
+    /// back. No GET can have written it, so the caller can use it again.
+    /// The transfer took the writer when it started, and the caller lost
+    /// it with the timeout.
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "review: write_into loses its writer before an attach is sent"]
-    async fn review_a_timeout_before_attach_returns_the_unused_writer() {
+    async fn a_timeout_before_attach_returns_the_unused_writer() {
         let (pair, _registry) = ucx_pair().await;
         let handle = pair.stage(pattern(4096));
         let dest = pair.reader.alloc_pinned_writer(4096).await.unwrap();

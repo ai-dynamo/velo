@@ -311,27 +311,52 @@ const SUBMITTED: u8 = 2;
 
 /// Who ended the read: the caller, by leaving, or the transfer, by
 /// submitting its done. Exactly one wins.
-#[derive(Default)]
-struct Decision(AtomicU8);
+///
+/// It also keeps the destination until the attach is granted. A caller
+/// that leaves before then takes it back, and no transfer writes it.
+struct Decision {
+    state: AtomicU8,
+    buffer: parking_lot::Mutex<Option<Buffer>>,
+}
 
 impl Decision {
+    fn holding(buffer: Buffer) -> Self {
+        Self {
+            state: AtomicU8::new(RUNNING),
+            buffer: parking_lot::Mutex::new(Some(buffer)),
+        }
+    }
+
     /// The caller leaves. False when the done was submitted first.
     fn leave(&self) -> bool {
-        self.0
+        self.state
             .compare_exchange(RUNNING, LEFT, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
     /// The transfer submits its done. False when the caller left first.
     fn submit(&self) -> bool {
-        self.0
+        self.state
             .compare_exchange(RUNNING, SUBMITTED, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
     /// Whether the caller has left.
     fn left(&self) -> bool {
-        self.0.load(Ordering::Acquire) == LEFT
+        self.state.load(Ordering::Acquire) == LEFT
+    }
+
+    /// Take the destination. `None` once the other side took it.
+    fn take_buffer(&self) -> Option<Buffer> {
+        self.buffer.lock().take()
+    }
+
+    /// A failure with the destination, if it is still here.
+    fn fail(&self, error: ReadError) -> ReadFailure {
+        match self.take_buffer() {
+            Some(buffer) => buffer.fail(error),
+            None => error.into(),
+        }
     }
 }
 
@@ -368,7 +393,7 @@ pub(crate) async fn read(
         (Err(e), _) | (_, Err(e)) => return Err(buffer.fail(ReadError::transport(handle, e))),
     };
     let deadline = spec.timeout.and_then(|t| Instant::now().checked_add(t));
-    let decision = Arc::new(Decision::default());
+    let decision = Arc::new(Decision::holding(buffer));
     let _leave = LeaveOnDrop(Arc::clone(&decision));
     let (reply, mut answer) = oneshot::channel();
     let transfer = Transfer {
@@ -385,12 +410,13 @@ pub(crate) async fn read(
         #[cfg(test)]
         attach_delay: manager.attach_delay(),
     };
-    runtime.spawn(transfer.run(buffer, reply));
+    runtime.spawn(transfer.run(reply));
     let answered = match deadline {
         Some(at) => match tokio::time::timeout_at(at, &mut answer).await {
             Ok(answered) => answered,
-            // No done is submitted yet. The transfer abandons its attach.
-            Err(_) if decision.leave() => return Err(ReadError::TimedOut(handle).into()),
+            // No done is submitted yet. The transfer abandons its attach,
+            // and a destination it has not taken comes back unwritten.
+            Err(_) if decision.leave() => return Err(decision.fail(ReadError::TimedOut(handle))),
             // The done is submitted, and its deadline is inside the read's.
             Err(_) => answer.await,
         },
@@ -640,14 +666,19 @@ struct Transfer {
 type Reply = oneshot::Sender<Result<ReadOutput, ReadFailure>>;
 
 impl Transfer {
-    async fn run(mut self, buffer: Buffer, reply: Reply) {
+    async fn run(mut self, reply: Reply) {
         let handle = self.spec.handle;
         let grant = match self.attach().await {
             Ok(grant) => grant,
             Err(error) => {
-                let _ = reply.send(Err(buffer.fail(error)));
+                let _ = reply.send(Err(self.decision.fail(error)));
                 return;
             }
+        };
+        // A caller that left before the grant took its destination back.
+        let Some(buffer) = self.decision.take_buffer() else {
+            self.end(&grant, ReadOutcome::Abandoned, None, false).await;
+            return;
         };
         self.renewal = Some(self.renewer.register(handle, self.spec.route, &grant));
         let plan = match chunks::ChunkPlan::new(handle, &grant) {

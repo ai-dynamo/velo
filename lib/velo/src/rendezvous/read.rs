@@ -344,9 +344,9 @@ pub struct WriteIntoError {
     /// Why the read failed.
     pub error: ReadError,
     /// The writer, once no transfer can write it. `None` when the read
-    /// timed out while a GET still wrote it: the read frees it when the GET
-    /// ends. If the read wrote it, its first bytes, as many as the handle is
-    /// long, are set to zero.
+    /// timed out after the owner granted its attach: the read frees the
+    /// writer once no GET writes it. If the read wrote it, its first bytes,
+    /// as many as the handle is long, are set to zero.
     pub writer: Option<PinnedWriter>,
 }
 
