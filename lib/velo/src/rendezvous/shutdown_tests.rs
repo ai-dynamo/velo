@@ -380,6 +380,31 @@ async fn a_message_sent_while_the_drain_waits_for_handlers_is_read() {
     receiver.shutdown(ShutdownPolicy::WaitForever).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "review: retrying a cancelled shutdown inherits its old cutoff"]
+async fn review_a_retried_shutdown_respects_the_shorter_drain_budget() {
+    let owner = node(None).await;
+    let anchor = owner.data_anchor(Bytes::from_static(b"pending send"));
+    let sent = anchor.hand_off_for_send(Duration::from_secs(600));
+    let first = shut_down(&owner, ShutdownPolicy::Timeout(Duration::from_secs(600)));
+    assert!(wait_until(T, || store(&owner).cutoff().is_some()).await);
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        store(&owner)
+            .drain_wait(store(&owner).clock().now())
+            .sent_refs,
+        1
+    );
+
+    let retry = shut_down(&owner, ShutdownPolicy::Timeout(Duration::ZERO));
+    let completed = wait_until(T, || retry.is_finished()).await;
+    // Release the outstanding send so the failing case can also shut down cleanly.
+    owner.release(sent).await.unwrap();
+    tokio::time::timeout(T, retry).await.unwrap().unwrap();
+    assert!(completed, "the zero-budget retry waited for the handoff");
+}
+
 /// A handler in flight does not hold a bounded drain past its cutoff.
 ///
 /// The drain finds no live hold and waits for the handlers in flight, and
