@@ -298,6 +298,25 @@ fn the_sweep_ends_an_expired_attach_and_never_a_reference() {
     assert_eq!(store.anchor_count(), 0);
 }
 
+#[test]
+#[ignore = "a released reference stays in the deadline wheel until its original deadline"]
+fn review_an_idle_store_forgets_released_reference_deadlines() {
+    let store = store();
+    let handle = stage(&store, 1);
+    let (reference, _) = store.add_ref(&handle, MAX_REF_TTL).unwrap();
+    store.drop_ref(&handle, reference).unwrap();
+    store.release_owner_hold(handle.id());
+    assert_eq!((store.anchor_count(), store.receipt_count()), (0, 0));
+
+    store.clock().advance(Duration::from_secs(24 * 3600));
+    sweep(&store);
+    assert_eq!(
+        (store.hold_wheel.filed(), store.has_pending_expiry()),
+        (0, false),
+        "an idle store has no more expiry work"
+    );
+}
+
 /// The owner's own reference has no deadline.
 #[test]
 fn the_owner_reference_has_no_deadline() {
