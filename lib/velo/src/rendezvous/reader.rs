@@ -762,6 +762,12 @@ impl Transfer {
                 answered: this,
             }),
             Ok(Err(Refusal::NotFound)) => Err(ReadError::NotFound(handle)),
+            // Not `NotFound`: the anchor lives on, so a take keeps its
+            // reference.
+            Ok(Err(Refusal::ShuttingDown)) => Err(ReadError::transport(
+                handle,
+                anyhow::anyhow!("the owner is shutting down and admits no new read"),
+            )),
             Err(e) => Err(self.call_failed(e)),
         }
     }

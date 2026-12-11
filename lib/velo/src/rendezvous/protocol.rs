@@ -105,6 +105,9 @@ pub enum Refusal {
     NotMine { this: InstanceId },
     /// No live anchor here has this id and this length.
     NotFound,
+    /// The owner is shutting down and admits no new attach. The anchor and
+    /// its references live on, so a `take` keeps its reference.
+    ShuttingDown,
 }
 
 impl From<HandleRefusal> for Refusal {
@@ -112,6 +115,7 @@ impl From<HandleRefusal> for Refusal {
         match refusal {
             HandleRefusal::NotMine { this, .. } => Self::NotMine { this },
             HandleRefusal::NotFound { .. } => Self::NotFound,
+            HandleRefusal::ShuttingDown { .. } => Self::ShuttingDown,
         }
     }
 }
@@ -449,6 +453,7 @@ mod tests {
         for answer in [
             Answer::<RefGrant>::Err(Refusal::NotMine { this }),
             Answer::<RefGrant>::Err(Refusal::NotFound),
+            Answer::<RefGrant>::Err(Refusal::ShuttingDown),
             Answer::<RefGrant>::Ok(RefGrant {
                 ref_id: crate::rendezvous::store::holds::new_hold_id(),
                 deadline_ms: 60_000,

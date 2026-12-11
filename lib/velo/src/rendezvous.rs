@@ -500,6 +500,9 @@ impl RendezvousManager {
             Err(protocol::Refusal::NotMine { this }) => Err(anyhow::anyhow!(
                 "{this} answered for {handle}, which names another instance"
             )),
+            Err(protocol::Refusal::ShuttingDown) => {
+                Err(anyhow::anyhow!("the owner of {handle} is shutting down"))
+            }
         }
     }
 
@@ -551,6 +554,9 @@ impl RendezvousManager {
             Err(protocol::Refusal::NotMine { this }) => Err(anyhow::anyhow!(
                 "{this} answered for {handle}, which names another instance"
             )),
+            Err(protocol::Refusal::ShuttingDown) => {
+                Err(anyhow::anyhow!("the owner of {handle} is shutting down"))
+            }
         }
     }
 
@@ -909,5 +915,8 @@ async fn drop_ref_remote(
         Err(protocol::Refusal::NotMine { this }) => Err(anyhow::anyhow!(
             "{this} answered for {handle}, which names another instance"
         )),
+        Err(protocol::Refusal::ShuttingDown) => {
+            Err(anyhow::anyhow!("the owner of {handle} is shutting down"))
+        }
     }
 }

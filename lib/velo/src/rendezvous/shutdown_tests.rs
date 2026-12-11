@@ -405,9 +405,12 @@ async fn review_a_retried_shutdown_respects_the_shorter_drain_budget() {
     assert!(completed, "the zero-budget retry waited for the handoff");
 }
 
+/// A take that the owner refuses because it shuts down keeps its reference.
+/// The owner still holds it, and its drain can wait for it, so the caller
+/// must still be able to release it. A `NotFound` here read as "the
+/// reference is gone" and dropped the only token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "review: refusing new attaches loses a still-live handoff from TakeError"]
-async fn review_a_take_refused_by_shutdown_gives_its_live_reference_back() {
+async fn a_take_refused_by_shutdown_keeps_its_live_reference() {
     let (owner, reader) = pair(None).await;
     let anchor = owner.data_anchor(Bytes::from_static(b"held"));
     let handle = anchor.handle();

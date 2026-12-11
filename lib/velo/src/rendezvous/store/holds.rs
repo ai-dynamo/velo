@@ -564,16 +564,17 @@ impl DataStore {
             // Read under the entry: the drain closes attaches, then reads
             // every entry, so it sees this attach or this attach sees the
             // close.
+            let shutting_down = HandleRefusal::ShuttingDown { handle: *handle };
             if self
                 .attaches_closed
                 .load(std::sync::atomic::Ordering::Acquire)
             {
-                return Err(not_found);
+                return Err(shutting_down);
             }
             // Past the shutdown cutoff, an attach would end as it began.
             let deadline = self.bound(now.checked_add(terms.timeout).ok_or(not_found)?);
             if deadline <= now {
-                return Err(not_found);
+                return Err(shutting_down);
             }
             anchor.attaches.insert(
                 terms.id,

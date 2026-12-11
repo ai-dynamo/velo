@@ -86,6 +86,7 @@ A `DataHandle` names three things: the owner's `InstanceId`, an anchor id, and t
 
 1. A handle that names another instance is refused with `NotMine`, which names the instance that answered.
 2. A handle whose id is not staged here, or whose length is not the staged length, is refused with `NotFound`.
+3. While the owner shuts down, a new attach is refused with `ShuttingDown`. The anchor lives on, so a `take` keeps its reference.
 
 The attach id names the read in each `_rv_chunk` and `_rv_done`, and the owner serves a chunk only for a live attach of that anchor. The reader checks the length the owner states in its answer against the handle before it reads.
 
@@ -411,7 +412,7 @@ sequenceDiagram
 - **The cutoff comes first.** Under `ShutdownPolicy::Timeout(d)`, the cutoff is the start of the call plus `d`. A renewal or a pull moves a deadline up to the cutoff, not past it, and every wait below ends at it. `WaitForever` sets no cutoff.
 - **The stream mux stops before the waits.** A stream then stages nothing that the waits do not see, and a busy stream does not keep them going. Records that the mux has not sent are dropped.
 - **The first wait.** Shutdown waits until no attach is live and no reference that a transparent send handed off is live. Then it waits for the handlers in flight, with the messenger's own wait, which wakes at each zero. A handler that is still running can stage a large reply or message, so the holds are read again after it. A reference that the application handed off is not waited for.
-- **The second wait.** Shutdown refuses new attaches with `NotFound`, then waits the same way for the attaches it let in. An attach granted while the first wait ended is in that set. After the refusal, no attach is granted, so a late grant cannot start the wait again.
+- **The second wait.** Shutdown refuses new attaches with `ShuttingDown`, then waits the same way for the attaches it let in. An attach granted while the first wait ended is in that set. After the refusal, no attach is granted, so a late grant cannot start the wait again.
 - **A draining owner answers chunked** (check 7 above). A GET that still runs when the worker is destroyed fails at the reader.
 - **The hold sweep stops after the waits**, because it ends lapsed holds while they run.
 

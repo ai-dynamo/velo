@@ -233,6 +233,10 @@ pub(crate) enum HandleRefusal {
     /// No anchor here has this id and this length.
     #[error("rendezvous handle not found: {handle}")]
     NotFound { handle: DataHandle },
+    /// The owner is shutting down and admits no new attach. The anchor and
+    /// its references live on until the owner ends.
+    #[error("the owner of rendezvous handle {handle} is shutting down")]
+    ShuttingDown { handle: DataHandle },
 }
 
 #[cfg(test)]

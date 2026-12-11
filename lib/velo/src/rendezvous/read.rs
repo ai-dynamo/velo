@@ -493,6 +493,7 @@ fn refused(handle: DataHandle, refusal: HandleRefusal) -> ReadError {
             answered: this,
         },
         HandleRefusal::NotFound { .. } => ReadError::NotFound(handle),
+        refusal @ HandleRefusal::ShuttingDown { .. } => ReadError::transport(handle, refusal),
     }
 }
 

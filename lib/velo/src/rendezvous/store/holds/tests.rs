@@ -1054,7 +1054,7 @@ fn no_deadline_moves_past_the_shutdown_cutoff() {
     );
     assert!(matches!(
         store.attach(&handle, terms(true)),
-        Err(HandleRefusal::NotFound { .. })
+        Err(HandleRefusal::ShuttingDown { .. })
     ));
 }
 
@@ -1108,7 +1108,7 @@ fn a_closed_store_refuses_a_new_attach_and_keeps_a_live_one() {
     store.close_attaches();
     assert!(matches!(
         store.attach(&handle, terms(false)),
-        Err(HandleRefusal::NotFound { .. })
+        Err(HandleRefusal::ShuttingDown { .. })
     ));
     assert!(store.renew_attaches([(handle.id(), live.id)]).is_empty());
     assert!(store.chunk(&handle, live.id, 0).is_ok());
