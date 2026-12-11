@@ -115,6 +115,42 @@ impl Clock {
     }
 }
 
+/// The shutdown cutoff, or none. Every renewal and pull reads it, so a read
+/// is one atomic load: nanoseconds after `base`, with `NONE` for no cutoff.
+pub(crate) struct Cutoff {
+    base: Instant,
+    after_base: std::sync::atomic::AtomicU64,
+}
+
+impl Cutoff {
+    const NONE: u64 = u64::MAX;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            after_base: std::sync::atomic::AtomicU64::new(Self::NONE),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<Instant> {
+        match self.after_base.load(std::sync::atomic::Ordering::Acquire) {
+            Self::NONE => None,
+            nanos => Some(self.base + Duration::from_nanos(nanos)),
+        }
+    }
+
+    fn set(&self, at: Option<Instant>) {
+        let nanos = at.map_or(Self::NONE, |at| {
+            let after = at.saturating_duration_since(self.base).as_nanos();
+            u64::try_from(after)
+                .unwrap_or(Self::NONE)
+                .min(Self::NONE - 1)
+        });
+        self.after_base
+            .store(nanos, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// A hold, filed in the deadline wheel at the bucket of its deadline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HoldKey {
@@ -839,7 +875,7 @@ impl DataStore {
     /// A deadline, no later than the shutdown cutoff once one is set.
     fn bound(&self, at: Instant) -> Instant {
         match self.cutoff.get() {
-            Some(&cutoff) => at.min(cutoff),
+            Some(cutoff) => at.min(cutoff),
             None => at,
         }
     }
@@ -951,16 +987,17 @@ impl DataStore {
         !self.hold_wheel.is_empty() || !self.receipts.queue.lock().is_empty()
     }
 
-    /// Set the shutdown cutoff. From here no renewal or pull moves a
-    /// deadline past it, and a new attach ends by it. A second call changes
-    /// nothing.
-    pub(crate) fn set_cutoff(&self, at: Instant) {
-        let _ = self.cutoff.set(at);
+    /// Set the shutdown cutoff, or clear it with `None`. From here no
+    /// renewal or pull moves a deadline past it, and a new attach ends by
+    /// it. A later call replaces it: a shutdown that follows a cancelled one
+    /// counts its budget from its own start.
+    pub(crate) fn set_cutoff(&self, at: Option<Instant>) {
+        self.cutoff.set(at);
     }
 
-    /// The shutdown cutoff, once set.
+    /// The shutdown cutoff, if one is set.
     pub(crate) fn cutoff(&self) -> Option<Instant> {
-        self.cutoff.get().copied()
+        self.cutoff.get()
     }
 
     /// Refuse every new attach from here on. Attaches already granted keep

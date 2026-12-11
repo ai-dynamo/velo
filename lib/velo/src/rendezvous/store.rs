@@ -309,9 +309,10 @@ pub struct DataStore {
     hold_wheel: DeadlineWheel<holds::HoldKey>,
     /// The owner's clock for holds.
     clock: holds::Clock,
-    /// Set when shutdown starts a bounded drain. From then on no renewal or
-    /// pull moves a deadline past it, and a new attach ends by it.
-    cutoff: std::sync::OnceLock<Instant>,
+    /// Set by the latest shutdown call with a bounded drain. From then on
+    /// no renewal or pull moves a deadline past it, and a new attach ends
+    /// by it.
+    cutoff: holds::Cutoff,
     /// Set when shutdown's drain has nothing left to wait for. From then on
     /// no new attach is granted.
     attaches_closed: AtomicBool,
@@ -422,7 +423,7 @@ impl DataStore {
             handoff_timeout: DEFAULT_HANDOFF_TIMEOUT,
             hold_wheel: DeadlineWheel::new(),
             clock: holds::Clock::default(),
-            cutoff: std::sync::OnceLock::new(),
+            cutoff: holds::Cutoff::new(),
             attaches_closed: AtomicBool::new(false),
             #[cfg(test)]
             entry_taken: std::sync::OnceLock::new(),

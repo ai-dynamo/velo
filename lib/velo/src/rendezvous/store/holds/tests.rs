@@ -1041,7 +1041,7 @@ fn no_deadline_moves_past_the_shutdown_cutoff() {
     let store = store();
     let handle = stage(&store, 4096);
     let cutoff = store.clock().now() + Duration::from_secs(2);
-    store.set_cutoff(cutoff);
+    store.set_cutoff(Some(cutoff));
     let attach = terms(true);
     assert_eq!(store.attach(&handle, attach).unwrap(), cutoff);
     store.clock().advance(Duration::from_secs(1));
@@ -1072,7 +1072,7 @@ fn under_the_bounded_drain_renewals_and_pulls_stop_at_the_cutoff() {
     for attach in [pulled, renewed] {
         store.attach(&handle, attach).unwrap();
     }
-    store.set_cutoff(store.clock().now() + ATTACH * 3 / 2);
+    store.set_cutoff(Some(store.clock().now() + ATTACH * 3 / 2));
     store.clock().advance(ATTACH * 3 / 4);
     assert!(store.chunk(&handle, pulled.id, 0).is_ok());
     assert!(store.renew_attaches([(handle.id(), renewed.id)]).is_empty());

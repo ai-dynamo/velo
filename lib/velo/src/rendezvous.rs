@@ -690,14 +690,19 @@ impl RendezvousManager {
     /// deadline past it, and the drain stops waiting there. `WaitForever`
     /// sets none, and neither does a budget past the clock's range.
     ///
+    /// Each call replaces the cutoff of the call before it, so a shutdown
+    /// that follows a cancelled one keeps its own budget.
+    ///
     /// Called by `Velo::shutdown` before the messenger drain, so the
     /// renewals during that drain are capped too.
     pub(crate) fn begin_shutdown(&self, policy: &velo_ext::ShutdownPolicy) {
-        if let velo_ext::ShutdownPolicy::Timeout(budget) = *policy
-            && let Some(cutoff) = self.store.clock().now().checked_add(budget)
-        {
-            self.store.set_cutoff(cutoff);
-        }
+        let cutoff = match *policy {
+            velo_ext::ShutdownPolicy::Timeout(budget) => {
+                self.store.clock().now().checked_add(budget)
+            }
+            _ => None,
+        };
+        self.store.set_cutoff(cutoff);
     }
 
     /// Wait for the rendezvous work that shutdown lets finish, then refuse

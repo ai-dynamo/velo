@@ -380,9 +380,11 @@ async fn a_message_sent_while_the_drain_waits_for_handlers_is_read() {
     receiver.shutdown(ShutdownPolicy::WaitForever).await;
 }
 
+/// A shutdown that follows a cancelled one counts its budget from its own
+/// start. The first call's cutoff is ten minutes out, and the retry's is
+/// now, so the retry does not wait for the pending send.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "review: retrying a cancelled shutdown inherits its old cutoff"]
-async fn review_a_retried_shutdown_respects_the_shorter_drain_budget() {
+async fn a_retried_shutdown_keeps_its_own_drain_budget() {
     let owner = node(None).await;
     let anchor = owner.data_anchor(Bytes::from_static(b"pending send"));
     let sent = anchor.hand_off_for_send(Duration::from_secs(600));
@@ -403,6 +405,26 @@ async fn review_a_retried_shutdown_respects_the_shorter_drain_budget() {
     owner.release(sent).await.unwrap();
     tokio::time::timeout(T, retry).await.unwrap().unwrap();
     assert!(completed, "the zero-budget retry waited for the handoff");
+}
+
+/// A `WaitForever` shutdown that follows a cancelled bounded one clears
+/// the first call's cutoff. With that cutoff kept, renewals stop moving
+/// deadlines and the drain stops waiting at a time this call never set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_forever_retry_clears_the_cancelled_cutoff() {
+    let owner = node(None).await;
+    let anchor = owner.data_anchor(Bytes::from_static(b"pending send"));
+    let sent = anchor.hand_off_for_send(Duration::from_secs(600));
+    let first = shut_down(&owner, ShutdownPolicy::Timeout(Duration::from_secs(600)));
+    assert!(wait_until(T, || store(&owner).cutoff().is_some()).await);
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    let retry = shut_down(&owner, ShutdownPolicy::WaitForever);
+    let cleared = wait_until(T, || store(&owner).cutoff().is_none()).await;
+    owner.release(sent).await.unwrap();
+    tokio::time::timeout(T, retry).await.unwrap().unwrap();
+    assert!(cleared, "the retry kept the cancelled call's cutoff");
 }
 
 /// A take that the owner refuses because it shuts down keeps its reference.
