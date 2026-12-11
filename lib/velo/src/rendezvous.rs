@@ -515,15 +515,30 @@ impl RendezvousManager {
     ) -> Result<anchor::OwnedHandle> {
         let started = Instant::now();
         let result = if self.is_local(&handle) {
-            self.store
-                .add_ref(&handle, store::holds::new_hold_id(), ttl)
-                .map(|(ref_id, _)| anchor::OwnedHandle::new(handle, ref_id))
-                .map_err(Into::into)
+            self.add_ref_local(handle, ttl)
         } else {
             self.add_ref_remote(handle, ttl).await
         };
         self.record(RendezvousOp::Ref, started, result.is_ok());
         result
+    }
+
+    /// A reference to this instance's own payload. A draining instance
+    /// refuses it, as its transport gate refuses the remote call. A call
+    /// that races the start of the drain can still get one. The drain does
+    /// not wait for an application's references, so that changes no wait.
+    fn add_ref_local(
+        &self,
+        handle: DataHandle,
+        ttl: std::time::Duration,
+    ) -> Result<anchor::OwnedHandle> {
+        if self.messenger()?.backend().shutdown_state().is_draining() {
+            anyhow::bail!("the owner of {handle} is shutting down");
+        }
+        self.store
+            .add_ref(&handle, store::holds::new_hold_id(), ttl)
+            .map(|(ref_id, _)| anchor::OwnedHandle::new(handle, ref_id))
+            .map_err(Into::into)
     }
 
     async fn add_ref_remote(

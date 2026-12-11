@@ -1776,8 +1776,9 @@ impl Velo {
     ///
     /// # Errors
     ///
-    /// When the payload is no longer staged, when its owner cannot be
-    /// reached, or when the handle names an owner that no longer runs.
+    /// When the payload is no longer staged, when its owner is shutting
+    /// down or cannot be reached, or when the handle names an owner that no
+    /// longer runs.
     pub async fn ref_handle(
         &self,
         handle: DataHandle,
