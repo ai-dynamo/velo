@@ -507,6 +507,56 @@ fn a_done_attach_and_an_expired_reference_count_nothing() {
     assert_eq!(store.reap_warnings(), 0);
 }
 
+/// The sweep decides on each hold it listed under the anchor's entry, not on
+/// its list. Here the reader's done ends the attach after the sweep took the
+/// attach's key and before the sweep took the entry. The done wrote the
+/// receipt with its verdict. The sweep then finds no attach: it counts
+/// nothing, does not warn, and keeps the done's receipt. A sweep that ended
+/// the attach from its list would write an expiry receipt over the done's,
+/// and a second done that asks for something else would commit instead of
+/// getting `Unknown`.
+#[test]
+fn a_done_after_the_sweep_listed_its_attach_is_not_ended_again() {
+    let (store, registry) = metered_store();
+    let handle = stage(&store, 4096);
+    let read = terms(true);
+    store.attach(&handle, read).unwrap();
+    store.clock().advance(ATTACH + MS);
+
+    let first = done(ReadOutcome::Read, None);
+    let verdicts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&verdicts);
+    store
+        .sweep_listed
+        .set(Box::new(move |store: &DataStore| {
+            seen.lock()
+                .push(store.done(&handle, read.id, first).unwrap());
+        }))
+        .ok()
+        .expect("one hook per store");
+    sweep(&store);
+
+    assert_eq!(
+        *verdicts.lock(),
+        [Verdict::Ended],
+        "the done ran inside the sweep"
+    );
+    assert_eq!(attaches_expired(&registry), 0.0);
+    assert_eq!(store.reap_warnings(), 0);
+    assert_eq!(
+        store.done(&handle, read.id, first).unwrap(),
+        Verdict::Ended,
+        "a retry gets the recorded verdict"
+    );
+    assert_eq!(
+        store
+            .done(&handle, read.id, done(ReadOutcome::Abandoned, None))
+            .unwrap(),
+        Verdict::Unknown,
+        "another request finds the done's receipt"
+    );
+}
+
 /// A reference released long before its deadline leaves no work behind. Its
 /// key stayed in the wheel until the deadline it was filed at, a year here,
 /// and kept the reaper of an empty store running.

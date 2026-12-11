@@ -316,6 +316,10 @@ pub struct DataStore {
     /// move the clock as if the call had waited for the entry.
     #[cfg(test)]
     entry_taken: std::sync::OnceLock<StoreHook>,
+    /// Runs after a hold sweep took its due keys, before it takes an
+    /// anchor's entry, so a test can end a hold the sweep has listed.
+    #[cfg(test)]
+    sweep_listed: std::sync::OnceLock<StoreHook>,
     /// Anchor entries the hold sweeps took.
     #[cfg(test)]
     hold_sweep_entries: AtomicU64,
@@ -410,6 +414,8 @@ impl DataStore {
             cutoff: std::sync::OnceLock::new(),
             #[cfg(test)]
             entry_taken: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            sweep_listed: std::sync::OnceLock::new(),
             #[cfg(test)]
             hold_sweep_entries: AtomicU64::new(0),
             #[cfg(test)]

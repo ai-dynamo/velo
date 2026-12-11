@@ -809,6 +809,10 @@ impl DataStore {
         for key in self.hold_wheel.take_due(now).into_values().flatten() {
             due.entry(key.anchor).or_default().push(key.hold);
         }
+        #[cfg(test)]
+        if let Some(hook) = self.sweep_listed.get() {
+            hook(self);
+        }
         let mut later = Vec::new();
         for (anchor_id, holds) in due {
             {

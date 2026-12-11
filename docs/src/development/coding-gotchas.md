@@ -50,13 +50,14 @@ again after the call that can change it.
   hung, the caller's `_hello` registered it again. The lookup ran out and
   dropped a reply that had a route, and a discovery refusal did the same. Read
   the table again before acting on the failure.
-- A list of due items is stale when each item is acted on. The lease sweep
-  listed the expired leases, then reaped each. A renewal between the two
-  moved the deadline and returned true, and the lease was reaped anyway. The
-  sweep now reads each due record and marks it under one shard lock, and a
-  renewal refuses a marked record. To test it, renew from a hook that runs
-  between the sweep's mark and its reap
-  (`rendezvous::store::tests::a_renewal_after_the_sweep_found_the_lease_due_is_refused`).
+- A list of due items is stale when each item is acted on. A sweep listed
+  the expired leases, then reaped each. A renewal between the two moved the
+  deadline and returned true, and the lease was reaped anyway. The hold
+  sweep lists only keys, and decides on each hold under its anchor's entry.
+  A key whose hold a done or a release already ended does nothing. To test
+  it, end the hold from a hook that runs after the sweep lists its keys and
+  before it takes the entry
+  (`rendezvous::store::holds::tests::a_done_after_the_sweep_listed_its_attach_is_not_ended_again`).
 - A time read before a lock is stale once the lock is held. The hold calls
   read the clock, then took the anchor's entry, and a renewal batch read it
   once for all its entries. A pull after the deadline was refused with
