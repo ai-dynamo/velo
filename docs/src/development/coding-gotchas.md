@@ -358,6 +358,11 @@ ends by itself.
   until the owner frees the slot, which it does when it takes the done:
   `staged::every_staged_frame_follows_the_call_route`
   (`lib/velo/tests/transport_choice/staged.rs`).
+- A gauge that falls as work ends does not count the work started. A test
+  waited for eight GETs in flight at once and failed when the first GET
+  ended before the last was posted. Wait for the GETs in flight plus the
+  GET tasks finished: `transports::ucx::transport::tests::unmap_waits_for_inflight`
+  (`lib/velo/src/transports/ucx/tests.rs`).
 - A barrier proves an event was handled only if the event brings the loop
   there. An event dropped early, or handled in a wake past the barrier, leaves
   the loop to arrive at some later wake.
