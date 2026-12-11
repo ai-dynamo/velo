@@ -550,9 +550,17 @@ async fn ucx_velo_with(
     transport: &Arc<crate::transports::ucx::UcxTransport>,
     metrics: Option<Arc<crate::observability::VeloMetrics>>,
 ) -> crate::Velo {
+    ucx_velo_sized(transport, metrics, SMALL_ARENA).await
+}
+
+async fn ucx_velo_sized(
+    transport: &Arc<crate::transports::ucx::UcxTransport>,
+    metrics: Option<Arc<crate::observability::VeloMetrics>>,
+    arena_bytes: u64,
+) -> crate::Velo {
     let mut builder = crate::Velo::builder()
         .add_ucx_transport(Arc::clone(transport))
-        .rdma_arena_bytes(SMALL_ARENA);
+        .rdma_arena_bytes(arena_bytes);
     if let Some(metrics) = metrics {
         builder = builder.metrics(metrics);
     }
@@ -573,6 +581,17 @@ fn rdma_gets(registry: &prometheus::Registry) -> f64 {
                 .any(|pair| pair.name() == "reason" && pair.value() == "ok")
         })
         .map(|metric| metric.get_counter().value())
+        .sum()
+}
+
+/// `velo_rdma_arena_huge_page_bytes`.
+fn huge_page_bytes(registry: &prometheus::Registry) -> f64 {
+    registry
+        .gather()
+        .iter()
+        .filter(|family| family.name() == "velo_rdma_arena_huge_page_bytes")
+        .flat_map(|family| family.get_metric())
+        .map(|metric| metric.get_gauge().value())
         .sum()
 }
 
@@ -609,19 +628,68 @@ async fn the_arena_gauge_reads_zero_after_shutdown() {
     );
 }
 
+/// Instances that share one `VeloMetrics` sum their arenas in its gauges,
+/// and closing one takes out only its own. Closing set the gauges to zero,
+/// so a scrape missed the arena of every instance still running. The two
+/// arenas differ in size, so a close that set the gauges to the other
+/// instance's values would fail too.
+///
+/// An arena below one huge page gets none, so the huge-page gauge moves
+/// only when the arenas are one and two huge pages. Where THP is off, or
+/// its huge page is above 2 MiB, the arenas stay small and that gauge
+/// reads zero throughout. `the_arena_gauges_add_and_remove_each_arena`
+/// checks its sums on every host.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "closing one instance clears a shared collector for the other live arena"]
-async fn review_closing_an_instance_keeps_the_live_arena_gauge() {
+async fn closing_an_instance_keeps_the_live_arena_gauges() {
+    let unit = super::memory::huge_page_size()
+        .filter(|h| *h <= 2 << 20)
+        .map_or(SMALL_ARENA, |h| h as u64);
     let registry = prometheus::Registry::new();
     let metrics = Arc::new(crate::observability::VeloMetrics::register(&registry).unwrap());
-    let first = ucx_velo_with(&ucx_transport(), Some(metrics.clone())).await;
-    let second = ucx_velo_with(&ucx_transport(), Some(metrics)).await;
+    let first = ucx_velo_sized(&ucx_transport(), Some(metrics.clone()), unit).await;
+    let huge_first = huge_page_bytes(&registry);
+    let second = ucx_velo_sized(&ucx_transport(), Some(metrics), 2 * unit).await;
+    let huge_both = huge_page_bytes(&registry);
+    assert_eq!(arena_bytes(&registry), 3.0 * unit as f64);
+
     first.shutdown(ShutdownPolicy::Timeout(T)).await;
     let charged = second.rdma_registered_bytes();
-    let reported = arena_bytes(&registry);
+    let (bytes, huge) = (arena_bytes(&registry), huge_page_bytes(&registry));
     second.shutdown(ShutdownPolicy::Timeout(T)).await;
-    assert_eq!(charged, SMALL_ARENA);
-    assert_eq!(reported, SMALL_ARENA as f64);
+    assert_eq!(charged, 2 * unit);
+    assert_eq!(bytes, 2.0 * unit as f64);
+    assert_eq!(huge, huge_both - huge_first);
+    assert_eq!(
+        (arena_bytes(&registry), huge_page_bytes(&registry)),
+        (0.0, 0.0)
+    );
+}
+
+/// Each arena adds its bytes to the gauges and takes out the same bytes,
+/// on both gauges and across both tiers. The huge-page counts here are
+/// fixed, so this checks the sums on a host that gives a test arena no
+/// huge pages, where the instance tests cannot see that gauge move.
+#[test]
+fn the_arena_gauges_add_and_remove_each_arena() {
+    use super::memory::PageTier;
+    const MIB: u64 = 1 << 20;
+    let registry = prometheus::Registry::new();
+    let metrics = crate::observability::VeloMetrics::register(&registry).unwrap();
+    let gauges = || (arena_bytes(&registry), huge_page_bytes(&registry));
+
+    metrics.add_rdma_arena(PageTier::Thp, 4 * MIB, 4 * MIB);
+    metrics.add_rdma_arena(PageTier::Thp, 8 * MIB, 6 * MIB);
+    metrics.add_rdma_arena(PageTier::Base, MIB, 0);
+    assert_eq!(gauges(), ((13 * MIB) as f64, (10 * MIB) as f64));
+
+    metrics.remove_rdma_arena(PageTier::Thp, 4 * MIB, 4 * MIB);
+    assert_eq!(gauges(), ((9 * MIB) as f64, (6 * MIB) as f64));
+
+    metrics.remove_rdma_arena(PageTier::Base, MIB, 0);
+    assert_eq!(gauges(), ((8 * MIB) as f64, (6 * MIB) as f64));
+
+    metrics.remove_rdma_arena(PageTier::Thp, 8 * MIB, 6 * MIB);
+    assert_eq!(gauges(), (0.0, 0.0));
 }
 
 /// A probe on `velo`'s arena pages.

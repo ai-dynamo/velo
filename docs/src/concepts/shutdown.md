@@ -111,6 +111,6 @@ When the RDMA registration layer is installed, shutdown has three steps:
 
 1. The gate closes. No new request can start. The pull of a payload staged before the drain still passes the gate, but a draining owner answers it chunked, never by RDMA.
 2. The messenger drain, teardown, and close run as usual. UCX teardown destroys the worker, then unmaps the arena, then cleans up the UCX context.
-3. The instance closes the arena. A later `alloc_pinned_writer` gets `RdmaError::NotConfigured`, and the `velo_rdma_arena_bytes` gauge reads zero. The arena's budget charge is given back, but only if the backend reports that nothing is still registered.
+3. The instance closes the arena. A later `alloc_pinned_writer` gets `RdmaError::NotConfigured`, and its bytes leave the `velo_rdma_arena_bytes` and `velo_rdma_arena_huge_page_bytes` gauges. The arena's budget charge is given back, but only if the backend reports that nothing is still registered.
 
 An RDMA GET is issued by the NIC of the peer, so it never shows in the in-flight count of this instance. Only after the worker is destroyed can no GET be served, so the arena stays registered until then. Its pages stay mapped until the last buffer cut from them drops, so a local reader can keep one across shutdown. That drop frees the pages even while the shut-down `Velo` lives. After an abnormal teardown, such as a progress thread that panicked, step 3 gives nothing back. See [Rendezvous and RDMA](rendezvous.md#shutdown-ordering).

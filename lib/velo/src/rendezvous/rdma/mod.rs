@@ -183,7 +183,7 @@ impl RdmaRegistry {
         };
         if let (Some(arena), Some(m)) = (&arena, &metrics) {
             m.record_rdma_registration(crate::observability::RdmaRegistrationKind::Arena);
-            m.set_rdma_arena(arena.tier(), arena.len() as u64, arena.huge_page_bytes());
+            m.add_rdma_arena(arena.tier(), arena.len() as u64, arena.huge_page_bytes());
         }
         Self {
             backend,
@@ -275,7 +275,7 @@ impl RdmaRegistry {
     pub(crate) fn note_teardown(&self) {
         let closed = self.arena.write().take();
         if let (Some(arena), Some(m)) = (&closed, &self.metrics) {
-            m.clear_rdma_arena(arena.tier());
+            m.remove_rdma_arena(arena.tier(), arena.len() as u64, arena.huge_page_bytes());
         }
         drop(closed);
         if self.charge != 0
@@ -312,10 +312,11 @@ impl RdmaRegistry {
 
 impl Drop for RdmaRegistry {
     /// An instance dropped without `shutdown` never closed its arena. Its
-    /// gauge must not outlive it on a `VeloMetrics` a later instance reuses.
+    /// bytes must leave the gauges, which other instances on the same
+    /// `VeloMetrics` share.
     fn drop(&mut self) {
         if let (Some(arena), Some(m)) = (self.arena.get_mut().as_ref(), &self.metrics) {
-            m.clear_rdma_arena(arena.tier());
+            m.remove_rdma_arena(arena.tier(), arena.len() as u64, arena.huge_page_bytes());
         }
     }
 }

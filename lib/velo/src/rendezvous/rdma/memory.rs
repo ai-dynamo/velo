@@ -345,7 +345,7 @@ fn page_size() -> usize {
 }
 
 /// The THP size, when THP is on in `always` or `madvise` mode.
-fn huge_page_size() -> Option<usize> {
+pub(super) fn huge_page_size() -> Option<usize> {
     let enabled = std::fs::read_to_string(THP_ENABLED).ok()?;
     if !thp_mode_allows_madvise(&enabled) {
         return None;

@@ -2614,37 +2614,37 @@ impl VeloMetrics {
         self.rdma_live_regions.set(regions as f64);
     }
 
-    /// Publish the arena's size under the pages it asked for, and the bytes
-    /// huge pages back. Set when the arena is mapped. The other tier's
-    /// series goes, so a `VeloMetrics` a later instance reuses shows one
-    /// arena.
+    /// Count an arena in: its size under the pages it asked for, and the
+    /// bytes huge pages back. Added when the arena is mapped and taken out
+    /// when it closes, so instances that share this `VeloMetrics` sum their
+    /// arenas.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub(crate) fn set_rdma_arena(
+    pub(crate) fn add_rdma_arena(
         &self,
         tier: crate::rendezvous::rdma::memory::PageTier,
         bytes: u64,
         huge_page_bytes: u64,
     ) {
-        use crate::rendezvous::rdma::memory::PageTier;
-        for other in [PageTier::Thp, PageTier::Base] {
-            if other != tier {
-                // Absent unless an earlier instance set it.
-                let _ = self.rdma_arena_bytes.remove_label_values(&[other.as_str()]);
-            }
-        }
         self.rdma_arena_bytes
             .with_label_values(&[tier.as_str()])
-            .set(bytes as f64);
-        self.rdma_arena_huge_page_bytes.set(huge_page_bytes as f64);
+            .add(bytes as f64);
+        self.rdma_arena_huge_page_bytes.add(huge_page_bytes as f64);
     }
 
-    /// Zero the arena's gauges: the arena is closed.
+    /// Count a closed arena out, with the values
+    /// [`add_rdma_arena`](Self::add_rdma_arena) counted in. Setting the
+    /// gauges to zero instead hid the arenas of the instances still running.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub(crate) fn clear_rdma_arena(&self, tier: crate::rendezvous::rdma::memory::PageTier) {
+    pub(crate) fn remove_rdma_arena(
+        &self,
+        tier: crate::rendezvous::rdma::memory::PageTier,
+        bytes: u64,
+        huge_page_bytes: u64,
+    ) {
         self.rdma_arena_bytes
             .with_label_values(&[tier.as_str()])
-            .set(0.0);
-        self.rdma_arena_huge_page_bytes.set(0.0);
+            .sub(bytes as f64);
+        self.rdma_arena_huge_page_bytes.sub(huge_page_bytes as f64);
     }
 
     /// Count one rendezvous transfer by the path it took and what decided it.

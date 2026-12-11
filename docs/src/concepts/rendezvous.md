@@ -307,7 +307,7 @@ An arena of one huge page or more asks for transparent huge pages (THP). Registr
 5. Name the mapping `velo-rdma-arena-<n>`, so `/proc/self/smaps` shows it as its own entry.
 6. Read its `AnonHugePages`. If they fall short, call `MADV_COLLAPSE` and read again. If they still fall short, warn once.
 
-`velo_rdma_arena_bytes{tier}` reports the arena's size by the pages asked for, `thp` or `base`. `velo_rdma_arena_huge_page_bytes` reports the bytes that huge pages back.
+`velo_rdma_arena_bytes{tier}` reports the arena's size by the pages asked for, `thp` or `base`. `velo_rdma_arena_huge_page_bytes` reports the bytes that huge pages back. Instances that share one `VeloMetrics` add their arenas to both gauges, and each takes its own out when it shuts down.
 
 Velo does not use explicit hugetlb pages. It runs inside apps that reserve them for their own pools, and a default that took them would starve the app.
 
@@ -424,8 +424,8 @@ Neither the switch nor `enabled = false` gives the arena's memory back: the aren
 | `velo_rdma_registered_bytes` | gauge | Registered bytes: the arena, from build until teardown. |
 | `velo_rdma_registrations_total{kind}` | counter | Registrations, `kind` = `arena`. |
 | `velo_rdma_live_regions` | gauge | Regions the backend holds registered. |
-| `velo_rdma_arena_bytes{tier}` | gauge | The arena's size, by the pages asked for: `thp` or `base`. |
-| `velo_rdma_arena_huge_page_bytes` | gauge | Bytes of the arena that huge pages back, read from smaps at build. |
+| `velo_rdma_arena_bytes{tier}` | gauge | The arena's size, by the pages asked for: `thp` or `base`. Instances on one `VeloMetrics` add up. |
+| `velo_rdma_arena_huge_page_bytes` | gauge | Bytes of the arena that huge pages back, read from smaps at build. Instances on one `VeloMetrics` add up. |
 
 Both sides record into `path_total`, at different points:
 
