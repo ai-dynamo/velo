@@ -48,6 +48,27 @@ async fn wait_until(budget: Duration, mut cond: impl FnMut() -> bool) -> bool {
     }
 }
 
+/// A gate that a sync hook at the owner waits at until the test opens it.
+/// The hook runs inside a handler on a worker of the test's runtime, so the
+/// wait hands that worker's other tasks on first. A gate the test never
+/// opens lets go after `T`, so a failing test does not hang.
+#[derive(Clone, Default)]
+struct Blocker(Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>);
+
+impl Blocker {
+    fn open(&self) {
+        *self.0.0.lock() = true;
+        self.0.1.notify_all();
+    }
+
+    fn wait(&self) {
+        tokio::task::block_in_place(|| {
+            let mut open = self.0.0.lock();
+            let _ = self.0.1.wait_while_for(&mut open, |open| !*open, T);
+        });
+    }
+}
+
 /// A TCP transport on a free port.
 fn tcp_transport() -> Arc<crate::transports::tcp::TcpTransport> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -84,6 +105,17 @@ impl Pair {
     /// The owner's store.
     fn store(&self) -> &Arc<DataStore> {
         self.owner.inner.rendezvous_manager.data_store()
+    }
+
+    /// The reader's renewer.
+    fn renewer(&self) -> &Arc<Renewer> {
+        self.reader.inner.rendezvous_manager.renewer()
+    }
+
+    /// Move the reader's renewal clock past the renewal interval, which is
+    /// 30% of the attach deadline, and by less than half that deadline.
+    fn renewal_step(&self) -> Duration {
+        self.store().attach_timeout() * 2 / 5
     }
 
     /// Stage `data` on the owner's heap, as an anchor the owner holds.
@@ -354,6 +386,56 @@ async fn a_handle_the_owner_does_not_hold_is_not_found() {
             failure.error
         );
     }
+}
+
+/// A renewal answer that says the attach ended stops the read before its
+/// next chunk pull. The first pull waits at the owner after it took its
+/// chunk, while the owner's clock passes the attach's deadline and a
+/// renewal brings `Ended` back. The read pulls no more chunks, and its done
+/// is abandoned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_that_says_ended_stops_the_next_chunk_pull() {
+    let pair = tcp_pair().await;
+    let data = pattern(2 * DEFAULT_CHUNK_SIZE as usize + 1);
+    let handle = pair.stage(data);
+    let store = pair.store();
+    let held = Blocker::default();
+    store.on_chunk({
+        let held = held.clone();
+        move |_| held.wait()
+    });
+
+    let spec = pair.spec(handle).await;
+    let reader = pair.reader.clone();
+    let read = tokio::spawn(async move {
+        read(&reader.inner.rendezvous_manager, spec, Destination::Heap).await
+    });
+    assert!(
+        wait_until(T, || store.chunk_requests() == 1).await,
+        "no pull"
+    );
+    store
+        .clock()
+        .advance(store.attach_timeout() + Duration::from_secs(1));
+    pair.renewer().advance(pair.renewal_step());
+    assert!(
+        wait_until(T, || pair.renewer().marked_ended() == 1).await,
+        "no renewal brought Ended back"
+    );
+    held.open();
+
+    let failure = read.await.expect("the read task").expect_err("a lapse");
+    assert!(
+        matches!(failure.error, ReadError::AttachLapsed(h) if h == handle),
+        "{:?}",
+        failure.error
+    );
+    assert_eq!(store.chunk_requests(), 1, "the read pulled after Ended");
+    let dones = store.dones();
+    assert!(
+        matches!(dones[..], [(ReadOutcome::Abandoned, _)]),
+        "{dones:?}"
+    );
 }
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -1727,5 +1809,141 @@ mod over_ucx {
         assert_eq!(capped.largest(), cap, "no chunk filled the route");
         assert_eq!(arena_answers(&registry), 1.0);
         assert_eq!(paths(&registry, "route_too_small"), 2.0);
+    }
+
+    /// Test 30. One renewal task serves many reads at once, and one call
+    /// renews them all. The GETs wait at a gate, so the reads overlap: a
+    /// task that left between two reads and came back for the next would
+    /// count twice. Once the last read ends the task leaves, and the next
+    /// read starts a new one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_renewal_task_serves_many_reads() {
+        const READS: usize = 6;
+        let (pair, _registry) = ucx_pair().await;
+        let gate = Gate::new();
+        let nic = FakeNic::install(
+            &pair.reader,
+            1,
+            (0..READS).map(|_| Step::ForwardAfter(gate.clone())),
+        );
+        let data: Vec<Bytes> = (0..READS).map(|i| pattern((64 << 10) + i)).collect();
+        let mut reads = Vec::new();
+        for bytes in &data {
+            let handle = pair.stage_pinned(bytes);
+            reads.push(pair.spawn_read(handle, Destination::Heap).await);
+        }
+        let renewer = pair.renewer();
+        assert!(wait_until(T, || nic.posted().len() == READS).await);
+        assert_eq!(renewer.live(), READS);
+        assert_eq!(renewer.spawned(), 1);
+
+        renewer.advance(pair.renewal_step());
+        assert!(
+            wait_until(T, || pair.store().renewals().contains(&READS)).await,
+            "{:?}",
+            pair.store().renewals()
+        );
+        gate.open();
+        for (read, bytes) in reads.into_iter().zip(&data) {
+            let output = read.await.expect("the read task").expect("the read");
+            assert!(output.into_heap().expect("heap bytes") == *bytes);
+        }
+        assert_eq!(renewer.live(), 0);
+        assert!(
+            wait_until(T, || !renewer.running()).await,
+            "the task stayed with nothing to renew"
+        );
+
+        let handle = pair.stage_pinned(&data[0]);
+        assert!(pair.read_heap(handle).await == data[0]);
+        assert_eq!(renewer.spawned(), 2);
+    }
+
+    /// Test 31. A read held past several attach deadlines completes with
+    /// `Alive` while its renewals run. Both clocks move in steps longer than
+    /// the renewal interval and shorter than half the deadline. Each step
+    /// waits until its renewal reached the owner before the owner's clock
+    /// moves: a renewal late on a loaded host is waited for, not lost.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_held_past_several_attach_deadlines_completes() {
+        let (pair, _registry) = ucx_pair().await;
+        let data = pattern(256 << 10);
+        let handle = pair.stage_pinned(&data);
+        let gate = Gate::new();
+        let nic = FakeNic::install(&pair.reader, 1, [Step::ForwardAfter(gate.clone())]);
+        let read = pair.spawn_read(handle, Destination::Heap).await;
+        assert!(wait_until(T, || nic.posted().len() == 1).await);
+
+        let store = pair.store();
+        let step = pair.renewal_step();
+        let steps = 8;
+        assert!(step * steps > store.attach_timeout() * 3);
+        for renewals in 1..=steps as usize {
+            pair.renewer().advance(step);
+            assert!(
+                wait_until(T, || store.renewals().len() >= renewals).await,
+                "renewal {renewals} never reached the owner"
+            );
+            store.clock().advance(step);
+        }
+        gate.open();
+
+        let output = read.await.expect("the read task").expect("the read");
+        assert!(output.into_heap().expect("heap bytes") == data);
+        assert_eq!(store.dones(), [(ReadOutcome::Read, Verdict::Alive)]);
+    }
+
+    /// Test 12. A renewal answer `Ended` that arrives after the read marked
+    /// its attach finishing does not fail the read: the done's `Alive`
+    /// decides. Hooks at the owner force the order. The renewal leaves while
+    /// the attach is live and waits at the owner until the done has
+    /// committed, so it answers `Ended`. The done's answer waits until the
+    /// reader has taken in that `Ended`, and the reader ignores it.
+    ///
+    /// Two handlers wait in sync hooks at once, so the runtime has workers
+    /// to spare.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_late_renewal_ended_does_not_fail_a_confirmed_read() {
+        let (pair, _registry) = ucx_pair().await;
+        let data = pattern(256 << 10);
+        let handle = pair.stage_pinned(&data);
+        let get = Gate::new();
+        let nic = FakeNic::install(&pair.reader, 1, [Step::ForwardAfter(get.clone())]);
+        let store = pair.store();
+        let renewal_held = Blocker::default();
+        let done_held = Blocker::default();
+        store.on_renew({
+            let held = renewal_held.clone();
+            move |_| held.wait()
+        });
+        store.on_done({
+            let held = done_held.clone();
+            move |_| held.wait()
+        });
+
+        let read = pair.spawn_read(handle, Destination::Heap).await;
+        assert!(wait_until(T, || nic.posted().len() == 1).await);
+        let renewer = pair.renewer();
+        renewer.advance(pair.renewal_step());
+        assert!(
+            wait_until(T, || store.renewals().len() == 1).await,
+            "no renewal reached the owner"
+        );
+        get.open();
+        assert!(
+            wait_until(T, || store.dones().len() == 1).await,
+            "no done committed"
+        );
+        renewal_held.open();
+        assert!(
+            wait_until(T, || renewer.ignored() == 1).await,
+            "the reader never took in the late Ended"
+        );
+        done_held.open();
+
+        let output = read.await.expect("the read task").expect("the read");
+        assert!(output.into_heap().expect("heap bytes") == data);
+        assert_eq!(store.dones(), [(ReadOutcome::Read, Verdict::Alive)]);
+        assert_eq!(renewer.marked_ended(), 0);
     }
 }

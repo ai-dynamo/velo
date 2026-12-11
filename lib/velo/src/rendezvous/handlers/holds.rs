@@ -233,6 +233,8 @@ pub(crate) fn create_rv_renew_handler(store: Arc<DataStore>) -> crate::Handler {
 
 /// What the `_rv_renew` handler answers: the entries it could not renew.
 fn serve_renew(store: &DataStore, request: &RvRenewRequest) -> Answer<RenewAnswer> {
+    #[cfg(test)]
+    store.note_renew(request.entries.len());
     if request.owner != store.owner() {
         return Err(Refusal::NotMine {
             this: store.owner(),
@@ -280,7 +282,11 @@ pub(crate) fn create_rv_chunk_handler(store: Arc<DataStore>) -> crate::Handler {
 /// What the `_rv_chunk` handler answers. The body stays held until the
 /// chunk has its own bytes, even if the attach ends during the copy.
 fn serve_chunk(store: &DataStore, request: &RvChunkRequest) -> anyhow::Result<Bytes> {
+    #[cfg(test)]
+    store.note_chunk_request();
     let chunk = store.chunk(&request.handle, request.attach_id, request.chunk_index)?;
+    #[cfg(test)]
+    store.note_chunk_taken();
     chunk.read().ok_or_else(|| {
         anyhow::anyhow!(
             "chunk {} of {} is outside its body",

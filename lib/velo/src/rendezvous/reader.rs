@@ -28,6 +28,12 @@
 //! done waits until every GET has let go of the destination. The bytes are
 //! good only if the owner answers that the attach was alive. A failed GET
 //! reads every byte again by chunks, under the same attach.
+//!
+//! # Renewals
+//!
+//! From its grant until its done, an attach is renewed by the instance's
+//! one renewal task. A renewal that answers that the attach ended stops the
+//! chunk pulls, and the done's verdict then names the failure.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -61,6 +67,7 @@ use crate::rendezvous::write::PinnedWriter;
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 mod arena_cache;
 mod chunks;
+mod renewer;
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 mod segments;
 #[cfg(test)]
@@ -68,6 +75,7 @@ mod tests;
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 pub(crate) use arena_cache::ArenaCache;
+pub(crate) use renewer::Renewer;
 
 /// The deadline of a call when the read has no time limit.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -286,6 +294,8 @@ pub(crate) async fn read(
         offer,
         #[cfg(all(target_os = "linux", feature = "ucx"))]
         rdma,
+        renewer: Arc::clone(manager.renewer()),
+        renewal: None,
     };
     runtime.spawn(transfer.run(buffer, reply));
     let answered = match deadline {
@@ -484,12 +494,15 @@ struct Transfer {
     /// What reads an arena place. Set whenever `offer` is.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     rdma: Option<segments::RdmaReader>,
+    renewer: Arc<Renewer>,
+    /// The attach's place in the renewals, from its grant until its done.
+    renewal: Option<renewer::Renewal>,
 }
 
 type Reply = oneshot::Sender<Result<ReadOutput, ReadFailure>>;
 
 impl Transfer {
-    async fn run(self, buffer: Buffer, reply: Reply) {
+    async fn run(mut self, buffer: Buffer, reply: Reply) {
         let handle = self.spec.handle;
         let grant = match self.attach().await {
             Ok(grant) => grant,
@@ -498,6 +511,7 @@ impl Transfer {
                 return;
             }
         };
+        self.renewal = Some(self.renewer.register(handle, self.spec.route, &grant));
         let plan = match chunks::ChunkPlan::new(handle, &grant) {
             Ok(plan) => plan,
             Err(e) => {
@@ -625,6 +639,10 @@ impl Transfer {
         drop_ref: Option<HoldId>,
         caller_waits: bool,
     ) -> Option<Verdict> {
+        // From here the done's verdict decides the read, not a renewal.
+        if let Some(renewal) = &self.renewal {
+            renewal.finish();
+        }
         let handle = self.spec.handle;
         let request = RvDoneRequest {
             handle,
@@ -694,4 +712,34 @@ impl Transfer {
             _ => ReadError::transport(self.spec.handle, cause),
         }
     }
+}
+
+/// Run `f`, and drop a panic that it raises. No panic leaves this function.
+/// For a log line on a path that must not unwind: the line runs a subscriber,
+/// which is the application's code and can panic.
+#[cold]
+pub(super) fn contain_panic(f: impl FnOnce()) {
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        drop_panic(panic);
+    }
+}
+
+/// Drop a caught panic's payload. No panic leaves this function: a payload's
+/// drop can panic, so it runs in `catch_unwind`. That panic's own payload is
+/// leaked, because its drop could panic as well.
+#[cold]
+pub(super) fn drop_panic(panic: Box<dyn std::any::Any + Send>) {
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(panic)));
+    if let Err(second) = dropped {
+        std::mem::forget(second);
+    }
+}
+
+/// The text of a panic's payload, for a log line.
+pub(super) fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("non-string panic payload")
 }

@@ -492,9 +492,27 @@ pub struct DataStore {
     /// between a reader's request and its answer.
     #[cfg(test)]
     attach_taken: std::sync::OnceLock<StoreHook>,
-    /// The dones the `_rv_done` handler answered, in order.
+    /// The dones the `_rv_done` handler gave a verdict, in order.
     #[cfg(test)]
     dones: parking_lot::Mutex<Vec<DoneRecord>>,
+    /// Runs after the `_rv_done` handler gave a done its verdict, before it
+    /// answers, so a test can hold the answer.
+    #[cfg(test)]
+    done_taken: std::sync::OnceLock<StoreHook>,
+    /// The entries of each `_rv_renew` request the handler took, in order.
+    #[cfg(test)]
+    renew_batches: parking_lot::Mutex<Vec<usize>>,
+    /// Runs when the `_rv_renew` handler takes a request, before it renews,
+    /// so a test can hold the renewal.
+    #[cfg(test)]
+    renew_taken: std::sync::OnceLock<StoreHook>,
+    /// `_rv_chunk` requests the handler took, served or not.
+    #[cfg(test)]
+    chunk_requests: AtomicU64,
+    /// Runs after the `_rv_chunk` handler took its chunk, before it copies,
+    /// so a test can act while the copy waits.
+    #[cfg(test)]
+    chunk_taken: std::sync::OnceLock<StoreHook>,
     /// Observability, for the decisions taken inside the handlers this store
     /// backs. `None` when the instance was built without metrics.
     metrics: Option<Arc<VeloMetrics>>,
@@ -576,6 +594,16 @@ impl DataStore {
             attach_taken: std::sync::OnceLock::new(),
             #[cfg(test)]
             dones: parking_lot::Mutex::default(),
+            #[cfg(test)]
+            done_taken: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            renew_batches: parking_lot::Mutex::default(),
+            #[cfg(test)]
+            renew_taken: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            chunk_requests: AtomicU64::new(0),
+            #[cfg(test)]
+            chunk_taken: std::sync::OnceLock::new(),
             metrics: None,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             rdma: std::sync::OnceLock::new(),
@@ -1111,20 +1139,98 @@ impl DataStore {
         );
     }
 
-    /// Record a done the `_rv_done` handler answered.
+    /// Record a done the `_rv_done` handler gave a verdict, then run the
+    /// done hook.
     #[cfg(test)]
     pub(crate) fn note_done(&self, done: DoneRecord) {
         self.dones.lock().push(done);
+        if let Some(hook) = self.done_taken.get() {
+            hook(self);
+        }
     }
 
-    /// The dones the `_rv_done` handler answered, in order.
+    /// Run `hook` each time the `_rv_done` handler gave a done its verdict,
+    /// before it answers. Set once.
     #[cfg(test)]
     #[cfg_attr(
         not(all(target_os = "linux", feature = "ucx")),
         expect(dead_code, reason = "only the RDMA reader's tests use it")
     )]
+    pub(crate) fn on_done(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
+        assert!(
+            self.done_taken.set(Box::new(hook)).is_ok(),
+            "a done hook is already set"
+        );
+    }
+
+    /// The dones the `_rv_done` handler gave a verdict, in order.
+    #[cfg(test)]
     pub(crate) fn dones(&self) -> Vec<DoneRecord> {
         self.dones.lock().clone()
+    }
+
+    /// Record a `_rv_renew` request of `entries` entries, then run the renew
+    /// hook.
+    #[cfg(test)]
+    pub(crate) fn note_renew(&self, entries: usize) {
+        self.renew_batches.lock().push(entries);
+        if let Some(hook) = self.renew_taken.get() {
+            hook(self);
+        }
+    }
+
+    /// Run `hook` each time the `_rv_renew` handler takes a request, before
+    /// it renews. Set once.
+    #[cfg(test)]
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "ucx")),
+        expect(dead_code, reason = "only the RDMA reader's tests use it")
+    )]
+    pub(crate) fn on_renew(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
+        assert!(
+            self.renew_taken.set(Box::new(hook)).is_ok(),
+            "a renew hook is already set"
+        );
+    }
+
+    /// The entries of each `_rv_renew` request the handler took, in order.
+    #[cfg(test)]
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "ucx")),
+        expect(dead_code, reason = "only the RDMA reader's tests use it")
+    )]
+    pub(crate) fn renewals(&self) -> Vec<usize> {
+        self.renew_batches.lock().clone()
+    }
+
+    /// Count a `_rv_chunk` request the handler took.
+    #[cfg(test)]
+    pub(crate) fn note_chunk_request(&self) {
+        self.chunk_requests.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Run the chunk hook: the handler took its chunk and has not copied it.
+    #[cfg(test)]
+    pub(crate) fn note_chunk_taken(&self) {
+        if let Some(hook) = self.chunk_taken.get() {
+            hook(self);
+        }
+    }
+
+    /// Run `hook` each time the `_rv_chunk` handler took its chunk, before
+    /// it copies. Set once.
+    #[cfg(test)]
+    pub(crate) fn on_chunk(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
+        assert!(
+            self.chunk_taken.set(Box::new(hook)).is_ok(),
+            "a chunk hook is already set"
+        );
+    }
+
+    /// `_rv_chunk` requests the handler took, served or not.
+    #[cfg(test)]
+    pub(crate) fn chunk_requests(&self) -> u64 {
+        self.chunk_requests.load(Ordering::SeqCst)
     }
 
     /// `_rv_attach` requests the handler served, granted or not.

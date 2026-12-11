@@ -138,6 +138,8 @@ pub(crate) struct RendezvousManager {
     /// The arena metadata of the owners this instance reads from.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     arena_cache: Arc<reader::ArenaCache>,
+    /// Keeps this instance's attaches alive while their reads run.
+    renewer: Arc<reader::Renewer>,
     /// What a test puts in place of the reader's GETs.
     #[cfg(all(test, target_os = "linux", feature = "ucx"))]
     reader_seam: parking_lot::Mutex<ReaderSeam>,
@@ -346,9 +348,16 @@ impl RendezvousManager {
             test_hook: parking_lot::Mutex::new(None),
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             arena_cache: Arc::default(),
+            renewer: Arc::default(),
             #[cfg(all(test, target_os = "linux", feature = "ucx"))]
             reader_seam: parking_lot::Mutex::default(),
         }
+    }
+
+    /// Keeps this instance's attaches alive while their reads run.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn renewer(&self) -> &Arc<reader::Renewer> {
+        &self.renewer
     }
 
     /// The arena metadata of the owners this instance reads from. `build`
@@ -451,6 +460,10 @@ impl RendezvousManager {
                 .register_drain_exempt_handler(create_rv_ref_renew_handler(Arc::clone(store)))?;
         }
 
+        // Before the messenger link: a read that can reach an owner finds
+        // the renewer able to start.
+        self.renewer
+            .set_link(Arc::downgrade(&messenger), messenger.runtime().clone());
         self.messenger_lock
             .set(MessengerLink {
                 messenger: Arc::downgrade(&messenger),

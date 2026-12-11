@@ -80,6 +80,12 @@ impl Transfer {
             if self.decision.left() {
                 return Err(Stop::Left);
             }
+            if self.renewal.as_ref().is_some_and(|renewal| renewal.ended()) {
+                return Err(Stop::Failed(anyhow::anyhow!(
+                    "a renewal answered that the attach on {} ended",
+                    plan.handle
+                )));
+            }
             let chunk = self.pull(plan, index).await.map_err(Stop::Failed)?;
             let (offset, len) = plan.range(index);
             // A short chunk would leave a gap of zeros, and a long one would
