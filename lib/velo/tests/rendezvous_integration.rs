@@ -78,9 +78,11 @@ impl VeloPair {
     }
 }
 
+/// A take with no time left keeps its reference on the owner too. The
+/// remote take times out and gives the reference back, so the same take
+/// on the owner must not read the payload and drop the reference.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "review: the local take consumes a reference with no read budget"]
-async fn review_an_expired_take_budget_keeps_the_reference_locally_too() {
+async fn an_expired_take_budget_keeps_the_reference_locally_too() {
     let pair = VeloPair::new().await;
     let anchor = pair.owner.data_anchor(Bytes::from_static(b"deadline"));
     let owned = anchor.hand_off(TTL);

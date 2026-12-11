@@ -94,7 +94,8 @@ impl Get {
     }
 
     /// End the read after `bound` with [`ReadError::TimedOut`]. Without a
-    /// bound, each call to the owner still ends after 30 s.
+    /// bound, each call to the owner still ends after 30 s. A read of this
+    /// instance's own payload checks the bound once, before its copy.
     pub fn timeout(mut self, bound: Duration) -> Self {
         self.options.timeout = Some(bound);
         self
@@ -382,7 +383,16 @@ async fn run(
             limit: max_len,
         }))
     } else if manager.is_local(&handle) {
-        read_local(manager, handle, drop_ref, dest)
+        // A remote read with no time left times out and keeps the
+        // reference. A local one does the same, before it drops it.
+        let spent = options
+            .timeout
+            .is_some_and(|bound| started.elapsed() >= bound);
+        if spent {
+            Err(dest.refuse(ReadError::TimedOut(handle)))
+        } else {
+            read_local(manager, handle, drop_ref, dest)
+        }
     } else {
         read_remote(manager, handle, drop_ref, options, max_len, dest).await
     };
