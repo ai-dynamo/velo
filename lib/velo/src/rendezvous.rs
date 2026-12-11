@@ -744,10 +744,10 @@ impl RendezvousManager {
     ///
     /// A handler in flight can still stage a send, or answer a done whose
     /// attach it already ended, so the count must reach zero after the
-    /// holds are gone. The messenger's own wait wakes at each zero. A
-    /// sample of the count can miss the zeros between the calls of a busy
-    /// handler, and then holds shutdown for as long as that handler stays
-    /// busy.
+    /// holds are gone. The messenger's own wait returns at the first zero
+    /// after it begins. A sample of the count can miss the zeros between the
+    /// calls of a busy handler, and then holds shutdown for as long as that
+    /// handler stays busy.
     async fn wait_for_holds(&self, shutdown: &velo_ext::ShutdownState, sent: bool) {
         let cutoff = self.store.cutoff();
         let live =

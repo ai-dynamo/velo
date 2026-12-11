@@ -74,7 +74,8 @@ pub enum HealthCheckError {
 /// **Phases**:
 /// 1. **Gate** — `begin_drain()` flips the draining flag; transports reject new inbound requests,
 ///    except those the installed [`DrainExemption`] lets through.
-/// 2. **Drain** — `wait_for_drain()` blocks until all in-flight guards are dropped.
+/// 2. **Drain** — `wait_for_drain()` blocks until the in-flight count reaches zero, so every
+///    guard taken before the wait has dropped.
 /// 3. **Teardown** — `teardown_token().cancel()` kills listeners and writer tasks.
 ///
 /// Hot-path cost: one `SeqCst` `fetch_add` plus one `SeqCst` load per inbound
@@ -196,9 +197,15 @@ impl ShutdownState {
         self.inner.in_flight.load(Ordering::Acquire)
     }
 
-    /// Wait until in-flight count reaches zero. Returns immediately if already zero.
+    /// Wait until the in-flight count reaches zero. Returns at once if it is
+    /// zero now, and otherwise at the next drop that takes it to zero, so
+    /// every guard taken before the wait has dropped. A guard taken after
+    /// that zero is later work and does not hold the wait. A drain-exempt
+    /// handler that a peer calls back to back takes its next guard a round
+    /// trip after each zero, and a waiter that read the count again could
+    /// miss every zero.
     ///
-    /// Registers interest *before* re-checking the counter: `notify_waiters()`
+    /// Registers interest *before* it reads the counter: `notify_waiters()`
     /// stores no permit, so a guard dropping between the check and the
     /// registration would strand this waiter forever under
     /// [`ShutdownPolicy::WaitForever`]. Creating the `Notified` future is
@@ -207,19 +214,17 @@ impl ShutdownState {
     ///
     /// The load is `SeqCst` so it is ordered against every producer's
     /// `fetch_add` in [`acquire`](Self::acquire) — see
-    /// [`begin_drain`](Self::begin_drain). Note that a guard acquired and
-    /// released purely to *reject* a message (the `Draining` arm of
-    /// [`TransportAdapter::admit_message`]) makes the count transiently
-    /// non-zero; the register-before-check loop above turns that into one
-    /// extra iteration, not a missed wakeup.
+    /// [`begin_drain`](Self::begin_drain). A guard acquired and released only
+    /// to *reject* a message (the `Draining` arm of
+    /// [`TransportAdapter::admit_message`]) gives a zero like any other.
     pub async fn wait_for_drain(&self) {
-        loop {
-            let notified = self.inner.drain_complete.notified();
-            if self.inner.in_flight.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            notified.await;
+        let notified = self.inner.drain_complete.notified();
+        if self.inner.in_flight.load(Ordering::SeqCst) == 0 {
+            return;
         }
+        // Only a drop that takes the count to zero notifies, so the wake
+        // means a zero came after the registration above.
+        notified.await;
     }
 
     /// Get the Phase 3 teardown token. Cancel this to kill listeners/writers.
@@ -1406,5 +1411,29 @@ mod tests {
             };
             joined.expect("waiter task panicked");
         }
+    }
+
+    /// `wait_for_drain` returns at a zero that came after it began, even
+    /// when new work takes a guard before the waiter runs again.
+    ///
+    /// A drain-exempt handler that a peer calls back to back drops its
+    /// guard, and the next call takes one a round trip later. The waiter
+    /// woke at that zero, but it read the count again, found the next
+    /// call's guard, and waited for the handler's next zero. On loaded CI
+    /// runners it missed zero after zero: a rendezvous shutdown test with
+    /// a bound of 4.5 s took 5.0 s and 9.0 s. The polls here are by hand,
+    /// so each run takes the interleaving that failed.
+    #[tokio::test]
+    async fn wait_for_drain_returns_at_a_zero_that_new_work_follows() {
+        let state = ShutdownState::new();
+        let first = state.acquire();
+        let mut wait = std::pin::pin!(state.wait_for_drain());
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        drop(first);
+        let _next = state.acquire();
+        assert!(
+            futures::poll!(wait.as_mut()).is_ready(),
+            "the waiter missed the zero that new work followed"
+        );
     }
 }

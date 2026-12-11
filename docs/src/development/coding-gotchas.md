@@ -261,9 +261,13 @@ and end work that cannot finish while what it needs exists.
   count. A sample misses the short zeros between the calls of a busy
   handler. The rendezvous drain sampled the in-flight count every 100 ms, and
   a handler busy 1 s at a time held `WaitForever` shutdown for 8 s or more.
-  `ShutdownState::wait_for_drain` wakes at each zero. After that wait, read
-  the holds again, because a handler in flight can stage a send as it
-  returns
+  `ShutdownState::wait_for_drain` returns at the first zero after it begins.
+  It once read the count again after its wake, and on loaded CI runners the
+  next call's guard was there first, so the same test took 5.0 s and 9.0 s
+  against a bound of 4.5 s. Poll the wait by hand to test it
+  (`transport::tests::wait_for_drain_returns_at_a_zero_that_new_work_follows`,
+  in `velo-ext`). After that wait, read the holds again, because a handler in
+  flight can stage a send as it returns
   (`rendezvous::shutdown_tests::a_busy_handler_does_not_hold_the_drain_after_the_last_hold`,
   `rendezvous::shutdown_tests::a_message_sent_while_the_drain_waits_for_handlers_is_read`).
 

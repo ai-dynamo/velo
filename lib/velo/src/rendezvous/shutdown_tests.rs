@@ -201,7 +201,9 @@ async fn a_large_message_sent_before_shutdown_is_read_before_teardown() {
 /// after 1 s. A drain that sampled the in-flight count every 100 ms after
 /// the hold ended failed this test 3 of 3 times: twice it held shutdown past
 /// 10 s, and once for 8 s. The drain now waits with the messenger's own
-/// wait, which wakes at each zero.
+/// wait, which returns at the first zero after it begins. A wait that read
+/// the count again after its wake took 5.0 s and 9.0 s on loaded CI
+/// runners, because the next call's guard came first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_busy_handler_does_not_hold_the_drain_after_the_last_hold() {
     let (sender, receiver) = pair(None).await;

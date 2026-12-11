@@ -94,6 +94,7 @@ These tests pin the contract:
 | A queued message holds the drain open | `queued_message_holds_drain` (`velo-ext`) |
 | Admission refuses during drain and returns the frame | `admit_message_rejects_during_drain` |
 | The drain waiter does not lose a wakeup when a guard drops at the check | `wait_for_drain_survives_guard_dropped_at_the_check` |
+| The drain waiter returns at a zero, even when new work takes a guard before it runs | `wait_for_drain_returns_at_a_zero_that_new_work_follows` |
 | The `ShuttingDown` echo reaches the sender over TCP, UDS and QUIC | `transport_shutdown_tests!` in `lib/velo/tests/transports/common/mod.rs` |
 | TCP and UDS write the frames admitted before teardown, until the teardown deadline | `admitted_frames_are_written_across_teardown` in `lib/velo/tests/transports/common/shutdown_scenarios.rs` |
 | A frame admitted while its connection was still dialing is written | `a_frame_admitted_while_dialing_survives_teardown` in the same file |
