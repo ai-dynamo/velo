@@ -83,9 +83,12 @@ fn a_renewal_after_the_deadline_fails_before_the_sweep_runs() {
     );
 }
 
+/// A renewal batch checks each attach at the time it takes that attach's
+/// entry. The batch read the clock once, before its first entry. An attach
+/// that ended while the batch ran was then renewed from the older time, after
+/// a pull had already been refused with `Ended`, and its done got `Alive`.
 #[test]
-#[ignore = "the batch uses the time at which its first entry was read"]
-fn review_a_batch_checks_each_attach_at_renewal() {
+fn a_batch_checks_each_attach_at_its_own_time() {
     let store = store();
     let handle = stage(&store, 1);
     let first = terms(false);
@@ -110,6 +113,82 @@ fn review_a_batch_checks_each_attach_at_renewal() {
         .done(&handle, second.id, done(ReadOutcome::Abandoned, None))
         .unwrap();
     assert_eq!((ended, verdict), (vec![second.id], Verdict::Ended));
+}
+
+/// Each hold call reads the clock after it takes the anchor's entry. The
+/// hook runs right after the entry is taken and moves the clock past the
+/// hold's deadline, as a wait for the entry would. A call that read the clock
+/// before it waited added a reference to a hidden anchor, renewed an ended
+/// reference, served a pull, and answered `Alive` for an ended attach.
+#[test]
+fn a_call_that_waited_for_the_entry_uses_the_time_it_got_it() {
+    let waited = |store: &DataStore| {
+        store
+            .entry_taken
+            .set(Box::new(|store: &DataStore| store.clock().advance(MS * 2)))
+            .ok()
+            .expect("one hook per store");
+    };
+
+    // The last reference ends during the wait: no new hold.
+    let hidden = || {
+        let store = store();
+        let handle = stage(&store, 1);
+        store.add_ref(&handle, ATTACH).unwrap();
+        store.release_owner_hold(handle.id());
+        store.clock().advance(ATTACH - MS);
+        waited(&store);
+        (store, handle)
+    };
+    let (owner, handle) = hidden();
+    assert!(matches!(
+        owner.add_ref(&handle, ATTACH),
+        Err(HandleRefusal::NotFound { .. })
+    ));
+    let (owner, handle) = hidden();
+    assert!(matches!(
+        owner.attach(&handle, terms(false)),
+        Err(HandleRefusal::NotFound { .. })
+    ));
+    let (owner, handle) = hidden();
+    assert!(matches!(
+        owner.view_anchor(&handle),
+        Err(HandleRefusal::NotFound { .. })
+    ));
+
+    // The reference ends during the wait: no renewal.
+    let owner = store();
+    let handle = stage(&owner, 1);
+    let (reference, _) = owner.add_ref(&handle, ATTACH).unwrap();
+    owner.clock().advance(ATTACH - MS);
+    waited(&owner);
+    assert_eq!(owner.renew_ref(&handle, reference, ATTACH), Ok(None));
+
+    // The attach ends during the wait: no pull, and the done says `Ended`.
+    let lapsing = || {
+        let store = store();
+        let handle = stage(&store, 1);
+        let attach = terms(false);
+        store.attach(&handle, attach).unwrap();
+        store.clock().advance(ATTACH - MS);
+        waited(&store);
+        (store, handle, attach)
+    };
+    let (owner, handle, attach) = lapsing();
+    assert!(matches!(
+        owner.chunk(&handle, attach.id, 0),
+        Err(ChunkRefusal::Ended { .. })
+    ));
+    let (owner, handle, attach) = lapsing();
+    assert_eq!(
+        owner.done(&handle, attach.id, done(ReadOutcome::Abandoned, None)),
+        Ok(Verdict::Ended)
+    );
+    let (owner, handle, attach) = lapsing();
+    assert_eq!(
+        owner.renew_attaches([(handle.id(), attach.id)]),
+        vec![attach.id]
+    );
 }
 
 /// Test 13. The owner commits a done, and the reply is lost. The retry gets

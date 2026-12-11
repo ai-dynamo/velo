@@ -460,6 +460,10 @@ pub struct DataStore {
     /// put a sweep in that window.
     #[cfg(test)]
     between_inserts: std::sync::OnceLock<StoreHook>,
+    /// Runs right after a hold call takes an anchor's entry, so a test can
+    /// move the clock as if the call had waited for the entry.
+    #[cfg(test)]
+    entry_taken: std::sync::OnceLock<StoreHook>,
     /// Runs inside a sweep after it marked the due leases and before it
     /// files the rest again and reaps, so a test can put a renewal or a
     /// second sweep in that window.
@@ -539,6 +543,8 @@ impl DataStore {
             cutoff: std::sync::OnceLock::new(),
             #[cfg(test)]
             between_inserts: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            entry_taken: std::sync::OnceLock::new(),
             #[cfg(test)]
             between_take_and_reap: std::sync::OnceLock::new(),
             #[cfg(test)]

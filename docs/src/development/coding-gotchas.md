@@ -57,6 +57,15 @@ again after the call that can change it.
   renewal refuses a marked record. To test it, renew from a hook that runs
   between the sweep's mark and its reap
   (`rendezvous::store::tests::a_renewal_after_the_sweep_found_the_lease_due_is_refused`).
+- A time read before a lock is stale once the lock is held. The hold calls
+  read the clock, then took the anchor's entry, and a renewal batch read it
+  once for all its entries. A pull after the deadline was refused with
+  `Ended`. The batch then renewed the same attach from its older time, and
+  the done answered `Alive`. Read the clock after the entry is taken. The
+  calls on one anchor then see the time move forward in the order they hold
+  the entry. To test it, move the test clock from a hook that runs right
+  after the entry is taken
+  (`rendezvous::store::holds::tests::a_call_that_waited_for_the_entry_uses_the_time_it_got_it`).
 
 **Failure.** A rendezvous slot is freed when its reference count and its
 read-lock count are both 0. Its owner and its last reader each decremented

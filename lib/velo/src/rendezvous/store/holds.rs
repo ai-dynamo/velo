@@ -15,6 +15,11 @@
 //! what has already ended. So a renewal after the deadline fails even before
 //! the sweep runs, and an ended attach never comes back.
 //!
+//! A call reads the clock after it takes the anchor's entry. The calls on one
+//! anchor then see the time move forward in the order they hold the entry. A
+//! call that read the clock first, and then waited for the entry, could renew
+//! a hold that an earlier call had seen end.
+//!
 //! # One lock
 //!
 //! An anchor's references and attaches live in the anchor's own map entry. A
@@ -258,10 +263,20 @@ impl DataStore {
         handle: &DataHandle,
     ) -> Result<Option<dashmap::mapref::one::RefMut<'_, AnchorId, Anchor>>, HandleRefusal> {
         self.check_owner(handle)?;
-        Ok(self
+        let anchor = self
             .anchors
             .get_mut(&handle.id())
-            .filter(|anchor| anchor.len == handle.len()))
+            .filter(|anchor| anchor.len == handle.len());
+        self.entry_taken();
+        Ok(anchor)
+    }
+
+    /// Run the test hook that stands for a wait on the entry just taken.
+    fn entry_taken(&self) {
+        #[cfg(test)]
+        if let Some(hook) = self.entry_taken.get() {
+            hook(self);
+        }
     }
 
     /// Refuse a handle that names another instance.
@@ -304,13 +319,12 @@ impl DataStore {
     /// Synchronous and runtime-free, so a `DataAnchor` can call it from
     /// `Drop`.
     pub(crate) fn release_owner_hold(&self, id: AnchorId) -> bool {
-        let now = self.clock.now();
         let dropped = match self.anchors.get_mut(&id) {
             Some(mut anchor) => std::mem::replace(&mut anchor.owner_ref, false),
             None => false,
         };
         if dropped {
-            self.free_if_dead(id, now);
+            self.free_if_dead(id);
         }
         dropped
     }
@@ -323,17 +337,18 @@ impl DataStore {
         handle: &DataHandle,
         ttl: Duration,
     ) -> Result<(HoldId, Instant), HandleRefusal> {
-        let now = self.clock.now();
         let not_found = HandleRefusal::NotFound { handle: *handle };
-        let deadline = now.checked_add(ttl.min(MAX_REF_TTL)).ok_or(not_found)?;
         let id = new_hold_id();
-        {
+        let deadline = {
             let mut anchor = self.anchor_mut(handle)?.ok_or(not_found)?;
+            let now = self.clock.now();
             if !anchor.has_live_ref(now) {
                 return Err(not_found);
             }
+            let deadline = now.checked_add(ttl.min(MAX_REF_TTL)).ok_or(not_found)?;
             anchor.refs.insert(id, deadline);
-        }
+            deadline
+        };
         self.file_hold(handle.id(), id, deadline);
         Ok((id, deadline))
     }
@@ -345,13 +360,12 @@ impl DataStore {
         handle: &DataHandle,
         ref_id: HoldId,
     ) -> Result<(), HandleRefusal> {
-        let now = self.clock.now();
         let dropped = match self.anchor_mut(handle)? {
             Some(mut anchor) => anchor.refs.remove(&ref_id).is_some(),
             None => false,
         };
         if dropped {
-            self.free_if_dead(handle.id(), now);
+            self.free_if_dead(handle.id());
         }
         Ok(())
     }
@@ -365,10 +379,10 @@ impl DataStore {
         ref_id: HoldId,
         ttl: Duration,
     ) -> Result<Option<Instant>, HandleRefusal> {
-        let now = self.clock.now();
         let Some(mut anchor) = self.anchor_mut(handle)? else {
             return Ok(None);
         };
+        let now = self.clock.now();
         let Some(deadline) = anchor.refs.get_mut(&ref_id) else {
             return Ok(None);
         };
@@ -385,8 +399,10 @@ impl DataStore {
     /// gone, hidden, or of another length.
     pub(crate) fn view_anchor(&self, handle: &DataHandle) -> Result<AnchorView, HandleRefusal> {
         self.check_owner(handle)?;
+        let anchor = self.anchors.get(&handle.id());
+        self.entry_taken();
         let now = self.clock.now();
-        match self.anchors.get(&handle.id()) {
+        match anchor {
             Some(anchor) if anchor.len == handle.len() && anchor.has_live_ref(now) => {
                 Ok(AnchorView {
                     body: Arc::clone(&anchor.body),
@@ -404,16 +420,16 @@ impl DataStore {
         handle: &DataHandle,
         terms: AttachTerms,
     ) -> Result<Instant, HandleRefusal> {
-        let now = self.clock.now();
         let not_found = HandleRefusal::NotFound { handle: *handle };
-        // Past the shutdown cutoff, an attach would end as it began.
-        let deadline = self.bound(now.checked_add(terms.timeout).ok_or(not_found)?);
-        if deadline <= now {
-            return Err(not_found);
-        }
-        {
+        let deadline = {
             let mut anchor = self.anchor_mut(handle)?.ok_or(not_found)?;
+            let now = self.clock.now();
             if !anchor.has_live_ref(now) {
+                return Err(not_found);
+            }
+            // Past the shutdown cutoff, an attach would end as it began.
+            let deadline = self.bound(now.checked_add(terms.timeout).ok_or(not_found)?);
+            if deadline <= now {
                 return Err(not_found);
             }
             anchor.attaches.insert(
@@ -425,7 +441,8 @@ impl DataStore {
                     rdma: terms.rdma,
                 },
             );
-        }
+            deadline
+        };
         self.file_hold(handle.id(), terms.id, deadline);
         Ok(deadline)
     }
@@ -436,13 +453,14 @@ impl DataStore {
         &self,
         entries: impl IntoIterator<Item = (AnchorId, HoldId)>,
     ) -> Vec<HoldId> {
-        let now = self.clock.now();
         let mut ended = Vec::new();
         for (anchor_id, attach_id) in entries {
             let renewed = self
                 .anchors
                 .get_mut(&anchor_id)
                 .and_then(|mut anchor| {
+                    self.entry_taken();
+                    let now = self.clock.now();
                     let attach = anchor.attaches.get_mut(&attach_id)?;
                     if attach.deadline <= now {
                         return None;
@@ -467,9 +485,9 @@ impl DataStore {
         attach_id: HoldId,
         index: u32,
     ) -> Result<ChunkHold, ChunkRefusal> {
-        let now = self.clock.now();
         let ended = ChunkRefusal::Ended { attach: attach_id };
         let mut anchor = self.anchor_mut(handle)?.ok_or(ended)?;
+        let now = self.clock.now();
         let len = anchor.len;
         let body = Arc::clone(&anchor.body);
         let attach = anchor.attaches.get_mut(&attach_id).ok_or(ended)?;
@@ -511,11 +529,11 @@ impl DataStore {
         attach_id: HoldId,
         request: DoneRequest,
     ) -> Result<Verdict, HandleRefusal> {
-        let now = self.clock.now();
         let anchor_id = handle.id();
         let mut held = false;
         let verdict = match self.anchor_mut(handle)? {
             Some(mut anchor) => {
+                let now = self.clock.now();
                 let verdict = match anchor.attaches.remove(&attach_id) {
                     Some(attach) => {
                         let verdict = if attach.deadline > now {
@@ -552,7 +570,7 @@ impl DataStore {
             None => self.replay(anchor_id, attach_id, request),
         };
         if held {
-            self.free_if_dead(anchor_id, now);
+            self.free_if_dead(anchor_id);
         }
         Ok(verdict)
     }
@@ -589,10 +607,11 @@ impl DataStore {
     /// while the entry is still held, so a done finds the attach or the
     /// receipt, never neither. A free drops the store's `Arc` of the body. A
     /// chunk copy still running keeps its own.
-    fn free_if_dead(&self, id: AnchorId, now: Instant) -> bool {
+    fn free_if_dead(&self, id: AnchorId) -> bool {
         let freed = self
             .anchors
             .remove_if(&id, |_, anchor| {
+                let now = self.clock.now();
                 if !anchor.is_dead(now) {
                     return false;
                 }
@@ -635,7 +654,7 @@ impl DataStore {
                     later.push((key, deadline));
                 }
             }
-            if self.free_if_dead(key.anchor, now) {
+            if self.free_if_dead(key.anchor) {
                 sweep.freed += 1;
             }
         }
