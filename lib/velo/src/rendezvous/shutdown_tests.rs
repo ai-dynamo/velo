@@ -571,20 +571,39 @@ async fn wait_forever_waits_for_a_read_that_outlives_its_attach_timeout() {
 /// `Timeout(d)` serves a read in progress until its cutoff, then tears
 /// down. The read fails, and its caller gets no bytes.
 ///
-/// The read needs 4 s, and the shutdown has 1 s. The owner serves pulls
-/// after the shutdown starts, and the shutdown returns at the cutoff, not
-/// before it. The cutoff is set before the messenger drain, which here
-/// waits about 400 ms for the pull in flight, so one budget bounds both
-/// drains. A pull in flight at teardown gets no answer, so the read
-/// fails at its own deadline, 8 s here. A pull sent after teardown fails
-/// at once, because the connection is refused.
+/// A pull held for a fixed time races a cutoff on the wall clock: on a
+/// loaded host the next pull comes after the cutoff. So gates and the
+/// store's clock order each step:
+///
+/// - The first pull is held while the shutdown starts. The cutoff is set
+///   while that pull is in flight, so it comes before the messenger drain
+///   ends, and one budget bounds both drains.
+/// - The owner takes the next pull, so it serves the read after its
+///   shutdown started. That pull is held, so the read is still in
+///   progress, and the shutdown must not return.
+/// - The test moves the store's clock past the cutoff, and the shutdown
+///   returns. The held pull gets no answer, so the read fails at its own
+///   deadline, 8 s here.
+///
+/// The budget stays short. The next pull can be admitted before the
+/// messenger drain sees the first one end. That drain then waits out the
+/// budget on the wall clock, and the test still ends within `T`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bounded_shutdown_serves_a_read_until_its_cutoff() {
-    const BUDGET: Duration = Duration::from_secs(1);
+    const BUDGET: Duration = Duration::from_secs(5);
     let (owner, reader) = pair(None).await;
     let anchor = owner.data_anchor(pattern(CHUNK * 10));
     let handle = anchor.handle();
-    store(&owner).on_chunk(stall(400));
+    let (first, next) = (Gate::default(), Gate::default());
+    store(&owner).on_chunk({
+        let (first, next) = (first.clone(), next.clone());
+        let pulls = AtomicUsize::new(0);
+        move |_| match pulls.fetch_add(1, Ordering::SeqCst) {
+            0 => first.wait(),
+            1 => next.wait(),
+            _ => {}
+        }
+    });
 
     let read = tokio::spawn({
         let reader = reader.clone();
@@ -597,36 +616,47 @@ async fn a_bounded_shutdown_serves_a_read_until_its_cutoff() {
         }
     });
     assert!(
-        wait_until(T, || store(&owner).chunk_requests() >= 1).await,
+        wait_until(T, || first.reached()).await,
         "the read never pulled"
     );
     let pulled = store(&owner).chunk_requests();
     let began = store(&owner).clock().now();
-    let took = tokio::time::timeout(T, shut_down(&owner, ShutdownPolicy::Timeout(BUDGET)))
-        .await
-        .expect("the shutdown did not end")
-        .unwrap();
-    let cutoff = store(&owner)
-        .cutoff()
-        .expect("a bounded shutdown sets a cutoff");
+    let shutdown = shut_down(&owner, ShutdownPolicy::Timeout(BUDGET));
     assert!(
-        cutoff <= began + BUDGET + Duration::from_millis(200),
+        wait_until(T, || store(&owner).cutoff().is_some()).await,
+        "no cutoff while the first pull was in flight: it was not set first"
+    );
+    // A cutoff set after the messenger drain comes a whole budget late:
+    // that drain waits out its budget for the held pull.
+    let cutoff = store(&owner).cutoff().unwrap();
+    assert!(
+        cutoff >= began + BUDGET && cutoff < began + BUDGET * 3 / 2,
         "the cutoff came {:?} after the shutdown began: it was not set first",
-        cutoff - began
-    );
-    assert!(
-        took >= BUDGET * 9 / 10,
-        "the shutdown took {took:?}: it did not serve the read until its cutoff"
-    );
-    assert!(
-        took < BUDGET + Duration::from_secs(3),
-        "the shutdown took {took:?}, well past its cutoff"
-    );
-    assert!(
-        store(&owner).chunk_requests() > pulled,
-        "the owner served no pull after its shutdown started"
+        cutoff.saturating_duration_since(began)
     );
 
+    first.open();
+    assert!(
+        wait_until(T, || next.reached()).await,
+        "the owner served no pull after its shutdown started"
+    );
+    assert!(store(&owner).chunk_requests() > pulled);
+    // Nothing ends the drain before the cutoff while the read holds its
+    // attach, so the shutdown is still running some polls later.
+    let mut shutdown = shutdown;
+    assert!(
+        tokio::time::timeout(super::DRAIN_POLL * 3, &mut shutdown)
+            .await
+            .is_err(),
+        "the shutdown returned before its cutoff, with a read in progress"
+    );
+
+    store(&owner).clock().advance(BUDGET);
+    tokio::time::timeout(T, shutdown)
+        .await
+        .expect("the shutdown did not end at its cutoff")
+        .unwrap();
+    next.open();
     let read = tokio::time::timeout(T, read).await.unwrap().unwrap();
     assert!(read.is_err(), "a read the cutoff cut short returned bytes");
     drop(anchor);
