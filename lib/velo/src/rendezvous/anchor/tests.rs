@@ -412,6 +412,47 @@ mod over_ucx {
         shutdown(velo).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "review: the public API and book promise pre-zeroed anchor buffers"]
+    async fn review_anchor_buffer_docs_leave_initialization_to_the_caller() {
+        let (velo, _registry) = node().await;
+        let mut buf = velo.data_anchor_buf(CUT);
+        buf.copy_from_slice(&pattern(CUT));
+        let anchor = buf.seal();
+        let (bytes, mode) = staged(velo.inner.rendezvous_manager.data_store(), &anchor.handle());
+        assert_eq!(mode, StageMode::Pinned);
+        assert_eq!(bytes, pattern(CUT));
+        drop(anchor);
+        shutdown(velo).await;
+
+        let api = include_str!("../../lib.rs");
+        let anchor_type = include_str!("../anchor.rs");
+        let book = include_str!("../../../../../docs/src/concepts/rendezvous.md");
+        let claims = [
+            (
+                "Velo::data_anchor_buf",
+                api.contains("A zeroed buffer of `len` bytes"),
+            ),
+            ("AnchorBuf", anchor_type.contains("It starts zeroed.")),
+            (
+                "book API table",
+                book.contains("A zeroed buffer to write the payload into"),
+            ),
+            (
+                "book owner API",
+                book.contains("gives a zeroed buffer to write into"),
+            ),
+        ];
+        let promises: Vec<_> = claims
+            .into_iter()
+            .filter_map(|(location, promised)| promised.then_some(location))
+            .collect();
+        assert!(
+            promises.is_empty(),
+            "caller initialization is required in {promises:?}"
+        );
+    }
+
     /// An anchor buffer is cut from the arena, and sealing it stages those
     /// same bytes with no copy: the arena stays full until the anchor drops.
     #[tokio::test(flavor = "multi_thread")]
