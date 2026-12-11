@@ -27,7 +27,7 @@ This chapter records measured numbers for the rendezvous RDMA path, with the set
 
 ## Cold pair: one transfer per process pair
 
-Each rep started a fresh owner process and a fresh consumer process, one on each node, with the `rendezvous_rdma_two_proc` example. There were 5 reps per cell. The time is the example's own `velo.get()` measurement: the acquire round trip, the transfer, and the copy out of registered memory. `release` is not included. The chunked baseline ran with `VELO_RDMA_RENDEZVOUS_DISABLE=1`. These runs predate the fixed arena. The example now sizes each side's arena for the payload: a power of two, and at least 64 MiB. With the default 64 MiB arena, the 256 MiB row would go chunked.
+Each rep started a fresh owner process and a fresh consumer process, one on each node, with the `rendezvous_rdma_two_proc` example. There were 5 reps per cell. The time is the example's own `velo.get()` measurement: the acquire round trip, the transfer, and the copy out of registered memory. `release` is not included. The chunked baseline ran with `VELO_RDMA_RENDEZVOUS_DISABLE=1`. These runs predate holds and the fixed arena: a read made one round trip before its GET and none after it. The example now sizes each side's arena for the payload: a power of two, and at least 64 MiB. With the default 64 MiB arena, the 256 MiB row would go chunked.
 
 | Payload | RDMA `get()` median | Chunked `get()` median |
 |---|---|---|
@@ -63,15 +63,15 @@ The sweep harness (see [How the sweep works](#how-the-sweep-works)) ran 10 trans
 - The first chunked transfer took 216 µs. It pays no comparable cost, because it uses the TCP control connection that already exists and never creates a UCX endpoint.
 - All 100 sweep transfers took `rdma/ok`. All 100 transfers in the chunked run took `chunked/kill_switch`. Every payload matched.
 - Warm RDMA is a fixed cost of about 105 µs plus a size term. The 1 MiB and 4 MiB points give about 9 GB/s marginal rate. Two points show the shape only and are not a bandwidth measurement.
-- The rate is far below the 400 Gb/s link, because `get()` copies the payload out of registered memory into `Bytes`. `get_pinned()` and `get_into()` skip that copy. Neither was measured.
+- The rate is far below the 400 Gb/s link, because `get()` copies the payload out of registered memory into `Bytes`. `.pinned()` and `.write_into(writer)` skip that copy. Neither was measured.
 
-The fixed ~105 µs is the acquire round trip. Registration (next section) is not the bottleneck.
+The fixed ~105 µs was the acquire round trip of the lease protocol. Registration (next section) is not the bottleneck. Since holds, an RDMA read also waits for the owner's answer to its done, which is a second round trip. No run on InfiniBand has measured it yet. On one host with an emulated GET, it did not show (see [Holds against leases on one host](#holds-against-leases-on-one-host)).
 
 ## Threshold verdict for `rdma_min_bytes`
 
 The default stays at 64 KiB. The threshold turned out not to be the lever.
 
-1. **Warm pair.** RDMA beats chunked at every measured size, down to 4 KiB (1.4x). There is no crossover above 4 KiB on this fabric. The 64 KiB default is therefore conservative. It costs about 40 to 70 µs per transfer in the 4 to 64 KiB band. That cost is smaller than the extra pinned memory and lease traffic that small pinned slots add.
+1. **Warm pair.** RDMA beats chunked at every measured size, down to 4 KiB (1.4x). There is no crossover above 4 KiB on this fabric. The 64 KiB default is therefore conservative. It costs about 40 to 70 µs per transfer in the 4 to 64 KiB band. That cost is smaller than the extra pinned memory and control traffic that small anchors in the arena add.
 2. **Cold pair.** The 14 ms wireup reverses the result. Chunked wins by 41x at 64 KiB, 11x at 1 MiB, and 1.1x at 16 MiB. RDMA wins only at 256 MiB (3.4x). The cold crossover lies between 16 MiB and 256 MiB, near the low end. The two cells are 16x apart, so the data supports no tighter number.
 3. **The lever is the wireup.** A lower threshold makes the cold case worse. A threshold inside the cold band discards the warm win, which is the common case for any pair that transfers more than once. `UcxTransportBuilder::eager_endpoints` exists because of this result. It moves the wireup to `register()`. It is off by default.
 
@@ -117,13 +117,59 @@ The `rkey_pack_canary` test asserts at least 9 B, and the bound stays there. The
 
 On the same two nodes and lane:
 
-- All 23 `rendezvous_rdma` integration tests passed, including `a_malformed_descriptor_falls_back_to_chunked` and `a_failed_get_falls_back_chunked_exactly_once`.
+- All 23 `rendezvous_rdma` integration tests of the lease protocol passed. The hold protocol has not run on InfiniBand yet.
 - `get_cancelled_by_endpoint_replacement` passed in 0.16 s. The caller got an answer, the region was released, and teardown balanced.
 - These RMA tests also passed: `rkey_pack_canary`, `preparse_accepts_real_packed_rkeys`, `map_get_roundtrip`, `get_zero_length`, `get_out_of_range`, `unmap_waits_for_inflight`, `shutdown_with_inflight_get`, `get_cancel_still_releases_the_region`, `peer_shutdown_during_get_answers_caller`, and `truncated_rkey_is_refused_before_ucx`.
 - Four teardown tests (`map_get_roundtrip`, `unmap_waits_for_inflight`, `get_cancel_still_releases_the_region`, `peer_shutdown_during_get_answers_caller`) log `ucp_ep.c:2222 UCX ERROR ep ... has already been closed`. Every assertion holds. This double close does not occur over TCP.
 - `unusable_rkey_is_refused_by_ucx_over_tcp` aborted the process. See [RDMA design](../development/rdma-design.md#a-stale-rkey-aborts-the-process-on-infiniband).
 
-Not measured: the `abandon_rma_ops` teardown path under a stopped owner, `get_pinned()` and `get_into()` throughput, concurrent transfers, and any soak on hardware.
+Not measured: the `abandon_rma_ops` teardown path under a stopped owner, `.pinned()` and `.write_into(writer)` throughput, concurrent transfers, and any soak on hardware.
+
+## Holds against leases on one host
+
+These runs compare the hold protocol with the lease protocol that it replaced. They ran on one host with no RDMA device, where UCX emulates each GET in software over TCP. The numbers are directional. They cannot show what share of a read the done's round trip takes on InfiniBand.
+
+| Item | Value |
+|---|---|
+| Measured on | 2026-12-11 |
+| Host | One aarch64 GB10 host, 20 cores, Linux 7.0, glibc 2.39, no RDMA device |
+| Pinning | Owner on CPUs 5 to 9, reader on CPUs 15 to 19, `performance` governor. Both arenas got huge pages. |
+| UCX | Vendored 1.22.0, `UCX_PROTO_EMULATION_ENABLE=y`, `UCX_TLS` not set. Every `ucp_get` ran as software emulation over TCP. Velo's control frames went over velo's TCP transport. |
+| Harness | `rendezvous_rdma_two_proc`, changed to read one handle many times and to check the bytes of each read outside the timer. Each arm was built with `--release` in its own tree. |
+| Runs | 10 runs per arm and size, in alternating order. The figure of a run is the median of its timed reads. The tables give the median of the 10 figures and their range. |
+| Reads per run | RDMA at 256 KiB and 1 MiB: 20 untimed, then 300 timed. 64 MiB on both paths: 3, then 30. Chunked at 256 KiB and 1 MiB: 50, then 1000. |
+
+RDMA reads:
+
+| Size | Leases | Holds | Change |
+|---|---|---|---|
+| 256 KiB | 1350 µs (1181 to 1427) | 1339 µs (1162 to 1501) | -0.8% |
+| 1 MiB | 1776 µs (1531 to 1833) | 1833 µs (1760 to 1933) | +3.2% |
+| 64 MiB | 62.24 ms (60.05 to 63.75) | 63.52 ms (62.30 to 64.96) | +2.1% |
+
+Every pair of ranges overlaps, so this host shows no difference. A read under holds waits for one more answer, the owner's verdict on its done. The frame counters at 1 MiB and 64 MiB show 2 requests and 1 response per read under leases, and 2 requests and 2 responses under holds. The emulated GET takes 0.6 to 1.2 ms, and that hides one round trip on loopback.
+
+Chunked reads, with `VELO_RDMA_RENDEZVOUS_DISABLE=1` in both processes:
+
+| Size | Leases | Holds | Change |
+|---|---|---|---|
+| 256 KiB | 410 µs (189 to 625) | 257 µs (246 to 269) | -37% |
+| 1 MiB | 782 µs (704 to 849) | 567 µs (488 to 614) | -28% |
+| 64 MiB | 69.29 ms (66.44 to 71.81) | 48.41 ms (47.05 to 50.19) | -30% |
+
+At 64 MiB, holds read 30% faster, and the ranges of both the run medians and the run 10th percentiles separate: 58.9 ms (53.8 to 62.8) under leases against 45.3 ms (44.2 to 47.3) under holds. At 1 MiB, the run medians separate, but the 10th percentiles overlap: 282 µs (264 to 364) against 305 µs (257 to 358). At 256 KiB, both overlap. Both arms pull 512 KiB chunks one at a time, and both send 130 requests for a 64 MiB read. Holds get one more response, the verdict, after the caller has its bytes. The cause of the gain is not known. The latency of single reads on this host has several peaks: runs of reads near 115 µs alternate with runs at 0.3 to 2 ms. The cores use an idle state that takes 433 µs to leave.
+
+Staging on the owner under holds, one `data_anchor` call per timed region, with the source warm in cache. The figure is the median of 7 run medians:
+
+| Size | Into the arena, one copy | No arena, no copy |
+|---|---|---|
+| 256 KiB | 2.74 µs | 0.50 µs |
+| 1 MiB | 10.0 µs | 0.50 µs |
+| 64 MiB | 2.33 ms | 0.50 µs |
+
+The lease arm made the same copy. Both arms map the arena at build. In 0.22, a process that staged only transparent sends mapped no arena, so it made no copy. A source that is not in cache copies more slowly: see the `memcpy` column in [Measurements behind it](../development/rdma-design.md#measurements-behind-it).
+
+The owner makes one hold id for each attach and each reference. A hold id costs 234 ns (range 233 to 234 ns over 7 runs of 2 million calls) and one `getrandom` system call. `Uuid::new_v7` with no context fills its random bits from `getrandom` on each call, and glibc 2.39 has no vDSO `getrandom`, so each call enters the kernel. `strace` counts one call per id. The leases took their ids from an atomic counter.
 
 ## Probe measurements that shaped the design
 
@@ -138,7 +184,7 @@ The spin-then-park loop of the UCX progress thread (`UcxConfig::spin_us`, 20 µs
 
 ## How the sweep works
 
-The warm-pair table came from a measurement harness, `rv_sweep`. It is not a shipped example. It compiles against the current API as an example with `required-features = ["ucx"]`, using only dependencies that `examples/Cargo.toml` already has. This section describes it so that it can be rebuilt.
+The warm-pair table came from a measurement harness, `rv_sweep`. It is not a shipped example. It compiled against the 0.22 API as an example with `required-features = ["ucx"]`, using only dependencies that `examples/Cargo.toml` already has. This section describes it so that it can be rebuilt. To rebuild it on 0.23.0, stage each size with `data_anchor` and keep the anchors, read with `velo.get(handle).bytes()`, which leaves nothing to release, and wait for the owner's `_rv_attach` handler. [Move to the rendezvous holds of 0.23.0](../guides/migrate-rendezvous-holds.md) maps the other calls.
 
 **Shape.** It has the same two-process shape as `rendezvous_rdma_two_proc`. Each role builds a `Velo` with a TCP transport, a UCX transport added through `add_ucx_transport`, a Prometheus registry, and `RdmaConfig { rendezvous: RdmaRendezvousConfig { rdma_min_bytes, .. }, .. }`.
 
@@ -170,7 +216,7 @@ The warm-pair table came from a measurement harness, `rv_sweep`. It is not a shi
 **Two changes make the next run cleaner:**
 
 - For a clean threshold sweep, run the chunked arm with `--min-bytes` above the largest size instead of the kill switch. Both arms then stage in pinned memory, and the owner answers `below_min`. Only the path differs.
-- Add a `get_pinned` arm. `get()` includes a copy out of registered memory, and that copy dominates at large sizes.
+- Add a `.pinned()` arm. `.bytes()` includes a copy out of registered memory, and that copy dominates at large sizes.
 
 **Run it.**
 

@@ -68,12 +68,12 @@ again after the call that can change it.
   after the entry is taken
   (`rendezvous::store::holds::tests::a_call_that_waited_for_the_entry_uses_the_time_it_got_it`).
 
-**Failure.** A rendezvous slot is freed when its reference count and its
-read-lock count are both 0. Its owner and its last reader each decremented
-their count and loaded the other, so the slot leaked for the life of the
-process. Now in `DataStore::end_lease` the call that takes a count
-to 0 calls `try_free`. Counts change under a read guard on the slot's `DashMap`
-shard, and `try_free` compares both under its write lock.
+**Failure.** A rendezvous payload is freed when nothing holds it. Its owner
+and its last reader each dropped their own count and loaded the other, so
+the payload leaked for the life of the process. Now each call that ends a
+hold changes it under the anchor's `DashMap` entry, then frees the anchor in
+`remove_if` if no hold is left (`free_if_dead`). The check and the remove run
+under the shard's write lock, so the call that runs second sees no hold.
 
 **Test.** Start both sides on a `std::sync::Barrier`, for a few thousand rounds,
 and run the test 50 times. Read a gauge while every thread waits at the next
@@ -182,13 +182,15 @@ callee that must not block or call back (rule 2).
   renewed its lease in an arm's body. While a renewal waited for admission on
   a full send channel, the task did not see the GET finish, and kept the
   destination reserved and the caller waiting. Select the work against the
-  whole side loop (`renew_every` in `rendezvous/consumer.rs`):
+  whole side loop, or move the side work to a task of its own. Renewals now
+  run in one renewer task for the instance (`rendezvous/reader/renewer.rs`):
   `a_cancelled_get_releases_its_destination_while_its_renewal_waits`
   (`lib/velo/src/transports/ucx/tests.rs`).
 - Such a task must also keep a panic of its side work to itself. A panic in
   a renewal's send, for example from a transport's `send_message`, unwound
   the GET's task. That dropped the destination's reservation while UCX still
-  ran the GET. Catch the side work's panic where the loop calls it:
+  ran the GET. Catch the side work's panic where the loop calls it. The
+  renewer runs each call to the messenger in `contain_panic`:
   `a_renewal_that_panics_keeps_the_destination_of_a_running_get` (same
   file).
 - A log line is a call out too: it runs the subscriber, which is the
@@ -350,13 +352,14 @@ ends by itself.
   which a loaded host delays. In the mux tests that first tick, the only
   one in an hour, retires every idle batcher. Wait for `MuxCore::ticks` (test
   builds) before you set up state that a tick changes.
-- A fact that another path also moves is no proof. A lease ends by a detach
-  or by the reaper, and the reaper frees the slot before it counts the reap.
-  A test waited for the slot to go, then read the reap count, and passed with
-  the detach removed. Count the detach where the owner takes it
-  (`rendezvous_detached_leases`, `test-helpers`):
-  `a_cancelled_rdma_get_keeps_the_owner_slot_until_the_get_finishes`
-  (`lib/velo/tests/rendezvous_rdma.rs`).
+- A fact that another path also moves is no proof. A rendezvous lease ended
+  by a detach or by the reaper, and the reaper freed the slot before it
+  counted the reap. A test waited for the slot to go, then read the reap
+  count, and passed with the detach removed. Count the event where the owner
+  takes it. The hold store records each done that it answers
+  (`DataStore::dones`, test builds):
+  `a_take_left_with_a_get_in_flight_ends_after_the_get_lets_go`
+  (`lib/velo/src/rendezvous/reader/tests.rs`).
 
 **Failure.** The mux control inbox dropped a reply for an ended session. The
 batcher woke, found nothing, and returned to its select before the barrier.
@@ -428,9 +431,9 @@ work, a short timeout, or an arranged wake.
   owner's slot for 200 ms in such a loop. With the thread held for 250 ms it
   opened its gate unchecked, and passed with a detach that the cancel had
   sent. Read the clock, check, and leave only after a check that started at
-  or after `end`:
-  `a_cancelled_rdma_get_keeps_the_owner_slot_until_the_get_finishes`
-  (`lib/velo/tests/rendezvous_rdma.rs`).
+  or after `end`, as `wait_until` in the reader tests does:
+  `a_take_left_with_a_get_in_flight_ends_after_the_get_lets_go`
+  (`lib/velo/src/rendezvous/reader/tests.rs`).
 
 **Failure.** The UCX reaper test sent 64 MiB over the tcp lane to keep GETs in
 flight through a 10 ms idle window. Under load the transfer finished first. A
@@ -458,9 +461,9 @@ stalled hosts:
   and its close.
 - The 2 s close wait of `closed()`. An acknowledgement read after a stall gives
   quinn an RTT sample with the stall in it, and draining outlasts the wait.
-- A 2 s rendezvous lease, with 1 s left for a renewal: the owner reaped it.
-- A 500 ms rendezvous lease on a CI runner, in a test that checked that the
-  owner reaped nothing. The test now counts the renewals that reach the
+- A 2 s rendezvous hold, with 1 s left for a renewal: the owner ended it.
+- A 500 ms rendezvous hold on a CI runner, in a test that checked that the
+  owner ended nothing. The test now counts the renewals that reach the
   owner. Two 1 s `SIGSTOP` stalls fail the old check every time
   (`a_renewal_leaves_a_pinned_route_that_the_owner_lost`,
   `lib/velo/tests/rendezvous_rdma.rs`).
@@ -515,6 +518,16 @@ the clock, wait for work in flight that reads it.
 - The UCX idle reaper: `ReaperClock` (`transports/ucx/clock.rs`).
 - The mux `FlushGate`: a `GateClock`, with no fields outside test builds,
   which tests from `harness_with_clock` move with `ManualClock::advance`.
+- Rendezvous holds: the store's `Clock` (`rendezvous/store/holds.rs`),
+  `Instant::now()` plus an offset that tests move with `advance`. It still
+  runs in real time. A test that needs a deadline to pass gives the hold a
+  long one and moves the clock past it, at the step where it must pass. A
+  short deadline passes on its own, at whatever step the host reaches then.
+  `a_stopped_reaper_stays_stopped` failed about one run in five while its
+  reference had a 1 ms deadline. The deadline passed before the owner let
+  go, so the owner's drop freed the anchor with no sweep, and the test saw
+  it gone. The test now moves the clock past the deadline after the owner
+  lets go (`lib/velo/src/rendezvous/store.rs`).
 
 **Failure.** On the real clock a stall ends a timer inside the check. UCX
 tests that count a peer's frames as use failed under load, though each reap was
@@ -642,3 +655,24 @@ every time. Search the scripts for it, with any options.
 
 Test: `(pipe) a here-string check survives output a pipe check fails on`
 (`scripts/check-semver.test.sh`).
+
+## 15. Keep work that ends early in its sender's order
+
+**Rule.** When a message's work runs on a task of its own, its result goes
+through the sender's ordered lane, behind the messages that came before it.
+A result that is ready at once is not ready in order.
+
+**Failure.** The messenger fetches a staged message on a task of its own.
+When the fetch failed, an ordered handler's refusal hook ran at once. A
+fetch refused before any call, such as a payload over the receiver's limit,
+finished before the lane ran the messages queued ahead of it. The messenger
+mux then ended a stream before the items that came before the refused one,
+and the consumer never got them.
+
+**Test.** Hold the handler of the first sender's message at a gate, then
+refuse a staged message from each of two senders. The second sender's
+refusal runs at once, and the first sender's waits for the gate. Read the
+lane depth gauge as well: a refusal is counted in and out, as a message is.
+
+Test: `messenger::server::dispatcher::tests::a_refusal_waits_for_the_messages_on_its_senders_lane`
+(`lib/velo/src/messenger/server/dispatcher.rs`).

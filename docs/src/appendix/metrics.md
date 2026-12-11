@@ -83,16 +83,15 @@ This page lists every Prometheus metric family that `VeloMetrics` registers. The
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
-| `velo_rendezvous_operations_total` | counter | `operation`, `outcome` | Rendezvous operations observed by Velo. |
+| `velo_rendezvous_operations_total` | counter | `operation`, `outcome` | Rendezvous operations observed by Velo. `operation` is `register`, `get` (a `get` or a `take`), `release` or `ref`. |
 | `velo_rendezvous_operation_duration_seconds` | histogram | `operation`, `outcome` | Duration of rendezvous operations. |
 | `velo_rendezvous_bytes_total` | counter | `operation` | Total bytes transferred via rendezvous. |
 | `velo_rendezvous_active_slots` | gauge | — | Number of data slots currently staged in the rendezvous registry. |
-| `velo_rendezvous_chunked_leases_reaped_total` | counter | — | Chunked leases force-released after their deadline passed, because no pull renewed them and their consumer did not end them. A reap is a release, so it can free the owner's data. |
+| `velo_rendezvous_attaches_expired_total` | counter | — | Attaches the owner's sweep ended at their deadline. Non-zero means that readers neither renewed nor ended their attaches: a reader stopped, or its done never reached the owner. A reference that reaches its deadline is not counted. |
 | `velo_rdma_registered_bytes` | gauge | — | Bytes currently registered for RDMA: the arena, from build until teardown. |
 | `velo_rdma_registrations_total` | counter | `kind` | RDMA memory registrations performed by Velo. `kind` is `arena`. |
-| `velo_rdma_live_regions` | gauge | — | Memory regions the RDMA backend currently holds registered. |
+| `velo_rdma_live_regions` | gauge | — | Memory regions the RDMA backend currently holds registered: one per arena, from build until teardown. Instances on one `VeloMetrics` add up. |
 | `velo_rdma_arena_bytes` | gauge | `tier` | Size of the RDMA arena, by the pages asked for: `thp` or `base`. Instances on one `VeloMetrics` add up. |
 | `velo_rdma_arena_huge_page_bytes` | gauge | — | Bytes of the RDMA arena that huge pages back, read from smaps at build. Instances on one `VeloMetrics` add up. |
-| `velo_rendezvous_rdma_path_total` | counter | `path`, `reason` | Rendezvous path decisions, by the path chosen and the reason. Owner and consumer both record, so one transfer can count more than once. |
-| `velo_rendezvous_rdma_get_duration_seconds` | histogram | — | Duration of the RDMA GET inside a rendezvous get, excluding the acquire round trip. |
-| `velo_rendezvous_rdma_leases_reaped_total` | counter | — | RDMA leases force-released after their deadline passed, by the owner-side RDMA reaper or by the store's sweep. A chunked lease's reap is counted on `velo_rendezvous_chunked_leases_reaped_total`. |
+| `velo_rendezvous_rdma_path_total` | counter | `path`, `reason` | Rendezvous path decisions, by the path chosen and the reason. Owner and reader both record, so one read can count more than once. |
+| `velo_rendezvous_rdma_get_duration_seconds` | histogram | — | Duration of the RDMA GET inside a rendezvous get, excluding the attach round trip. |

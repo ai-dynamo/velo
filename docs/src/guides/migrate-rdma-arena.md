@@ -11,7 +11,7 @@ velo 0.23.0 maps one RDMA arena per instance at build and registers it once. The
 
 | 0.22 | 0.23.0 |
 |---|---|
-| `velo.register_external_memory(ptr, len)` or `velo.register_owned(buf)`, then `velo.register_data_in_region(&guard, range)` | `velo.register_data_pinned(bytes).await`, with the bytes of the range. It copies them into the arena. |
+| `velo.register_external_memory(ptr, len)` or `velo.register_owned(buf)`, then `velo.register_data_in_region(&guard, range)` | `velo.data_anchor_buf(len)`, then copy the bytes of the range into it and call `seal()`. The bytes are copied into the arena once. |
 | `RegionGuard`, `RegionWatch`, `Deregistered`, `RegisterOwnedError` | None. |
 | `RdmaError::BudgetExceeded` from `alloc_pinned_writer` when the pool could not grow | `RdmaError::ArenaFull { requested, arena_bytes }` |
 | `RdmaError::NotOwned` | None. |
@@ -24,7 +24,10 @@ let end = usize::try_from(range.end)?;
 let bytes = buf
     .get(start..end)
     .ok_or_else(|| anyhow::anyhow!("the range is outside the buffer"))?;
-let handle = velo.register_data_pinned(bytes).await;
+let mut staged = velo.data_anchor_buf(bytes.len());
+staged.copy_from_slice(bytes);
+let anchor = staged.seal();
+let handle = anchor.handle();
 ```
 
 `RdmaError::NotConfigured` now also means that the arena size is zero, that the arena did not map, or that the instance has shut down.
@@ -41,7 +44,8 @@ let handle = velo.register_data_pinned(bytes).await;
 
 ## Behavior
 
-- `build` maps the arena, so a transparent send takes the RDMA path from the first one. A `register_data_pinned` call at startup to map the first arena is no longer needed.
+- `build` maps the arena, so a transparent send takes the RDMA path from the first one. A staging call at startup to map the first arena is no longer needed.
+- A transparent send that stages its payload now copies it into the arena inside `send_message`, which is synchronous. Before, a process that staged only transparent sends had no arena, and it kept the `Bytes` with no copy. On one host with the source in cache, the copy took 10 µs at 1 MiB and 2.33 ms at 64 MiB (see [Holds against leases on one host](../operations/rdma-performance.md#holds-against-leases-on-one-host)).
 - Each instance faults its whole arena in at build: 64 MiB of resident memory by default, and locked memory on an RDMA NIC. Size it with `rdma_arena_bytes`, and give a process that runs many instances a smaller arena.
 - A payload that the arena has no room for is staged on the heap and read chunked. See [the limitation](../appendix/limitations.md#a-payload-larger-than-the-arenas-free-room-is-read-chunked).
 - Shutdown no longer copies pinned slots to the heap. A `PinnedBuf` held across shutdown stays readable until it drops.

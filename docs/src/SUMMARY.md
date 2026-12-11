@@ -27,6 +27,7 @@
 - [Move to the public paths of 0.23.0](guides/migrate-public-paths.md)
 - [Move to the rendezvous handle of 0.23.0](guides/migrate-rendezvous-handle.md)
 - [Move to the fixed RDMA arena of 0.23.0](guides/migrate-rdma-arena.md)
+- [Move to the rendezvous holds of 0.23.0](guides/migrate-rendezvous-holds.md)
 - [Move a hub extension to 0.23.0](guides/migrate-hub-extensions.md)
 - [Write an out-of-tree transport](guides/out-of-tree-transport.md)
 - [Tune batched streaming](guides/tune-batched-streaming.md)

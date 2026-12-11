@@ -422,9 +422,10 @@ async fn a_per_stream_transport_retires_once_its_terminal_is_written() {
 /// bytes stay staged on the producer until the consumer pulls them. `Sent`
 /// does not wait for that pull: it resolves when the handle's batch is
 /// admitted, while the producer still holds the item. This is the documented
-/// limitation; a shutdown right after `Sent` can cut such an item, because
-/// the drain does not wait for the pull either. A later fix shows up here as
-/// a change to what this test asserts.
+/// limitation. Shutdown waits for the pull, but only until the item's
+/// reference ends, 60 s after the send by default, or until the cutoff of
+/// `Timeout(d)`. So a shutdown right after `Sent` can still cut the item. A
+/// later fix shows up here as a change to what this test asserts.
 ///
 /// The consumer runs on a runtime of its own, with one worker, and that worker
 /// is held while the item is sent, so the consumer cannot pull it. An earlier

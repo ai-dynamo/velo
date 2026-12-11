@@ -8,27 +8,28 @@ one line and link here, so the two do not drift.
 ## `Sent` while a staged item is still held
 
 **What happens.** `StreamSender::retired()` resolves `Retirement::Sent` while
-the producer's node still holds an item of the stream. A graceful shutdown
-right after `Sent` can cut that item, and the consumer reads a broken stream
-instead of it.
+the producer's node still holds an item of the stream. A shutdown under
+`ShutdownPolicy::Timeout(d)` that ends before the consumer reads the item
+cuts it, and the consumer reads a broken stream instead of it.
 
 **When.** Over the messenger mux, for an item larger than the eager budget:
 the smaller of the transport's frame limit and the stager's threshold
 (`Velo::staging_threshold()`, 256 KiB), less the message
 envelope.
 
-**Why.** Such an item leaves the producer as a handle. Its bytes stay staged
-in the producer's rendezvous store until the consumer pulls them. `Sent` is
-reported when the batch that carries the handle is admitted by the transport,
-and the drain of `Velo::shutdown` counts requests in flight, not staged
-payloads, so neither waits for the pull.
+**Why.** Such an item leaves the producer as a token. Its bytes stay staged
+in the producer's rendezvous store until the consumer reads them. `Sent` is
+reported when the batch that carries the token is admitted by the transport.
+Shutdown waits for the read, but only until the item's reference ends, 60 s
+after the send by default, or until the cutoff of `Timeout(d)`. See
+[Shutdown ordering](../concepts/rendezvous.md#shutdown-ordering).
 
 **Workaround.** Keep stream items under the eager budget, or wait for the
 consumer's own acknowledgement before shutting down.
 
 **Lifted by.** Not scheduled. The test
 `sent_resolves_while_a_staged_item_is_still_held` in
-`lib/velo/tests/streaming/retired.rs` pins the behaviour; a fix changes what
+`lib/velo/tests/streaming/retired.rs` pins the behaviour. A fix changes what
 that test asserts.
 
 ## QUIC discards queued frames at teardown
@@ -126,66 +127,39 @@ and the slowest peer's read rate, and give the drain its own time through
 
 **Lifted by.** Not scheduled.
 
-## A staged payload without a deadline can stay staged
+## Shutdown waits for a read that no longer runs
 
-**What happens.** The sender keeps a staged payload until the sender shuts
-down when nobody fetches and releases it, and nothing gives it a deadline.
+**What happens.** `Velo::shutdown` with `ShutdownPolicy::WaitForever` waits
+for the holds of this instance's anchors after the messenger drain. A hold
+whose reader is gone keeps the wait going until the hold's deadline: up to
+30 s for a read whose reader left, and up to 60 s for a large message that
+no receiver reads. Under `Timeout(d)`, both end at the cutoff.
 
-**When.** The message of a send without a `.timeout` never reaches a
-receiver (including a send whose `SendOutcome::Pending` admission later
-fails), or the receiver stops before it sends `_rv_acquire`. Also an RDMA
-backend GET with no timeout of its own, which keeps renewing its lease while
-the GET task runs. Also a lease that nobody ends on a sender whose chunked
-leases have no deadline: a sender older than velo 0.23.0 gives none to a
-fetch without a bound, and `chunked_lease_timeout(Duration::MAX)` gives
-none at all. A fetch that gives up, a `get` cancelled before its acquire
-answer, and a lost acquire answer each leave such a lease.
+**When.**
 
-**Why.** Only the receiver's `release`, or the reap of its lease, frees a
-transparently staged payload. A time-to-live comes only from a call's
-`.timeout`, and a lease exists only once the receiver sends `_rv_acquire`.
+- A reader shuts down while one of its reads runs, or its process dies. The
+  owner waits for the read's attach until its deadline, the attach timeout.
+- A large message that no receiver reads: the receiver died, the message was
+  lost, or a draining receiver refused it. The `ShuttingDown` echo of a
+  refusal fails a waiting caller at once, but it does not drop the
+  message's reference.
 
-**Workaround.** Give large calls a `.timeout`. It gives their payloads a
-time-to-live. A fire-and-forget send has no response to time out, so a
-timeout on it gives its payload no time-to-live. Send a large payload that
-must not stay staged as a call with a `.timeout`.
+**Why.** The owner cannot tell a slow reader from one that left. An attach
+ends at the reader's done or at its deadline, and a reader that shuts down
+sends no done for a read that still runs, because its transports are gone.
+The reference of a large message ends when a receiver takes it, or at its
+deadline: what is left of the send's timeout, or the hand-off timeout.
 
-**Lifted by.** Not scheduled. A default time-to-live for transparently staged
-payloads would lift it, but it would also fail a fetch that is slower than
-that time.
+**Workaround.** Finish or cancel reads before shutdown: a cancelled read
+sends its done. Give large calls a `.timeout`, which bounds their reference.
+Lower `VeloBuilder::rendezvous_attach_timeout` or
+`VeloBuilder::rendezvous_handoff_timeout`, or shut down with
+`ShutdownPolicy::Timeout(d)`.
 
-## A reap can free the owner's data
-
-**What happens.** The owner reaps a reader's lease, and the reap drops the
-owner's own reference. The owner's data is freed while the owner still holds
-its handle. A later `get` of the handle fails, and the owner's
-`unregister_data` returns `false`. The owner counts each reap on
-`velo_rendezvous_chunked_leases_reaped_total` or
-`velo_rendezvous_rdma_leases_reaped_total`, and logs one warning for each
-sweep that reaps leases.
-
-**When.** A reader holds a remote lease idle past its deadline and took no
-reference with `ref_handle`. The deadline of a chunked lease is the owner's
-`chunked_lease_timeout`, 30 s by default, after the last pull. The deadline
-of an RDMA lease is the RDMA config's `lease_timeout` after the last
-renewal. It happens to a `get` caller that keeps its lease, and to a lease
-whose reader stopped or never got the acquire answer.
-
-**Why.** A reap ends a lease as a release: it drops the read lock and one
-reference. The owner does not record who took each reference, so the reap
-cannot drop the reader's own. A reap that detached instead would leave the
-reference of a reader that called `ref_handle` and then stopped, and that
-slot would outlive the owner. See
-[Leases and deadlines](../concepts/rendezvous.md#leases-and-deadlines).
-
-**Workaround.** End a lease soon after `get` returns. The bytes that `get`
-returned are the reader's copy, and a reap does not change them. A reader
-that must keep a lease idle takes a reference with `ref_handle` first. An
-owner can give chunked leases no deadline with
-`chunked_lease_timeout(Duration::MAX)`.
-
-**Lifted by.** Not scheduled. An owner that records which worker took each
-reference could make a reap drop only that worker's reference.
+**Lifted by.** Not scheduled. A reader that sends a done for each running
+read before its transports close would lift the first case. An owner that
+drops a message's reference at the `ShuttingDown` echo would lift the
+refused message.
 
 ## A reply that its transport refuses is not answered
 
@@ -194,6 +168,8 @@ reference could make a reap drop only that worker's reference.
 **When.** In three cases. The transport reports no frame limit (`Transport::max_message_size` returns `None`) and then refuses a frame for its size: gRPC and ZMQ report none. Or the transport's limit falls after the responder checked the reply against it: NATS reads a new limit from the server when it reconnects, and UCX takes a peer's limit from the peer's newest registration. Or the transport has a second limit that it does not report: UCX also caps the header alone (`max_am_header`, about 8 KiB), and a reply echoes its request's headers in its header.
 
 **Why.** The responder checks each reply against the limit that the transport reports, just before the send ([Replies follow the request](../concepts/transports.md#replies-follow-the-request)). The check and the send are two calls. A refusal after the check comes back as text through the error handler, which cannot tell a size refusal from a lost connection, and holds nothing to answer the caller with.
+
+An `_rv_attach` whose answer is refused this way has made its attach. The attach holds the payload, and a `WaitForever` shutdown of its owner, until its deadline: the attach timeout, 30 s by default.
 
 **Workaround.** Give calls a `.timeout`. Keep replies under the smallest frame limit of the transports that carry them.
 
@@ -217,7 +193,7 @@ reference could make a reap drop only that worker's reference.
 
 **When.** One `InstanceId` is registered with the records of two processes. For the capability, the second is a velo release before routed-fetch support. Normal operation assigns a fresh `InstanceId` to every process, and the capabilities of a process are fixed in its build.
 
-**Why.** In-tree transports bind an endpoint when opening a connection rather than closing live connections during `Transport::register`. A record without capabilities is what `PeerInfo::new` makes, and a caller can register one after the complete record. If it removed the capability, each named send over the threshold to that peer would fail with `WouldStage`. As a backstop, an older receiver cannot parse `<handle>@<key>` in `_rv`, so it fetches nothing and answers a unary or ack/nack call with a resolve error.
+**Why.** In-tree transports bind an endpoint when opening a connection rather than closing live connections during `Transport::register`. A record without capabilities is what `PeerInfo::new` makes, and a caller can register one after the complete record. If it removed the capability, each named send over the threshold to that peer would fail with `WouldStage`. As a backstop, an older receiver cannot parse `<token>@<key>` in `_rv`, so it fetches nothing and answers a unary or ack/nack call with a resolve error.
 
 **Workaround.** Unregister the `InstanceId` before you register it for another process. `unregister_peer` closes the peer's connections, and the next registration starts from its own record.
 
@@ -235,12 +211,12 @@ reference could make a reap drop only that worker's reference.
 
 ## No RDMA rendezvous over a TCP-only lane
 
-**What happens.** A rendezvous transfer to a peer that UCX reaches only over
-TCP moves over the chunked path, not by RDMA GET. The first transfer to the
+**What happens.** A rendezvous read from a peer that UCX reaches only over
+TCP moves over the chunked path, not by RDMA GET. The first read from the
 peer tries a GET. UCX refuses it and logs `No zero-copy protocol found for
-get into host from host` at ERROR level, and the consumer falls back
-(`get_failed`). Later transfers to the same peer do not offer RDMA
-(`no_native_get`).
+get into host from host` at ERROR level, and the reader reads every byte by
+chunks under the same attach (`get_failed`). Later reads from the same peer
+do not offer RDMA (`no_native_get`).
 
 **When.** UCX has no native GET to the peer: `UCX_TLS=tcp`, or two processes
 on one host with no RC lane, because shared-memory lanes are not eligible
@@ -252,18 +228,18 @@ during the reply. A crashed puller is enough. Velo therefore turns the
 emulation off. See
 [Software RMA is off](../development/rdma-design.md#software-rma-is-off).
 
-**What it costs.** Counted for one transfer of 1 MiB + 7 B by
+**What it costs.** Counted for one read of 1 MiB + 7 B by
 `the_cost_of_a_transfer_over_a_tcp_only_lane` in
 `lib/velo/tests/rendezvous_rdma.rs`, and from the UCX 1.22 source:
 
 | | Software GET (before) | Chunked (now) |
 |---|---|---|
-| velo frames | 2: acquire and its answer | 8: acquire and its answer, then 3 pulls of 512 KiB and their answers |
+| velo frames | 4: the attach and the done, and their answers | 10: the attach, 3 pulls of 512 KiB and the done, and their answers |
 | UCX messages for the payload | 1 GET request and about 129 replies of 8 KiB (`UCX_TCP_TX_SEG_SIZE`) | the 3 chunk answers, each sent as an Active Message |
-| User-space copies of each payload byte, `get` | 3: the owner packs each reply, UCX unpacks it into the consumer's arena buffer, and velo copies it out | 4 or 5: the owner copies the chunk out of its pinned slot, UCX packs it if it uses bcopy, UCX joins the fragments of the 512 KiB message (`ucp_am_copy_data_fragment`), the receiving transport copies it into a `Bytes`, and the consumer copies it into the result |
+| User-space copies of each payload byte, `.bytes()` | 3: the owner packs each reply, UCX unpacks it into the reader's arena buffer, and velo copies it out | 4 or 5: the owner copies the chunk out of its anchor, UCX packs it if it uses bcopy, UCX joins the fragments of the 512 KiB message (`ucp_am_copy_data_fragment`), the receiving transport copies it into a `Bytes`, and the reader copies it into the result |
 
-The first transfer to a peer also pays one acquire with a descriptor that is
-not used, and one detach.
+The first read from a peer also gets an arena place that it cannot use, and
+its done waits for the owner's answer, because it posted a GET.
 
 **Workaround.** Use a lane with GET in hardware, such as InfiniBand or RoCE.
 A TCP-only deployment that accepts the abort risk can set
@@ -284,22 +260,22 @@ emulation can be turned back on. The test
 
 ## A payload larger than the arena's free room is read chunked
 
-**What happens.** `register_data_pinned` and a transparent send stage a
-payload on the heap when the arena has no room for it, and a peer reads it
-chunked. The owner counts `pool_exhausted`. A consumer whose arena has no
-room for the payload offers no RDMA and reads it chunked, and counts
-`pool_exhausted` too.
+**What happens.** `data_anchor` and a transparent send stage a payload on the
+heap when the arena has no room for it, and a peer reads it chunked. The
+owner counts `pool_exhausted`. A reader whose arena has no room for the
+payload offers no RDMA and reads it chunked, and counts `pool_exhausted`
+too.
 
 **When.** The payload is larger than `arena_bytes` (64 MiB by default), or
-larger than the room that live slots and buffers leave in the arena.
+larger than the room that live anchors and buffers leave in the arena.
 
 **Why.** The arena does not grow. A pool that grew by arenas and unmapped
 the empty ones could unmap an arena under a late GET. See
 [Memory registration](../concepts/rendezvous.md#memory-registration).
 
 **Workaround.** Raise `VeloBuilder::rdma_arena_bytes`, within
-`registered_bytes_budget` and the memlock limit. Release handles as soon as
-their readers are done.
+`registered_bytes_budget` and the memlock limit. Drop anchors, and release
+references, as soon as their readers are done.
 
 **Lifted by.** A registration of its own for a large object, deregistered
 only when no reader can reach it.

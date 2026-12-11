@@ -76,7 +76,7 @@ use super::worker::{Cmd, RegionKeepalive, RmaGetCmd, WorkerShared};
 
 /// Largest packed rkey this side will accept.
 ///
-/// Bounds the copy and the pre-parse loop. Descriptors are velo-authored and a
+/// Bounds the copy and the pre-parse loop. Arena keys are velo-authored and a
 /// real packed rkey is tens of bytes even with several memory domains, so a blob
 /// past this size is malformed by definition.
 pub(crate) const MAX_PACKED_RKEY: usize = 1024;

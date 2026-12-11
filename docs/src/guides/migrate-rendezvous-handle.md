@@ -11,7 +11,7 @@ velo 0.23.0 changes `DataHandle`. A handle names its owner's `InstanceId`, a UUI
 
 | 0.22 | 0.23.0 |
 |---|---|
-| `DataHandle::pack(worker, id)` | None. Only the owner makes a handle: `register_data` and the other staging calls return one. |
+| `DataHandle::pack(worker, id)` | None. Only the owner makes a handle: `velo.data_anchor(bytes).handle()`. |
 | `handle.worker_id()`, `handle.unpack().0` | `handle.owner()`, an `InstanceId`. `handle.owner().worker_id()` gives the `WorkerId`. |
 | `handle.unpack().1` | `handle.id()`, a `Uuid`. |
 | `handle.as_u128()`, `DataHandle::from_u128(raw)` | `handle.to_string()` and `text.parse::<DataHandle>()`, or serde. |
@@ -19,7 +19,7 @@ velo 0.23.0 changes `DataHandle`. A handle names its owner's `InstanceId`, a UUI
 
 `parse` returns a `ParseHandleError`. Its `Legacy` variant means that the text is a 0.22 handle.
 
-With the `test-helpers` feature, `Velo::staged_payload_len` takes the `DataHandle` instead of the anchor's id, and `RvAcquireRequest.handle` is a `DataHandle`, so `handle.to_handle()` becomes `handle`.
+With the `test-helpers` feature, `Velo::staged_payload_len` takes the `DataHandle` instead of the anchor's id. `RvAcquireRequest` is gone, and `RvAttachRequest::handle()` returns a `DataHandle`.
 
 ## Peers
 
