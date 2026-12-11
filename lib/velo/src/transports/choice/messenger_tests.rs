@@ -1451,6 +1451,47 @@ async fn an_acquire_needs_room_for_its_answer_on_the_reply_transport() {
     );
 }
 
+/// The transport's limit is for sends to the peer, including the grant reply.
+#[tokio::test]
+#[ignore = "the reference is still live after the grant is replaced by an error"]
+async fn review_a_handoff_needs_room_for_the_grant_before_adding_a_reference() {
+    use crate::messenger::common::events::Outcome;
+    use crate::messenger::common::responses::decode_response_header;
+    use crate::rendezvous::handlers::holds::{REF_ADD, create_rv_ref_add_handler};
+    use crate::rendezvous::protocol::RvRefAddRequest;
+    use crate::rendezvous::store::{DataStore, SlotBody};
+
+    let node = node_with_narrow(&["wide", "narrow"], 64).await;
+    let store = Arc::new(DataStore::new());
+    let handle = store.insert_anchor(SlotBody::InMemory(Bytes::from_static(b"a")));
+    node.messenger
+        .register_streaming_handler(create_rv_ref_add_handler(Arc::clone(&store)))
+        .unwrap();
+    let message = ActiveMessage {
+        metadata: MessageMetadata::new_unary(unary_id(node.peer), REF_ADD.to_owned(), None),
+        payload: Bytes::from(
+            serde_json::to_vec(&RvRefAddRequest {
+                handle,
+                ttl_ms: 60_000,
+            })
+            .unwrap(),
+        ),
+    };
+    let (header, payload, _) = crate::messenger::client::encode_outbound(message, None).unwrap();
+    node.narrow.deliver((header, payload));
+    reaches(|| node.narrow.sent_count(), 1).await;
+
+    let (_, header, _) = node.narrow.sent.lock().unwrap()[0].clone();
+    let (id, outcome, _) = decode_response_header(header).unwrap();
+    assert_eq!(id, unary_id(node.peer));
+    assert!(matches!(outcome, Outcome::Error));
+    assert_eq!(
+        store.ref_count(handle.id()),
+        0,
+        "the caller received no grant to release"
+    );
+}
+
 /// A peer's routed-fetch support lets a named call stage its payload, never
 /// its `_hello`: the call is refused as it is for a peer without the support.
 #[tokio::test]
