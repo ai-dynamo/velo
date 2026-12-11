@@ -69,7 +69,7 @@ fn done_request(handle: DataHandle, attach_id: HoldId, outcome: ReadOutcome) -> 
 }
 
 fn add_ref(store: &Arc<DataStore>, handle: DataHandle, ttl_ms: u64) -> Answer<RefGrant> {
-    serve_ref_add(store, &RvRefAddRequest { handle, ttl_ms })
+    serve_ref_add(store, &RvRefAddRequest { handle, ttl_ms }, None).unwrap()
 }
 
 fn ms(d: Duration) -> u64 {
@@ -279,6 +279,37 @@ fn an_attach_answer_that_cannot_fit_its_route_makes_nothing() {
 
     let unbounded = granted(serve_attach(&store, &attach_request(handle), None, false).unwrap());
     assert_eq!(unbounded.chunk_size, DEFAULT_CHUNK_SIZE);
+}
+
+/// The owner sizes a reference grant with the room its reply route has,
+/// before it adds the reference, as it does an attach answer. A route too
+/// small for the grant is refused and nothing is added. A route with exactly
+/// the room for the widest grant gets it.
+#[test]
+fn a_reference_grant_that_cannot_fit_its_route_adds_nothing() {
+    let store = Arc::new(DataStore::new());
+    let handle = staged(&store, 1);
+    let ttl = Duration::from_secs(60);
+    let request = RvRefAddRequest {
+        handle,
+        ttl_ms: ms(ttl),
+    };
+    let widest = RefGrant {
+        ref_id: new_hold_id(),
+        deadline_ms: ms(ttl),
+    };
+    let room = serde_json::to_vec(&Answer::Ok(&widest)).unwrap().len();
+
+    let err = serve_ref_add(&store, &request, Some(room - 1)).unwrap_err();
+    assert!(err.to_string().contains("reference grant"), "{err}");
+    assert_eq!(store.ref_count(handle.id()), 0);
+    assert!(!store.holds_pending(), "a refused grant filed a deadline");
+
+    let answer = serve_ref_add(&store, &request, Some(room)).unwrap();
+    let encoded = serde_json::to_vec(&answer).unwrap().len();
+    assert!(encoded <= room, "{encoded} bytes in a room of {room}");
+    assert!(answer.is_ok());
+    assert_eq!(store.ref_count(handle.id()), 1);
 }
 
 /// A chunk pull answers the chunk's bytes at the attach's chunk size, the

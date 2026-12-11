@@ -1451,10 +1451,13 @@ async fn an_acquire_needs_room_for_its_answer_on_the_reply_transport() {
     );
 }
 
-/// The transport's limit is for sends to the peer, including the grant reply.
+/// A handoff is refused before its reference exists when the reply route
+/// has no room for the grant. The transport's limit covers the grant reply
+/// too. The handler added the reference first, the messenger then replaced
+/// the grant with an error, and the caller had no id to release: the bytes
+/// stayed held for the reference's whole time to live.
 #[tokio::test]
-#[ignore = "the reference is still live after the grant is replaced by an error"]
-async fn review_a_handoff_needs_room_for_the_grant_before_adding_a_reference() {
+async fn a_handoff_needs_room_for_the_grant_before_adding_a_reference() {
     use crate::messenger::common::events::Outcome;
     use crate::messenger::common::responses::decode_response_header;
     use crate::rendezvous::handlers::holds::{REF_ADD, create_rv_ref_add_handler};

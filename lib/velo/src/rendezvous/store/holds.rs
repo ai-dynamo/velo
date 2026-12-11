@@ -369,16 +369,17 @@ impl DataStore {
         dropped
     }
 
-    /// Add a handed-off reference that ends at `now + ttl`, with `ttl` cut
-    /// to [`MAX_REF_TTL`]. Needs a live reference: a hidden anchor answers
-    /// `NotFound`.
+    /// Add the handed-off reference `id`, which ends at `now + ttl`, with
+    /// `ttl` cut to [`MAX_REF_TTL`]. Needs a live reference: a hidden anchor
+    /// answers `NotFound`. The caller makes the id, so it can size the answer
+    /// that carries it before the reference exists.
     pub(crate) fn add_ref(
         self: &Arc<Self>,
         handle: &DataHandle,
+        id: HoldId,
         ttl: Duration,
     ) -> Result<(HoldId, Instant), HandleRefusal> {
         let not_found = HandleRefusal::NotFound { handle: *handle };
-        let id = new_hold_id();
         let (deadline, now) = {
             let mut anchor = self.anchor_mut(handle)?.ok_or(not_found)?;
             let now = self.clock.now();

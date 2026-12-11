@@ -141,7 +141,7 @@ fn a_call_that_waited_for_the_entry_uses_the_time_it_got_it() {
     let hidden = || {
         let store = store();
         let handle = stage(&store, 1);
-        store.add_ref(&handle, ATTACH).unwrap();
+        store.add_ref(&handle, new_hold_id(), ATTACH).unwrap();
         store.release_owner_hold(handle.id());
         store.clock().advance(ATTACH * 3 / 4);
         waited(&store);
@@ -149,7 +149,7 @@ fn a_call_that_waited_for_the_entry_uses_the_time_it_got_it() {
     };
     let (owner, handle) = hidden();
     assert!(matches!(
-        owner.add_ref(&handle, ATTACH),
+        owner.add_ref(&handle, new_hold_id(), ATTACH),
         Err(HandleRefusal::NotFound { .. })
     ));
     let (owner, handle) = hidden();
@@ -166,7 +166,7 @@ fn a_call_that_waited_for_the_entry_uses_the_time_it_got_it() {
     // The reference ends during the wait: no renewal.
     let owner = store();
     let handle = stage(&owner, 1);
-    let (reference, _) = owner.add_ref(&handle, ATTACH).unwrap();
+    let (reference, _) = owner.add_ref(&handle, new_hold_id(), ATTACH).unwrap();
     owner.clock().advance(ATTACH * 3 / 4);
     waited(&owner);
     assert_eq!(owner.renew_ref(&handle, reference, ATTACH), Ok(None));
@@ -205,7 +205,9 @@ fn a_call_that_waited_for_the_entry_uses_the_time_it_got_it() {
 fn a_retried_done_gets_the_recorded_verdict() {
     let store = store();
     let handle = stage(&store, 8192);
-    let (r, _) = store.add_ref(&handle, Duration::from_secs(60)).unwrap();
+    let (r, _) = store
+        .add_ref(&handle, new_hold_id(), Duration::from_secs(60))
+        .unwrap();
     let attach = terms(true);
     store.attach(&handle, attach).unwrap();
 
@@ -250,7 +252,7 @@ fn a_retried_done_gets_the_recorded_verdict() {
 fn a_conflicting_done_changes_nothing() {
     let store = store();
     let handle = stage(&store, 1);
-    let (reference, _) = store.add_ref(&handle, ATTACH * 6).unwrap();
+    let (reference, _) = store.add_ref(&handle, new_hold_id(), ATTACH * 6).unwrap();
     let attach = terms(true);
     store.attach(&handle, attach).unwrap();
 
@@ -292,8 +294,12 @@ fn a_receipt_does_not_answer_for_another_anchor() {
 fn a_second_release_and_an_unknown_release_change_nothing() {
     let store = store();
     let handle = stage(&store, 4096);
-    let (r, _) = store.add_ref(&handle, Duration::from_secs(60)).unwrap();
-    let (kept, _) = store.add_ref(&handle, Duration::from_secs(60)).unwrap();
+    let (r, _) = store
+        .add_ref(&handle, new_hold_id(), Duration::from_secs(60))
+        .unwrap();
+    let (kept, _) = store
+        .add_ref(&handle, new_hold_id(), Duration::from_secs(60))
+        .unwrap();
 
     store.drop_ref(&handle, r).unwrap();
     store.drop_ref(&handle, r).unwrap();
@@ -323,7 +329,7 @@ fn the_last_attach_frees_an_anchor_with_no_reference() {
         Err(HandleRefusal::NotFound { .. })
     ));
     assert!(matches!(
-        store.add_ref(&handle, ATTACH),
+        store.add_ref(&handle, new_hold_id(), ATTACH),
         Err(HandleRefusal::NotFound { .. })
     ));
     assert!(matches!(
@@ -347,7 +353,9 @@ fn the_last_attach_frees_an_anchor_with_no_reference() {
 fn the_sweep_ends_an_expired_attach_and_never_a_reference() {
     let store = store();
     let handle = stage(&store, 4096);
-    let (r, _) = store.add_ref(&handle, Duration::from_secs(60)).unwrap();
+    let (r, _) = store
+        .add_ref(&handle, new_hold_id(), Duration::from_secs(60))
+        .unwrap();
     store.release_owner_hold(handle.id());
     let attach = terms(true);
     store.attach(&handle, attach).unwrap();
@@ -393,7 +401,7 @@ fn the_sweep_ends_an_expired_attach_and_never_a_reference() {
 fn an_idle_store_forgets_a_released_reference() {
     let store = store();
     let handle = stage(&store, 1);
-    let (reference, _) = store.add_ref(&handle, MAX_REF_TTL).unwrap();
+    let (reference, _) = store.add_ref(&handle, new_hold_id(), MAX_REF_TTL).unwrap();
     store.drop_ref(&handle, reference).unwrap();
     store.release_owner_hold(handle.id());
     assert_eq!((store.anchor_count(), store.receipt_count()), (0, 0));
@@ -418,7 +426,7 @@ fn a_sweep_takes_each_anchor_once() {
     let store = store();
     let busy = stage(&store, 1);
     for _ in 0..64 {
-        store.add_ref(&busy, ATTACH * 100).unwrap();
+        store.add_ref(&busy, new_hold_id(), ATTACH * 100).unwrap();
         store.attach(&busy, terms(true)).unwrap();
     }
     let quiet = stage(&store, 1);
@@ -447,7 +455,7 @@ fn released_references_leave_no_keys_on_a_live_anchor() {
     let store = store();
     let handle = stage(&store, 1);
     for _ in 0..100 {
-        let (reference, _) = store.add_ref(&handle, MAX_REF_TTL).unwrap();
+        let (reference, _) = store.add_ref(&handle, new_hold_id(), MAX_REF_TTL).unwrap();
         store.drop_ref(&handle, reference).unwrap();
     }
     store.clock().advance(HOLD_HORIZON + MS);
@@ -463,7 +471,7 @@ fn a_long_reference_is_filed_again_until_its_deadline() {
     let store = store();
     let handle = stage(&store, 1);
     let ttl = HOLD_HORIZON * 3;
-    store.add_ref(&handle, ttl).unwrap();
+    store.add_ref(&handle, new_hold_id(), ttl).unwrap();
     store.clock().advance(HOLD_HORIZON + MS);
     sweep(&store);
     assert_eq!(store.ref_count(handle.id()), 1);
@@ -609,7 +617,9 @@ async fn a_chunk_copy_keeps_its_arena_range_until_it_has_its_bytes() {
 fn a_complete_chunk_read_drops_its_reference_after_its_attach_expired() {
     let store = store();
     let handle = stage(&store, 4096);
-    let (r, _) = store.add_ref(&handle, Duration::from_secs(60)).unwrap();
+    let (r, _) = store
+        .add_ref(&handle, new_hold_id(), Duration::from_secs(60))
+        .unwrap();
     store.release_owner_hold(handle.id());
     let attach = terms(false);
     store.attach(&handle, attach).unwrap();
@@ -640,7 +650,7 @@ fn a_complete_chunk_read_drops_its_reference_after_its_attach_expired() {
 fn renewing_a_reference_resets_its_ttl() {
     let store = store();
     let handle = stage(&store, 1);
-    let (reference, _) = store.add_ref(&handle, ATTACH * 6).unwrap();
+    let (reference, _) = store.add_ref(&handle, new_hold_id(), ATTACH * 6).unwrap();
     store.release_owner_hold(handle.id());
     assert!(
         store
@@ -662,7 +672,9 @@ fn renewing_a_reference_resets_its_ttl() {
 fn an_abandoned_read_keeps_its_reference() {
     let store = store();
     let handle = stage(&store, 4096);
-    let (r, _) = store.add_ref(&handle, Duration::from_secs(60)).unwrap();
+    let (r, _) = store
+        .add_ref(&handle, new_hold_id(), Duration::from_secs(60))
+        .unwrap();
     let attach = terms(true);
     store.attach(&handle, attach).unwrap();
     assert_eq!(
@@ -758,7 +770,9 @@ fn every_hold_call_refuses_another_instances_handle() {
     let not_mine = |r: Result<(), HandleRefusal>| matches!(r, Err(HandleRefusal::NotMine { .. }));
     assert!(not_mine(store.view_anchor(&foreign).map(drop)));
     assert!(not_mine(store.attach(&foreign, terms(true)).map(drop)));
-    assert!(not_mine(store.add_ref(&foreign, ATTACH).map(drop)));
+    assert!(not_mine(
+        store.add_ref(&foreign, new_hold_id(), ATTACH).map(drop)
+    ));
     assert!(not_mine(store.drop_ref(&foreign, new_hold_id())));
     assert!(not_mine(
         store.renew_ref(&foreign, new_hold_id(), ATTACH).map(drop)

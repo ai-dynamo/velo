@@ -290,20 +290,56 @@ fn serve_chunk(store: &DataStore, request: &RvChunkRequest) -> anyhow::Result<By
 /// Build the `_rv_ref_add` handler.
 pub(crate) fn create_rv_ref_add_handler(store: Arc<DataStore>) -> crate::Handler {
     crate::Handler::typed_unary(REF_ADD, move |ctx: crate::TypedContext<RvRefAddRequest>| {
-        Ok(serve_ref_add(&store, &ctx.input))
+        let room = super::reply_room(
+            ctx.msg.backend(),
+            ctx.sender_worker_id(),
+            crate::transports::choice::request_origin(),
+            crate::rendezvous::protocol::is_strict(ctx.headers.as_ref()),
+            ctx.headers.as_ref(),
+        )?;
+        serve_ref_add(&store, &ctx.input, room)
     })
+    .reads_origin()
     .strict_reply_when_marked()
     .build()
 }
 
-/// What the `_rv_ref_add` handler answers.
-fn serve_ref_add(store: &Arc<DataStore>, request: &RvRefAddRequest) -> Answer<RefGrant> {
+/// What the `_rv_ref_add` handler answers. `room` is the bytes the answer
+/// can take after the reply header, or `None` for no limit.
+///
+/// The answer is sized before the reference is added. An answer over the
+/// route's limit is replaced by an error reply that names no reference, and
+/// the reference would hold the bytes for its whole time to live with no
+/// holder to release it.
+fn serve_ref_add(
+    store: &Arc<DataStore>,
+    request: &RvRefAddRequest,
+    room: Option<usize>,
+) -> anyhow::Result<Answer<RefGrant>> {
     let ttl = Duration::from_millis(request.ttl_ms);
-    let (ref_id, deadline) = store.add_ref(&request.handle, ttl)?;
-    Ok(RefGrant {
+    let ref_id = new_hold_id();
+    // The widest the answer can be. The deadline sent is never later.
+    let widest = RefGrant {
         ref_id,
-        deadline_ms: millis_until(deadline, store.clock().now()),
-    })
+        deadline_ms: millis(ttl.min(crate::rendezvous::store::MAX_REF_TTL)),
+    };
+    if let Some(room) = room {
+        let needs = serde_json::to_vec(&Answer::Ok(&widest))?.len();
+        if needs > room {
+            anyhow::bail!(
+                "the reply route has {room} bytes after its header, less than the {needs} \
+                 bytes the reference grant for {} needs",
+                request.handle
+            );
+        }
+    }
+    Ok(store
+        .add_ref(&request.handle, ref_id, ttl)
+        .map(|(ref_id, deadline)| RefGrant {
+            ref_id,
+            deadline_ms: millis_until(deadline, store.clock().now()),
+        })
+        .map_err(Into::into))
 }
 
 /// Build the `_rv_ref_drop` handler.
