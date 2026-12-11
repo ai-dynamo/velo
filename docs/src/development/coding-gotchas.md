@@ -255,6 +255,15 @@ and end work that cannot finish while what it needs exists.
   the caller's hold on the destination with the operation. The completion
   callback lets it go, or teardown does after the destroy. A hold let go with
   the answer would give the range to the next allocation while UCX writes it.
+- Wait for work in flight with the count's own wake, not with samples of the
+  count. A sample misses the short zeros between the calls of a busy
+  handler. The rendezvous drain sampled the in-flight count every 100 ms, and
+  a handler busy 1 s at a time held `WaitForever` shutdown for 8 s or more.
+  `ShutdownState::wait_for_drain` wakes at each zero. After that wait, read
+  the holds again, because a handler in flight can stage a send as it
+  returns
+  (`rendezvous::shutdown_tests::a_busy_handler_does_not_hold_the_drain_after_the_last_hold`,
+  `rendezvous::shutdown_tests::a_message_sent_while_the_drain_waits_for_handlers_is_read`).
 
 **Failure.** The QUIC stream readers, on a child of the node-wide teardown
 token, woke before the connection task. A reader dropped its stream, the peer

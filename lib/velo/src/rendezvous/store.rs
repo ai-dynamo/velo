@@ -309,9 +309,12 @@ pub struct DataStore {
     hold_wheel: DeadlineWheel<holds::HoldKey>,
     /// The owner's clock for holds.
     clock: holds::Clock,
-    /// Set when shutdown starts its bounded drain. From then on no renewal
-    /// or pull moves a deadline, and a new attach ends by it.
+    /// Set when shutdown starts a bounded drain. From then on no renewal or
+    /// pull moves a deadline past it, and a new attach ends by it.
     cutoff: std::sync::OnceLock<Instant>,
+    /// Set when shutdown's drain has nothing left to wait for. From then on
+    /// no new attach is granted.
+    attaches_closed: AtomicBool,
     /// Runs right after a hold call takes an anchor's entry, so a test can
     /// move the clock as if the call had waited for the entry.
     #[cfg(test)]
@@ -320,6 +323,14 @@ pub struct DataStore {
     /// anchor's entry, so a test can end a hold the sweep has listed.
     #[cfg(test)]
     sweep_listed: std::sync::OnceLock<StoreHook>,
+    /// Runs when shutdown's drain is about to close attaches, so a test can
+    /// get an attach granted just before the close.
+    #[cfg(test)]
+    closing: std::sync::OnceLock<StoreHook>,
+    /// Runs when shutdown's drain found no live hold, before it waits for
+    /// the handlers in flight, so a test can start one there.
+    #[cfg(test)]
+    drain_quiet: std::sync::OnceLock<StoreHook>,
     /// Anchor entries the hold sweeps took.
     #[cfg(test)]
     hold_sweep_entries: AtomicU64,
@@ -412,10 +423,15 @@ impl DataStore {
             hold_wheel: DeadlineWheel::new(),
             clock: holds::Clock::default(),
             cutoff: std::sync::OnceLock::new(),
+            attaches_closed: AtomicBool::new(false),
             #[cfg(test)]
             entry_taken: std::sync::OnceLock::new(),
             #[cfg(test)]
             sweep_listed: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            closing: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            drain_quiet: std::sync::OnceLock::new(),
             #[cfg(test)]
             hold_sweep_entries: AtomicU64::new(0),
             #[cfg(test)]
@@ -598,10 +614,6 @@ impl DataStore {
     /// Run `hook` each time the `_rv_done` handler gave a done its verdict,
     /// before it answers. Set once.
     #[cfg(test)]
-    #[cfg_attr(
-        not(all(target_os = "linux", feature = "ucx")),
-        expect(dead_code, reason = "only the RDMA reader's tests use it")
-    )]
     pub(crate) fn on_done(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
         assert!(
             self.done_taken.set(Box::new(hook)).is_ok(),
@@ -694,6 +706,34 @@ impl DataStore {
         );
     }
 
+    /// Run `hook` when shutdown's drain is about to close attaches. Set
+    /// once.
+    #[cfg(test)]
+    pub(crate) fn on_closing(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
+        assert!(
+            self.closing.set(Box::new(hook)).is_ok(),
+            "a closing hook is already set"
+        );
+    }
+
+    /// Run `hook` each time shutdown's drain finds no live hold, before it
+    /// waits for the handlers in flight. Set once.
+    #[cfg(test)]
+    pub(crate) fn on_drain_quiet(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
+        assert!(
+            self.drain_quiet.set(Box::new(hook)).is_ok(),
+            "a drain-quiet hook is already set"
+        );
+    }
+
+    /// Run the drain-quiet hook.
+    #[cfg(test)]
+    pub(crate) fn note_drain_quiet(&self) {
+        if let Some(hook) = self.drain_quiet.get() {
+            hook(self);
+        }
+    }
+
     /// `_rv_chunk` requests the handler took, served or not.
     #[cfg(test)]
     pub(crate) fn chunk_requests(&self) -> u64 {
@@ -734,7 +774,6 @@ impl DataStore {
     }
 
     /// Stop the reaper, for good. Called when the instance shuts down.
-    #[cfg_attr(not(all(target_os = "linux", feature = "ucx")), allow(dead_code))]
     pub(crate) fn stop_reaper(&self) {
         self.reaper.stop.cancel();
     }

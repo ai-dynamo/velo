@@ -928,8 +928,9 @@ async fn either_kill_switch_alone_forces_the_chunked_path() {
 ///
 /// Hand-crafted JSON rather than a struct with the field set to `None`: the
 /// claim being tested is that a *missing* field defaults to "no offer", and a
-/// struct that serialises `"rdma":null` would not test it. The probe's attach
-/// is left to its deadline, which does not hold up shutdown.
+/// struct that serialises `"rdma":null` would not test it. The probe sends no
+/// done, so its attach stays live, and a live attach holds a bounded drain to
+/// its cutoff. The owner shuts down with a short budget.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_attach_without_the_offer_field_is_answered_chunked() {
     let pair = Pair::new().await;
@@ -970,7 +971,14 @@ async fn an_attach_without_the_offer_field_is_answered_chunked() {
     );
     assert_eq!(pair.owner.path_count("no_offer"), 1);
     assert_eq!(pair.owner.path_count("ok"), 0);
-    shutdown(pair).await;
+    pair.consumer
+        .velo
+        .shutdown(ShutdownPolicy::Timeout(T))
+        .await;
+    pair.owner
+        .velo
+        .shutdown(ShutdownPolicy::Timeout(Duration::from_millis(200)))
+        .await;
 }
 
 /// An attach timeout under the 1 s floor reaches the wire as the floor.
@@ -1379,7 +1387,12 @@ async fn a_transfer_alive_across_shutdown_ends_cleanly() {
         Err(err) => assert!(matches!(err, ReadError::Transport { .. }), "{err:#}"),
     }
 
-    pair.owner.velo.shutdown(ShutdownPolicy::Timeout(T)).await;
+    // The consumer left without its done, so the read's attach stays live,
+    // and it would hold a bounded drain to its cutoff.
+    pair.owner
+        .velo
+        .shutdown(ShutdownPolicy::Timeout(Duration::from_millis(200)))
+        .await;
 }
 
 /// An anchor in the arena does not hold up shutdown, and the arena is

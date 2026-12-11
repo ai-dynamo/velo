@@ -57,10 +57,25 @@ impl DataAnchor {
     /// it is renewed, released or taken first. A `ttl` over a year is cut
     /// to a year.
     pub fn hand_off(&self, ttl: Duration) -> OwnedHandle {
+        self.hand_off_as(ttl, false)
+    }
+
+    /// As [`hand_off`](Self::hand_off), for a transparent send. Shutdown's
+    /// drain waits for this reference until a reader takes it or it lapses.
+    pub(crate) fn hand_off_for_send(&self, ttl: Duration) -> OwnedHandle {
+        self.hand_off_as(ttl, true)
+    }
+
+    fn hand_off_as(&self, ttl: Duration, sent: bool) -> OwnedHandle {
         let ref_id = new_hold_id();
+        let added = if sent {
+            self.store.add_sent_ref(&self.handle, ref_id, ttl)
+        } else {
+            self.store.add_ref(&self.handle, ref_id, ttl)
+        };
         // The owner's reference keeps the anchor's entry, and with it a live
         // reference, while this value lives. So the add cannot be refused.
-        if let Err(refusal) = self.store.add_ref(&self.handle, ref_id, ttl) {
+        if let Err(refusal) = added {
             tracing::error!(
                 handle = %self.handle,
                 %refusal,

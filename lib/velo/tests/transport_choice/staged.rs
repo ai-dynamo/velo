@@ -13,7 +13,7 @@ use tokio::sync::oneshot;
 use velo::ext::{PeerInfo, Transport, WorkerAddress};
 use velo::observability::VeloMetrics;
 use velo::observability::test_helpers::MetricSnapshot;
-use velo::{DataHandle, Handler, OwnedHandle, ReadError, Velo};
+use velo::{DataHandle, Handler, OwnedHandle, ReadError, ShutdownPolicy, Velo};
 
 fn reply_reroutes(reg: &Registry) -> u64 {
     let mut total = 0;
@@ -602,7 +602,17 @@ async fn a_strict_refusal_is_answered_within_a_small_fallback() {
     .expect("the named get timed out")
     .expect_err("the named get must fail when the strict attach reply is refused");
     drop(anchor);
-    shutdown([&owner, &consumer]).await;
+    // The owner granted the attach that its reply could not carry, so the
+    // attach stays live until its deadline, and it would hold a bounded
+    // drain to its cutoff.
+    owner
+        .velo
+        .shutdown(ShutdownPolicy::Timeout(Duration::from_millis(200)))
+        .await;
+    consumer
+        .velo
+        .shutdown(ShutdownPolicy::Timeout(Duration::from_secs(2)))
+        .await;
 }
 
 fn active_slots(reg: &Registry) -> u64 {

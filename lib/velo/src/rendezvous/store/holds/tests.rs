@@ -1032,12 +1032,13 @@ fn no_deadline_moves_past_the_shutdown_cutoff() {
     ));
 }
 
-/// Once the bounded drain has begun, a renewal and a pull keep an attach
-/// live until its own deadline, and move that deadline no further. Both
-/// still extended the attach up to the cutoff, which made the drain wait for
-/// reads that would have ended sooner.
+/// Under the bounded drain, a renewal and a pull still move an attach's
+/// deadline, but never past the cutoff. A read can use the whole window the
+/// caller gave shutdown, and no read holds the drain past it. A drain that
+/// froze each deadline at the cutoff's start ended a read that renewed on
+/// time.
 #[test]
-fn the_bounded_drain_freezes_existing_attach_deadlines() {
+fn under_the_bounded_drain_renewals_and_pulls_stop_at_the_cutoff() {
     let store = store();
     let handle = stage(&store, 1);
     let pulled = terms(false);
@@ -1045,18 +1046,104 @@ fn the_bounded_drain_freezes_existing_attach_deadlines() {
     for attach in [pulled, renewed] {
         store.attach(&handle, attach).unwrap();
     }
-    store.set_cutoff(store.clock().now() + ATTACH * 3);
+    store.set_cutoff(store.clock().now() + ATTACH * 3 / 2);
     store.clock().advance(ATTACH * 3 / 4);
     assert!(store.chunk(&handle, pulled.id, 0).is_ok());
     assert!(store.renew_attaches([(handle.id(), renewed.id)]).is_empty());
 
+    // Past each attach's first deadline, before the cutoff.
     store.clock().advance(ATTACH / 2);
+    assert!(
+        store
+            .renew_attaches([(handle.id(), pulled.id), (handle.id(), renewed.id)])
+            .is_empty(),
+        "an attach renewed before its deadline ended under the drain"
+    );
+
+    // At the cutoff both end, though each was renewed within its timeout.
+    store.clock().advance(ATTACH / 4);
     let verdicts = [pulled, renewed].map(|attach| {
         store
             .done(&handle, attach.id, done(ReadOutcome::Abandoned, None))
             .unwrap()
     });
     assert_eq!(verdicts, [Verdict::Ended; 2]);
+}
+
+/// Once the drain closes attaches, a new attach is refused. An attach
+/// granted before the close still renews, serves pulls and gets its done.
+#[test]
+fn a_closed_store_refuses_a_new_attach_and_keeps_a_live_one() {
+    let store = store();
+    let handle = stage(&store, 4096);
+    let live = terms(false);
+    store.attach(&handle, live).unwrap();
+
+    store.close_attaches();
+    assert!(matches!(
+        store.attach(&handle, terms(false)),
+        Err(HandleRefusal::NotFound { .. })
+    ));
+    assert!(store.renew_attaches([(handle.id(), live.id)]).is_empty());
+    assert!(store.chunk(&handle, live.id, 0).is_ok());
+    assert_eq!(
+        store
+            .done(&handle, live.id, done(ReadOutcome::Read, None))
+            .unwrap(),
+        Verdict::Alive
+    );
+}
+
+/// The drain waits for live attaches, and for live references that sends
+/// handed off. It does not wait for the owner's reference, an app's
+/// reference, or a lapsed hold. It names the earliest deadline it waits
+/// for, so it can wake when that hold lapses.
+#[test]
+fn the_drain_waits_for_live_attaches_and_sent_references_only() {
+    let store = store();
+    assert_eq!(store.drain_wait(store.clock().now()), DrainWait::default());
+
+    let app = stage(&store, 1);
+    store
+        .add_ref(&app, new_hold_id(), ATTACH * 4)
+        .expect("an app's reference");
+    let sent = stage(&store, 1);
+    let (_, sent_deadline) = store
+        .add_sent_ref(&sent, new_hold_id(), ATTACH * 2)
+        .expect("a sent reference");
+    store.release_owner_hold(sent.id());
+    assert_eq!(
+        store.drain_wait(store.clock().now()),
+        DrainWait {
+            attaches: 0,
+            sent_refs: 1,
+            next: Some(sent_deadline),
+        }
+    );
+
+    let read = terms(false);
+    let read_deadline = store.attach(&app, read).unwrap();
+    assert_eq!(
+        store.drain_wait(store.clock().now()),
+        DrainWait {
+            attaches: 1,
+            sent_refs: 1,
+            next: Some(read_deadline),
+        }
+    );
+
+    store.clock().advance(ATTACH + MS);
+    assert_eq!(
+        store.drain_wait(store.clock().now()),
+        DrainWait {
+            attaches: 0,
+            sent_refs: 1,
+            next: Some(sent_deadline),
+        },
+        "a lapsed attach does not hold the drain, though no sweep has run"
+    );
+    store.clock().advance(ATTACH);
+    assert_eq!(store.drain_wait(store.clock().now()), DrainWait::default());
 }
 
 /// The lock order holds under load: done, renewal, pulls, sweeps and

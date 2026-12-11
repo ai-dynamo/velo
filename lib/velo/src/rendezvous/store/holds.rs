@@ -145,6 +145,9 @@ pub(crate) struct Anchor {
     /// Attaches, live or lapsed. A lapsed one stays until a done, the sweep
     /// or a free removes it.
     attaches: HashMap<HoldId, Attach>,
+    /// A transparent send handed this anchor off. Shutdown's drain waits for
+    /// its references, which a reader takes once it has the payload.
+    sent: bool,
 }
 
 impl Anchor {
@@ -190,6 +193,23 @@ enum Due {
     RefEnded,
     /// A done, a release or an earlier key already ended it.
     Gone,
+}
+
+/// What shutdown's drain still waits for. See [`DataStore::drain_wait`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrainWait {
+    /// Attaches whose deadline has not passed.
+    pub(crate) attaches: usize,
+    /// References that sends handed off, whose deadline has not passed.
+    pub(crate) sent_refs: usize,
+    /// The earliest deadline among those holds.
+    pub(crate) next: Option<Instant>,
+}
+
+impl DrainWait {
+    fn note(&mut self, deadline: Instant) {
+        self.next = Some(self.next.map_or(deadline, |next| next.min(deadline)));
+    }
 }
 
 /// What a reader's done asked for. A retry must ask for the same thing.
@@ -376,6 +396,7 @@ impl DataStore {
                 owner_ref: true,
                 refs: HashMap::new(),
                 attaches: HashMap::new(),
+                sent: false,
             },
         );
         if let Some(m) = &self.metrics {
@@ -417,6 +438,27 @@ impl DataStore {
         id: HoldId,
         ttl: Duration,
     ) -> Result<(HoldId, Instant), HandleRefusal> {
+        self.insert_ref(handle, id, ttl, false)
+    }
+
+    /// As [`add_ref`](Self::add_ref), for the reference a transparent send
+    /// hands off. Shutdown's drain waits for it.
+    pub(crate) fn add_sent_ref(
+        self: &Arc<Self>,
+        handle: &DataHandle,
+        id: HoldId,
+        ttl: Duration,
+    ) -> Result<(HoldId, Instant), HandleRefusal> {
+        self.insert_ref(handle, id, ttl, true)
+    }
+
+    fn insert_ref(
+        self: &Arc<Self>,
+        handle: &DataHandle,
+        id: HoldId,
+        ttl: Duration,
+        sent: bool,
+    ) -> Result<(HoldId, Instant), HandleRefusal> {
         let not_found = HandleRefusal::NotFound { handle: *handle };
         let (deadline, now) = {
             let mut anchor = self.anchor_mut(handle)?.ok_or(not_found)?;
@@ -426,6 +468,7 @@ impl DataStore {
             }
             let deadline = now.checked_add(ttl.min(MAX_REF_TTL)).ok_or(not_found)?;
             anchor.refs.insert(id, deadline);
+            anchor.sent |= sent;
             (deadline, now)
         };
         self.file_hold(handle.id(), id, deadline, now);
@@ -516,6 +559,15 @@ impl DataStore {
             let mut anchor = self.anchor_mut(handle)?.ok_or(not_found)?;
             let now = self.clock.now();
             if !anchor.has_live_ref(now) {
+                return Err(not_found);
+            }
+            // Read under the entry: the drain closes attaches, then reads
+            // every entry, so it sees this attach or this attach sees the
+            // close.
+            if self
+                .attaches_closed
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
                 return Err(not_found);
             }
             // Past the shutdown cutoff, an attach would end as it began.
@@ -774,15 +826,11 @@ impl DataStore {
     }
 
     /// Move a live attach's deadline to `now` plus its timeout, never
-    /// earlier. Once the shutdown cutoff is set, a renewal or a pull moves no
-    /// deadline, so the bounded drain only waits for reads that were already
-    /// due to end.
+    /// earlier, and never past the shutdown cutoff once one is set. A read
+    /// can use the whole shutdown window, and no read holds the drain past
+    /// it.
     fn extend(&self, attach: &mut Attach, now: Instant) {
-        if self.cutoff.get().is_some() {
-            return;
-        }
         if let Some(target) = now.checked_add(attach.timeout) {
-            // A cutoff set since the check above still caps it.
             attach.deadline = attach.deadline.max(self.bound(target));
         }
     }
@@ -902,13 +950,59 @@ impl DataStore {
         !self.hold_wheel.is_empty() || !self.receipts.queue.lock().is_empty()
     }
 
-    /// Set the shutdown cutoff. From here a renewal or a pull moves no
-    /// deadline, and a new attach ends by the cutoff. A second call changes
+    /// Set the shutdown cutoff. From here no renewal or pull moves a
+    /// deadline past it, and a new attach ends by it. A second call changes
     /// nothing.
-    // Only tests set the cutoff: shutdown does not yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_cutoff(&self, at: Instant) {
         let _ = self.cutoff.set(at);
+    }
+
+    /// The shutdown cutoff, once set.
+    pub(crate) fn cutoff(&self) -> Option<Instant> {
+        self.cutoff.get().copied()
+    }
+
+    /// Refuse every new attach from here on. Attaches already granted keep
+    /// their renewals, pulls and dones.
+    pub(crate) fn close_attaches(&self) {
+        #[cfg(test)]
+        if let Some(hook) = self.closing.get() {
+            hook(self);
+        }
+        self.attaches_closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the drain closed attaches.
+    #[cfg(test)]
+    pub(crate) fn attaches_closed(&self) -> bool {
+        self.attaches_closed
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Count the holds shutdown's drain waits for at `now`: live attaches,
+    /// and live references on anchors that a send handed off. One pass over
+    /// the anchors, which reads each entry and changes nothing, so a lapsed
+    /// hold stays for the sweep to end.
+    pub(crate) fn drain_wait(&self, now: Instant) -> DrainWait {
+        let mut wait = DrainWait::default();
+        for anchor in self.anchors.iter() {
+            for attach in anchor.attaches.values() {
+                if attach.deadline > now {
+                    wait.attaches += 1;
+                    wait.note(attach.deadline);
+                }
+            }
+            if anchor.sent {
+                for &deadline in anchor.refs.values() {
+                    if deadline > now {
+                        wait.sent_refs += 1;
+                        wait.note(deadline);
+                    }
+                }
+            }
+        }
+        wait
     }
 
     /// The owner's clock for holds.

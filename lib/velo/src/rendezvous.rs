@@ -63,6 +63,8 @@ mod owner_release_tests;
 pub(crate) mod pinned;
 pub(crate) mod protocol;
 #[cfg(test)]
+mod shutdown_tests;
+#[cfg(test)]
 mod ttl_tests;
 // The RDMA registration layer, gated exactly as `transports::ucx` is.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -85,6 +87,11 @@ use crate::observability::{HandlerOutcome, RendezvousOp, VeloMetrics};
 use anyhow::Result;
 use bytes::Bytes;
 use velo_ext::{InstanceId, WorkerId};
+
+/// How often shutdown's drain looks at the holds again while one is live.
+/// A done or a pull does not wake it, so those paths carry no notify, and
+/// the drain sees the last hold end at most this long after it does.
+const DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Central manager for rendezvous data staging and retrieval.
 ///
@@ -110,6 +117,10 @@ pub(crate) struct RendezvousManager {
     /// What a test puts in place of the reader's GETs.
     #[cfg(all(test, target_os = "linux", feature = "ucx"))]
     reader_seam: parking_lot::Mutex<ReaderSeam>,
+    /// How long each read of this instance waits before it asks for its
+    /// attach, so a test can let an owner's shutdown pass that point first.
+    #[cfg(test)]
+    attach_delay: parking_lot::Mutex<std::time::Duration>,
 }
 
 /// What a test puts in place of the reader's GETs: a backend for `endpoint`
@@ -264,12 +275,27 @@ impl RendezvousManager {
             renewer: Arc::default(),
             #[cfg(all(test, target_os = "linux", feature = "ucx"))]
             reader_seam: parking_lot::Mutex::default(),
+            #[cfg(test)]
+            attach_delay: parking_lot::Mutex::default(),
         }
     }
 
     /// Keeps this instance's attaches alive while their reads run.
     pub(crate) fn renewer(&self) -> &Arc<reader::Renewer> {
         &self.renewer
+    }
+
+    /// Make each read of this instance wait `delay` before it asks for its
+    /// attach.
+    #[cfg(test)]
+    pub(crate) fn set_attach_delay(&self, delay: std::time::Duration) {
+        *self.attach_delay.lock() = delay;
+    }
+
+    /// How long each read waits before it asks for its attach.
+    #[cfg(test)]
+    pub(crate) fn attach_delay(&self) -> std::time::Duration {
+        *self.attach_delay.lock()
     }
 
     /// The arena metadata of the owners this instance reads from. `build`
@@ -653,12 +679,94 @@ impl RendezvousManager {
         Ok(())
     }
 
+    /// Set the cutoff of shutdown's rendezvous drain. Under
+    /// `Timeout(budget)` it is now plus `budget`: no renewal or pull moves a
+    /// deadline past it, and the drain stops waiting there. `WaitForever`
+    /// sets none, and neither does a budget past the clock's range.
+    ///
+    /// Called by `Velo::shutdown` before the messenger drain, so the
+    /// renewals during that drain are capped too.
+    pub(crate) fn begin_shutdown(&self, policy: &velo_ext::ShutdownPolicy) {
+        if let velo_ext::ShutdownPolicy::Timeout(budget) = *policy
+            && let Some(cutoff) = self.store.clock().now().checked_add(budget)
+        {
+            self.store.set_cutoff(cutoff);
+        }
+    }
+
+    /// Wait for the rendezvous work that shutdown lets finish, then refuse
+    /// new attaches.
+    ///
+    /// First it waits until no attach is live and no reference a send
+    /// handed off is live, so a large message sent just before shutdown is
+    /// read before teardown. Then it closes attaches, and waits until no
+    /// attach is live: an attach granted just before the close gets its
+    /// pulls and its done. No attach is granted after the close, so the
+    /// second wait cannot start over. Each wait then waits for the handlers
+    /// in flight, and both end at the cutoff, if one is set.
+    ///
+    /// Called by `Velo::shutdown` after the messenger drain, before teardown.
+    pub(crate) async fn drain(&self, shutdown: &velo_ext::ShutdownState) {
+        self.wait_for_holds(shutdown, true).await;
+        self.store.close_attaches();
+        self.wait_for_holds(shutdown, false).await;
+    }
+
+    /// Wait until no attach is live, and, with `sent`, no reference a send
+    /// handed off is live. Then wait until no handler is in flight, and
+    /// read the holds again. Ends at the cutoff.
+    ///
+    /// A handler in flight can still stage a send, or answer a done whose
+    /// attach it already ended, so the count must reach zero after the
+    /// holds are gone. The messenger's own wait wakes at each zero. A
+    /// sample of the count can miss the zeros between the calls of a busy
+    /// handler, and then holds shutdown for as long as that handler stays
+    /// busy.
+    async fn wait_for_holds(&self, shutdown: &velo_ext::ShutdownState, sent: bool) {
+        let cutoff = self.store.cutoff();
+        let live =
+            |wait: store::holds::DrainWait| wait.attaches > 0 || (sent && wait.sent_refs > 0);
+        loop {
+            let now = self.store.clock().now();
+            if cutoff.is_some_and(|cutoff| now >= cutoff) {
+                return;
+            }
+            let wait = self.store.drain_wait(now);
+            if live(wait) {
+                let wake = [wait.next, cutoff]
+                    .into_iter()
+                    .flatten()
+                    .fold(now + DRAIN_POLL, Instant::min);
+                tokio::time::sleep(wake.saturating_duration_since(now)).await;
+                continue;
+            }
+            #[cfg(test)]
+            self.store.note_drain_quiet();
+            // The wait ends on a SeqCst load of zero, after every handler in
+            // flight dropped its guard. What they staged is then in the
+            // store for the read below.
+            let drained = shutdown.wait_for_drain();
+            match cutoff {
+                Some(cutoff) => {
+                    let left = cutoff.saturating_duration_since(self.store.clock().now());
+                    if tokio::time::timeout(left, drained).await.is_err() {
+                        return;
+                    }
+                }
+                None => drained.await,
+            }
+            if !live(self.store.drain_wait(self.store.clock().now())) {
+                return;
+            }
+        }
+    }
+
     /// Stop the store's sweep of hold deadlines.
     ///
-    /// Called by `Velo::shutdown` before the messenger drain. Cancelling is not
-    /// a join: a sweep already running may still finish, and it ends holds
-    /// through the same store operations a done uses.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    /// Called by `Velo::shutdown` after the rendezvous drain, so the sweep
+    /// ends the holds that lapse during it. Cancelling is not a join: a
+    /// sweep already running may still finish, and it ends holds through
+    /// the same store operations a done uses.
     pub(crate) fn shutdown(&self) {
         self.store.stop_reaper();
     }

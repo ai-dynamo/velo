@@ -101,7 +101,7 @@ impl LargePayloadStager for RendezvousStager {
     fn stage(&self, payload: Bytes, ttl: Option<Duration>) -> String {
         let anchor = self.manager.data_anchor(payload);
         let ttl = ttl.unwrap_or_else(|| self.manager.handoff_timeout());
-        let token = anchor.hand_off(ttl).into_wire();
+        let token = anchor.hand_off_for_send(ttl).into_wire();
         // The anchor's own reference goes, so the hand-off is the only hold.
         drop(anchor);
         #[cfg(test)]

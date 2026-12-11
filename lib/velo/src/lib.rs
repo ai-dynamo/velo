@@ -1051,19 +1051,23 @@ impl Velo {
             panic!("transport teardown failed: {error}");
         }
 
-        // Stop the rendezvous sweep before the drain. The arena stays
-        // registered until transport teardown destroys the UCX worker, so
-        // nothing else needs to happen first.
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
-        if self.inner.rdma.is_some() {
-            self.inner.rendezvous_manager.shutdown();
-        }
-
+        // The cutoff goes first, so no renewal during the messenger drain
+        // moves a hold past it.
+        let rendezvous = &self.inner.rendezvous_manager;
+        rendezvous.begin_shutdown(&policy);
         let backend = self.inner.messenger.backend();
         backend.drain(policy).await;
         // A cancelled task can still be in a poll that sends a batch. Join it
         // before transport teardown, but leave ingress for reader detachment.
+        // Joined before the waits for reads, so a stream stages nothing they
+        // do not see, and a busy stream does not keep them going.
         self.inner.anchor_manager.stop_mux_sending().await;
+        // A read between two pulls has no handler in flight, and a large
+        // message sent just before this call has no reader yet. Wait for
+        // both, then stop the hold sweep. The arena stays registered until
+        // transport teardown destroys the UCX worker.
+        rendezvous.drain(backend.shutdown_state()).await;
+        rendezvous.shutdown();
         backend.finish_shutdown().await;
 
         // Teardown has returned: the progress thread destroyed the worker and
@@ -1090,7 +1094,8 @@ impl Velo {
     /// 2. **Drain** — wait, per `policy`, for accepted work to finish: both
     ///    handlers that are running and requests still on the inbound queue,
     ///    which are counted from the moment a transport admits them. Their
-    ///    responses still flow out through the gate.
+    ///    responses still flow out through the gate. Then wait for the reads
+    ///    of this instance's data (see below).
     /// 3. **Teardown** — cancel listeners, connections, and transports.
     /// 4. **Close** — wait for each transport's [`Transport::closed`], so what
     ///    it wrote is on the wire (bounded by the transport, not by `policy`).
@@ -1118,6 +1123,24 @@ impl Velo {
     /// messenger mux. To let streams finish, call
     /// [`begin_drain`](Self::begin_drain), wait for them, then call this.
     ///
+    /// # Reads of this instance's data
+    ///
+    /// The messenger drain counts a read only while one of its pulls runs.
+    /// So shutdown then waits for two more things: each read of this
+    /// instance's data that is in progress, and each large message this
+    /// instance sent that its receiver has not read yet. Then it refuses new
+    /// reads, and waits for the reads it let in. A read stays live between
+    /// two pulls only while its reader renews it, so a reader that died
+    /// holds shutdown for its attach timeout at most (30 s by default). A
+    /// large message that nobody reads holds shutdown until its hand-off
+    /// ends: the send's own timeout, or 60 s by default.
+    ///
+    /// Under [`ShutdownPolicy::Timeout`] these waits end at the cutoff, the
+    /// start of the drain plus the timeout. No renewal or pull extends a read
+    /// past the cutoff. A read cut short fails at its reader, with no bytes.
+    /// A pull in flight at teardown gets no answer, so its read fails at its
+    /// own deadline, or after 30 s when it has none.
+    ///
     /// # What a timeout leaves behind
     ///
     /// Under [`ShutdownPolicy::WaitForever`] the drain costs nothing: it
@@ -1142,12 +1165,12 @@ impl Velo {
     ///
     /// # The RDMA arena is deregistered by teardown
     ///
-    /// With a UCX transport, shutdown first stops the rendezvous sweep of
-    /// hold deadlines. The arena stays registered through the drain. Teardown
-    /// destroys the UCX worker, then deregisters the arena, then cleans up the
-    /// UCX context. A peer's NIC issues an RDMA GET, so no count on this side
-    /// can see it end, and a destroyed worker serves no GET. This order was
-    /// checked over `UCX_TLS=tcp`.
+    /// With a UCX transport, the arena stays registered through the drain and
+    /// the waits for reads. Teardown destroys the UCX worker, then
+    /// deregisters the arena, then cleans up the UCX context. A peer's NIC
+    /// issues an RDMA GET, so no count on this side can see it end, and a
+    /// destroyed worker serves no GET. This order was checked over
+    /// `UCX_TLS=tcp`.
     ///
     /// A draining owner answers new attaches with chunks. The pages stay
     /// mapped until the last [`PinnedBuf`](crate::rendezvous::rdma::PinnedBuf)
@@ -1170,8 +1193,9 @@ impl Velo {
     ///
     /// # What the timeout bounds
     ///
-    /// [`ShutdownPolicy::Timeout`] bounds the messenger drain. Joining mux
-    /// tasks comes after the drain and needs the owning runtime to make
+    /// [`ShutdownPolicy::Timeout`] bounds the messenger drain and the waits
+    /// for reads together: both end at the cutoff. Joining mux tasks comes
+    /// after the drain and needs the owning runtime to make
     /// progress. The transports' close step also comes on top: it is bounded
     /// by each transport's own [`Transport::closed`] (QUIC: 2.5 s; TCP and
     /// UDS: their teardown grace, 1 s unless the builder set it, plus 1.5 s),

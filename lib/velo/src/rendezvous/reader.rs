@@ -376,6 +376,8 @@ pub(crate) async fn read(
         rdma,
         renewer: Arc::clone(manager.renewer()),
         renewal: None,
+        #[cfg(test)]
+        attach_delay: manager.attach_delay(),
     };
     runtime.spawn(transfer.run(buffer, reply));
     let answered = match deadline {
@@ -591,6 +593,10 @@ struct Transfer {
     renewer: Arc<Renewer>,
     /// The attach's place in the renewals, from its grant until its done.
     renewal: Option<renewer::Renewal>,
+    /// How long to wait before the attach. See
+    /// [`RendezvousManager::set_attach_delay`].
+    #[cfg(test)]
+    attach_delay: Duration,
 }
 
 type Reply = oneshot::Sender<Result<ReadOutput, ReadFailure>>;
@@ -701,6 +707,10 @@ impl Transfer {
 
     /// Ask the owner for an attach.
     async fn attach(&self) -> Result<AttachGrant, ReadError> {
+        #[cfg(test)]
+        if !self.attach_delay.is_zero() {
+            tokio::time::sleep(self.attach_delay).await;
+        }
         let handle = self.spec.handle;
         let request = RvAttachRequest {
             handle,
