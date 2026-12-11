@@ -72,6 +72,8 @@ use crate::rendezvous::write::PinnedWriter;
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 mod arena_cache;
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+mod bounce;
 mod chunks;
 mod renewer;
 #[cfg(all(target_os = "linux", feature = "ucx"))]

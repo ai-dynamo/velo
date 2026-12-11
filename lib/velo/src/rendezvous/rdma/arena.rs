@@ -20,6 +20,19 @@
 //! after it has destroyed the worker and before it cleans up the context,
 //! which also covers an instance dropped without `shutdown`.
 //!
+//! # Bounce buffers
+//!
+//! Bounce buffers are cut from the same suballocator, so a peer reads one
+//! with the arena's base and key. They are of two kinds:
+//!
+//! - **Reserve buffers** are cut once, when the arena is mapped, and kept in
+//!   a pool of their own. A released one goes back to that pool, never to
+//!   the suballocator, so no anchor is cut from it. The mapping grows by the
+//!   reserve, so anchors keep the room they asked for.
+//! - **Temporary buffers** are cut from the suballocator's free space while
+//!   every reserve buffer is held, only up to a limit on the bytes they hold
+//!   at one time. A released one goes back to the suballocator.
+//!
 //! # A remote address is not a free token
 //!
 //! The free token is the private `offset_allocator::Allocation` inside a
@@ -41,7 +54,7 @@
 
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use offset_allocator::{Allocation, Allocator};
@@ -76,9 +89,14 @@ pub struct RdmaPoolConfig {
     ///
     /// The suballocator keeps about 32 bytes of metadata per 4 KiB granule
     /// (a node and a free-list entry), about 0.8% of the arena.
+    ///
+    /// Bounce buffers add a reserve in the same mapping, after these bytes
+    /// ([`VeloBuilder::rdma_bounce_reserve_bytes`](crate::VeloBuilder::rdma_bounce_reserve_bytes)).
+    /// No anchor is cut from it.
     pub arena_bytes: u64,
-    /// Ceiling on registered bytes. The arena counts against it, so an arena
-    /// larger than this is not mapped.
+    /// Ceiling on registered bytes. The arena and its bounce reserve count
+    /// against it. A budget that holds the arena but not the reserve maps
+    /// the arena alone, and an arena larger than the budget is not mapped.
     ///
     /// The axis is what is registered with the backend, because that is what
     /// the NIC and `RLIMIT_MEMLOCK` see.
@@ -117,6 +135,15 @@ pub(crate) struct ArenaRegion {
 // Arena
 // ---------------------------------------------------------------------------
 
+/// The reserve: the bounce buffers that the arena cuts when it is mapped,
+/// in addition to the bytes asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReserveSpec {
+    /// The size of each buffer.
+    pub(crate) buffer_bytes: usize,
+    pub(crate) buffers: usize,
+}
+
 /// One backend registration plus the suballocator over it.
 pub(crate) struct Arena {
     /// The pages. The worker holds another reference until it has
@@ -135,6 +162,16 @@ pub(crate) struct Arena {
     /// Arena length in [`GRANULE`]s, the unit the suballocator works in.
     granules: u32,
     free: Mutex<Allocator<u32>>,
+    /// The size of each reserve buffer.
+    reserve_buffer_bytes: usize,
+    /// The bytes the reserve holds in all.
+    reserve_bytes: usize,
+    /// The reserve buffers no transfer holds. The suballocator keeps their
+    /// ranges allocated for the arena's life.
+    reserve: Mutex<Vec<Allocation<u32>>>,
+    /// Granules that temporary bounce buffers hold. Changed only under the
+    /// `free` lock.
+    temporary_granules: AtomicU32,
     /// Live suballocations, held by a caller, by an in-flight transfer, or
     /// both.
     live: AtomicUsize,
@@ -143,7 +180,8 @@ pub(crate) struct Arena {
 }
 
 impl Arena {
-    /// Map `bytes`, register them, and build the arena around them.
+    /// Map `bytes` and the reserve as one range, register it, cut the
+    /// reserve, and build the arena around them.
     ///
     /// The budget is charged before the map, with the length the map will
     /// take. The backend gets a reference to the pages and keeps it until it
@@ -152,13 +190,22 @@ impl Arena {
         backend: &Arc<dyn RdmaBackend>,
         budget: &Arc<Budget>,
         bytes: u64,
+        reserve: ReserveSpec,
     ) -> Result<Arc<Self>, RdmaError> {
         static GENERATIONS: AtomicU64 = AtomicU64::new(1);
 
         let requested = usize::try_from(bytes).map_err(|_| RdmaError::OutOfRange)?;
+        let reserve_len = reserve
+            .buffer_bytes
+            .checked_mul(reserve.buffers)
+            .ok_or(RdmaError::OutOfRange)?;
         // One read of the THP policy sizes the budget charge, the
-        // suballocator and the mapping. See `Layout`.
-        let layout = Layout::of(requested).ok_or(RdmaError::OutOfRange)?;
+        // suballocator and the mapping. See `Layout`. The mapping grows by
+        // the reserve, so anchors keep the room they asked for.
+        let layout = requested
+            .checked_add(reserve_len)
+            .and_then(Layout::of)
+            .ok_or(RdmaError::OutOfRange)?;
         let len = layout.len();
         // Before anything is mapped: the suballocator counts granules in a
         // `u32`, so it cannot describe an arena above 16 TiB.
@@ -170,6 +217,15 @@ impl Arena {
         let max_allocs = granules
             .checked_add(2)
             .filter(|&n| n < u32::MAX - 1)
+            .ok_or(RdmaError::OutOfRange)?;
+        // The reserve is cut before anything is mapped, from a suballocator
+        // nothing else has used yet.
+        let mut free = Allocator::with_max_allocs(granules, max_allocs);
+        let buffer_granules = u32::try_from(reserve.buffer_bytes.div_ceil(GRANULE))
+            .map_err(|_| RdmaError::OutOfRange)?;
+        let reserve_buffers = (0..reserve.buffers)
+            .map(|_| free.allocate(buffer_granules))
+            .collect::<Option<Vec<_>>>()
             .ok_or(RdmaError::OutOfRange)?;
         let mut reservation = budget.try_reserve(len as u64)?;
         let memory = tokio::task::spawn_blocking(move || ArenaMemory::map(layout))
@@ -195,7 +251,11 @@ impl Arena {
             generation: GENERATIONS.fetch_add(1, Ordering::Relaxed),
             charged: reservation.bytes(),
             granules,
-            free: Mutex::new(Allocator::with_max_allocs(granules, max_allocs)),
+            free: Mutex::new(free),
+            reserve_buffer_bytes: reserve.buffer_bytes,
+            reserve_bytes: reserve_len,
+            reserve: Mutex::new(reserve_buffers),
+            temporary_granules: AtomicU32::new(0),
             live: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
         });
@@ -214,9 +274,15 @@ impl Arena {
         self.memory.as_ptr()
     }
 
-    /// Arena length in bytes, as mapped.
+    /// Arena length in bytes, as mapped, the reserve included.
     pub(crate) fn len(&self) -> usize {
         self.memory.len()
+    }
+
+    /// The bytes the reserve does not hold, which anchors, read
+    /// destinations and temporary bounce buffers are cut from.
+    pub(crate) fn anchor_bytes(&self) -> usize {
+        self.granules as usize * GRANULE - self.reserve_bytes
     }
 
     /// Bytes charged against the budget for this arena.
@@ -266,6 +332,26 @@ impl Arena {
         granules != 0 && self.free.lock().storage_report().largest_free_region >= granules
     }
 
+    /// Whether a bounce buffer of `len` bytes could be cut now: a free
+    /// reserve buffer, or a temporary one under `limit`. A hint, as
+    /// [`could_fit`](Self::could_fit) is.
+    pub(crate) fn could_bounce(&self, len: u64, limit: usize) -> bool {
+        let Ok(granules) = u32::try_from(len.div_ceil(GRANULE as u64)) else {
+            return false;
+        };
+        if granules == 0 {
+            return false;
+        }
+        if len <= self.reserve_buffer_bytes as u64 && !self.reserve.lock().is_empty() {
+            return true;
+        }
+        let temporary = self.temporary_granules.load(Ordering::Relaxed);
+        temporary
+            .checked_add(granules)
+            .is_some_and(|after| after as usize * GRANULE <= limit)
+            && self.could_fit(len)
+    }
+
     /// Cut `len` bytes out of the arena, or `None` when it has no room.
     pub(crate) fn try_alloc(self: &Arc<Self>, len: usize) -> Option<PinnedBuf> {
         let granules = u32::try_from(len.div_ceil(GRANULE)).ok()?;
@@ -278,15 +364,91 @@ impl Arena {
             inner: Arc::new(Suballoc {
                 offset: allocation.offset as usize * GRANULE,
                 len,
-                allocation,
+                token: FreeToken::Range(allocation),
                 arena: Arc::clone(self),
             }),
         })
     }
 
+    /// Take a reserve buffer for `len` bytes, or `None` when every one is
+    /// held or `len` does not fit one.
+    pub(crate) fn try_alloc_reserve(self: &Arc<Self>, len: usize) -> Option<PinnedBuf> {
+        if len == 0 || len > self.reserve_buffer_bytes {
+            return None;
+        }
+        let allocation = self.reserve.lock().pop()?;
+        self.live.fetch_add(1, Ordering::AcqRel);
+        Some(PinnedBuf {
+            inner: Arc::new(Suballoc {
+                offset: allocation.offset as usize * GRANULE,
+                len,
+                token: FreeToken::Reserve(allocation),
+                arena: Arc::clone(self),
+            }),
+        })
+    }
+
+    /// Cut a temporary bounce buffer of `len` bytes from the suballocator,
+    /// if temporary buffers then hold at most `limit` bytes. `None` when the
+    /// limit or the suballocator refuses.
+    pub(crate) fn try_alloc_temporary(
+        self: &Arc<Self>,
+        len: usize,
+        limit: usize,
+    ) -> Option<PinnedBuf> {
+        let granules = u32::try_from(len.div_ceil(GRANULE)).ok()?;
+        if granules == 0 || granules > self.granules {
+            return None;
+        }
+        let allocation = {
+            let mut free = self.free.lock();
+            // Under the lock, so two cuts cannot both pass the limit.
+            let after = self
+                .temporary_granules
+                .load(Ordering::Relaxed)
+                .checked_add(granules)?;
+            if after as usize * GRANULE > limit {
+                return None;
+            }
+            let allocation = free.allocate(granules)?;
+            self.temporary_granules.store(after, Ordering::Relaxed);
+            allocation
+        };
+        self.live.fetch_add(1, Ordering::AcqRel);
+        Some(PinnedBuf {
+            inner: Arc::new(Suballoc {
+                offset: allocation.offset as usize * GRANULE,
+                len,
+                token: FreeToken::Temporary(allocation, granules),
+                arena: Arc::clone(self),
+            }),
+        })
+    }
+
+    /// Reserve buffers no transfer holds.
+    #[cfg(test)]
+    pub(crate) fn free_reserve(&self) -> usize {
+        self.reserve.lock().len()
+    }
+
+    /// Bytes that temporary bounce buffers hold.
+    #[cfg(test)]
+    pub(crate) fn temporary_bytes(&self) -> usize {
+        self.temporary_granules.load(Ordering::Relaxed) as usize * GRANULE
+    }
+
     /// Return a suballocation's space. The arena stays registered.
-    fn release(&self, allocation: Allocation<u32>) {
-        self.free.lock().free(allocation);
+    fn release(&self, token: FreeToken) {
+        match token {
+            FreeToken::Range(allocation) => self.free.lock().free(allocation),
+            FreeToken::Reserve(allocation) => self.reserve.lock().push(allocation),
+            FreeToken::Temporary(allocation, granules) => {
+                let mut free = self.free.lock();
+                free.free(allocation);
+                self.temporary_granules
+                    .fetch_sub(granules, Ordering::Relaxed);
+            }
+        }
         self.live.fetch_sub(1, Ordering::AcqRel);
     }
 
@@ -301,6 +463,18 @@ impl Arena {
 // PinnedBuf
 // ---------------------------------------------------------------------------
 
+/// What returns a suballocation's space, and where to.
+#[derive(Clone, Copy)]
+enum FreeToken {
+    /// To the suballocator.
+    Range(Allocation<u32>),
+    /// To the reserve's pool.
+    Reserve(Allocation<u32>),
+    /// To the suballocator, and its granules out of the temporary buffers'
+    /// count.
+    Temporary(Allocation<u32>, u32),
+}
+
 /// A reserved range inside the [`Arena`], and the free token that returns it.
 ///
 /// Shared behind an `Arc`, so an in-flight transfer into the range can hold
@@ -309,7 +483,7 @@ impl Arena {
 pub(crate) struct Suballoc {
     arena: Arc<Arena>,
     /// The free token. Private, and the only thing that returns the space.
-    allocation: Allocation<u32>,
+    token: FreeToken,
     /// Byte offset of this range within the arena.
     offset: usize,
     /// Exactly what the caller asked for. The suballocator rounds up to a
@@ -321,7 +495,7 @@ impl Drop for Suballoc {
     /// Return the space when the last holder lets go: the caller's
     /// [`PinnedBuf`] and any [`TransferHold`] a transfer took.
     fn drop(&mut self) {
-        self.arena.release(self.allocation);
+        self.arena.release(self.token);
     }
 }
 
@@ -450,13 +624,16 @@ impl Deref for PinnedBuf {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        // SAFETY: `offset .. offset + len` lies inside the arena's mapping,
-        // because `try_alloc` sized the request in granules against the
-        // arena's own granule count. The `Arc` keeps the arena, and with it
-        // the mapping, alive. The suballocator hands out ranges that do not
-        // overlap, so no other `PinnedBuf` aliases these bytes in this
-        // process. A `TransferHold` on the same `Suballoc` has no accessor, so
-        // it adds no Rust alias.
+        // SAFETY: `offset .. offset + len` lies inside the arena's mapping.
+        // Every range comes from the suballocator, which covers the
+        // mapping's granules and no more: `try_alloc` and
+        // `try_alloc_temporary` asked it for `len` rounded up to granules,
+        // and `try_alloc_reserve` hands out at most `reserve_buffer_bytes`
+        // of a range that `map` asked it for at that size. The `Arc` keeps the arena, and with it the mapping,
+        // alive. The suballocator hands out ranges that do not overlap, and a
+        // reserve range has one holder at a time, so no other `PinnedBuf`
+        // aliases these bytes in this process. A `TransferHold` on the same
+        // `Suballoc` has no accessor, so it adds no Rust alias.
         //
         // A peer holding the arena's key can still write here at any moment.
         // That is a race the Rust abstract machine cannot describe, and the

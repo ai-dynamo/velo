@@ -107,6 +107,15 @@ impl Node {
         Self::start_on(Velo::builder(), config).await
     }
 
+    /// A node whose arena has room for one [`CUT`] and not two.
+    async fn start_one_cut() -> Self {
+        Self::start_on(
+            Velo::builder().rdma_bounce_buffers(0),
+            Some(one_cut_arena()),
+        )
+        .await
+    }
+
     /// [`Node::start`], from `builder`.
     async fn start_on(builder: velo::VeloBuilder, config: Option<RdmaConfig>) -> Self {
         let transport = Arc::new(
@@ -264,6 +273,14 @@ impl Pair {
     async fn with_configs(owner: Option<RdmaConfig>, consumer: Option<RdmaConfig>) -> Self {
         let owner = Node::start(owner).await;
         let consumer = Node::start(consumer).await;
+        connect(&owner, &consumer).await;
+        Self { owner, consumer }
+    }
+
+    /// An owner whose arena has room for one [`CUT`] and not two.
+    async fn with_one_cut_owner() -> Self {
+        let owner = Node::start_one_cut().await;
+        let consumer = Node::start(None).await;
         connect(&owner, &consumer).await;
         Self { owner, consumer }
     }
@@ -733,13 +750,16 @@ async fn a_pinned_slot_serves_the_chunked_path() {
 }
 
 /// An arena with room for one [`CUT`] and not two. Below a huge page, so it
-/// is mapped at exactly this size.
+/// is mapped at exactly this size when its node keeps no bounce buffers. A
+/// reserve would grow the mapping past a huge page, and the rounding would
+/// make room for a second cut.
 const ONE_CUT_ARENA: u64 = 1 << 20;
 
 /// More than half of [`ONE_CUT_ARENA`].
 const CUT: usize = 768 * 1024;
 
-/// A config whose arena has room for one [`CUT`] and not two.
+/// A config whose arena has room for one [`CUT`] and not two, on a node
+/// from [`Node::start_one_cut`].
 fn one_cut_arena() -> RdmaConfig {
     RdmaConfig {
         pool: RdmaPoolConfig {
@@ -757,7 +777,7 @@ fn one_cut_arena() -> RdmaConfig {
 /// refused while the anchor lives, and fits once it is freed.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_call_gives_the_arena_space_back_at_once() {
-    let node = Node::start(Some(one_cut_arena())).await;
+    let node = Node::start_one_cut().await;
     let anchor = stage(&node, &pattern(CUT));
     let handle = anchor.handle();
     assert!(holds(&node, handle).in_arena);
@@ -1112,7 +1132,7 @@ async fn a_failed_get_falls_back_chunked_exactly_once() {
 /// the staging as `pool_exhausted` and answers the read as `not_pinned`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_arena_stages_on_the_heap_and_is_read_chunked() {
-    let pair = Pair::with_configs(Some(one_cut_arena()), None).await;
+    let pair = Pair::with_one_cut_owner().await;
     let _full = pair
         .owner
         .velo
@@ -1429,7 +1449,7 @@ async fn a_staged_pinned_slot_does_not_hold_up_shutdown() {
 /// it.
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_a_pinned_buffer_returns_its_arena_space() {
-    let node = Node::start(Some(one_cut_arena())).await;
+    let node = Node::start_one_cut().await;
     assert!(
         node.velo.rdma_registered_bytes() >= ONE_CUT_ARENA,
         "the arena is charged at build"
@@ -1545,7 +1565,7 @@ async fn a_draining_owner_answers_chunked() {
 /// the heap.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_draining_owner_still_records_a_heap_staged_slot_as_not_pinned() {
-    let pair = Pair::with_configs(Some(one_cut_arena()), None).await;
+    let pair = Pair::with_one_cut_owner().await;
     let _full = pair
         .owner
         .velo
@@ -1995,7 +2015,7 @@ async fn a_handle_with_the_wrong_length_is_refused_before_any_get() {
 /// space is still held.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_take_leaves_another_readers_attach_to_complete() {
-    let pair = Pair::with_configs(Some(one_cut_arena()), None).await;
+    let pair = Pair::with_one_cut_owner().await;
     let taker = Node::start(None).await;
     connect(&pair.owner, &taker).await;
     let anchor = stage(&pair.owner, &pattern(CUT));

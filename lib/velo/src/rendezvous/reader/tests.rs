@@ -1460,10 +1460,21 @@ mod over_ucx {
     }
 
     async fn ucx_node(metrics: Option<Arc<VeloMetrics>>, config: RdmaConfig) -> crate::Velo {
-        let mut builder = crate::Velo::builder()
-            .add_ucx_transport(ucx_transport())
-            .rdma_config(config)
-            .rdma_arena_bytes(ARENA);
+        ucx_node_with(metrics, config, |builder| builder).await
+    }
+
+    /// As `ucx_node`, with the builder changed by `configure`.
+    async fn ucx_node_with(
+        metrics: Option<Arc<VeloMetrics>>,
+        config: RdmaConfig,
+        configure: impl FnOnce(crate::VeloBuilder) -> crate::VeloBuilder,
+    ) -> crate::Velo {
+        let mut builder = configure(
+            crate::Velo::builder()
+                .add_ucx_transport(ucx_transport())
+                .rdma_config(config)
+                .rdma_arena_bytes(ARENA),
+        );
         if let Some(metrics) = metrics {
             builder = builder.metrics(metrics);
         }
@@ -1506,6 +1517,18 @@ mod over_ucx {
         let owner = ucx_node(Some(metrics), RdmaConfig::default()).await;
         let pair = Pair::connect(owner, ucx_node(None, reader).await);
         (pair, registry)
+    }
+
+    /// As `ucx_pair`, with bounce buffers off at the reader, so a reader
+    /// whose arena is full reads by chunks.
+    async fn ucx_pair_without_bounce() -> (Pair, Registry) {
+        let (metrics, registry) = owner_metrics();
+        let owner = ucx_node(Some(metrics), RdmaConfig::default()).await;
+        let reader = ucx_node_with(None, RdmaConfig::default(), |builder| {
+            builder.rdma_bounce_buffers(0)
+        })
+        .await;
+        (Pair::connect(owner, reader), registry)
     }
 
     /// Arena paths the owner answered with, from `velo_rendezvous_rdma_path_total`.
@@ -1650,6 +1673,8 @@ mod over_ucx {
         /// Answer `ShuttingDown` at once, and keep the destination until the
         /// gate opens.
         ShuttingDownHoldUntil(Gate),
+        /// Fail at once, and write nothing.
+        Fail,
     }
 
     /// A NIC the test scripts, in place of the reader's GETs. It passes the
@@ -1664,6 +1689,8 @@ mod over_ucx {
         /// Each GET's answer, by its place in `posted`, in answer order.
         answers: parking_lot::Mutex<Vec<(usize, Result<(), RdmaError>)>>,
         endpoint_calls: AtomicUsize,
+        /// The most GETs posted and not yet answered, at any post.
+        max_open: AtomicUsize,
         /// Name a connection that is not the peer's in each `endpoint` answer.
         stale_endpoint: bool,
         /// Each `endpoint` call waits at this gate, when there is one.
@@ -1699,6 +1726,7 @@ mod over_ucx {
                 posted: parking_lot::Mutex::default(),
                 answers: parking_lot::Mutex::default(),
                 endpoint_calls: AtomicUsize::new(0),
+                max_open: AtomicUsize::new(0),
                 stale_endpoint,
                 endpoint_gate: parking_lot::Mutex::default(),
             });
@@ -1719,6 +1747,11 @@ mod over_ucx {
 
         fn endpoint_calls(&self) -> usize {
             self.endpoint_calls.load(Ordering::SeqCst)
+        }
+
+        /// The most GETs that were posted and not yet answered at once.
+        fn max_open(&self) -> usize {
+            self.max_open.load(Ordering::SeqCst)
         }
 
         /// Hold every later `endpoint` call at `gate`.
@@ -1775,6 +1808,9 @@ mod over_ucx {
                     });
                     Err(RdmaError::ShuttingDown)
                 }
+                Step::Fail => Err(RdmaError::Backend(
+                    "the fake NIC failed the GET".to_string(),
+                )),
             }
         }
     }
@@ -1799,6 +1835,8 @@ mod over_ucx {
                 posted.push(get.clone());
                 posted.len() - 1
             };
+            let open = index + 1 - self.answers.lock().len();
+            self.max_open.fetch_max(open, Ordering::SeqCst);
             let step = self.steps.lock().pop_front().unwrap_or(Step::Forward);
             Box::pin(async move {
                 let answer = self.run(step, get, hold).await;
@@ -2317,7 +2355,7 @@ mod over_ucx {
     /// under one attach, with no GET.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_read_with_the_arena_full_completes_by_chunks_under_one_attach() {
-        let (pair, registry) = ucx_pair().await;
+        let (pair, registry) = ucx_pair_without_bounce().await;
         let len = 256 << 10;
         let data = pattern(len);
         let handle = pair.stage_pinned(&data);
@@ -3232,4 +3270,6 @@ mod over_ucx {
             "the anchor outlived the take"
         );
     }
+
+    mod bounce;
 }

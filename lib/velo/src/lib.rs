@@ -344,6 +344,8 @@ pub struct VeloBuilder {
     rdma_config: Option<crate::rendezvous::rdma::RdmaConfig>,
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     rdma_arena_bytes: Option<u64>,
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    rdma_bounce: crate::rendezvous::rdma::BounceSettings,
     /// The staging threshold in place of the default, for tests.
     #[cfg(test)]
     staging_threshold: Option<usize>,
@@ -378,6 +380,8 @@ impl VeloBuilder {
             rdma_config: None,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             rdma_arena_bytes: None,
+            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            rdma_bounce: Default::default(),
             #[cfg(test)]
             staging_threshold: None,
             #[cfg(test)]
@@ -447,6 +451,56 @@ impl VeloBuilder {
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub fn rdma_arena_bytes(mut self, bytes: u64) -> Self {
         self.rdma_arena_bytes = Some(bytes);
+        self
+    }
+
+    /// Set the size of each RDMA bounce buffer: a power of two of at least
+    /// 4 KiB. 4 MiB by default.
+    ///
+    /// A payload that does not fit the arena of its owner or of its reader
+    /// moves by RDMA through bounce buffers, one chunk of this size at a
+    /// time. `build` fails on another size. Ignored without a UCX transport.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub fn rdma_bounce_buffer_bytes(mut self, bytes: u64) -> Self {
+        self.rdma_bounce.buffer_bytes = Some(bytes);
+        self
+    }
+
+    /// Set how many bounce buffers each transfer uses on each side, from 0
+    /// to 3. 2 by default.
+    ///
+    /// Zero turns bounce buffers off, and keeps no reserve: a payload that
+    /// does not fit an arena then moves by chunks over the messenger.
+    /// `build` fails above 3. Ignored without a UCX transport.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub fn rdma_bounce_buffers(mut self, count: usize) -> Self {
+        self.rdma_bounce.buffers = Some(count);
+        self
+    }
+
+    /// Set the bytes of reserve bounce buffers, in whole buffers, rounded
+    /// down. One transfer's buffers by default.
+    ///
+    /// The arena's mapping grows by the reserve, so it is part of the
+    /// arena's one registration, counts against the registered-bytes
+    /// budget, and counts in the arena's gauges. The reserve is cut when the
+    /// arena is mapped and kept for bounce buffers alone. An arena of zero
+    /// keeps no reserve. Ignored without a UCX transport.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub fn rdma_bounce_reserve_bytes(mut self, bytes: u64) -> Self {
+        self.rdma_bounce.reserve_bytes = Some(bytes);
+        self
+    }
+
+    /// Set the most bytes that temporary bounce buffers hold at one time. A
+    /// quarter of the arena by default.
+    ///
+    /// While every reserve buffer is held, a bounce buffer is cut from the
+    /// arena's free space, and given back to it after the transfer. Zero
+    /// keeps bounce buffers to the reserve. Ignored without a UCX transport.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub fn rdma_bounce_temporary_bytes(mut self, bytes: u64) -> Self {
+        self.rdma_bounce.temporary_bytes = Some(bytes);
         self
     }
 
@@ -679,6 +733,10 @@ impl VeloBuilder {
             "mux_only cannot be combined with stream_config or stream_bind_addr"
         );
         self.reservation_config.validate()?;
+        // Checked before any transport starts, so a bad setting leaves
+        // nothing running.
+        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        let bounce = crate::rendezvous::rdma::BounceConfig::from_settings(self.rdma_bounce)?;
         let mode = if self.mux_only {
             StreamMode::MuxOnly
         } else if self.stream_config.is_some() {
@@ -861,6 +919,7 @@ impl VeloBuilder {
                     crate::rendezvous::rdma::RdmaRegistry::new(
                         crate::rendezvous::rdma::UcxBackend::new(transport.rdma_endpoint()),
                         &config.pool,
+                        bounce,
                         self.metrics.clone(),
                     )
                     .await,

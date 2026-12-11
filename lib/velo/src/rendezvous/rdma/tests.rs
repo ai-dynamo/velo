@@ -24,7 +24,7 @@ use velo_ext::{ShutdownPolicy, Transport};
 use super::arena::{Budget, GRANULE, RdmaPoolConfig};
 use super::backend::{BackendGet, BackendRegion, Keepalive, RdmaBackend, RdmaError, UcxBackend};
 use super::memory::ArenaMemory;
-use super::{RdmaConfig, RdmaRegistry};
+use super::{BounceConfig, BounceSettings, RdmaConfig, RdmaRegistry};
 use crate::transports::ucx::TeardownStep;
 
 /// Generous ceiling for anything that should resolve promptly.
@@ -160,6 +160,8 @@ pub(crate) async fn mock_registry(arena_bytes: u64) -> (Arc<MockBackend>, RdmaRe
     (backend, registry)
 }
 
+/// With no reserve: these tests are about the anchors' part, and a reserve
+/// would change the mapping's length and its pages.
 async fn mock_registry_over(
     backend: &Arc<MockBackend>,
     arena_bytes: u64,
@@ -171,9 +173,52 @@ async fn mock_registry_over(
             arena_bytes,
             registered_bytes_budget,
         },
+        BounceConfig::OFF,
         None,
     )
     .await
+}
+
+/// Bounce buffers on, with `reserve` reserve buffers of `buffer` bytes, and
+/// temporary buffers up to `temporary` bytes.
+fn bouncing(buffer: usize, reserve: usize, temporary: usize) -> BounceSettings {
+    BounceSettings {
+        buffer_bytes: Some(buffer as u64),
+        buffers: Some(2),
+        reserve_bytes: Some((buffer * reserve) as u64),
+        temporary_bytes: Some(temporary as u64),
+    }
+}
+
+/// A registry over a mock backend with an arena of `arena_bytes`, and the
+/// bounce buffers `settings` asks for.
+async fn mock_registry_bouncing(
+    arena_bytes: u64,
+    settings: BounceSettings,
+) -> (Arc<MockBackend>, RdmaRegistry) {
+    mock_registry_bouncing_within(arena_bytes, 1 << 30, settings).await
+}
+
+/// As [`mock_registry_bouncing`], under a budget of
+/// `registered_bytes_budget`.
+async fn mock_registry_bouncing_within(
+    arena_bytes: u64,
+    registered_bytes_budget: u64,
+    settings: BounceSettings,
+) -> (Arc<MockBackend>, RdmaRegistry) {
+    let backend = MockBackend::new();
+    let bounce = BounceConfig::from_settings(settings).expect("bounce");
+    let registry = RdmaRegistry::new(
+        Arc::clone(&backend) as Arc<dyn RdmaBackend>,
+        &RdmaPoolConfig {
+            arena_bytes,
+            registered_bytes_budget,
+        },
+        bounce,
+        None,
+    )
+    .await;
+    (backend, registry)
 }
 
 /// A registry over `backend`, with an arena of `SMALL_ARENA`, that counts
@@ -188,6 +233,7 @@ async fn metered_registry(
             arena_bytes: SMALL_ARENA,
             registered_bytes_budget: 1 << 30,
         },
+        BounceConfig::OFF,
         Some(metrics),
     )
     .await
@@ -716,6 +762,8 @@ async fn ucx_velo_with(
     ucx_velo_sized(transport, metrics, SMALL_ARENA).await
 }
 
+/// With bounce buffers off, so the mapping is the arena alone: these tests
+/// count its bytes and its pages.
 async fn ucx_velo_sized(
     transport: &Arc<crate::transports::ucx::UcxTransport>,
     metrics: Option<Arc<crate::observability::VeloMetrics>>,
@@ -723,7 +771,8 @@ async fn ucx_velo_sized(
 ) -> crate::Velo {
     let mut builder = crate::Velo::builder()
         .add_ucx_transport(Arc::clone(transport))
-        .rdma_arena_bytes(arena_bytes);
+        .rdma_arena_bytes(arena_bytes)
+        .rdma_bounce_buffers(0);
     if let Some(metrics) = metrics {
         builder = builder.metrics(metrics);
     }
@@ -900,6 +949,7 @@ async fn the_ucx_arena_is_one_registration() {
             ..RdmaConfig::default()
         }
         .pool,
+        BounceConfig::OFF,
         None,
     )
     .await;
@@ -1094,5 +1144,304 @@ async fn velo_without_a_ucx_transport_has_no_arena() {
         Some(RdmaError::NotConfigured)
     );
     assert_eq!(velo.rdma_registered_bytes(), 0);
+    velo.shutdown(ShutdownPolicy::Timeout(T)).await;
+}
+
+/// Test 11: no anchor is cut from a reserve buffer. The anchors get at
+/// least the bytes asked for, an arena filled with them until it refuses
+/// leaves every reserve buffer free, and a reserve buffer that comes back is
+/// taken again, at the same offset.
+#[tokio::test]
+async fn no_anchor_is_cut_from_a_reserve_buffer() {
+    let buffer = 16 * GRANULE;
+    let (_backend, registry) = mock_registry_bouncing(SMALL_ARENA, bouncing(buffer, 2, 0)).await;
+    let arena = registry.arena().expect("arena");
+    assert!(arena.anchor_bytes() as u64 >= SMALL_ARENA);
+
+    let mut anchors = Vec::new();
+    while let Ok(buf) = registry.alloc_pinned(GRANULE) {
+        anchors.push(buf);
+        assert!(
+            anchors.len() <= arena.len() / GRANULE,
+            "the arena never filled up"
+        );
+    }
+    assert_eq!(anchors.len() * GRANULE, arena.anchor_bytes());
+    assert_eq!(registry.free_reserve(), 2);
+
+    let a = registry.alloc_bounce(buffer).expect("a reserve buffer");
+    let b = registry
+        .alloc_bounce(buffer)
+        .expect("the other reserve buffer");
+    for buf in [&a, &b] {
+        let (start, end) = (buf.arena_offset(), buf.arena_offset() + buffer as u64);
+        assert!(
+            end <= arena.len() as u64,
+            "a reserve buffer ends past the mapping"
+        );
+        assert!(
+            anchors.iter().all(
+                |anchor| anchor.arena_offset() + anchor.len() as u64 <= start
+                    || anchor.arena_offset() >= end
+            ),
+            "an anchor overlaps a reserve buffer"
+        );
+    }
+    assert!(a.arena_offset().abs_diff(b.arena_offset()) >= buffer as u64);
+    assert!(
+        registry.alloc_bounce(buffer).is_none(),
+        "the reserve is held and temporary buffers are off"
+    );
+    let offset = a.arena_offset();
+    drop(a);
+    let again = registry
+        .alloc_bounce(buffer)
+        .expect("the reserve buffer came back");
+    assert_eq!(again.arena_offset(), offset);
+}
+
+/// While every reserve buffer is held, a bounce buffer is a temporary one,
+/// cut from the arena's free space. It goes back to the suballocator, not to
+/// the reserve, so an anchor can take its bytes again. A buffer larger than
+/// a reserve buffer is always temporary.
+#[tokio::test]
+async fn a_temporary_buffer_is_cut_while_the_reserve_is_held() {
+    let buffer = 16 * GRANULE;
+    let (_backend, registry) =
+        mock_registry_bouncing(SMALL_ARENA, bouncing(buffer, 1, SMALL_ARENA as usize)).await;
+    let reserved = registry.alloc_bounce(buffer).expect("the reserve buffer");
+    assert_eq!(registry.temporary_bytes(), 0);
+    let temporary = registry.alloc_bounce(buffer).expect("a temporary buffer");
+    assert_eq!(registry.temporary_bytes(), buffer);
+    assert!(
+        registry.alloc_pinned(SMALL_ARENA as usize).is_err(),
+        "the temporary buffer took no bytes from the arena"
+    );
+    drop(temporary);
+    assert_eq!(registry.temporary_bytes(), 0);
+    assert_eq!(
+        registry.free_reserve(),
+        0,
+        "a temporary buffer went to the reserve"
+    );
+    let whole = registry
+        .alloc_pinned(SMALL_ARENA as usize)
+        .expect("the temporary buffer's bytes came back to the arena");
+    drop((whole, reserved));
+
+    let large = registry
+        .alloc_bounce(2 * buffer)
+        .expect("a temporary buffer");
+    assert_eq!(
+        registry.temporary_bytes(),
+        2 * buffer,
+        "a buffer larger than a reserve buffer took one"
+    );
+    assert_eq!(registry.free_reserve(), 1);
+    drop(large);
+}
+
+/// Temporary buffers stop at their limit while the arena still has room,
+/// and a released one makes room for the next. A limit of zero keeps bounce
+/// buffers to the reserve.
+#[tokio::test]
+async fn temporary_buffers_stop_at_their_limit() {
+    let buffer = 4 * GRANULE;
+    let (_backend, registry) =
+        mock_registry_bouncing(SMALL_ARENA, bouncing(buffer, 0, 2 * buffer)).await;
+    let a = registry.alloc_bounce(buffer).expect("a temporary buffer");
+    let b = registry
+        .alloc_bounce(buffer)
+        .expect("a second temporary buffer");
+    assert!(
+        registry.alloc_bounce(buffer).is_none(),
+        "a third passed the limit"
+    );
+    assert!(registry.could_fit(buffer as u64), "the arena had room");
+    drop(a);
+    let c = registry
+        .alloc_bounce(buffer)
+        .expect("the limit had room again");
+    assert_eq!(registry.temporary_bytes(), 2 * buffer);
+    drop((b, c));
+    assert_eq!(registry.temporary_bytes(), 0);
+
+    let (_backend, reserve_only) =
+        mock_registry_bouncing(SMALL_ARENA, bouncing(buffer, 1, 0)).await;
+    let held = reserve_only
+        .alloc_bounce(buffer)
+        .expect("the reserve buffer");
+    assert!(
+        reserve_only.alloc_bounce(buffer).is_none(),
+        "a limit of zero cut a temporary buffer"
+    );
+    drop(held);
+}
+
+/// Test 11: an arena of zero maps nothing, so it keeps no reserve, and
+/// bounce buffers are off.
+#[tokio::test]
+async fn a_zero_arena_keeps_no_reserve() {
+    let (backend, registry) = mock_registry_bouncing(0, bouncing(16 * GRANULE, 2, 1 << 20)).await;
+    assert_eq!(backend.maps(), 0);
+    assert_eq!(registry.registered_bytes(), 0);
+    assert!(!registry.bounce().enabled());
+    assert!(registry.alloc_bounce(GRANULE).is_none());
+}
+
+/// The reserve is part of the arena's one mapping and one registration. The
+/// budget is charged for the whole mapping, and the arena's region covers
+/// it, so one base and one key reach every reserve buffer.
+#[tokio::test]
+async fn the_reserve_shares_the_arena_registration_and_charge() {
+    let buffer = 16 * GRANULE;
+    let (backend, registry) = mock_registry_bouncing(SMALL_ARENA, bouncing(buffer, 2, 0)).await;
+    assert_eq!(backend.maps(), 1, "the reserve was registered apart");
+    let arena = registry.arena().expect("arena");
+    assert!(arena.len() as u64 >= SMALL_ARENA + 2 * buffer as u64);
+    assert_eq!(registry.registered_bytes(), arena.len() as u64);
+    let buf = registry.alloc_bounce(buffer).expect("a reserve buffer");
+    assert_eq!(buf.arena_region().len, arena.len() as u64);
+}
+
+/// A budget that holds the arena but not its reserve still maps the arena.
+/// A budget sized to the arena was enough before the reserve existed, and
+/// without the arena every read that does not fit goes by chunks. The
+/// reserve is left out, and bounce buffers come from the arena's free room
+/// under the temporary limit.
+#[tokio::test]
+async fn a_budget_short_of_the_reserve_maps_the_arena_alone() {
+    let buffer = 16 * GRANULE;
+    let (backend, registry) =
+        mock_registry_bouncing_within(SMALL_ARENA, SMALL_ARENA, bouncing(buffer, 2, buffer)).await;
+    assert_eq!(backend.maps(), 1, "the arena was not mapped");
+    assert_eq!(registry.registered_bytes(), SMALL_ARENA);
+    assert_eq!(registry.free_reserve(), 0);
+    assert_eq!(registry.bounce().reserve().buffers, 0);
+    assert!(registry.bounce().enabled());
+    let temporary = registry.alloc_bounce(buffer).expect("a temporary buffer");
+    assert_eq!(registry.temporary_bytes(), buffer);
+    assert!(
+        registry.alloc_bounce(buffer).is_none(),
+        "the temporary limit holds one buffer"
+    );
+    drop(temporary);
+    assert_eq!(registry.temporary_bytes(), 0);
+}
+
+/// Bounce buffers off keep no reserve and cut no temporary buffer: the
+/// mapping is the arena alone.
+#[tokio::test]
+async fn bounce_buffers_off_keep_no_reserve() {
+    let off = BounceSettings {
+        buffers: Some(0),
+        ..bouncing(16 * GRANULE, 2, 1 << 20)
+    };
+    let (_backend, registry) = mock_registry_bouncing(SMALL_ARENA, off).await;
+    assert_eq!(registry.registered_bytes(), SMALL_ARENA);
+    assert_eq!(registry.free_reserve(), 0);
+    assert!(!registry.bounce().enabled());
+    assert!(registry.alloc_bounce(GRANULE).is_none());
+}
+
+/// The bounce defaults are two buffers of 4 MiB, a reserve of both, and
+/// temporary buffers up to a quarter of the arena. A reserve rounds down to
+/// whole buffers, and bounce buffers off keep none of either.
+#[test]
+fn the_bounce_settings_take_their_defaults_and_round_the_reserve() {
+    let defaults = BounceConfig::from_settings(BounceSettings::default()).expect("defaults");
+    assert_eq!(defaults, BounceConfig::default());
+    assert_eq!(
+        (
+            defaults.buffer_bytes,
+            defaults.buffers,
+            defaults.reserve_bytes
+        ),
+        (4 << 20, 2, 8 << 20)
+    );
+    assert_eq!(defaults.reserve().buffers, 2);
+    assert_eq!(defaults.temporary_limit(64 << 20), 16 << 20);
+
+    let partial = BounceConfig::from_settings(BounceSettings {
+        buffer_bytes: Some(1 << 20),
+        buffers: Some(3),
+        reserve_bytes: Some(5 << 19),
+        temporary_bytes: Some(0),
+    })
+    .unwrap();
+    assert_eq!(
+        partial.reserve().buffers,
+        2,
+        "2.5 buffers of reserve keep 2"
+    );
+    assert_eq!(partial.temporary_limit(64 << 20), 0);
+
+    let off = BounceConfig::from_settings(BounceSettings {
+        buffers: Some(0),
+        reserve_bytes: Some(8 << 20),
+        temporary_bytes: Some(8 << 20),
+        ..BounceSettings::default()
+    })
+    .unwrap();
+    assert!(!off.enabled());
+    assert_eq!(off.reserve().buffers, 0);
+    assert_eq!(off.temporary_limit(64 << 20), 0);
+}
+
+/// A buffer size that is not a power of two, one below a granule, more than
+/// three buffers, and a default reserve past `u64` are refused.
+#[test]
+fn bounce_settings_out_of_range_are_refused() {
+    let with = |buffer_bytes: Option<u64>, buffers: Option<usize>| {
+        BounceConfig::from_settings(BounceSettings {
+            buffer_bytes,
+            buffers,
+            ..BounceSettings::default()
+        })
+    };
+    assert!(with(Some(3 << 20), None).is_err());
+    assert!(with(Some(2048), None).is_err());
+    assert!(with(None, Some(4)).is_err());
+    assert!(with(Some(1 << 63), Some(3)).is_err());
+}
+
+/// `build` refuses a bounce setting out of range before any transport
+/// starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_refuses_bounce_settings_out_of_range() {
+    let refused = crate::Velo::builder()
+        .add_ucx_transport(ucx_transport())
+        .rdma_bounce_buffers(4)
+        .build()
+        .await;
+    let error = refused.err().expect("four bounce buffers were accepted");
+    assert!(
+        error.to_string().contains("rdma_bounce_buffers(4)"),
+        "{error:#}"
+    );
+}
+
+/// By default an instance maps a reserve of two 4 MiB bounce buffers with
+/// its arena, the anchors keep the bytes asked for, and the arena gauge
+/// counts the whole mapping.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_default_instance_maps_a_reserve_of_two_buffers() {
+    let registry = prometheus::Registry::new();
+    let metrics =
+        Arc::new(crate::observability::VeloMetrics::register(&registry).expect("register metrics"));
+    let velo = crate::Velo::builder()
+        .add_ucx_transport(ucx_transport())
+        .rdma_arena_bytes(SMALL_ARENA)
+        .metrics(metrics)
+        .build()
+        .await
+        .expect("build velo");
+    let rdma = velo.inner.rdma.as_ref().expect("an RDMA registry");
+    assert_eq!(rdma.bounce(), BounceConfig::default());
+    assert_eq!(rdma.free_reserve(), 2);
+    let arena = rdma.arena().expect("arena");
+    assert!(arena.anchor_bytes() as u64 >= SMALL_ARENA);
+    assert!(arena.len() as u64 >= SMALL_ARENA + (8 << 20));
+    assert_eq!(arena_bytes(&registry), arena.len() as f64);
     velo.shutdown(ShutdownPolicy::Timeout(T)).await;
 }
