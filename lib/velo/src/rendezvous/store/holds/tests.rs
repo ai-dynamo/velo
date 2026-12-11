@@ -83,6 +83,35 @@ fn a_renewal_after_the_deadline_fails_before_the_sweep_runs() {
     );
 }
 
+#[test]
+#[ignore = "the batch uses the time at which its first entry was read"]
+fn review_a_batch_checks_each_attach_at_renewal() {
+    let store = store();
+    let handle = stage(&store, 1);
+    let first = terms(false);
+    let second = terms(false);
+    for attach in [first, second] {
+        store.attach(&handle, attach).unwrap();
+    }
+    store.clock().advance(ATTACH * 3 / 4);
+
+    let entries = [first.id, second.id].into_iter().map(|id| {
+        if id == second.id {
+            store.clock().advance(ATTACH / 2);
+            assert!(matches!(
+                store.chunk(&handle, id, 0),
+                Err(ChunkRefusal::Ended { .. })
+            ));
+        }
+        (handle.id(), id)
+    });
+    let ended = store.renew_attaches(entries);
+    let verdict = store
+        .done(&handle, second.id, done(ReadOutcome::Abandoned, None))
+        .unwrap();
+    assert_eq!((ended, verdict), (vec![second.id], Verdict::Ended));
+}
+
 /// Test 13. The owner commits a done, and the reply is lost. The retry gets
 /// the recorded verdict and changes nothing. Another request for the same
 /// attach gets `Unknown`. After the receipt window, so does the retry.
