@@ -482,6 +482,23 @@ fn a_long_reference_is_filed_again_until_its_deadline() {
     assert_eq!(store.hold_wheel.filed(), 0);
 }
 
+/// A reference released after the sweep filed it again leaves no key past
+/// the horizon either: the sweep files a live hold no farther ahead than a
+/// new one.
+#[test]
+fn a_reference_released_after_a_refile_leaves_no_key() {
+    let store = store();
+    let handle = stage(&store, 1);
+    let (reference, _) = store.add_ref(&handle, new_hold_id(), MAX_REF_TTL).unwrap();
+    store.clock().advance(HOLD_HORIZON + MS);
+    sweep(&store);
+    assert_eq!(store.hold_wheel.filed(), 1);
+    store.drop_ref(&handle, reference).unwrap();
+    store.clock().advance(HOLD_HORIZON + MS);
+    sweep(&store);
+    assert_eq!(store.hold_wheel.filed(), 0);
+}
+
 /// The owner's own reference has no deadline.
 #[test]
 fn the_owner_reference_has_no_deadline() {
