@@ -645,6 +645,32 @@ fn a_long_reference_is_filed_again_until_its_deadline() {
     assert_eq!(store.hold_wheel.filed(), 0);
 }
 
+#[test]
+#[ignore = "review: rescheduling one live reference preserves duplicate wheel entries"]
+fn review_a_retimed_reference_has_one_key_after_the_next_sweep() {
+    let store = store();
+    let handle = stage(&store, 1);
+    let (reference, _) = store
+        .add_ref(&handle, new_hold_id(), HOLD_HORIZON * 8)
+        .unwrap();
+    for multiple in [4, 8, 4] {
+        assert!(
+            store
+                .renew_ref(&handle, reference, HOLD_HORIZON * multiple)
+                .unwrap()
+                .is_some()
+        );
+    }
+    store.clock().advance(HOLD_HORIZON + Duration::from_secs(1));
+    sweep(&store);
+    assert!(store.holds_ref(handle.id(), reference));
+    assert_eq!(
+        store.hold_wheel.filed(),
+        1,
+        "one live reference must be re-filed once"
+    );
+}
+
 /// A reference released after the sweep filed it again leaves no key past
 /// the horizon either: the sweep files a live hold no farther ahead than a
 /// new one.
