@@ -120,12 +120,19 @@ fn a_batch_checks_each_attach_at_its_own_time() {
 /// hold's deadline, as a wait for the entry would. A call that read the clock
 /// before it waited added a reference to a hidden anchor, renewed an ended
 /// reference, served a pull, and answered `Alive` for an ended attach.
+///
+/// The margins are seconds. Real time runs under the test clock, and one
+/// step of a debug build took more than a millisecond: with a 1 ms margin
+/// the hold had ended even at the stale time, and the test passed against
+/// the stale read.
 #[test]
 fn a_call_that_waited_for_the_entry_uses_the_time_it_got_it() {
     let waited = |store: &DataStore| {
         store
             .entry_taken
-            .set(Box::new(|store: &DataStore| store.clock().advance(MS * 2)))
+            .set(Box::new(|store: &DataStore| {
+                store.clock().advance(ATTACH / 2)
+            }))
             .ok()
             .expect("one hook per store");
     };
@@ -136,7 +143,7 @@ fn a_call_that_waited_for_the_entry_uses_the_time_it_got_it() {
         let handle = stage(&store, 1);
         store.add_ref(&handle, ATTACH).unwrap();
         store.release_owner_hold(handle.id());
-        store.clock().advance(ATTACH - MS);
+        store.clock().advance(ATTACH * 3 / 4);
         waited(&store);
         (store, handle)
     };
@@ -160,7 +167,7 @@ fn a_call_that_waited_for_the_entry_uses_the_time_it_got_it() {
     let owner = store();
     let handle = stage(&owner, 1);
     let (reference, _) = owner.add_ref(&handle, ATTACH).unwrap();
-    owner.clock().advance(ATTACH - MS);
+    owner.clock().advance(ATTACH * 3 / 4);
     waited(&owner);
     assert_eq!(owner.renew_ref(&handle, reference, ATTACH), Ok(None));
 
@@ -170,7 +177,7 @@ fn a_call_that_waited_for_the_entry_uses_the_time_it_got_it() {
         let handle = stage(&store, 1);
         let attach = terms(false);
         store.attach(&handle, attach).unwrap();
-        store.clock().advance(ATTACH - MS);
+        store.clock().advance(ATTACH * 3 / 4);
         waited(&store);
         (store, handle, attach)
     };
