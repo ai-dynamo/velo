@@ -361,6 +361,26 @@ fn a_chunk_pull_renews_its_attach_and_stops_at_the_deadline() {
     ));
 }
 
+#[test]
+#[ignore = "a refused chunk currently moves the attach deadline"]
+fn review_a_refused_chunk_does_not_renew_the_attach() {
+    let store = store();
+    let handle = stage(&store, 1);
+    let attach = terms(false);
+    store.attach(&handle, attach).unwrap();
+
+    store.clock().advance(ATTACH * 3 / 4);
+    assert!(matches!(
+        store.chunk(&handle, attach.id, 1),
+        Err(ChunkRefusal::OutOfRange { .. })
+    ));
+    store.clock().advance(ATTACH / 2);
+    assert_eq!(
+        store.done(&handle, attach.id, done(ReadOutcome::Abandoned, None)),
+        Ok(Verdict::Ended)
+    );
+}
+
 /// Test 56, in the store. A pull validated before its attach expired keeps
 /// the body after the attach expires and the anchor is freed, and copies the
 /// anchor's own bytes.
