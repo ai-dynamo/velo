@@ -78,6 +78,8 @@ fn serve_attach(
     room: Option<usize>,
     draining: bool,
 ) -> anyhow::Result<Answer<AttachGrant>> {
+    #[cfg(test)]
+    store.note_attach_request();
     let handle = request.handle;
     let view = match store.view_anchor(&handle) {
         Ok(view) => view,
@@ -162,9 +164,10 @@ fn arena_place(
         SlotBody::Pinned(slot) => Some(slot),
         SlotBody::InMemory(_) => None,
     };
+    let forced = forced_offer(store, request);
     let rdma = super::rdma_gate(
         store,
-        request.rdma.as_ref(),
+        request.rdma.as_ref().or(forced.as_ref()),
         || pinned.is_some(),
         view.len,
         draining,
@@ -178,6 +181,40 @@ fn arena_place(
         incarnation,
         arena: (request.cached_arena != Some(incarnation)).then(|| slot.arena_meta()),
     })
+}
+
+/// The offer an armed `AnswerWithoutOffer` puts on an attach that made none,
+/// so the owner answers as if the reader had offered its backend.
+#[cfg(all(
+    target_os = "linux",
+    feature = "ucx",
+    any(test, feature = "test-helpers")
+))]
+fn forced_offer(
+    store: &DataStore,
+    request: &RvAttachRequest,
+) -> Option<crate::rendezvous::protocol::RdmaOffer> {
+    if request.rdma.is_some() || !store.take_answer_without_offer() {
+        return None;
+    }
+    store
+        .rdma()
+        .map(|rdma| crate::rendezvous::protocol::RdmaOffer {
+            backends: vec![rdma.backend.key().to_string()],
+        })
+}
+
+/// Nothing can arm the fault in this build.
+#[cfg(all(
+    target_os = "linux",
+    feature = "ucx",
+    not(any(test, feature = "test-helpers"))
+))]
+fn forced_offer(
+    _store: &DataStore,
+    _request: &RvAttachRequest,
+) -> Option<crate::rendezvous::protocol::RdmaOffer> {
+    None
 }
 
 /// A duration in whole milliseconds, rounded down.

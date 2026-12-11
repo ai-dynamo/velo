@@ -92,6 +92,9 @@ mod ttl_tests;
 // The RDMA registration layer, gated exactly as `transports::ucx` is.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 pub mod rdma;
+// Until the public API moves onto it, only its tests call the reader.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod reader;
 pub(crate) mod store;
 pub(crate) mod transparent;
 pub(crate) mod write;
@@ -427,6 +430,15 @@ impl RendezvousManager {
     /// teardown, from ever running while an owner stays silent.
     fn client(&self) -> Result<Arc<crate::messenger::ActiveMessageClient>> {
         Ok(Arc::clone(self.messenger()?.client()))
+    }
+
+    /// The messenger's runtime. A read's transfer task runs on it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn runtime(&self) -> Result<tokio::runtime::Handle> {
+        self.messenger_lock
+            .get()
+            .map(|link| link.runtime.clone())
+            .ok_or_else(|| anyhow::anyhow!("Rendezvous messenger is unavailable"))
     }
 
     // -----------------------------------------------------------------------

@@ -471,6 +471,9 @@ pub struct DataStore {
     /// Warnings the sweeps logged about reaps.
     #[cfg(test)]
     reap_warnings: AtomicU64,
+    /// `_rv_attach` requests the handler served, granted or not.
+    #[cfg(test)]
+    attach_requests: AtomicU64,
     /// Observability, for the decisions taken inside the handlers this store
     /// backs. `None` when the instance was built without metrics.
     metrics: Option<Arc<VeloMetrics>>,
@@ -491,7 +494,11 @@ pub struct DataStore {
     /// by `RendezvousManager::set_rdma_context`.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     rdma: std::sync::OnceLock<super::RdmaContext>,
-    #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+    #[cfg(all(
+        target_os = "linux",
+        feature = "ucx",
+        any(test, feature = "test-helpers")
+    ))]
     answer_without_offer: std::sync::atomic::AtomicBool,
     /// Leases a consumer ended with `_rv_detach`. A test reads it to tell a
     /// detach from a reap: both free the slot, and the reaper counts its
@@ -538,10 +545,16 @@ impl DataStore {
             wheel_reads: AtomicU64::new(0),
             #[cfg(test)]
             reap_warnings: AtomicU64::new(0),
+            #[cfg(test)]
+            attach_requests: AtomicU64::new(0),
             metrics: None,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             rdma: std::sync::OnceLock::new(),
-            #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+            #[cfg(all(
+                target_os = "linux",
+                feature = "ucx",
+                any(test, feature = "test-helpers")
+            ))]
             answer_without_offer: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-helpers")]
             remote_detaches: AtomicU64::new(0),
@@ -577,12 +590,20 @@ impl DataStore {
         self.reaped_leases.load(Ordering::SeqCst)
     }
 
-    #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+    #[cfg(all(
+        target_os = "linux",
+        feature = "ucx",
+        any(test, feature = "test-helpers")
+    ))]
     pub(crate) fn arm_answer_without_offer(&self) {
         self.answer_without_offer.store(true, Ordering::SeqCst);
     }
 
-    #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+    #[cfg(all(
+        target_os = "linux",
+        feature = "ucx",
+        any(test, feature = "test-helpers")
+    ))]
     pub(crate) fn take_answer_without_offer(&self) -> bool {
         self.answer_without_offer.swap(false, Ordering::SeqCst)
     }
@@ -1030,6 +1051,18 @@ impl DataStore {
     #[cfg(test)]
     pub(crate) fn reap_warnings(&self) -> u64 {
         self.reap_warnings.load(Ordering::Relaxed)
+    }
+
+    /// Count an `_rv_attach` request the handler served.
+    #[cfg(test)]
+    pub(crate) fn note_attach_request(&self) {
+        self.attach_requests.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// `_rv_attach` requests the handler served, granted or not.
+    #[cfg(test)]
+    pub(crate) fn attach_requests(&self) -> u64 {
+        self.attach_requests.load(Ordering::SeqCst)
     }
 
     /// End a lease the consumer never ended itself.

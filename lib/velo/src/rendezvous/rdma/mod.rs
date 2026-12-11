@@ -232,6 +232,16 @@ impl RdmaRegistry {
             .is_some_and(|arena| arena.generation() == dest.generation())
     }
 
+    /// Whether `buf` was cut from this instance's arena. See
+    /// [`owns`](Self::owns).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn owns_buf(&self, buf: &PinnedBuf) -> bool {
+        self.arena
+            .read()
+            .as_ref()
+            .is_some_and(|arena| arena.generation() == buf.generation())
+    }
+
     /// Whether `len` bytes would fit in the arena now. A hint: see
     /// [`Arena::could_fit`].
     pub(crate) fn could_fit(&self, len: u64) -> bool {
