@@ -239,6 +239,12 @@ and end work that cannot finish while what it needs exists.
   `UCS_ERR_CANCELED` and runs their callbacks while the worker exists. FORCE
   after a flush close is too late: a puller that shut down over TCP during a
   GET failed with "an unpacked rkey outlived the transport".
+- An answer at teardown can come before the work ends. The UCX worker answers
+  `ShuttingDown` for a GET that UCX has not finished, and UCX can write the
+  GET's destination until `ucp_worker_destroy` returns. So the worker keeps
+  the caller's hold on the destination with the operation. The completion
+  callback lets it go, or teardown does after the destroy. A hold let go with
+  the answer would give the range to the next allocation while UCX writes it.
 
 **Failure.** The QUIC stream readers, on a child of the node-wide teardown
 token, woke before the connection task. A reader dropped its stream, the peer
@@ -253,7 +259,9 @@ puller's progress thread, let the owner run one pass, hold the owner, shut the
 puller down, and check that its unpacked rkey count is 0. Never let the owner
 run again: UCX 1.22 can call `ucs_fatal` on a GET request from a gone puller,
 or fail an assertion while it discards an endpoint with queued replies. Run it
-in a child process.
+in a child process. For a hold, answer through teardown's own abandon code,
+and check that the hold lives until the callback or the release after the
+destroy (`transports::ucx::worker::rma_op_tests::the_abandon_answer_keeps_the_hold_until_ucx_is_done`).
 
 Test: `transports::quic::transport::tests::teardown_closes_the_connection_before_child_readers_stop_streams`
 (`lib/velo/src/transports/quic/tests.rs`).

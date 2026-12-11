@@ -1058,6 +1058,9 @@ async fn run_get(
         local_region_id: dest.region_id(),
         local_offset: dest.offset(),
         len: desc.len,
+        // A lease descriptor names no incarnation.
+        incarnation: None,
+        endpoint: None,
     };
 
     let wait = match take_transfer_hook(manager) {
@@ -1080,7 +1083,12 @@ async fn run_get(
     // slot while the NIC is still reading from it. Running `with_lease_renewal`
     // inside the spawned task keeps the lease alive until `registry.get(req)`
     // completes or is cancelled at the UCX level ("cancel before drop").
-    let hold = dest.take_hold();
+    //
+    // The reservation goes to the backend with the GET, and the backend lets
+    // it go once the GET can no longer write the range. That can be after
+    // `get` answers: the worker answers `ShuttingDown` at teardown before UCX
+    // has finished.
+    let hold: crate::rendezvous::rdma::Keepalive = Arc::new(dest.take_hold());
     let lease_guard = lease.take().expect("lease guard armed");
     let registry = Arc::clone(&ctx.registry);
     let transfer = ctx.registry.runtime().spawn(async move {
@@ -1088,12 +1096,9 @@ async fn run_get(
             if let Some(wait) = wait {
                 wait.await;
             }
-            registry.get(req).await
+            registry.get(req, hold).await
         })
         .await;
-        // Released here and nowhere else: after the backend has finished with
-        // the range, whether it succeeded or failed.
-        drop(hold);
         (outcome, lease_guard)
     });
 

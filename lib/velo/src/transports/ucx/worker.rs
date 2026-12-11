@@ -349,7 +349,9 @@
 //! (`shutdown_cancels_a_get_its_peer_stopped_answering`). A discard that does
 //! not complete within that drain is completed inside `ucp_worker_destroy`,
 //! while the destination is still registered. The caller is answered either
-//! way, by `abandon_rma_ops`.
+//! way, by `abandon_rma_ops`. The caller's hold on the destination outlives
+//! that answer: the callback lets it go, or teardown does once
+//! `ucp_worker_destroy` has returned.
 //!
 //! The owner of the memory is the other half, and velo cannot protect it. Over
 //! tcp a GET is emulated in software: the owner serves the request by sending
@@ -436,10 +438,16 @@ pub(crate) enum Cmd {
         region_id: u64,
         reply: tokio::sync::oneshot::Sender<Result<(), RmaError>>,
     },
-    /// Pull remote memory into a previously mapped local region.
-    RmaGet {
-        req: RmaGetRequest,
-        reply: tokio::sync::oneshot::Sender<Result<(), RmaError>>,
+    /// Pull remote memory into a previously mapped local region. Boxed:
+    /// the ring's slot is as big as its largest command, and every frame
+    /// send pays for the slot.
+    RmaGet(Box<RmaGetCmd>),
+    /// Answer the generation of the endpoint to `peer`, made now if there is
+    /// none. See [`RdmaEndpoint::endpoint`](super::rma::RdmaEndpoint::endpoint).
+    RmaEndpoint {
+        peer: InstanceId,
+        incarnation: u64,
+        reply: tokio::sync::oneshot::Sender<Result<u64, RmaError>>,
     },
     /// Wire an endpoint up now rather than at first use
     /// ([`UcxConfig::eager_endpoints`](super::transport::UcxConfig::eager_endpoints)).
@@ -468,7 +476,13 @@ impl Cmd {
             Cmd::UnmapRegion { reply, .. } => {
                 let _ = reply.send(Err(RmaError::ShuttingDown));
             }
-            Cmd::RmaGet { reply, .. } => {
+            Cmd::RmaGet(cmd) => {
+                // Nothing was posted, so the hold goes before the answer.
+                let RmaGetCmd { hold, reply, .. } = *cmd;
+                drop(hold);
+                let _ = reply.send(Err(RmaError::ShuttingDown));
+            }
+            Cmd::RmaEndpoint { reply, .. } => {
                 let _ = reply.send(Err(RmaError::ShuttingDown));
             }
             Cmd::Ping { .. }
@@ -478,6 +492,15 @@ impl Cmd {
             | Cmd::Shutdown => {}
         }
     }
+}
+
+/// A GET on its way to the progress thread.
+pub(crate) struct RmaGetCmd {
+    pub req: RmaGetRequest,
+    /// The caller's hold on the destination. See
+    /// [`RdmaEndpoint::get`](super::rma::RdmaEndpoint::get).
+    pub hold: RegionKeepalive,
+    pub reply: tokio::sync::oneshot::Sender<Result<(), RmaError>>,
 }
 
 /// Wakes the parked progress thread. See the module docs for the protocol.
@@ -715,6 +738,19 @@ pub(crate) struct WorkerShared {
     /// error, as a failed `ucp_mem_unmap` would.
     #[cfg(test)]
     pub fail_unmaps: AtomicBool,
+    /// Test seam: cumulative `ucp_ep_rkey_unpack` and `ucp_rkey_destroy`
+    /// calls. `live_rkeys` is their difference, which cannot tell two
+    /// unpacks and two destroys from none.
+    #[cfg(test)]
+    pub rkey_counts: Arc<RkeyCounts>,
+}
+
+/// Test seam: see [`WorkerShared::rkey_counts`].
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct RkeyCounts {
+    pub unpacked: AtomicU64,
+    pub destroyed: AtomicU64,
 }
 
 /// Test seam: one step of the end of teardown, in [`WorkerShared::teardown_log`].
@@ -945,6 +981,11 @@ struct RmaOpState {
     /// The incarnation of the peer the endpoint was created for. Recorded in
     /// [`WorkerShared::no_native_get`] if UCX refuses the GET.
     incarnation: u64,
+    /// The caller's hold on the destination, kept until UCX can no longer
+    /// write it: taken in [`complete`](Self::complete), or by
+    /// [`release_holds`] once the worker is destroyed. An abandoned operation
+    /// is answered before then, so the answer alone must never let it go.
+    hold: parking_lot::Mutex<Option<RegionKeepalive>>,
     /// Set when velo retires the endpoint this operation was posted on. A GET
     /// that velo's own FORCE close cancelled is not a refusal.
     ep_retired: Arc<AtomicBool>,
@@ -966,6 +1007,9 @@ struct RmaOpState {
     inflight: Arc<AtomicUsize>,
     /// Decremented at the single `ucp_rkey_destroy` call site below.
     live_rkeys: Arc<AtomicI64>,
+    /// Test seam: cumulative unpacks and destroys.
+    #[cfg(test)]
+    rkey_counts: Arc<RkeyCounts>,
     /// Handoff to the main loop; see the module docs.
     rma_completions: Arc<Mutex<RmaCompletions>>,
 }
@@ -1003,7 +1047,13 @@ impl RmaOpState {
             // which outlive this call — see the module docs for the source facts.
             unsafe { sys::ucp_rkey_destroy(rkey as sys::ucp_rkey_h) };
             self.live_rkeys.fetch_sub(1, Ordering::Relaxed);
+            #[cfg(test)]
+            self.rkey_counts.destroyed.fetch_add(1, Ordering::Relaxed);
         }
+        // UCX is done with the destination. The hold goes before the answer,
+        // so a caller that frees its buffer on the answer finds the range free.
+        // Dropping it runs no UCX call and pushes nothing onto the ring.
+        self.release_hold();
         self.resolve(if status == sys::ucs_status_t_UCS_OK {
             Ok(())
         } else if self.refused(status) {
@@ -1064,11 +1114,16 @@ impl RmaOpState {
     }
 
     /// Answer the caller, at most once. Also used by teardown for operations
-    /// whose completion callback will never run.
+    /// whose completion callback will never run. It leaves the hold alone.
     fn resolve(&self, result: Result<(), RmaError>) {
         if let Some(reply) = self.reply.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = reply.send(result);
         }
+    }
+
+    /// Let the caller's hold on the destination go, at most once.
+    fn release_hold(&self) {
+        drop(self.hold.lock().take());
     }
 }
 
@@ -1501,6 +1556,9 @@ struct EpEntry {
     /// The peer incarnation this endpoint was created from; compared against
     /// the peers map after re-registrations.
     incarnation: u64,
+    /// Names this endpoint among every endpoint the worker has made, so a
+    /// read's segment can tell that its endpoint was replaced. Never reused.
+    generation: u64,
     /// When [`WorkerState::ensure_ep`] last handed this endpoint out, or
     /// [`WorkerState::stamp_inbound_use`] last saw a frame from its peer, or
     /// an RMA operation to that peer completed, whichever is latest.
@@ -1651,6 +1709,8 @@ struct WorkerState {
     rma_ops: HashMap<u64, Arc<RmaOpState>>,
     /// Mints [`RmaOpState::op_id`]. Progress-thread-local.
     next_op_id: u64,
+    /// Mints [`EpEntry::generation`].
+    next_ep_generation: u64,
     /// Completions pushed by [`rma_trampoline`] and applied by
     /// [`WorkerState::drain_rma_completions`]. See the module docs: a
     /// completion callback must never touch the ring, and it cannot reach
@@ -2020,6 +2080,7 @@ unsafe fn init_ucx(
                 regions: HashMap::new(),
                 rma_ops: HashMap::new(),
                 next_op_id: 1,
+                next_ep_generation: 1,
                 rma_completions: Arc::new(Mutex::new(Vec::new())),
                 seen_reg_epoch: shared.reg_epoch.load(Ordering::Acquire),
                 shared: Arc::clone(shared),
@@ -2372,7 +2433,14 @@ impl WorkerState {
                 }
             }
             Cmd::UnmapRegion { region_id, reply } => self.unmap_region(region_id, reply),
-            Cmd::RmaGet { req, reply } => self.rma_get(req, reply),
+            Cmd::RmaGet(cmd) => self.rma_get(*cmd),
+            Cmd::RmaEndpoint {
+                peer,
+                incarnation,
+                reply,
+            } => {
+                let _ = reply.send(self.rma_endpoint(peer, incarnation));
+            }
             Cmd::EnsureEp { peer } => {
                 // Fire-and-forget wireup. A failure is not reported anywhere:
                 // the peer may not be reachable yet, or may have been
@@ -2555,6 +2623,8 @@ impl WorkerState {
 
         self.shared.failed_peers.remove(&peer);
         self.shared.eps_open.fetch_add(1, Ordering::Relaxed);
+        let generation = self.next_ep_generation;
+        self.next_ep_generation += 1;
         let sends = self
             .config
             .ep_idle_timeout
@@ -2565,6 +2635,7 @@ impl WorkerState {
                 ep,
                 err_arg,
                 incarnation: blob.incarnation,
+                generation,
                 last_used: self.now,
                 sends: sends.clone(),
                 born: self.now,
@@ -3072,21 +3143,53 @@ impl WorkerState {
         Ok(())
     }
 
+    /// The generation of the endpoint to `peer`, made if there is none. See
+    /// [`RdmaEndpoint::endpoint`](super::rma::RdmaEndpoint::endpoint).
+    fn rma_endpoint(&mut self, peer: InstanceId, incarnation: u64) -> Result<u64, RmaError> {
+        if self.shared.shutdown_requested.load(Ordering::Acquire) {
+            return Err(RmaError::ShuttingDown);
+        }
+        let registered = self
+            .shared
+            .peers
+            .get(&peer)
+            .map(|blob| blob.incarnation)
+            .ok_or(RmaError::PeerNotRegistered(peer))?;
+        // Before `ensure_ep`, as in `prepare_get`.
+        if registered != incarnation {
+            return Err(RmaError::PeerChanged(peer));
+        }
+        self.ensure_ep(peer)
+            .map_err(|e| RmaError::EndpointUnavailable(e.to_string()))?;
+        let entry = self
+            .eps
+            .get(&peer)
+            .ok_or_else(|| RmaError::EndpointUnavailable("no endpoint".into()))?;
+        // Only a registration between the two reads reaches this, as in
+        // `prepare_get`.
+        if entry.incarnation != incarnation {
+            return Err(RmaError::PeerChanged(peer));
+        }
+        Ok(entry.generation)
+    }
+
     /// Validate a GET, unpack its rkey and post it, or answer the caller.
-    fn rma_get(
-        &mut self,
-        req: RmaGetRequest,
-        reply: tokio::sync::oneshot::Sender<Result<(), RmaError>>,
-    ) {
+    ///
+    /// A GET that is not posted lets its hold go before the answer, so a
+    /// caller that hears the answer finds its destination free.
+    fn rma_get(&mut self, cmd: RmaGetCmd) {
+        let RmaGetCmd { req, hold, reply } = cmd;
         match self.prepare_get(&req) {
             Err(e) => {
+                drop(hold);
                 let _ = reply.send(Err(e));
             }
             // Zero-length: UCX treats it as a no-op, so answer without posting.
             Ok(None) => {
+                drop(hold);
                 let _ = reply.send(Ok(()));
             }
-            Ok(Some(prepared)) => self.post_get(prepared, reply),
+            Ok(Some(prepared)) => self.post_get(prepared, hold, reply),
         }
     }
 
@@ -3145,17 +3248,43 @@ impl WorkerState {
         if local_addr < effective_addr || local_end > effective_end {
             return Err(RmaError::OutOfRange);
         }
-        if !self.shared.peers.contains_key(&req.peer) {
-            return Err(RmaError::PeerNotRegistered(req.peer));
-        }
+        let registered = self
+            .shared
+            .peers
+            .get(&req.peer)
+            .map(|blob| blob.incarnation)
+            .ok_or(RmaError::PeerNotRegistered(req.peer))?;
         if req.len == 0 {
             return Ok(None);
         }
+        // Before `ensure_ep`, which for another incarnation would make an
+        // endpoint only for the GET to be refused.
+        if req.incarnation.is_some_and(|granted| granted != registered) {
+            return Err(RmaError::PeerChanged(req.peer));
+        }
         validate_packed_rkey(&req.packed_rkey)?;
 
-        let (ep, _) = self
-            .ensure_ep(req.peer)
-            .map_err(|e| RmaError::EndpointUnavailable(e.to_string()))?;
+        let ep = match req.endpoint {
+            // A read of one segment may wire an endpoint.
+            None => {
+                self.ensure_ep(req.peer)
+                    .map_err(|e| RmaError::EndpointUnavailable(e.to_string()))?
+                    .0
+            }
+            // A segment of a longer read goes over its read's endpoint or
+            // not at all. It makes no endpoint of its own.
+            Some(generation) => {
+                let now = self.now;
+                let entry = self
+                    .eps
+                    .get_mut(&req.peer)
+                    .filter(|entry| entry.generation == generation)
+                    .ok_or(RmaError::EndpointChanged(req.peer))?;
+                // The stamp `ensure_ep` gives every other use.
+                entry.last_used = now;
+                entry.ep
+            }
+        };
         let (incarnation, ep_retired) = {
             let entry = self
                 .eps
@@ -3163,6 +3292,16 @@ impl WorkerState {
                 .ok_or_else(|| RmaError::EndpointUnavailable("no endpoint".into()))?;
             (entry.incarnation, Arc::clone(&entry.retired))
         };
+        // The check above read the peers map, which `register` writes from
+        // any thread. This one reads the endpoint the GET goes over. Only a
+        // registration that lands between the two reaches it, so no test
+        // does.
+        if req
+            .incarnation
+            .is_some_and(|granted| granted != incarnation)
+        {
+            return Err(RmaError::PeerChanged(req.peer));
+        }
 
         // Two distinct over-reads, contained two different ways.
         //
@@ -3206,6 +3345,11 @@ impl WorkerState {
             rkey
         };
         self.shared.live_rkeys.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.shared
+            .rkey_counts
+            .unpacked
+            .fetch_add(1, Ordering::Relaxed);
 
         Ok(Some(PreparedGet {
             ep,
@@ -3221,13 +3365,14 @@ impl WorkerState {
         }))
     }
 
-    /// Post one `ucp_get_nbx`. Consumes `prepared` and `reply`.
+    /// Post one `ucp_get_nbx`. Consumes `prepared`, `hold` and `reply`.
     ///
     /// The `RmaOpState` is fully built *before* the post because the completion
     /// callback may fire from inside `ucp_get_nbx` on this same thread.
     fn post_get(
         &mut self,
         prepared: PreparedGet,
+        hold: RegionKeepalive,
         reply: tokio::sync::oneshot::Sender<Result<(), RmaError>>,
     ) {
         self.shared.inflight_ops.fetch_add(1, Ordering::AcqRel);
@@ -3240,6 +3385,7 @@ impl WorkerState {
             rkey: Mutex::new(Some(prepared.rkey as usize)),
             peer: prepared.peer,
             incarnation: prepared.incarnation,
+            hold: parking_lot::Mutex::new(Some(hold)),
             ep_retired: prepared.ep_retired,
             shutdown_requested: Arc::clone(&self.shared.shutdown_requested),
             failed_peers: Arc::clone(&self.shared.failed_peers),
@@ -3250,6 +3396,8 @@ impl WorkerState {
             reply: Mutex::new(Some(reply)),
             inflight: Arc::clone(&self.shared.inflight_ops),
             live_rkeys: Arc::clone(&self.shared.live_rkeys),
+            #[cfg(test)]
+            rkey_counts: Arc::clone(&self.shared.rkey_counts),
             rma_completions: Arc::clone(&self.rma_completions),
         });
         // Registered before the post, not after: the completion callback can
@@ -3381,23 +3529,6 @@ impl WorkerState {
             for waiter in waiters {
                 let _ = waiter.send(result.clone());
             }
-        }
-    }
-
-    /// Answer the caller of every operation whose completion callback will never
-    /// run, then let the registry go.
-    ///
-    /// Called once, after teardown's bounded in-flight drain has expired. An
-    /// operation still here was FORCE-closed in Phase A, but its lane discard
-    /// has not completed yet; `ucp_worker_destroy` completes it, and the caller
-    /// cannot be left awaiting a `oneshot` until then. Taking the reply out is
-    /// safe against the late callback by construction: it finds `None` and
-    /// stays silent. The `Arc`s themselves are dropped here; the one UCX still
-    /// holds keeps the state alive until that callback destroys the rkey.
-    fn abandon_rma_ops(&mut self) {
-        for (op_id, op) in std::mem::take(&mut self.rma_ops) {
-            debug!("ucx: abandoning rma op {op_id} at teardown");
-            op.resolve(Err(RmaError::ShuttingDown));
         }
     }
 
@@ -3538,8 +3669,9 @@ impl WorkerState {
         // Answer the callers of any RMA operation that outlived the drain. Their
         // completion callbacks are UCX's to run or not; the `oneshot` senders
         // live inside request bookkeeping this thread is about to walk away
-        // from, so nothing else will ever resolve them.
-        self.abandon_rma_ops();
+        // from, so nothing else will ever resolve them. Their holds stay until
+        // the worker is destroyed.
+        let abandoned = abandon_rma_ops(&mut self.rma_ops);
         // Deferred FORCE-close requests: give them a bounded chance to
         // complete, then free whatever remains (the worker is going away).
         let deadline = Instant::now() + Duration::from_millis(500);
@@ -3564,6 +3696,8 @@ impl WorkerState {
             .teardown_log
             .lock()
             .push(TeardownStep::WorkerDestroyed);
+        // No GET can write a destination now.
+        release_holds(abandoned);
         // After the worker and before the context: the unmaps need the context.
         self.unmap_regions_after_destroy();
         // SAFETY: sole owner, this thread; the worker and every region are gone.
@@ -3574,6 +3708,41 @@ impl WorkerState {
             .lock()
             .push(TeardownStep::ContextCleaned);
         debug!("ucx: progress thread exited");
+    }
+}
+
+/// Answer the caller of every operation whose completion callback has not run
+/// yet, and return the operations.
+///
+/// Called once, after teardown's bounded in-flight drain has expired. An
+/// operation still here was FORCE-closed in Phase A, but its lane discard
+/// has not completed yet; `ucp_worker_destroy` completes it, and the caller
+/// cannot be left awaiting a `oneshot` until then. Taking the reply out is
+/// safe against the late callback by construction: it finds `None` and
+/// stays silent.
+///
+/// The answer does not let the caller's hold go: UCX may still write the
+/// destination. Pass the operations to [`release_holds`] once the worker is
+/// destroyed.
+fn abandon_rma_ops(ops: &mut HashMap<u64, Arc<RmaOpState>>) -> Vec<Arc<RmaOpState>> {
+    ops.drain()
+        .map(|(op_id, op)| {
+            debug!("ucx: abandoning rma op {op_id} at teardown");
+            op.resolve(Err(RmaError::ShuttingDown));
+            op
+        })
+        .collect()
+}
+
+/// Let go of the holds of operations teardown answered before UCX finished
+/// them.
+///
+/// Call it after `ucp_worker_destroy`, when no GET can write a destination. A
+/// callback that ran inside the destroy already let its hold go. One that
+/// never runs leaves its state, but not the hold, to UCX.
+fn release_holds(abandoned: Vec<Arc<RmaOpState>>) {
+    for op in abandoned {
+        op.release_hold();
     }
 }
 
@@ -3607,6 +3776,140 @@ mod keepalive_tests {
         let held = Arc::downgrade(&memory);
         Keepalive::new(memory).release();
         assert!(held.upgrade().is_none());
+    }
+}
+
+#[cfg(test)]
+mod rma_op_tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use dashmap::DashMap;
+    use tokio::sync::oneshot;
+    use velo_ext::InstanceId;
+
+    use super::{Cmd, RegionKeepalive, RmaOpState, SendTask, abandon_rma_ops, release_holds, sys};
+    use crate::transports::ucx::rma::RmaError;
+
+    type Answer = oneshot::Receiver<Result<(), RmaError>>;
+
+    /// An operation as `post_get` builds it, with no key left to destroy.
+    fn posted_op(
+        hold: RegionKeepalive,
+        reply: oneshot::Sender<Result<(), RmaError>>,
+    ) -> Arc<RmaOpState> {
+        Arc::new(RmaOpState {
+            rkey: Mutex::new(None),
+            peer: InstanceId::new_v4(),
+            incarnation: 7,
+            hold: parking_lot::Mutex::new(Some(hold)),
+            ep_retired: Arc::new(AtomicBool::new(false)),
+            shutdown_requested: Arc::new(AtomicBool::new(true)),
+            failed_peers: Arc::new(DashMap::new()),
+            no_native_get: Arc::new(DashMap::new()),
+            peers: Arc::new(DashMap::new()),
+            region_id: 1,
+            op_id: 1,
+            reply: Mutex::new(Some(reply)),
+            inflight: Arc::new(AtomicUsize::new(0)),
+            live_rkeys: Arc::new(AtomicI64::new(0)),
+            rkey_counts: Arc::default(),
+            rma_completions: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    /// One operation in the registry, its answer, and a probe on its hold.
+    fn registry_of_one() -> (
+        HashMap<u64, Arc<RmaOpState>>,
+        Answer,
+        std::sync::Weak<dyn std::any::Any + Send + Sync>,
+    ) {
+        let (reply, answer) = oneshot::channel();
+        let hold: RegionKeepalive = Arc::new(());
+        let probe = Arc::downgrade(&hold);
+        (HashMap::from([(1, posted_op(hold, reply))]), answer, probe)
+    }
+
+    /// Teardown answers an operation UCX has not finished, and UCX can still
+    /// write the destination after that answer. So the answer leaves the
+    /// caller's hold alone. The hold goes when the late callback runs, or
+    /// after the worker is destroyed if it never runs (test 22, the abandon
+    /// path).
+    ///
+    /// Over tcp a FORCE close cancels the GET inside teardown's drain, so no
+    /// transport test reaches this path.
+    #[test]
+    fn the_abandon_answer_keeps_the_hold_until_ucx_is_done() {
+        let (mut ops, mut answer, probe) = registry_of_one();
+        let abandoned = abandon_rma_ops(&mut ops);
+        assert!(ops.is_empty());
+        assert_eq!(answer.try_recv(), Ok(Err(RmaError::ShuttingDown)));
+        assert!(
+            probe.upgrade().is_some(),
+            "the abandon answer let the hold go while UCX could still write"
+        );
+        abandoned[0].complete(sys::ucs_status_t_UCS_ERR_CANCELED);
+        assert!(probe.upgrade().is_none(), "the late callback kept the hold");
+        release_holds(abandoned);
+
+        // No callback runs: the hold goes once the worker is destroyed.
+        let (mut ops, _answer, probe) = registry_of_one();
+        let abandoned = abandon_rma_ops(&mut ops);
+        assert!(probe.upgrade().is_some());
+        release_holds(abandoned);
+        assert!(probe.upgrade().is_none());
+    }
+
+    /// A hold that records, as it is let go, whether the caller had its
+    /// answer already.
+    struct AnswerProbe {
+        answer: Mutex<Answer>,
+        answered_first: Arc<AtomicBool>,
+    }
+
+    impl Drop for AnswerProbe {
+        fn drop(&mut self) {
+            let answered = self
+                .answer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .try_recv()
+                .is_ok();
+            self.answered_first.store(answered, Ordering::SeqCst);
+        }
+    }
+
+    /// A completed GET lets its hold go before it answers, so a caller that
+    /// frees its buffer on the answer finds the range free.
+    #[test]
+    fn completion_lets_the_hold_go_before_it_answers() {
+        let (reply, answer) = oneshot::channel();
+        let answered_first = Arc::new(AtomicBool::new(true));
+        let op = posted_op(
+            Arc::new(AnswerProbe {
+                answer: Mutex::new(answer),
+                answered_first: Arc::clone(&answered_first),
+            }),
+            reply,
+        );
+        op.complete(sys::ucs_status_t_UCS_OK);
+        assert!(
+            !answered_first.load(Ordering::SeqCst),
+            "the caller had its answer before the hold went"
+        );
+    }
+
+    /// The command ring's slot is as big as its largest command, and every
+    /// frame send moves a whole slot. A frame send's own task sets that size:
+    /// a GET's command is boxed, and no other command is larger.
+    #[test]
+    fn no_command_widens_the_ring_slot_past_a_frame_send() {
+        let (cmd, send) = (size_of::<Cmd>(), size_of::<SendTask>());
+        assert!(
+            cmd <= send,
+            "a command slot is {cmd} bytes and a frame send needs only {send}"
+        );
     }
 }
 

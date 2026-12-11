@@ -56,6 +56,12 @@ pub(crate) struct MockBackend {
     extra_effective: AtomicU64,
     /// The last keepalive `map` saw, for a test of a refused map.
     last_keepalive: parking_lot::Mutex<Option<Weak<dyn std::any::Any + Send + Sync>>>,
+    /// When set, `get` answers `ShuttingDown` at once and keeps the GET's
+    /// hold until [`quiesce`](Self::quiesce), as a worker does that answers
+    /// at teardown before UCX has finished.
+    answer_before_quiet: AtomicBool,
+    /// Holds of the GETs answered early.
+    unquiet: parking_lot::Mutex<Vec<Keepalive>>,
 }
 
 impl MockBackend {
@@ -67,7 +73,14 @@ impl MockBackend {
             refuse_map: AtomicBool::new(false),
             extra_effective: AtomicU64::new(0),
             last_keepalive: parking_lot::Mutex::new(None),
+            answer_before_quiet: AtomicBool::new(false),
+            unquiet: parking_lot::Mutex::new(Vec::new()),
         })
+    }
+
+    /// The GETs answered early can no longer write their destinations.
+    fn quiesce(&self) {
+        self.unquiet.lock().clear();
     }
 
     /// Registrations the backend holds.
@@ -113,8 +126,14 @@ impl RdmaBackend for MockBackend {
         })
     }
 
-    fn get(&self, _req: BackendGet) -> BoxFuture<'_, Result<(), RdmaError>> {
-        Box::pin(async move { Ok(()) })
+    fn get(&self, _req: BackendGet, hold: Keepalive) -> BoxFuture<'_, Result<(), RdmaError>> {
+        Box::pin(async move {
+            if self.answer_before_quiet.load(Ordering::SeqCst) {
+                self.unquiet.lock().push(hold);
+                return Err(RdmaError::ShuttingDown);
+            }
+            Ok(())
+        })
     }
 
     fn live_registrations(&self) -> Option<usize> {
@@ -296,6 +315,54 @@ async fn a_full_arena_refuses_and_reuses_what_comes_back() {
         "space a dropped buffer returned was not reusable"
     );
     assert_eq!(backend.maps(), 1, "reuse registered something new");
+}
+
+/// A GET answered before its transfer is done keeps its destination
+/// reserved until the backend lets the hold go (test 22, the backend half).
+///
+/// At teardown the UCX worker answers `ShuttingDown` before UCX has finished
+/// a GET, and UCX can still write the destination after that answer. The
+/// registry hands the hold to the backend with the GET. If anything above the
+/// backend dropped it on the answer, the next allocation would get the range
+/// while it may still be written.
+#[tokio::test]
+async fn a_get_answered_before_its_transfer_is_done_keeps_its_destination() {
+    let (backend, registry) = mock_registry(SMALL_ARENA).await;
+    let buf = registry
+        .alloc_pinned(SMALL_ARENA as usize)
+        .expect("one buffer fills the arena");
+    backend.answer_before_quiet.store(true, Ordering::SeqCst);
+
+    let answer = registry
+        .get(
+            BackendGet {
+                peer: velo_ext::InstanceId::new_v4(),
+                remote_addr: 0x1000,
+                packed_key: Bytes::from_static(b"mock-packed-key"),
+                local_region_id: buf.backend_region_id(),
+                local_offset: buf.arena_offset(),
+                len: SMALL_ARENA,
+                incarnation: Some(MOCK_INCARNATION),
+                endpoint: None,
+            },
+            Arc::new(buf.hold()),
+        )
+        .await;
+    assert_eq!(answer, Err(RdmaError::ShuttingDown));
+    drop(buf);
+    assert!(
+        matches!(
+            registry.alloc_pinned(SMALL_ARENA as usize),
+            Err(RdmaError::ArenaFull { .. })
+        ),
+        "the destination went back to the arena while the backend could still write it"
+    );
+
+    backend.quiesce();
+    assert!(
+        registry.alloc_pinned(SMALL_ARENA as usize).is_ok(),
+        "the destination never came back after the backend let go"
+    );
 }
 
 /// Every granule of an arena can be held at once, and an arena of one

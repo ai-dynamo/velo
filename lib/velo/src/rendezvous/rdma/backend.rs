@@ -25,6 +25,10 @@
 //!   no registration behind under the id it was minting.
 //! * **`get` keeps the destination region alive for the transfer's
 //!   duration**, whether or not anyone still awaits the future.
+//! * **`get` takes a hold on the destination and keeps it until the transfer
+//!   can no longer write there.** That can be after `get` has answered: a
+//!   backend may answer `ShuttingDown` before its transfer is done. A GET
+//!   that ends normally lets the hold go before it answers.
 
 use std::sync::Arc;
 
@@ -150,6 +154,15 @@ pub(crate) struct BackendGet {
     pub local_offset: u64,
     /// Bytes to read.
     pub len: u64,
+    /// The owner incarnation that granted the read. The backend refuses the
+    /// GET unless the peer is still that incarnation. `None` skips the check:
+    /// only the lease path, which predates attaches, sends it.
+    pub incarnation: Option<u64>,
+    /// The connection every segment of the read goes over, as the backend
+    /// named it before the read posted. The backend refuses the GET unless
+    /// that connection is still the peer's. `None` lets a read of one
+    /// segment use or make one.
+    pub endpoint: Option<u64>,
 }
 
 /// An RDMA provider the registration layer can register memory with and pull
@@ -169,8 +182,9 @@ pub(crate) trait RdmaBackend: Send + Sync {
         keepalive: Keepalive,
     ) -> BoxFuture<'_, Result<BackendRegion, RdmaError>>;
 
-    /// Read remote memory into a locally registered region.
-    fn get(&self, req: BackendGet) -> BoxFuture<'_, Result<(), RdmaError>>;
+    /// Read remote memory into a locally registered region, holding `hold`
+    /// until the transfer can no longer write the destination.
+    fn get(&self, req: BackendGet, hold: Keepalive) -> BoxFuture<'_, Result<(), RdmaError>>;
 
     /// The incarnation of this backend's worker. A reader GETs only over an
     /// endpoint to the incarnation an attach names, and caches the arena's
@@ -256,17 +270,22 @@ impl RdmaBackend for UcxBackend {
         self.endpoint.refuses_get(peer)
     }
 
-    fn get(&self, req: BackendGet) -> BoxFuture<'_, Result<(), RdmaError>> {
+    fn get(&self, req: BackendGet, hold: Keepalive) -> BoxFuture<'_, Result<(), RdmaError>> {
         Box::pin(async move {
             self.endpoint
-                .get(crate::transports::ucx::rma::RmaGetRequest {
-                    peer: req.peer,
-                    remote_addr: req.remote_addr,
-                    packed_rkey: req.packed_key,
-                    local_region: req.local_region_id,
-                    local_offset: req.local_offset,
-                    len: req.len,
-                })
+                .get(
+                    crate::transports::ucx::rma::RmaGetRequest {
+                        peer: req.peer,
+                        remote_addr: req.remote_addr,
+                        packed_rkey: req.packed_key,
+                        local_region: req.local_region_id,
+                        local_offset: req.local_offset,
+                        len: req.len,
+                        incarnation: req.incarnation,
+                        endpoint: req.endpoint,
+                    },
+                    hold,
+                )
                 .await
                 .map_err(rma_error)
         })

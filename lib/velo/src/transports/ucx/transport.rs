@@ -226,6 +226,8 @@ impl UcxTransport {
             teardown_log: parking_lot::Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_unmaps: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            rkey_counts: Arc::new(Default::default()),
         });
         Self {
             key,

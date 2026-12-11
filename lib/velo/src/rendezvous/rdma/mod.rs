@@ -34,7 +34,7 @@ pub use arena::{PinnedBuf, RdmaPoolConfig};
 pub use backend::RdmaError;
 
 pub(crate) use arena::{Arena, Budget, TransferHold};
-pub(crate) use backend::{BackendGet, RdmaBackend, UcxBackend};
+pub(crate) use backend::{BackendGet, Keepalive, RdmaBackend, UcxBackend};
 
 /// Tuning for the whole registration layer.
 #[derive(Debug, Clone, Default)]
@@ -239,9 +239,11 @@ impl RdmaRegistry {
     }
 
     /// Read remote memory into a locally registered destination, from an
-    /// owner-authored descriptor.
-    pub(crate) async fn get(&self, req: BackendGet) -> Result<(), RdmaError> {
-        self.backend.get(req).await
+    /// owner-authored descriptor. The backend keeps `hold` until the
+    /// transfer can no longer write the destination, which can be after
+    /// this returns: see [`TransferHold`].
+    pub(crate) async fn get(&self, req: BackendGet, hold: Keepalive) -> Result<(), RdmaError> {
+        self.backend.get(req, hold).await
     }
 
     /// Whether the backend knows a GET to `peer` is refused. See

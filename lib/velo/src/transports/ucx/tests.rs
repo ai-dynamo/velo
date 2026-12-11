@@ -31,7 +31,8 @@ use crate::transports::ucx::rma::{
     preparse_packed_rkey,
 };
 use crate::transports::ucx::worker::{
-    Cmd, EP_SETUP_BOUND, PARK_MS, SENDER_SLOTS, SenderSightings, TeardownStep, ep_scan_period,
+    Cmd, EP_SETUP_BOUND, PARK_MS, RmaGetCmd, SENDER_SLOTS, SenderSightings, TeardownStep,
+    ep_scan_period,
 };
 use velo_ext::{InstanceId, MessageType, PeerInfo};
 
@@ -786,7 +787,30 @@ fn get_request(
         local_region: local.region_id,
         local_offset: 0,
         len: src.len as u64,
+        // Every GET built here names the owner's incarnation, so the worker's
+        // check runs in every test that reads.
+        incarnation: Some(pair.owner_rma.incarnation()),
+        endpoint: None,
     }
+}
+
+/// Cumulative `(unpacked, destroyed)` rkey counts on `node`.
+fn rkey_counts(node: &Node) -> (u64, u64) {
+    let counts = &node.transport.shared.rkey_counts;
+    (
+        counts.unpacked.load(Ordering::SeqCst),
+        counts.destroyed.load(Ordering::SeqCst),
+    )
+}
+
+/// A hold on a GET's destination, and a probe that fails once it is let go.
+fn probed_hold() -> (
+    crate::transports::ucx::worker::RegionKeepalive,
+    std::sync::Weak<()>,
+) {
+    let hold = Arc::new(());
+    let probe = Arc::downgrade(&hold);
+    (hold, probe)
 }
 
 /// Every RMA test ends here: the progress thread must finish owning no
@@ -864,12 +888,20 @@ async fn wait_until(budget: Duration, mut cond: impl FnMut() -> bool) -> bool {
 /// thread's own defences are shadowed: with the public path alone, deleting
 /// `prepare_get`'s checks would break no test. These helpers hand the worker
 /// the requests it is supposed to refuse.
-async fn ring_get(transport: &UcxTransport, req: RmaGetRequest) -> Result<(), RmaError> {
+async fn ring_get(
+    transport: &UcxTransport,
+    req: RmaGetRequest,
+    hold: crate::transports::ucx::worker::RegionKeepalive,
+) -> Result<(), RmaError> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     transport
         .shared
         .ring_tx
-        .send_async(Cmd::RmaGet { req, reply: tx })
+        .send_async(Cmd::RmaGet(Box::new(RmaGetCmd {
+            req,
+            hold,
+            reply: tx,
+        })))
         .await
         .expect("ring accepts the command");
     transport.shared.doorbell.ring();
@@ -928,7 +960,7 @@ async fn map_get_roundtrip() {
     tokio::time::timeout(
         T,
         pair.puller_rma
-            .get(get_request(&pair, &src, &remote, &local)),
+            .get(get_request(&pair, &src, &remote, &local), keeps_nothing()),
     )
     .await
     .expect("get must not hang")
@@ -982,7 +1014,7 @@ async fn a_get_over_a_tcp_only_lane_is_refused_not_emulated() {
     let outcome = tokio::time::timeout(
         T,
         pair.puller_rma
-            .get(get_request(&pair, &src, &remote, &local)),
+            .get(get_request(&pair, &src, &remote, &local), keeps_nothing()),
     )
     .await
     .expect("a refused GET must resolve, not hang");
@@ -1042,7 +1074,7 @@ async fn unregister_reclaims_a_peers_get_refusal() {
             .unwrap();
         let mut req = get_request(&pair, &src, &remote, &local);
         req.peer = peer;
-        let outcome = tokio::time::timeout(T, pair.puller_rma.get(req))
+        let outcome = tokio::time::timeout(T, pair.puller_rma.get(req, keeps_nothing()))
             .await
             .expect("the GET must resolve");
         assert!(matches!(outcome, Err(RmaError::NoNativeGet)), "{outcome:?}");
@@ -1092,7 +1124,7 @@ async fn an_unregister_outlives_a_get_already_preparing_its_endpoint() {
     let passes = shared.progress_passes.load(Ordering::Relaxed);
     let mut get = Box::pin(
         pair.puller_rma
-            .get(get_request(&pair, &src, &remote, &local)),
+            .get(get_request(&pair, &src, &remote, &local), keeps_nothing()),
     );
     assert!(futures::poll!(get.as_mut()).is_pending());
     drop(hold);
@@ -1154,7 +1186,7 @@ async fn a_failed_endpoint_drops_its_peers_get_refusal() {
         .unwrap();
     let outcome = pair
         .puller_rma
-        .get(get_request(&pair, &src, &remote, &local))
+        .get(get_request(&pair, &src, &remote, &local), keeps_nothing())
         .await;
     assert!(matches!(outcome, Err(RmaError::NoNativeGet)), "{outcome:?}");
     assert!(pair.puller_rma.refuses_get(pair.owner.instance_id));
@@ -1206,7 +1238,7 @@ async fn get_zero_length() {
 
     let mut req = get_request(&pair, &src, &remote, &local);
     req.len = 0;
-    tokio::time::timeout(T, pair.puller_rma.get(req))
+    tokio::time::timeout(T, pair.puller_rma.get(req, keeps_nothing()))
         .await
         .expect("zero-length get must not hang")
         .expect("zero-length get succeeds");
@@ -1239,7 +1271,7 @@ async fn get_out_of_range() {
     let mut req = get_request(&pair, &src, &remote, &local);
     req.local_offset = 1;
     assert!(matches!(
-        pair.puller_rma.get(req).await,
+        pair.puller_rma.get(req, keeps_nothing()).await,
         Err(RmaError::OutOfRange)
     ));
 
@@ -1248,7 +1280,7 @@ async fn get_out_of_range() {
     req.local_offset = LEN as u64 * 2;
     req.len = 1;
     assert!(matches!(
-        pair.puller_rma.get(req).await,
+        pair.puller_rma.get(req, keeps_nothing()).await,
         Err(RmaError::OutOfRange)
     ));
 
@@ -1257,7 +1289,7 @@ async fn get_out_of_range() {
     req.local_offset = u64::MAX;
     req.len = 2;
     assert!(matches!(
-        pair.puller_rma.get(req).await,
+        pair.puller_rma.get(req, keeps_nothing()).await,
         Err(RmaError::OutOfRange)
     ));
 
@@ -1265,7 +1297,7 @@ async fn get_out_of_range() {
     let mut req = get_request(&pair, &src, &remote, &local);
     req.local_region = local.region_id + 1_000;
     assert!(matches!(
-        pair.puller_rma.get(req).await,
+        pair.puller_rma.get(req, keeps_nothing()).await,
         Err(RmaError::RegionNotFound)
     ));
 
@@ -1305,8 +1337,12 @@ async fn unmap_waits_for_inflight() {
             local_region: local.region_id,
             local_offset: (i * CHUNK) as u64,
             len: CHUNK as u64,
+            incarnation: None,
+            endpoint: None,
         };
-        gets.push(tokio::spawn(async move { endpoint.get(req).await }));
+        gets.push(tokio::spawn(async move {
+            endpoint.get(req, keeps_nothing()).await
+        }));
     }
     // Wait until all eight are posted rather than sleeping a guessed interval.
     // `inflight_ops` is incremented on the progress thread at post time, so
@@ -1354,7 +1390,7 @@ async fn unmap_waits_for_inflight() {
     let mut req = get_request(&pair, &src, &remote, &local);
     req.len = 1;
     assert!(matches!(
-        pair.puller_rma.get(req).await,
+        pair.puller_rma.get(req, keeps_nothing()).await,
         Err(RmaError::RegionNotFound)
     ));
 
@@ -1384,7 +1420,7 @@ async fn get_unknown_peer() {
     let mut req = get_request(&pair, &src, &remote, &local);
     req.peer = InstanceId::new_v4();
     assert!(matches!(
-        tokio::time::timeout(T, pair.puller_rma.get(req))
+        tokio::time::timeout(T, pair.puller_rma.get(req, keeps_nothing()))
             .await
             .expect("must not hang"),
         Err(RmaError::PeerNotRegistered(_))
@@ -1494,7 +1530,7 @@ async fn get_cancelled_by_endpoint_replacement() {
 
     let endpoint = pair.puller_rma.clone();
     let req = get_request(&pair, &src, &remote, &local);
-    let get = tokio::spawn(async move { endpoint.get(req).await });
+    let get = tokio::spawn(async move { endpoint.get(req, keeps_nothing()).await });
     tokio::time::sleep(Duration::from_millis(2)).await;
 
     pair.puller
@@ -1531,6 +1567,625 @@ async fn get_cancelled_by_endpoint_replacement() {
     assert_rma_balanced(&decoy);
 }
 
+/// The incarnation a read names is the owner's worker incarnation, and the
+/// puller's worker checks it against the incarnation in the owner's address.
+/// If the two were different numbers, the check would refuse every GET.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_is_registered_under_the_incarnation_its_worker_reports() {
+    let pair = start_rma_pair().await;
+    let registered = pair
+        .puller
+        .transport
+        .shared
+        .peers
+        .get(&pair.owner.instance_id)
+        .expect("the owner is registered")
+        .incarnation;
+    assert_eq!(registered, pair.owner_rma.incarnation());
+    pair.owner.transport.shutdown();
+    pair.puller.transport.shutdown();
+    assert_pair_balanced(&pair);
+}
+
+/// A GET that names an incarnation the peer no longer has is refused before
+/// its key is unpacked (test 19, at the worker).
+///
+/// The owner's instance id can name a new process while the messenger still
+/// reaches the old one. Under software RMA, a GET to the new process returns
+/// that process's bytes at the same address. So the worker compares the
+/// incarnation the read names with the one registered for the peer. On a
+/// mismatch it unpacks no key, makes no endpoint and posts nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_get_for_an_incarnation_the_peer_no_longer_has_is_refused_before_unpack() {
+    const LEN: usize = 4096;
+    let mut src = PageBuf::new(LEN);
+    let dst = PageBuf::new(LEN);
+    src.fill_pattern();
+
+    let pair = start_rma_pair().await;
+    // Exists only to supply a worker address with a different incarnation.
+    let decoy = start_node().await;
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+
+    // While the read's incarnation is the registered one, the GET runs.
+    let req = get_request(&pair, &src, &remote, &local);
+    pair.puller_rma
+        .get(req.clone(), keeps_nothing())
+        .await
+        .expect("a GET to the incarnation it names");
+    let before = rkey_counts(&pair.puller);
+
+    pair.puller
+        .transport
+        .register(PeerInfo::new(
+            pair.owner.instance_id,
+            decoy.transport.address(),
+        ))
+        .expect("re-register the owner's id under a new incarnation");
+    // The endpoint to the old incarnation closes at the next pass. Wait for
+    // it, so the endpoint count cannot move under the refusal.
+    assert!(
+        wait_until(T, || eps_open(&pair.puller) == 0).await,
+        "the endpoint to the old incarnation never closed"
+    );
+
+    let (hold, probe) = probed_hold();
+    assert_eq!(
+        ring_get(&pair.puller.transport, req, hold).await,
+        Err(RmaError::PeerChanged(pair.owner.instance_id))
+    );
+    assert_eq!(
+        rkey_counts(&pair.puller),
+        before,
+        "a key was unpacked for a GET that was refused"
+    );
+    assert_eq!(
+        eps_open(&pair.puller),
+        0,
+        "an endpoint to the new incarnation was made for a GET that was refused"
+    );
+    assert!(probe.upgrade().is_none(), "the refused GET kept its hold");
+
+    pair.puller_rma
+        .unmap_region(local.region_id)
+        .await
+        .expect("unmap dst");
+    pair.owner_rma
+        .unmap_region(remote.region_id)
+        .await
+        .expect("unmap src");
+    decoy.transport.shutdown();
+    pair.owner.transport.shutdown();
+    pair.puller.transport.shutdown();
+    assert_pair_balanced(&pair);
+    assert_rma_balanced(&decoy);
+}
+
+/// A read's segment is refused when the endpoint the read was given was
+/// closed or replaced, also within the same incarnation (test 37, at the
+/// worker).
+///
+/// Every segment of one read goes over one endpoint: the read asks for the
+/// endpoint's generation before it posts, and names it in each segment. Here
+/// the idle reaper closes the endpoint between two segments, as a failure or
+/// an idle close can during a real read. The second segment must not wire a
+/// new endpoint and post on it: the worker refuses it before it unpacks the
+/// key. A new read gets a new endpoint, and the old read's segment is refused
+/// on that endpoint too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_segment_is_refused_when_its_reads_endpoint_was_replaced() {
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    const SEG: usize = 4096;
+    let mut src = PageBuf::new(2 * SEG);
+    let dst = PageBuf::new(2 * SEG);
+    src.fill_pattern();
+
+    let puller = start_node_with(|b| software_rma(b).ep_idle_timeout(Some(TIMEOUT))).await;
+    skip_setup(&puller);
+    hold_reaper_clock(&puller);
+    let owner = start_node().await;
+    cross_register(&puller, &owner);
+    let owner_rma = owner.transport.rdma_endpoint();
+    let puller_rma = puller.transport.rdma_endpoint();
+    let remote = owner_rma
+        .map_region(src.addr(), 2 * SEG, keeps_nothing())
+        .await
+        .expect("map src");
+    let local = puller_rma
+        .map_region(dst.addr(), 2 * SEG, keeps_nothing())
+        .await
+        .expect("map dst");
+    let segment = |index: usize, endpoint: Option<u64>| RmaGetRequest {
+        peer: owner.instance_id,
+        remote_addr: (src.addr() + index * SEG) as u64,
+        packed_rkey: remote.packed_rkey.clone(),
+        local_region: local.region_id,
+        local_offset: (index * SEG) as u64,
+        len: SEG as u64,
+        incarnation: Some(owner_rma.incarnation()),
+        endpoint,
+    };
+
+    let first = puller_rma
+        .endpoint(owner.instance_id, owner_rma.incarnation())
+        .await
+        .expect("an endpoint for the first read");
+    puller_rma
+        .get(segment(0, Some(first)), keeps_nothing())
+        .await
+        .expect("the first segment");
+
+    let closed = eps_closed_idle(&puller);
+    advance(&puller, TIMEOUT * 2).await;
+    assert!(
+        wait_until(T, || eps_closed_idle(&puller) > closed).await,
+        "the idle reaper never closed the endpoint"
+    );
+    assert_eq!(eps_open(&puller), 0);
+
+    let before = rkey_counts(&puller);
+    assert_eq!(
+        ring_get(&puller.transport, segment(1, Some(first)), keeps_nothing()).await,
+        Err(RmaError::EndpointChanged(owner.instance_id))
+    );
+    assert_eq!(
+        eps_open(&puller),
+        0,
+        "the refused segment wired an endpoint"
+    );
+
+    // A new read wires a new endpoint to the same incarnation.
+    let second = puller_rma
+        .endpoint(owner.instance_id, owner_rma.incarnation())
+        .await
+        .expect("an endpoint for a new read");
+    assert_ne!(
+        second, first,
+        "the new endpoint has the old one's generation"
+    );
+    assert_eq!(
+        ring_get(&puller.transport, segment(1, Some(first)), keeps_nothing()).await,
+        Err(RmaError::EndpointChanged(owner.instance_id)),
+        "the old read's segment went over the new endpoint"
+    );
+    assert_eq!(
+        rkey_counts(&puller),
+        before,
+        "a refused segment unpacked a key"
+    );
+
+    // The new read's own segments go over its endpoint.
+    for index in 0..2 {
+        puller_rma
+            .get(segment(index, Some(second)), keeps_nothing())
+            .await
+            .expect("a segment of the new read");
+    }
+    assert_eq!(dst.as_slice(), src.as_slice());
+
+    puller_rma
+        .unmap_region(local.region_id)
+        .await
+        .expect("unmap dst");
+    owner_rma
+        .unmap_region(remote.region_id)
+        .await
+        .expect("unmap src");
+    puller.transport.shutdown();
+    owner.transport.shutdown();
+    assert_rma_balanced(&puller);
+    assert_rma_balanced(&owner);
+}
+
+/// A read with more than one segment gets its endpoint before it posts, so
+/// all of its segments can be in flight at once on that one endpoint.
+///
+/// The generation comes from its own command, not from a finished GET. If it
+/// came from the first GET's answer, the read would wait one whole GET before
+/// it posted the rest. Here both segments are posted while the owner is held,
+/// so neither can finish, and both unpack their keys before either completes.
+/// A read of one segment names no endpoint and takes the same one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reads_segments_are_all_in_flight_on_the_endpoint_it_was_given() {
+    const SEG: usize = 32 * 1024;
+    let mut src = PageBuf::new(2 * SEG);
+    let dst = PageBuf::new(2 * SEG);
+    src.fill_pattern();
+
+    let pair = start_rma_pair().await;
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), 2 * SEG, keeps_nothing())
+        .await
+        .expect("map src");
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), 2 * SEG, keeps_nothing())
+        .await
+        .expect("map dst");
+    let owner = pair.owner.instance_id;
+    let incarnation = pair.owner_rma.incarnation();
+
+    let generation = pair
+        .puller_rma
+        .endpoint(owner, incarnation)
+        .await
+        .expect("an endpoint");
+    assert_eq!(eps_open(&pair.puller), 1);
+    assert_eq!(
+        pair.puller_rma.endpoint(owner, incarnation).await,
+        Ok(generation),
+        "a second ask made another endpoint"
+    );
+
+    let segment = |index: usize| {
+        let mut req = get_request(&pair, &src, &remote, &local);
+        req.remote_addr += (index * SEG) as u64;
+        req.local_offset = (index * SEG) as u64;
+        req.len = SEG as u64;
+        req.endpoint = Some(generation);
+        req
+    };
+    let before = rkey_counts(&pair.puller);
+    // Over the tcp lane a GET needs the owner's progress thread.
+    let owner_hold = ProgressHold::new(&pair.owner).await;
+    let gets: Vec<_> = (0..2)
+        .map(|index| {
+            let endpoint = pair.puller_rma.clone();
+            let req = segment(index);
+            tokio::spawn(async move { endpoint.get(req, keeps_nothing()).await })
+        })
+        .collect();
+    assert!(
+        wait_until(T, || rkey_counts(&pair.puller) == (before.0 + 2, before.1)).await,
+        "the two segments were never in flight at once"
+    );
+    drop(owner_hold);
+    for get in gets {
+        tokio::time::timeout(T, get)
+            .await
+            .expect("a segment must resolve")
+            .expect("get task")
+            .expect("a segment succeeds once the owner runs");
+    }
+    assert_eq!(rkey_counts(&pair.puller), (before.0 + 2, before.1 + 2));
+    assert_eq!(dst.as_slice(), src.as_slice());
+
+    pair.puller_rma
+        .get(get_request(&pair, &src, &remote, &local), keeps_nothing())
+        .await
+        .expect("a read of one segment");
+    assert_eq!(eps_open(&pair.puller), 1);
+    assert_eq!(
+        pair.puller_rma.endpoint(owner, incarnation).await,
+        Ok(generation),
+        "a read of one segment replaced the endpoint"
+    );
+
+    pair.puller_rma
+        .unmap_region(local.region_id)
+        .await
+        .expect("unmap dst");
+    pair.owner_rma
+        .unmap_region(remote.region_id)
+        .await
+        .expect("unmap src");
+    pair.owner.transport.shutdown();
+    pair.puller.transport.shutdown();
+    assert_pair_balanced(&pair);
+}
+
+/// No endpoint is given for, or made toward, an incarnation the read was not
+/// granted, nor toward a peer that is not registered.
+///
+/// The endpoint command checks the incarnation before `ensure_ep`, as a GET
+/// does. An endpoint made for another incarnation would only carry GETs that
+/// must be refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_endpoint_is_made_for_an_incarnation_the_read_was_not_granted() {
+    let pair = start_rma_pair().await;
+    let owner = pair.owner.instance_id;
+    let granted = pair.owner_rma.incarnation();
+
+    assert_eq!(
+        pair.puller_rma
+            .endpoint(owner, granted.wrapping_add(1))
+            .await,
+        Err(RmaError::PeerChanged(owner))
+    );
+    assert_eq!(
+        eps_open(&pair.puller),
+        0,
+        "an endpoint was made for another incarnation"
+    );
+    let stranger = InstanceId::new_v4();
+    assert_eq!(
+        pair.puller_rma.endpoint(stranger, granted).await,
+        Err(RmaError::PeerNotRegistered(stranger))
+    );
+    assert_eq!(eps_open(&pair.puller), 0);
+
+    pair.puller_rma
+        .endpoint(owner, granted)
+        .await
+        .expect("an endpoint for the granted incarnation");
+    assert_eq!(eps_open(&pair.puller), 1);
+
+    pair.owner.transport.shutdown();
+    pair.puller.transport.shutdown();
+    assert_pair_balanced(&pair);
+}
+
+/// Each GET unpacks the peer's key once and destroys it once, and a GET the
+/// worker refuses unpacks nothing (test 41, the plain cases).
+///
+/// The reader caches the packed key per peer and incarnation, never the
+/// unpacked key: an unpacked key belongs to one endpoint and must not
+/// outlive its operation. The `live_rkeys` gauge reads the same after two
+/// unpacks and two destroys as after none, so this counts both.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_get_unpacks_its_key_once_and_destroys_it_once() {
+    const LEN: usize = 4096;
+    let mut src = PageBuf::new(LEN);
+    let dst = PageBuf::new(LEN);
+    src.fill_pattern();
+
+    let pair = start_rma_pair().await;
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+
+    let before = rkey_counts(&pair.puller);
+    for _ in 0..3 {
+        pair.puller_rma
+            .get(get_request(&pair, &src, &remote, &local), keeps_nothing())
+            .await
+            .expect("get");
+    }
+    assert_eq!(rkey_counts(&pair.puller), (before.0 + 3, before.1 + 3));
+
+    let mut stale = get_request(&pair, &src, &remote, &local);
+    stale.incarnation = Some(pair.owner_rma.incarnation() ^ 1);
+    assert_eq!(
+        ring_get(&pair.puller.transport, stale, keeps_nothing()).await,
+        Err(RmaError::PeerChanged(pair.owner.instance_id))
+    );
+    assert_eq!(
+        rkey_counts(&pair.puller),
+        (before.0 + 3, before.1 + 3),
+        "a refused GET unpacked a key"
+    );
+
+    pair.puller_rma
+        .unmap_region(local.region_id)
+        .await
+        .expect("unmap dst");
+    pair.owner_rma
+        .unmap_region(remote.region_id)
+        .await
+        .expect("unmap src");
+    pair.owner.transport.shutdown();
+    pair.puller.transport.shutdown();
+    assert_pair_balanced(&pair);
+}
+
+/// The worker keeps a GET's hold on its destination while UCX can write it,
+/// and lets it go before the caller hears the answer (test 22, at the
+/// worker).
+///
+/// The hold keeps the destination's arena range reserved. Let go early, the
+/// next allocation could get the range while UCX writes it. Let go after the
+/// answer, a caller that frees its buffer and allocates again would race the
+/// worker for the range. A GET that is refused, or that reads nothing, posts
+/// nothing, so its hold goes at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_get_holds_its_destination_until_ucx_is_done_and_no_longer() {
+    const LEN: usize = 64 * 1024;
+    let mut src = PageBuf::new(LEN);
+    let dst = PageBuf::new(LEN);
+    src.fill_pattern();
+
+    let pair = start_rma_pair().await;
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    // A warm GET wires the endpoint, so the GET below waits only on the
+    // owner.
+    pair.puller_rma
+        .get(get_request(&pair, &src, &remote, &local), keeps_nothing())
+        .await
+        .expect("warm get");
+
+    // Over the tcp lane a GET needs the owner's progress thread, so it cannot
+    // finish while the owner is held.
+    let owner_hold = ProgressHold::new(&pair.owner).await;
+    let (hold, probe) = probed_hold();
+    let endpoint = pair.puller_rma.clone();
+    let req = get_request(&pair, &src, &remote, &local);
+    let get = tokio::spawn(async move { endpoint.get(req, hold).await });
+    let puller = &pair.puller.transport.shared;
+    assert!(
+        wait_until(T, || puller.inflight_ops.load(Ordering::SeqCst) >= 1).await,
+        "the GET was never posted"
+    );
+    assert!(
+        probe.upgrade().is_some(),
+        "the worker let the hold go while UCX could still write the destination"
+    );
+    drop(owner_hold);
+    tokio::time::timeout(T, get)
+        .await
+        .expect("the GET must resolve")
+        .expect("get task")
+        .expect("the GET succeeds once the owner runs");
+    assert!(
+        probe.upgrade().is_none(),
+        "a completed GET kept its hold past its answer"
+    );
+
+    let mut outside = get_request(&pair, &src, &remote, &local);
+    outside.local_offset = LEN as u64;
+    let (hold, probe) = probed_hold();
+    assert_eq!(
+        ring_get(&pair.puller.transport, outside, hold).await,
+        Err(RmaError::OutOfRange)
+    );
+    assert!(
+        probe.upgrade().is_none(),
+        "a refused GET kept its hold past its answer"
+    );
+
+    let mut empty = get_request(&pair, &src, &remote, &local);
+    empty.len = 0;
+    let (hold, probe) = probed_hold();
+    assert_eq!(ring_get(&pair.puller.transport, empty, hold).await, Ok(()));
+    assert!(
+        probe.upgrade().is_none(),
+        "a zero-length GET kept its hold past its answer"
+    );
+
+    pair.puller_rma
+        .unmap_region(local.region_id)
+        .await
+        .expect("unmap dst");
+    pair.owner_rma
+        .unmap_region(remote.region_id)
+        .await
+        .expect("unmap src");
+    pair.owner.transport.shutdown();
+    pair.puller.transport.shutdown();
+    assert_pair_balanced(&pair);
+}
+
+/// A GET whose endpoint is force-closed while it runs unpacks its key once
+/// and destroys it once, and lets its hold go before its caller hears (tests
+/// 41 and 22, the force-closed case).
+///
+/// The owner is held, so the GET cannot finish. Re-registering the owner's id
+/// under another incarnation makes the puller FORCE-close the endpoint, and
+/// the close cancels the GET. Releasing the owner after that can abort it in
+/// UCX 1.22 (see `shutdown_cancels_a_get_its_peer_stopped_answering`), so the
+/// scenario runs in a child process, which exits with the owner still held.
+#[test]
+fn a_get_whose_endpoint_is_force_closed_releases_its_key_and_hold_once() {
+    let (status, output) = run_child_test("rma_force_close_child", &[]);
+    assert!(
+        status.success() && output.contains(RMA_FORCE_CLOSE_CHECKED),
+        "the child test failed ({status}):\n{output}"
+    );
+}
+
+/// Printed by `rma_force_close_child` once the puller passed its checks.
+const RMA_FORCE_CLOSE_CHECKED: &str = "rma force close: puller balanced";
+
+/// The child half of
+/// `a_get_whose_endpoint_is_force_closed_releases_its_key_and_hold_once`.
+/// Does nothing unless that test started it.
+#[tokio::test(flavor = "multi_thread")]
+async fn rma_force_close_child() {
+    if std::env::var_os(CHILD_TEST).is_none() {
+        return;
+    }
+    const LEN: usize = 1024 * 1024;
+    let mut src = PageBuf::new(LEN);
+    let dst = PageBuf::new(LEN);
+    src.fill_pattern();
+
+    let pair = start_rma_pair().await;
+    // Exists only to supply a worker address with a different incarnation.
+    let decoy = start_node().await;
+    let remote = pair
+        .owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    let local = pair
+        .puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .unwrap();
+    // The warm-up GET wires the endpoint, so the GET below goes out at once.
+    let mut warm_up = get_request(&pair, &src, &remote, &local);
+    warm_up.len = 4096;
+    pair.puller_rma
+        .get(warm_up, keeps_nothing())
+        .await
+        .expect("warm-up get");
+    let before = rkey_counts(&pair.puller);
+
+    let owner = &pair.owner.transport.shared;
+    let _owner_hold = hold_at(&owner.progress_hold, &owner.progress_held, "the owner").await;
+    let (hold, probe) = probed_hold();
+    let endpoint = pair.puller_rma.clone();
+    let req = get_request(&pair, &src, &remote, &local);
+    let get = tokio::spawn(async move { endpoint.get(req, hold).await });
+    let puller = &pair.puller.transport.shared;
+    assert!(
+        wait_until(T, || puller.inflight_ops.load(Ordering::SeqCst) >= 1).await,
+        "the GET was never posted"
+    );
+
+    pair.puller
+        .transport
+        .register(PeerInfo::new(
+            pair.owner.instance_id,
+            decoy.transport.address(),
+        ))
+        .expect("re-register the owner's id under a new incarnation");
+    let outcome = tokio::time::timeout(T, get)
+        .await
+        .expect("the GET must resolve, not hang")
+        .expect("get task");
+    assert!(
+        matches!(outcome, Err(RmaError::Ucx { .. })),
+        "a GET whose endpoint was force-closed cannot succeed: {outcome:?}"
+    );
+    assert!(
+        probe.upgrade().is_none(),
+        "the cancelled GET kept its hold past its answer"
+    );
+    assert_eq!(
+        rkey_counts(&pair.puller),
+        (before.0 + 1, before.1 + 1),
+        "the cancelled GET did not unpack and destroy its key exactly once"
+    );
+
+    pair.puller_rma
+        .unmap_region(local.region_id)
+        .await
+        .expect("unmap dst");
+    pair.puller.transport.shutdown();
+    decoy.transport.shutdown();
+    assert_rma_balanced(&pair.puller);
+    assert_rma_balanced(&decoy);
+    println!("{RMA_FORCE_CLOSE_CHECKED}");
+    // Exit with the owner still held; see the parent test for why.
+    std::process::exit(0);
+}
+
 /// Shutting down under an outstanding GET must answer the caller, not hang.
 ///
 /// Measured over the tcp lane the transfer usually wins this race and the GET
@@ -1563,7 +2218,7 @@ async fn shutdown_with_inflight_get() {
 
     let endpoint = pair.puller_rma.clone();
     let req = get_request(&pair, &src, &remote, &local);
-    let get = tokio::spawn(async move { endpoint.get(req).await });
+    let get = tokio::spawn(async move { endpoint.get(req, keeps_nothing()).await });
     tokio::time::sleep(Duration::from_millis(2)).await;
 
     // Blocking join on the progress thread, from the transport contract.
@@ -1575,7 +2230,7 @@ async fn shutdown_with_inflight_get() {
         .expect("get must resolve, not hang")
         .expect("get task must not panic");
     match outcome {
-        Ok(()) | Err(RmaError::ShuttingDown) | Err(RmaError::ChannelClosed) => {}
+        Ok(_) | Err(RmaError::ShuttingDown) | Err(RmaError::ChannelClosed) => {}
         Err(RmaError::Ucx { status_name }) => {
             // A cancelled operation completes with an error status; that is a
             // resolution, which is what this test is about.
@@ -1597,7 +2252,9 @@ async fn shutdown_with_inflight_get() {
 }
 
 /// Shutdown must end a GET its peer has stopped answering, so its rkey is
-/// destroyed before the worker is.
+/// destroyed before the worker is. The GET unpacks and destroys its key once,
+/// and its hold on the destination lasts until UCX is done with it, which can
+/// be after teardown has answered (tests 41 and 22, the teardown case).
 ///
 /// Over the tcp lane a GET is software-emulated: the puller sends a request
 /// and the owner streams the data back. Once the request is out, the GET waits
@@ -1666,18 +2323,27 @@ async fn rma_teardown_child() {
         .unwrap();
     let mut warm_up = get_request(&pair, &src, &remote, &local);
     warm_up.len = 4096;
-    pair.puller_rma.get(warm_up).await.expect("warm-up get");
+    pair.puller_rma
+        .get(warm_up, keeps_nothing())
+        .await
+        .expect("warm-up get");
+    let before = rkey_counts(&pair.puller);
 
     let owner = &pair.owner.transport.shared;
     let puller = &pair.puller.transport.shared;
     let owner_hold = hold_at(&owner.progress_hold, &owner.progress_held, "the owner").await;
 
+    let (hold, probe) = probed_hold();
     let endpoint = pair.puller_rma.clone();
     let req = get_request(&pair, &src, &remote, &local);
-    let get = tokio::spawn(async move { endpoint.get(req).await });
+    let get = tokio::spawn(async move { endpoint.get(req, hold).await });
     assert!(
         wait_until(T, || puller.inflight_ops.load(Ordering::SeqCst) >= 1).await,
         "the GET must be posted before the puller is held"
+    );
+    assert!(
+        probe.upgrade().is_some(),
+        "the worker let the hold go while UCX could still write the destination"
     );
     // The pass that posted the GET sent its request before reaching the hold.
     let puller_hold = hold_at(&puller.progress_hold, &puller.progress_held, "the puller").await;
@@ -1710,6 +2376,15 @@ async fn rma_teardown_child() {
             Err(RmaError::Ucx { .. }) | Err(RmaError::ShuttingDown)
         ),
         "a GET the owner stopped answering cannot succeed: {outcome:?}"
+    );
+    // A `ShuttingDown` answer comes before UCX is done, and the hold goes
+    // once the worker is destroyed. Teardown has finished, so it is gone
+    // either way.
+    assert!(probe.upgrade().is_none(), "the hold outlived teardown");
+    assert_eq!(
+        rkey_counts(&pair.puller),
+        (before.0 + 1, before.1 + 1),
+        "the GET did not unpack and destroy its key exactly once"
     );
     assert_rma_balanced(&pair.puller);
     println!("{RMA_TEARDOWN_CHECKED}");
@@ -1854,7 +2529,7 @@ async fn owner_abort_child() {
         .unwrap();
     let mut warm_up = get_request(&pair, &src, &remote, &local);
     warm_up.len = 4096;
-    let warmed = pair.puller_rma.get(warm_up).await;
+    let warmed = pair.puller_rma.get(warm_up, keeps_nothing()).await;
     if software_get {
         warmed.expect("warm-up get");
     } else {
@@ -1870,7 +2545,7 @@ async fn owner_abort_child() {
     let owner_hold = hold_at(&owner.progress_hold, &owner.progress_held, "the owner").await;
     let endpoint = pair.puller_rma.clone();
     let req = get_request(&pair, &src, &remote, &local);
-    let get = tokio::spawn(async move { endpoint.get(req).await });
+    let get = tokio::spawn(async move { endpoint.get(req, keeps_nothing()).await });
     if software_get {
         assert!(
             wait_until(T, || pair
@@ -1938,7 +2613,7 @@ async fn worker_rejects_bad_get_commands() {
     let mut req = get_request(&pair, &src, &remote, &local);
     req.local_offset = 1;
     assert!(matches!(
-        ring_get(puller, req).await,
+        ring_get(puller, req, keeps_nothing()).await,
         Err(RmaError::OutOfRange)
     ));
 
@@ -1947,7 +2622,7 @@ async fn worker_rejects_bad_get_commands() {
     req.local_offset = u64::MAX;
     req.len = 8;
     assert!(matches!(
-        ring_get(puller, req).await,
+        ring_get(puller, req, keeps_nothing()).await,
         Err(RmaError::OutOfRange)
     ));
 
@@ -1955,7 +2630,7 @@ async fn worker_rejects_bad_get_commands() {
     let mut req = get_request(&pair, &src, &remote, &local);
     req.local_region = local.region_id + 4_096;
     assert!(matches!(
-        ring_get(puller, req).await,
+        ring_get(puller, req, keeps_nothing()).await,
         Err(RmaError::RegionNotFound)
     ));
 
@@ -1964,7 +2639,7 @@ async fn worker_rejects_bad_get_commands() {
     let mut req = get_request(&pair, &src, &remote, &local);
     req.peer = InstanceId::new_v4();
     assert!(matches!(
-        ring_get(puller, req).await,
+        ring_get(puller, req, keeps_nothing()).await,
         Err(RmaError::PeerNotRegistered(_))
     ));
 
@@ -1973,14 +2648,14 @@ async fn worker_rejects_bad_get_commands() {
     let mut req = get_request(&pair, &src, &remote, &local);
     req.packed_rkey = Bytes::new();
     assert!(matches!(
-        ring_get(puller, req).await,
+        ring_get(puller, req, keeps_nothing()).await,
         Err(RmaError::InvalidRkey)
     ));
 
     let mut req = get_request(&pair, &src, &remote, &local);
     req.packed_rkey = Bytes::from(vec![0xABu8; 2048]);
     assert!(matches!(
-        ring_get(puller, req).await,
+        ring_get(puller, req, keeps_nothing()).await,
         Err(RmaError::InvalidRkey)
     ));
 
@@ -1989,7 +2664,7 @@ async fn worker_rejects_bad_get_commands() {
     let mut req = get_request(&pair, &src, &remote, &local);
     req.len = 0;
     req.packed_rkey = Bytes::new();
-    ring_get(puller, req)
+    ring_get(puller, req, keeps_nothing())
         .await
         .expect("a zero-length GET is a no-op, whatever key it carries");
 
@@ -2044,7 +2719,7 @@ async fn out_of_range_mem_type_is_refused_before_ucx() {
     req.packed_rkey = Bytes::from(blob.clone());
     req.len = 64;
     assert!(matches!(
-        pair.puller_rma.get(req).await,
+        pair.puller_rma.get(req, keeps_nothing()).await,
         Err(RmaError::InvalidRkey)
     ));
 
@@ -2053,7 +2728,7 @@ async fn out_of_range_mem_type_is_refused_before_ucx() {
     req.packed_rkey = Bytes::from(blob);
     req.len = 64;
     assert!(matches!(
-        ring_get(&pair.puller.transport, req).await,
+        ring_get(&pair.puller.transport, req, keeps_nothing()).await,
         Err(RmaError::InvalidRkey)
     ));
 
@@ -2120,7 +2795,7 @@ async fn unusable_rkey_is_refused_by_ucx_over_tcp() {
     let mut req = get_request(&pair, &src, &remote, &local);
     req.packed_rkey = Bytes::from(well_formed);
     req.len = 64;
-    let outcome = ring_get(&pair.puller.transport, req).await;
+    let outcome = ring_get(&pair.puller.transport, req, keeps_nothing()).await;
     assert!(
         matches!(outcome, Err(RmaError::Ucx { .. })),
         "UCX should refuse an unreachable memory domain, got {outcome:?}"
@@ -2146,7 +2821,7 @@ async fn unusable_rkey_is_refused_by_ucx_over_tcp() {
 ///
 /// Teardown's ring drain is the only caller, and reaching it depends on a race
 /// no test can pin, so the arms are exercised directly: without this, deleting
-/// all three would break nothing.
+/// any of them would break nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn refused_rma_commands_answer_their_callers() {
     let (map_tx, map_rx) = tokio::sync::oneshot::channel();
@@ -2175,7 +2850,8 @@ async fn refused_rma_commands_answer_their_callers() {
     ));
 
     let (get_tx, get_rx) = tokio::sync::oneshot::channel();
-    Cmd::RmaGet {
+    let (hold, probe) = probed_hold();
+    Cmd::RmaGet(Box::new(RmaGetCmd {
         req: RmaGetRequest {
             peer: InstanceId::new_v4(),
             remote_addr: 0x2000,
@@ -2183,12 +2859,29 @@ async fn refused_rma_commands_answer_their_callers() {
             local_region: 1,
             local_offset: 0,
             len: 16,
+            incarnation: None,
+            endpoint: None,
         },
+        hold,
         reply: get_tx,
+    }))
+    .refuse_for_shutdown();
+    // Nothing was posted, so the hold goes before the answer.
+    assert!(probe.upgrade().is_none(), "a refused GET kept its hold");
+    assert!(matches!(
+        get_rx.await.expect("RmaGet reply must be sent"),
+        Err(RmaError::ShuttingDown)
+    ));
+
+    let (endpoint_tx, endpoint_rx) = tokio::sync::oneshot::channel();
+    Cmd::RmaEndpoint {
+        peer: InstanceId::new_v4(),
+        incarnation: 1,
+        reply: endpoint_tx,
     }
     .refuse_for_shutdown();
     assert!(matches!(
-        get_rx.await.expect("RmaGet reply must be sent"),
+        endpoint_rx.await.expect("RmaEndpoint reply must be sent"),
         Err(RmaError::ShuttingDown)
     ));
 }
@@ -2307,7 +3000,7 @@ async fn unmap_cancel_then_retry() {
 
     let endpoint = pair.puller_rma.clone();
     let req = get_request(&pair, &src, &remote, &local);
-    let get = tokio::spawn(async move { endpoint.get(req).await });
+    let get = tokio::spawn(async move { endpoint.get(req, keeps_nothing()).await });
     assert!(
         wait_until(T, || {
             pair.puller
@@ -2401,7 +3094,7 @@ async fn shutdown_resolves_parked_unmap_and_get() {
 
     let endpoint = pair.puller_rma.clone();
     let req = get_request(&pair, &src, &remote, &local);
-    let get = tokio::spawn(async move { endpoint.get(req).await });
+    let get = tokio::spawn(async move { endpoint.get(req, keeps_nothing()).await });
     assert!(
         wait_until(T, || {
             pair.puller
@@ -2476,7 +3169,10 @@ async fn get_cancel_still_releases_the_region() {
     // the owner and not a connection waiting on it.
     let mut warm_up = get_request(&pair, &src, &remote, &local);
     warm_up.len = 4096;
-    pair.puller_rma.get(warm_up).await.expect("warm-up get");
+    pair.puller_rma
+        .get(warm_up, keeps_nothing())
+        .await
+        .expect("warm-up get");
 
     let owner = &pair.owner.transport.shared;
     let puller = &pair.puller.transport.shared;
@@ -2484,7 +3180,7 @@ async fn get_cancel_still_releases_the_region() {
 
     let endpoint = pair.puller_rma.clone();
     let req = get_request(&pair, &src, &remote, &local);
-    let get = tokio::spawn(async move { endpoint.get(req).await });
+    let get = tokio::spawn(async move { endpoint.get(req, keeps_nothing()).await });
     assert!(
         wait_until(T, || puller.live_rkeys.load(Ordering::SeqCst) >= 1).await,
         "the GET must be posted before it is cancelled"
@@ -2682,7 +3378,7 @@ async fn truncated_rkey_is_refused_before_ucx() {
     req.packed_rkey = Bytes::from(hostile.clone());
     req.len = 64;
     assert!(matches!(
-        pair.puller_rma.get(req).await,
+        pair.puller_rma.get(req, keeps_nothing()).await,
         Err(RmaError::InvalidRkey)
     ));
 
@@ -2691,7 +3387,7 @@ async fn truncated_rkey_is_refused_before_ucx() {
     req.packed_rkey = Bytes::from(hostile);
     req.len = 64;
     assert!(matches!(
-        ring_get(&pair.puller.transport, req).await,
+        ring_get(&pair.puller.transport, req, keeps_nothing()).await,
         Err(RmaError::InvalidRkey)
     ));
 
@@ -2741,7 +3437,7 @@ async fn peer_shutdown_during_get_answers_caller() {
 
     let endpoint = pair.puller_rma.clone();
     let req = get_request(&pair, &src, &remote, &local);
-    let get = tokio::spawn(async move { endpoint.get(req).await });
+    let get = tokio::spawn(async move { endpoint.get(req, keeps_nothing()).await });
     assert!(
         wait_until(T, || {
             pair.puller
@@ -3974,8 +4670,12 @@ async fn an_endpoint_with_an_inflight_get_is_not_reaped() {
             local_region: local.region_id,
             local_offset: (i * CHUNK) as u64,
             len: CHUNK as u64,
+            incarnation: None,
+            endpoint: None,
         };
-        gets.push(tokio::spawn(async move { endpoint.get(req).await }));
+        gets.push(tokio::spawn(async move {
+            endpoint.get(req, keeps_nothing()).await
+        }));
     }
     let inflight = || puller.transport.shared.inflight_ops.load(Ordering::SeqCst);
     assert!(
@@ -4083,11 +4783,13 @@ async fn an_rma_get_slower_than_the_timeout_restarts_the_idle_clock() {
         local_region: local.region_id,
         local_offset: 0,
         len: LEN as u64,
+        incarnation: None,
+        endpoint: None,
     };
 
     // A warm GET wires the endpoint up, so the timed GET below waits only on
     // the owner.
-    tokio::time::timeout(T, puller_rma.get(req.clone()))
+    tokio::time::timeout(T, puller_rma.get(req.clone(), keeps_nothing()))
         .await
         .expect("warm get must not hang")
         .expect("warm get succeeds");
@@ -4113,7 +4815,7 @@ async fn an_rma_get_slower_than_the_timeout_restarts_the_idle_clock() {
     );
 
     let posted_at = std::time::Instant::now();
-    tokio::time::timeout(STALL + T, puller_rma.get(req))
+    tokio::time::timeout(STALL + T, puller_rma.get(req, keeps_nothing()))
         .await
         .expect("get must not hang")
         .expect("get succeeds");
@@ -4335,7 +5037,7 @@ async fn rma_lifecycle_soak() {
         tokio::time::timeout(
             T,
             pair.puller_rma
-                .get(get_request(&pair, &src, &remote, &local)),
+                .get(get_request(&pair, &src, &remote, &local), keeps_nothing()),
         )
         .await
         .unwrap_or_else(|_| panic!("cycle {cycle}: get hung"))
@@ -4447,14 +5149,19 @@ async fn bench_rma() {
         for round in 0..4 {
             let started = std::time::Instant::now();
             pair.puller_rma
-                .get(RmaGetRequest {
-                    peer: pair.owner.instance_id,
-                    remote_addr: src.addr() as u64,
-                    packed_rkey: remote.packed_rkey.clone(),
-                    local_region: local.region_id,
-                    local_offset: 0,
-                    len: len as u64,
-                })
+                .get(
+                    RmaGetRequest {
+                        peer: pair.owner.instance_id,
+                        remote_addr: src.addr() as u64,
+                        packed_rkey: remote.packed_rkey.clone(),
+                        local_region: local.region_id,
+                        local_offset: 0,
+                        len: len as u64,
+                        incarnation: None,
+                        endpoint: None,
+                    },
+                    keeps_nothing(),
+                )
                 .await
                 .expect("get succeeds");
             let elapsed = started.elapsed();

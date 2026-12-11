@@ -339,10 +339,11 @@ impl Drop for Suballoc {
 /// It has no accessors, so it cannot read or write the range, which keeps
 /// [`PinnedBuf`]'s `Deref` pair sound while a hold is outstanding.
 ///
-/// It survives the caller cancelling: the transfer runs on a detached task.
-/// It does not survive the runtime going away, because a task dropped mid-await
-/// drops its hold. Teardown destroys the UCX worker, which ends every transfer
-/// it still runs, before the arena is deregistered.
+/// The transfer hands it to the backend with the GET. The UCX worker keeps it
+/// until UCX completes the GET, or until the worker is destroyed, and a
+/// `ShuttingDown` answer can come before either. So it survives the caller
+/// cancelling and an early answer. Before the GET reaches the worker, it is
+/// in the transfer's task, and a task dropped there has posted nothing.
 pub(crate) struct TransferHold(Arc<Suballoc>);
 
 impl Drop for TransferHold {
@@ -419,8 +420,9 @@ impl PinnedBuf {
 
     /// Reserve this range for a transfer that may outlive the buffer.
     ///
-    /// Hold it until the *backend* reports the transfer finished, not until
-    /// the caller stops waiting. See [`TransferHold`].
+    /// Give it to the backend with the GET: the backend lets it go when the
+    /// transfer can no longer write the range, not when the caller stops
+    /// waiting. See [`TransferHold`].
     pub(crate) fn hold(&self) -> TransferHold {
         self.inner.arena.in_flight.fetch_add(1, Ordering::AcqRel);
         TransferHold(Arc::clone(&self.inner))
