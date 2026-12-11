@@ -565,6 +565,32 @@ fn every_hold_call_refuses_another_instances_handle() {
     ));
 }
 
+#[test]
+#[ignore = "receipt replay ignores the length in the original handle"]
+fn review_receipt_replay_checks_the_original_handle_length() {
+    let store = store();
+    let handle = stage(&store, 1);
+    let attach = terms(true);
+    store.attach(&handle, attach).unwrap();
+    store.release_owner_hold(handle.id());
+    let request = done(ReadOutcome::Read, None);
+    assert_eq!(
+        store.done(&handle, attach.id, request).unwrap(),
+        Verdict::Alive
+    );
+    assert_eq!(store.anchor_count(), 0);
+    assert_eq!(
+        store.done(&handle, attach.id, request).unwrap(),
+        Verdict::Alive
+    );
+
+    let longer = DataHandle::new(handle.owner(), handle.id(), handle.len() + 1);
+    assert_eq!(
+        store.done(&longer, attach.id, request).unwrap(),
+        Verdict::Unknown
+    );
+}
+
 /// A handle with the anchor's id and another length names no anchor here.
 #[test]
 fn a_handle_of_another_length_names_no_anchor() {
