@@ -186,6 +186,11 @@ async fn every_staged_frame_follows_the_call_route() {
                     .unwrap_or_else(|_| panic!("{cell}: the call timed out"))
                     .unwrap_or_else(|e| panic!("{cell}: the call failed: {e:#}"));
                 assert_eq!(&reply[..], &len.to_le_bytes(), "{cell}");
+                // The receiver sends its done after the handler has the
+                // bytes. The owner frees the slot when it takes the done.
+                while active_slots(&caller.reg) != 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
             })
             .await;
             assert_eq!(seen.transports(), vec![expected.to_string()], "{cell}");
@@ -660,6 +665,10 @@ async fn a_peer_learned_by_hello_keeps_its_routed_fetch_support() {
             .await
             .unwrap();
         assert_eq!(&reply[..], &len.to_le_bytes());
+        // Count the done too: it leaves after the handler has the bytes.
+        while active_slots(&b.reg) != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     })
     .await;
     assert_eq!(seen.transports(), vec!["uds".to_string()]);

@@ -349,6 +349,11 @@ ends by itself.
   the batch, so a read when the batch reached the capture gave 0. The consumer
   counts a slot closed in `velo_streaming_mux_live_slots` after it hands the
   reader the terminal, so a read when the reader's channel closed gave 1.
+- A chunked read gives the caller its bytes, then sends its done. A frame
+  count that stopped at the reply missed the done, one fetch short. Wait
+  until the owner frees the slot, which it does when it takes the done:
+  `staged::every_staged_frame_follows_the_call_route`
+  (`lib/velo/tests/transport_choice/staged.rs`).
 - A barrier proves an event was handled only if the event brings the loop
   there. An event dropped early, or handled in a wake past the barrier, leaves
   the loop to arrive at some later wake.
