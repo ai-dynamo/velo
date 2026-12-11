@@ -1986,6 +1986,29 @@ mod over_ucx {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "review: rejected GET data remains readable in the returned writer"]
+    async fn review_an_ended_verdict_discards_the_read_in_a_returned_writer() {
+        let (pair, _registry) = ucx_pair().await;
+        let data = pattern(256 << 10);
+        let handle = pair.stage_pinned(&data);
+        let dest = PinnedWriter::new(writer(&pair.reader, data.len(), 0));
+        pair.store().on_done_request(|store| {
+            store
+                .clock()
+                .advance(store.attach_timeout() + Duration::from_secs(1));
+        });
+
+        let failure = pair.reader.get(handle).write_into(dest).await.unwrap_err();
+        assert!(matches!(failure.error, ReadError::AttachLapsed(h) if h == handle));
+        assert_eq!(pair.store().dones(), [(ReadOutcome::Read, Verdict::Ended)]);
+        let writer = failure.writer.expect("the settled writer comes back");
+        assert!(
+            writer.as_slice() != data.as_ref(),
+            "the failed read returned all the GET bytes through its error"
+        );
+    }
+
     /// Test 9. The attach lapses while the GET runs, and the GET then lands
     /// another anchor's bytes, as it can once the owner reused the range.
     /// The owner answers the done `Ended`, and the read fails with
