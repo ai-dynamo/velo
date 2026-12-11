@@ -176,19 +176,26 @@ pub(crate) struct Anchor {
     len: u64,
     /// The owner's own reference. It has no deadline.
     owner_ref: bool,
-    /// Handed-off references and their deadlines.
-    refs: HashMap<HoldId, Instant>,
+    /// Handed-off references.
+    refs: HashMap<HoldId, Ref>,
     /// Attaches, live or lapsed. A lapsed one stays until a done, the sweep
     /// or a free removes it.
     attaches: HashMap<HoldId, Attach>,
-    /// A transparent send handed this anchor off. Shutdown's drain waits for
-    /// its references, which a reader takes once it has the payload.
+}
+
+/// A handed-off reference.
+struct Ref {
+    deadline: Instant,
+    /// A transparent send handed it off. Shutdown's drain waits for it,
+    /// and a reader takes it once it has the payload. Other references on
+    /// the same anchor belong to the application, which shutdown does not
+    /// wait for.
     sent: bool,
 }
 
 impl Anchor {
     fn has_live_ref(&self, now: Instant) -> bool {
-        self.owner_ref || self.refs.values().any(|&deadline| deadline > now)
+        self.owner_ref || self.refs.values().any(|r| r.deadline > now)
     }
 
     /// No live reference and no live attach. Nothing can make it live again:
@@ -209,7 +216,7 @@ impl Anchor {
             return Due::AttachEnded { receipt };
         }
         match self.refs.get(&hold) {
-            Some(&deadline) if deadline > now => Due::Later(deadline),
+            Some(r) if r.deadline > now => Due::Later(r.deadline),
             Some(_) => {
                 self.refs.remove(&hold);
                 Due::RefEnded
@@ -432,7 +439,6 @@ impl DataStore {
                 owner_ref: true,
                 refs: HashMap::new(),
                 attaches: HashMap::new(),
-                sent: false,
             },
         );
         if let Some(m) = &self.metrics {
@@ -503,8 +509,7 @@ impl DataStore {
                 return Err(not_found);
             }
             let deadline = now.checked_add(ttl.min(MAX_REF_TTL)).ok_or(not_found)?;
-            anchor.refs.insert(id, deadline);
-            anchor.sent |= sent;
+            anchor.refs.insert(id, Ref { deadline, sent });
             (deadline, now)
         };
         self.file_hold(handle.id(), id, deadline, now);
@@ -543,7 +548,7 @@ impl DataStore {
                 return Ok(None);
             };
             let now = self.clock.now();
-            let Some(deadline) = anchor.refs.get_mut(&ref_id) else {
+            let Some(Ref { deadline, .. }) = anchor.refs.get_mut(&ref_id) else {
                 return Ok(None);
             };
             if *deadline <= now {
@@ -1019,7 +1024,7 @@ impl DataStore {
     }
 
     /// Count the holds shutdown's drain waits for at `now`: live attaches,
-    /// and live references on anchors that a send handed off. One pass over
+    /// and the live references that a send handed off. One pass over
     /// the anchors, which reads each entry and changes nothing, so a lapsed
     /// hold stays for the sweep to end.
     pub(crate) fn drain_wait(&self, now: Instant) -> DrainWait {
@@ -1031,12 +1036,10 @@ impl DataStore {
                     wait.note(attach.deadline);
                 }
             }
-            if anchor.sent {
-                for &deadline in anchor.refs.values() {
-                    if deadline > now {
-                        wait.sent_refs += 1;
-                        wait.note(deadline);
-                    }
+            for r in anchor.refs.values() {
+                if r.sent && r.deadline > now {
+                    wait.sent_refs += 1;
+                    wait.note(r.deadline);
                 }
             }
         }

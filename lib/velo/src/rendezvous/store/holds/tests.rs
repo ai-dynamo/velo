@@ -1172,9 +1172,12 @@ fn the_drain_waits_for_live_attaches_and_sent_references_only() {
     assert_eq!(store.drain_wait(store.clock().now()), DrainWait::default());
 }
 
+/// Shutdown waits for the reference a send handed off, not for the
+/// application's own references on the same anchor. Once a reader takes
+/// the sent reference, the drain has nothing left to wait for, though the
+/// application still holds the anchor.
 #[test]
-#[ignore = "review: shutdown counts application references on a sent anchor"]
-fn review_a_read_sent_payload_leaves_no_send_for_the_drain_to_wait_for() {
+fn a_read_sent_payload_leaves_no_send_for_the_drain_to_wait_for() {
     let store = store();
     let handle = stage(&store, 4);
     let (sent, _) = store.add_sent_ref(&handle, new_hold_id(), ATTACH).unwrap();
