@@ -1198,6 +1198,40 @@ async fn lossy_pair() -> (Pair, Arc<Capped>) {
     (Pair::connect(owner, reader), reader_tcp)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "review: the migration guide promises confirmation for a chunk-only take"]
+async fn review_the_take_migration_accounts_for_an_unacknowledged_chunk_release() {
+    let pair = tcp_pair().await;
+    let anchor = pair.owner.data_anchor(Bytes::from_static(b"chunks"));
+    let handle = anchor.handle();
+    let owned = anchor.hand_off(REF_TTL);
+    let reference = owned.ref_id();
+    drop(anchor);
+    let gate = Blocker::default();
+    pair.store().on_done_request({
+        let gate = gate.clone();
+        move |_| gate.wait()
+    });
+    let data = tokio::time::timeout(T, pair.reader.take(owned).bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&data[..], b"chunks");
+    assert!(pair.store().holds_ref(handle.id(), reference));
+    gate.open();
+    assert!(wait_until(T, || !pair.store().holds_ref(handle.id(), reference)).await);
+
+    let guide = include_str!("../../../../../docs/src/guides/migrate-rendezvous-holds.md");
+    let row = guide
+        .lines()
+        .find(|line| line.contains("velo.take(owned).bytes().await?") && line.starts_with('|'))
+        .unwrap();
+    assert!(
+        !row.contains("once the owner confirms") || row.to_lowercase().contains("chunk"),
+        "the migration table promises owner confirmation on this chunk-only path"
+    );
+}
+
 /// Test 25, a done that arrives after the attach deadline. A take by
 /// chunks got every chunk, each under a live attach, so its done drops the
 /// reference even though the attach ended before the done arrived. With
