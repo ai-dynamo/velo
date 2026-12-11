@@ -1016,7 +1016,7 @@ mod tests {
         }
 
         fn name(&self) -> &str {
-            "_gated"
+            "gated"
         }
     }
 
@@ -1029,7 +1029,11 @@ mod tests {
     /// lane does not wait.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refusal_waits_for_the_messages_on_its_senders_lane() {
+        let registry = prometheus::Registry::new();
         let messenger = crate::messenger::MessengerParts::new()
+            .metrics(Arc::new(
+                crate::observability::VeloMetrics::register(&registry).unwrap(),
+            ))
             .build()
             .await
             .unwrap();
@@ -1038,7 +1042,7 @@ mod tests {
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let gate = Arc::new(Semaphore::new(0));
         hub.handlers_arc().insert(
-            "_gated".to_string(),
+            "gated".to_string(),
             Arc::new(OrderedDispatcher::new(
                 GatedHandler {
                     seen: Arc::clone(&seen),
@@ -1048,7 +1052,7 @@ mod tests {
             )),
         );
         hub.on_refused(
-            "_gated",
+            "gated",
             Arc::new({
                 let seen = Arc::clone(&seen);
                 move |refused: &RefusedPayload<'_>| {
@@ -1072,7 +1076,7 @@ mod tests {
         };
 
         hub.dispatch_message(
-            "_gated",
+            "gated",
             InboundCall {
                 message_id: first,
                 payload: Bytes::new(),
@@ -1084,8 +1088,8 @@ mod tests {
             },
             &messenger,
         );
-        hub.refused("_gated", refusal(first, "first"));
-        hub.refused("_gated", refusal(second, "second"));
+        hub.refused("gated", refusal(first, "first"));
+        hub.refused("gated", refusal(second, "second"));
         let waited = tokio::time::timeout(Duration::from_secs(2), async {
             while seen.lock().is_empty() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1095,6 +1099,12 @@ mod tests {
         assert!(waited.is_ok(), "the second sender's refusal waited");
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(*seen.lock(), ["second sender's refusal"]);
+        let depth = || {
+            crate::observability::test_helpers::MetricSnapshot::from_registry(&registry)
+                .gauge("velo_messenger_ordered_lane_depth", &[("handler", "gated")])
+        };
+        // The gated message and the refusal behind it.
+        assert_eq!(depth(), 2.0);
 
         gate.add_permits(1);
         let ran = tokio::time::timeout(Duration::from_secs(2), async {
@@ -1112,5 +1122,15 @@ mod tests {
                 "first sender's refusal"
             ]
         );
+
+        // A refusal leaves its lane as a message does, so the depth falls back
+        // to zero. The last item counts itself out after its hook returns.
+        let drained = tokio::time::timeout(Duration::from_secs(2), async {
+            while depth() != 0.0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(drained.is_ok(), "the lane depth stayed at {}", depth());
     }
 }
