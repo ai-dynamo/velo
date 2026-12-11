@@ -796,11 +796,7 @@ fn get_request(
 
 /// Cumulative `(unpacked, destroyed)` rkey counts on `node`.
 fn rkey_counts(node: &Node) -> (u64, u64) {
-    let counts = &node.transport.shared.rkey_counts;
-    (
-        counts.unpacked.load(Ordering::SeqCst),
-        counts.destroyed.load(Ordering::SeqCst),
-    )
+    node.transport.rkey_counts()
 }
 
 /// A hold on a GET's destination, and a probe that fails once it is let go.
@@ -3474,11 +3470,11 @@ async fn peer_shutdown_during_get_answers_caller() {
 const IDLE: Duration = Duration::from_millis(500);
 
 fn eps_open(node: &Node) -> usize {
-    node.transport.shared.eps_open.load(Ordering::SeqCst)
+    node.transport.eps_open()
 }
 
 fn eps_closed_idle(node: &Node) -> u64 {
-    node.transport.shared.eps_closed_idle.load(Ordering::SeqCst)
+    node.transport.eps_closed_idle()
 }
 
 /// Send one `Message` frame and wait for it to arrive, so the sender's endpoint
@@ -3589,8 +3585,7 @@ fn hold_reaper_clock(node: &Node) {
 /// Move `node`'s reaper clock forward, then wait until the progress thread
 /// has scanned at the new time.
 async fn advance(node: &Node, by: Duration) {
-    node.transport.shared.reaper_clock.manual().advance(by);
-    settle(node).await;
+    node.transport.advance_reaper_clock(by).await;
 }
 
 /// Wait for two more passes of `node`'s progress thread.

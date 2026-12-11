@@ -280,6 +280,57 @@ impl UcxTransport {
         self.shared.teardown_log.lock().clone()
     }
 
+    /// Endpoints open now. For tests outside this module, which cannot
+    /// reach `shared`.
+    #[cfg(test)]
+    pub(crate) fn eps_open(&self) -> usize {
+        self.shared.eps_open.load(Ordering::SeqCst)
+    }
+
+    /// Endpoints the idle reaper has closed.
+    #[cfg(test)]
+    pub(crate) fn eps_closed_idle(&self) -> u64 {
+        self.shared.eps_closed_idle.load(Ordering::SeqCst)
+    }
+
+    /// Remote keys the progress thread has unpacked and destroyed, in all.
+    #[cfg(test)]
+    pub(crate) fn rkey_counts(&self) -> (u64, u64) {
+        let counts = &self.shared.rkey_counts;
+        (
+            counts.unpacked.load(Ordering::SeqCst),
+            counts.destroyed.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Age endpoints only when the test moves the reaper clock, and count a
+    /// new endpoint as set up at once. A test whose peer never sends to this
+    /// node would otherwise wait out the setup bound first.
+    #[cfg(test)]
+    pub(crate) fn freeze_reaper_clock(&self) {
+        self.shared.ep_setup_bound_ms.store(0, Ordering::Relaxed);
+        self.shared.reaper_clock.manual().freeze();
+    }
+
+    /// Move the reaper clock forward by `by`, then wait for two more passes
+    /// of the progress thread: one may have read the clock before it moved.
+    #[cfg(test)]
+    pub(crate) async fn advance_reaper_clock(&self, by: Duration) {
+        self.shared.reaper_clock.manual().advance(by);
+        let passes = self.shared.passes.load(Ordering::Acquire);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            // Read before the check, so the last check comes at or after
+            // the deadline.
+            let now = tokio::time::Instant::now();
+            if self.shared.passes.load(Ordering::Acquire) >= passes + 2 {
+                return;
+            }
+            assert!(now < deadline, "the progress thread ran no more passes");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// Unpacked remote keys the progress thread has not destroyed yet. Same
     /// discipline as [`live_regions`](Self::live_regions); signed, because a
     /// negative value would mean a double destroy and is worth seeing.

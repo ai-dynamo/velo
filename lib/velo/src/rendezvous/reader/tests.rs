@@ -48,16 +48,21 @@ async fn wait_until(budget: Duration, mut cond: impl FnMut() -> bool) -> bool {
     }
 }
 
-async fn tcp_node() -> crate::Velo {
+/// A TCP transport on a free port.
+fn tcp_transport() -> Arc<crate::transports::tcp::TcpTransport> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    Arc::new(
+        crate::transports::tcp::TcpTransportBuilder::new()
+            .from_listener(listener)
+            .unwrap()
+            .build()
+            .unwrap(),
+    )
+}
+
+async fn tcp_node() -> crate::Velo {
     crate::Velo::builder()
-        .add_transport(Arc::new(
-            crate::transports::tcp::TcpTransportBuilder::new()
-                .from_listener(listener)
-                .unwrap()
-                .build()
-                .unwrap(),
-        ))
+        .add_transport(tcp_transport())
         .build()
         .await
         .unwrap()
@@ -366,23 +371,35 @@ mod over_ucx {
     use crate::observability::VeloMetrics;
     use crate::observability::test_helpers::MetricSnapshot;
     use crate::rendezvous::ReaderSeam;
+    use crate::rendezvous::handlers::reply_header_len;
     use crate::rendezvous::pinned::PinnedSlot;
     use crate::rendezvous::protocol::ArenaMeta;
     use crate::rendezvous::rdma::backend::BackendRegion;
     use crate::rendezvous::rdma::{
         BackendGet, Keepalive, PinnedBuf, RdmaBackend, RdmaConfig, RdmaError, RdmaRendezvousConfig,
     };
+    use crate::rendezvous::store::holds::new_hold_id;
+    use crate::transports::address::WorkerAddressBuilder;
+    use crate::transports::ucx::{UcxTransport, UcxTransportBuilder};
 
     /// The arena of each instance: room for a few anchors and buffers.
     const ARENA: u64 = 4 << 20;
 
-    fn ucx_transport() -> Arc<crate::transports::ucx::UcxTransport> {
+    fn ucx_transport() -> Arc<UcxTransport> {
+        ucx_transport_with(|builder| builder)
+    }
+
+    fn ucx_transport_with(
+        configure: impl FnOnce(UcxTransportBuilder) -> UcxTransportBuilder,
+    ) -> Arc<UcxTransport> {
         Arc::new(
-            crate::transports::ucx::UcxTransportBuilder::new()
-                .tls("tcp")
-                .allow_software_rma(true)
-                .build()
-                .expect("build ucx transport"),
+            configure(
+                UcxTransportBuilder::new()
+                    .tls("tcp")
+                    .allow_software_rma(true),
+            )
+            .build()
+            .expect("build ucx transport"),
         )
     }
 
@@ -402,6 +419,30 @@ mod over_ucx {
         ucx_pair_with(RdmaConfig::default()).await
     }
 
+    /// A node whose calls go over `control`, and whose RDMA goes over
+    /// `ucx`. Control is added first, so it is the primary transport.
+    async fn split_node(
+        control: Arc<dyn velo_ext::Transport>,
+        ucx: Arc<UcxTransport>,
+        metrics: Option<Arc<VeloMetrics>>,
+    ) -> crate::Velo {
+        let mut builder = crate::Velo::builder()
+            .add_transport(control)
+            .add_ucx_transport(ucx)
+            .rdma_arena_bytes(ARENA);
+        if let Some(metrics) = metrics {
+            builder = builder.metrics(metrics);
+        }
+        builder.build().await.expect("build velo")
+    }
+
+    /// Metrics for an owner, and the registry they go to.
+    fn owner_metrics() -> (Arc<VeloMetrics>, Registry) {
+        let registry = Registry::new();
+        let metrics = Arc::new(VeloMetrics::register(&registry).expect("register metrics"));
+        (metrics, registry)
+    }
+
     /// Two UCX instances, the reader built with `reader`.
     async fn ucx_pair_with(reader: RdmaConfig) -> (Pair, Registry) {
         let registry = Registry::new();
@@ -413,8 +454,13 @@ mod over_ucx {
 
     /// Arena paths the owner answered with, from `velo_rendezvous_rdma_path_total`.
     fn arena_answers(registry: &Registry) -> f64 {
+        paths(registry, "ok")
+    }
+
+    /// Paths the owner recorded for `reason`.
+    fn paths(registry: &Registry, reason: &str) -> f64 {
         MetricSnapshot::from_registry(registry)
-            .counter_sum("velo_rendezvous_rdma_path_total", &[("reason", "ok")])
+            .counter_sum("velo_rendezvous_rdma_path_total", &[("reason", reason)])
     }
 
     fn offer() -> RdmaOffer {
@@ -1338,5 +1384,348 @@ mod over_ucx {
             .register_peer(pair.owner.peer_info())
             .expect("register the owner again");
         assert_eq!(pair.cache().incarnation(owner), None, "after a register");
+    }
+
+    /// A transport that refuses a frame over its cap, and reports the cap
+    /// as its limit, once the test sets one. Counts what it refused, and
+    /// keeps the size of the largest frame it sent under the cap.
+    struct Capped {
+        inner: Arc<dyn velo_ext::Transport>,
+        /// 0 is no cap.
+        cap: AtomicUsize,
+        refused: AtomicUsize,
+        largest: AtomicUsize,
+    }
+
+    impl Capped {
+        fn new(inner: Arc<dyn velo_ext::Transport>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                cap: AtomicUsize::new(0),
+                refused: AtomicUsize::new(0),
+                largest: AtomicUsize::new(0),
+            })
+        }
+
+        fn set_cap(&self, bytes: usize) {
+            self.cap.store(bytes, Ordering::SeqCst);
+        }
+
+        fn refused(&self) -> usize {
+            self.refused.load(Ordering::SeqCst)
+        }
+
+        fn largest(&self) -> usize {
+            self.largest.load(Ordering::SeqCst)
+        }
+
+        /// Refuse a frame over the cap through its error handler.
+        fn refuse(
+            &self,
+            header: &Bytes,
+            payload: &Bytes,
+            on_error: &Arc<dyn velo_ext::TransportErrorHandler>,
+        ) -> bool {
+            let cap = self.cap.load(Ordering::SeqCst);
+            let size = header.len() + payload.len();
+            if cap == 0 {
+                return false;
+            }
+            if size <= cap {
+                self.largest.fetch_max(size, Ordering::SeqCst);
+                return false;
+            }
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            on_error.on_error(
+                header.clone(),
+                payload.clone(),
+                format!("a frame of {size} bytes passes the {cap}-byte cap"),
+            );
+            true
+        }
+    }
+
+    impl velo_ext::Transport for Capped {
+        fn key(&self) -> velo_ext::TransportKey {
+            self.inner.key()
+        }
+
+        fn address(&self) -> velo_ext::WorkerAddress {
+            self.inner.address()
+        }
+
+        fn register(&self, peer: velo_ext::PeerInfo) -> Result<(), velo_ext::TransportError> {
+            self.inner.register(peer)
+        }
+
+        fn unregister(&self, instance_id: InstanceId) {
+            self.inner.unregister(instance_id)
+        }
+
+        fn send_message(
+            &self,
+            instance_id: InstanceId,
+            header: Bytes,
+            payload: Bytes,
+            message_type: velo_ext::MessageType,
+            on_error: Arc<dyn velo_ext::TransportErrorHandler>,
+        ) -> velo_ext::SendOutcome {
+            if self.refuse(&header, &payload, &on_error) {
+                return velo_ext::SendOutcome::Admitted;
+            }
+            self.inner
+                .send_message(instance_id, header, payload, message_type, on_error)
+        }
+
+        fn lanes(&self, target: InstanceId) -> std::num::NonZeroU16 {
+            self.inner.lanes(target)
+        }
+
+        fn send_message_on_lane(
+            &self,
+            instance_id: InstanceId,
+            lane: u16,
+            header: Bytes,
+            payload: Bytes,
+            message_type: velo_ext::MessageType,
+            on_error: Arc<dyn velo_ext::TransportErrorHandler>,
+        ) -> velo_ext::SendOutcome {
+            if self.refuse(&header, &payload, &on_error) {
+                return velo_ext::SendOutcome::Admitted;
+            }
+            self.inner.send_message_on_lane(
+                instance_id,
+                lane,
+                header,
+                payload,
+                message_type,
+                on_error,
+            )
+        }
+
+        fn max_message_size(&self, target: InstanceId) -> Option<usize> {
+            match self.cap.load(Ordering::SeqCst) {
+                0 => self.inner.max_message_size(target),
+                cap => Some(cap),
+            }
+        }
+
+        fn start(
+            &self,
+            instance_id: InstanceId,
+            adapter: velo_ext::TransportAdapter,
+            runtime: tokio::runtime::Handle,
+        ) -> BoxFuture<'_, anyhow::Result<()>> {
+            self.inner.start(instance_id, adapter, runtime)
+        }
+
+        fn shutdown(&self) {
+            self.inner.shutdown()
+        }
+
+        fn closed(&self) -> BoxFuture<'_, ()> {
+            self.inner.closed()
+        }
+
+        fn set_observability(&self, observability: Arc<dyn velo_ext::TransportObservability>) {
+            self.inner.set_observability(observability)
+        }
+
+        fn begin_drain(&self) {
+            self.inner.begin_drain()
+        }
+
+        fn check_health(
+            &self,
+            instance_id: InstanceId,
+            timeout: Duration,
+        ) -> BoxFuture<'_, Result<(), velo_ext::HealthCheckError>> {
+            self.inner.check_health(instance_id, timeout)
+        }
+    }
+
+    /// Test 19, the reader half. The reader registers the owner's id again
+    /// with the owner's TCP address and another worker's UCX address, as it
+    /// would see a restarted owner, while control still reaches the owner
+    /// over TCP. The owner answers an arena place under its own incarnation.
+    /// The reader's worker refuses the GET before it posts, and the read
+    /// goes by chunks under the same attach.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_from_an_owner_registered_under_another_incarnation_goes_by_chunks() {
+        let (metrics, registry) = owner_metrics();
+        let reader_ucx = ucx_transport();
+        let owner = split_node(tcp_transport(), ucx_transport(), Some(metrics)).await;
+        let reader = split_node(tcp_transport(), Arc::clone(&reader_ucx), None).await;
+        let pair = Pair::connect(owner, reader);
+        let decoy = ucx_node(None, RdmaConfig::default()).await;
+        let data = pattern(256 << 10);
+        let handle = pair.stage_pinned(&data);
+        let nic = FakeNic::install(&pair.reader, 1, []);
+
+        assert!(pair.read_heap(handle).await == data, "the read before");
+        assert!(nic.answers()[0].1.is_ok(), "{:?}", nic.answers());
+
+        let owner_info = pair.owner.peer_info();
+        let ucx_key = velo_ext::Transport::key(&*reader_ucx);
+        let mut address = WorkerAddressBuilder::new();
+        for key in owner_info
+            .worker_address()
+            .available_transports()
+            .expect("the owner's transports")
+        {
+            let from = if key == ucx_key {
+                decoy.peer_info()
+            } else {
+                owner_info.clone()
+            };
+            let entry = from
+                .worker_address()
+                .get_entry(&key)
+                .expect("an address")
+                .expect("an entry for the transport");
+            address
+                .add_entry(key.as_str(), entry)
+                .expect("add the entry");
+        }
+        let restarted = owner_info.with_worker_address(address.build().expect("an address"));
+        pair.reader
+            .register_peer(restarted)
+            .expect("register the owner again");
+
+        assert!(pair.read_heap(handle).await == data, "the read after");
+        let answers = nic.answers();
+        assert_eq!(answers.len(), 2, "{answers:?}");
+        assert!(
+            matches!(&answers[1].1, Err(RdmaError::Backend(m))
+                if m.contains("not registered under the incarnation")),
+            "{answers:?}"
+        );
+        // The register retired the endpoint to the owner, and the refused
+        // GET made none toward the decoy.
+        assert!(
+            wait_until(T, || reader_ucx.eps_open() == 0).await,
+            "{} endpoints open",
+            reader_ucx.eps_open()
+        );
+        assert_eq!(arena_answers(&registry), 2.0);
+        assert_eq!(pair.store().attach_requests(), 2);
+        assert_eq!(
+            pair.dones(2).await,
+            [(ReadOutcome::Read, Verdict::Alive); 2]
+        );
+    }
+
+    /// Test 20. Two reads of two segments, with an idle close of the
+    /// reader's endpoint between them, both succeed: the second read makes a
+    /// new endpoint. Each GET unpacks its key once and destroys it once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reads_on_either_side_of_an_idle_close_both_succeed() {
+        const IDLE: Duration = Duration::from_secs(2);
+        let reader_ucx = ucx_transport_with(|builder| builder.ep_idle_timeout(Some(IDLE)));
+        let owner = split_node(tcp_transport(), ucx_transport(), None).await;
+        let reader = split_node(tcp_transport(), Arc::clone(&reader_ucx), None).await;
+        reader_ucx.freeze_reaper_clock();
+        let pair = Pair::connect(owner, reader);
+        let data = pattern(300_001);
+        let handle = pair.stage_pinned(&data);
+        let nic = FakeNic::install(&pair.reader, 2, []);
+
+        assert!(pair.read_heap(handle).await == data, "the first read");
+        assert_eq!(reader_ucx.eps_open(), 1);
+        let closed = reader_ucx.eps_closed_idle();
+        reader_ucx.advance_reaper_clock(IDLE * 2).await;
+        assert!(
+            wait_until(T, || reader_ucx.eps_closed_idle() > closed).await,
+            "the endpoint was never closed idle"
+        );
+        assert_eq!(reader_ucx.eps_open(), 0);
+
+        assert!(pair.read_heap(handle).await == data, "the second read");
+        assert_eq!(nic.endpoint_calls(), 2);
+        let posted = nic.posted();
+        assert_eq!(posted.len(), 4, "{posted:?}");
+        assert_ne!(
+            posted[0].endpoint, posted[2].endpoint,
+            "the second read went over the closed endpoint"
+        );
+        assert!(nic.answers().iter().all(|(_, answer)| answer.is_ok()));
+        assert!(
+            wait_until(T, || reader_ucx.rkey_counts() == (4, 4)).await,
+            "unpacked and destroyed: {:?}",
+            reader_ucx.rkey_counts()
+        );
+    }
+
+    /// Test 49, the transport half. The owner's reply route is capped
+    /// between the size of an arena answer that carries the arena and the
+    /// size of a chunked answer. The owner answers by chunks the size of the
+    /// room: each chunk's reply fills the route, and none passes it. The
+    /// control, the same read before the cap, gets an arena place.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reply_route_too_small_for_the_arena_answer_is_read_by_chunks() {
+        let (metrics, registry) = owner_metrics();
+        let capped = Capped::new(tcp_transport());
+        let owner = split_node(
+            Arc::clone(&capped) as Arc<dyn velo_ext::Transport>,
+            ucx_transport(),
+            Some(metrics),
+        )
+        .await;
+        let reader = split_node(tcp_transport(), ucx_transport(), None).await;
+        let pair = Pair::connect(owner, reader);
+        let len = 64 << 10;
+        let data = pattern(len);
+        let (handle, addr, meta) = pair.stage_pinned_at(&data);
+
+        assert!(
+            pair.read_heap(handle).await == data,
+            "the read before the cap"
+        );
+        assert_eq!(arena_answers(&registry), 1.0);
+
+        // The answers as the owner sizes them, with a three-digit chunk size.
+        let store = pair.store();
+        let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let answer_len = |place: Place| {
+            let grant = AttachGrant {
+                attach_id: new_hold_id(),
+                deadline_ms: millis(store.attach_timeout()),
+                receipt_window_ms: millis(store.receipt_window()),
+                len: len as u64,
+                chunk_size: 999,
+                place,
+            };
+            serde_json::to_vec(&Answer::<&AttachGrant>::Ok(&grant))
+                .expect("encode the answer")
+                .len()
+        };
+        let chunked = answer_len(Place::Chunked);
+        let arena = answer_len(Place::Arena {
+            offset: addr - meta.base,
+            incarnation: pair.owner_incarnation(),
+            arena: Some(meta),
+        });
+        let room = (chunked + arena) / 2;
+        assert!(
+            chunked + 32 < room && room + 32 < arena,
+            "chunked {chunked}, arena {arena}"
+        );
+        // The reader asks for the arena again.
+        pair.cache().forget(handle.owner());
+        let cap = room + reply_header_len(None).expect("a header length");
+        capped.set_cap(cap);
+
+        let grant = pair.attach(handle, Some(offer())).await;
+        assert_eq!(grant.place, Place::Chunked);
+        pair.done(handle, &grant, ReadOutcome::Abandoned).await;
+
+        assert!(
+            pair.read_heap(handle).await == data,
+            "the read under the cap"
+        );
+        assert_eq!(capped.refused(), 0, "a reply passed the cap");
+        assert_eq!(capped.largest(), cap, "no chunk filled the route");
+        assert_eq!(arena_answers(&registry), 1.0);
+        assert_eq!(paths(&registry, "route_too_small"), 2.0);
     }
 }

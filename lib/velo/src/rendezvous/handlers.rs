@@ -146,7 +146,7 @@ pub(crate) fn pull_chunk_limit(
 }
 
 /// The bytes of a reply header that carries `headers` back.
-fn reply_header_len(
+pub(super) fn reply_header_len(
     headers: Option<&std::collections::HashMap<String, String>>,
 ) -> anyhow::Result<usize> {
     Ok(crate::messenger::common::responses::encode_response_header(
