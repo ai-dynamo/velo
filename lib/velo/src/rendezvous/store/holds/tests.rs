@@ -601,6 +601,30 @@ fn no_deadline_moves_past_the_shutdown_cutoff() {
     ));
 }
 
+#[test]
+#[ignore = "pulls and renewals still extend deadlines during the bounded drain"]
+fn review_the_bounded_drain_freezes_existing_attach_deadlines() {
+    let store = store();
+    let handle = stage(&store, 1);
+    let pulled = terms(false);
+    let renewed = terms(false);
+    for attach in [pulled, renewed] {
+        store.attach(&handle, attach).unwrap();
+    }
+    store.set_cutoff(store.clock().now() + ATTACH * 3);
+    store.clock().advance(ATTACH * 3 / 4);
+    assert!(store.chunk(&handle, pulled.id, 0).is_ok());
+    assert!(store.renew_attaches([(handle.id(), renewed.id)]).is_empty());
+
+    store.clock().advance(ATTACH / 2);
+    let verdicts = [pulled, renewed].map(|attach| {
+        store
+            .done(&handle, attach.id, done(ReadOutcome::Abandoned, None))
+            .unwrap()
+    });
+    assert_eq!(verdicts, [Verdict::Ended; 2]);
+}
+
 /// The lock order holds under load: done, renewal, pulls, sweeps and
 /// evictions on many threads all finish. A call that took a receipt and then
 /// an anchor's entry, against one that took them the other way, would
