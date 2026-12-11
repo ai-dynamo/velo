@@ -925,20 +925,20 @@ async fn instances_dropped_without_shutdown_after_a_get_free_their_arenas() {
     reader.register_peer(owner.peer_info()).unwrap();
     owner.register_peer(reader.peer_info()).unwrap();
     reader
-        .wait_for_handler(owner.instance_id(), "_rv_acquire")
+        .wait_for_handler(owner.instance_id(), "_rv_attach")
         .await
         .unwrap();
 
-    let handle = owner.register_data_pinned(&vec![7u8; LEN]).await;
-    let (buf, lease) = reader.get_pinned(handle).await.expect("get_pinned");
+    let anchor = owner.data_anchor(bytes::Bytes::from(vec![7u8; LEN]));
+    let buf = reader.get(anchor.handle()).pinned().await.expect("pinned");
     assert!(buf.iter().all(|b| *b == 7));
     assert_eq!(
         rdma_gets(&registry),
         1.0,
         "the read did not go over RDMA, so this test checks nothing"
     );
-    reader.detach(handle, lease).await.expect("detach");
     drop(buf);
+    drop(anchor);
 
     let probes = [velo_pages(&owner), velo_pages(&reader)];
     drop(owner);

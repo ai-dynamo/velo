@@ -7,9 +7,8 @@
 //! message. The sender stages it, and the receiver fetches it with an
 //! `_rv_attach` call to the sender, then `_rv_chunk` calls and an `_rv_done`.
 //! [`stall_fetches`] replaces the owner's `_rv_attach` with one that waits for
-//! a permit, then does what the real handler does. It does the same to
-//! `_rv_acquire`, which a read through the lease API sends first. So a gate,
-//! not a sleep, decides how long the owner looks unresponsive, and a stalled
+//! a permit, then does what the real handler does. So a gate, not a sleep,
+//! decides how long the owner looks unresponsive, and a stalled
 //! fetch that is let through completes for real, or, if its receiver gave up,
 //! leaves the hold it would leave. A test can then see what each side still
 //! holds.
@@ -22,7 +21,7 @@
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Notify, Semaphore};
-use velo::test_helpers::{RvAcquireRequest, RvAttachRequest};
+use velo::test_helpers::RvAttachRequest;
 use velo::{DataHandle, Handler, TypedContext, Velo};
 
 /// What a stalled owner saw, and the gate that holds it.
@@ -30,7 +29,7 @@ use velo::{DataHandle, Handler, TypedContext, Velo};
 pub struct Stall {
     /// Signalled each time a fetch reaches the owner.
     pub entered: Arc<Notify>,
-    /// Each permit lets one stalled `_rv_attach` or `_rv_acquire` through.
+    /// Each permit lets one stalled `_rv_attach` through.
     pub gate: Arc<Semaphore>,
     asked: Arc<Mutex<Vec<DataHandle>>>,
 }
@@ -71,28 +70,6 @@ pub fn stall_fetches(owner: &Velo, stall: &Stall) {
                     node.serve_rv_attach(&ctx.input)
                 }
             })
-            .build(),
-        )
-        .unwrap();
-    let node = owner.downgrade();
-    let held = stall.clone();
-    owner
-        .messenger()
-        .register_streaming_handler(
-            Handler::typed_unary_async(
-                "_rv_acquire",
-                move |ctx: TypedContext<RvAcquireRequest>| {
-                    let node = node.clone();
-                    let stall = held.clone();
-                    async move {
-                        stall.wait(ctx.input.handle).await?;
-                        let node = node
-                            .upgrade()
-                            .ok_or_else(|| anyhow::anyhow!("owner dropped"))?;
-                        node.serve_rv_acquire(&ctx.input, ctx.headers.as_ref())
-                    }
-                },
-            )
             .build(),
         )
         .unwrap();

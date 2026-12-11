@@ -336,9 +336,9 @@ async fn a_quic_only_node_stages_over_quic_while_its_peers_use_rdma_between_them
     for (from, to, handler) in [
         (&a, &b, "work"),
         (&b, &c, "produce"),
-        (&b, &a, "_rv_acquire"),
-        (&c, &b, "_rv_acquire"),
-        (&a, &c, "_rv_acquire"),
+        (&b, &a, "_rv_attach"),
+        (&c, &b, "_rv_attach"),
+        (&a, &c, "_rv_attach"),
         (&c, &a, "_anchor_attach"),
     ] {
         wait_for(from, to, handler).await;
@@ -412,14 +412,14 @@ async fn a_quic_only_node_stages_over_quic_while_its_peers_use_rdma_between_them
         on(&seen.a_in, "quic"),
         "B and C sent QUIC frames that A did not take in: they used QUIC between them"
     );
-    // B's fetch from A: the acquire, at least two chunk pulls, the release.
+    // B's fetch from A: the attach, at least two chunk pulls, the done.
     let b_to_a = on(&seen.b_out, "quic");
     assert!(
         b_to_a.get(&("quic".into(), "message".into())) >= Some(&4),
         "B fetched A's request off QUIC: {b_to_a:?}"
     );
-    // A's request to B, then its fetch from C: the acquire, at least two
-    // chunk pulls, the release.
+    // A's request to B, then its fetch from C: the attach, at least two
+    // chunk pulls, the done.
     let a_out = on(&seen.a_out, "quic");
     assert!(
         a_out.get(&("quic".into(), "message".into())) >= Some(&5),

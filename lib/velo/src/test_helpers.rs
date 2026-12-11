@@ -13,6 +13,7 @@
 pub use crate::rendezvous::protocol::{
     AcquireResponse, Answer, AttachGrant, Refusal, RvAcquireRequest, RvAttachRequest,
 };
+pub use crate::rendezvous::store::holds::StagedHolds;
 pub use crate::streaming::control::{
     AnchorAttachRequest, AnchorAttachResponse, StreamCancelHandle, StreamCancelRequest,
 };

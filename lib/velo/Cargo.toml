@@ -320,7 +320,7 @@ required-features = ["test-helpers"]
 [[test]]
 name = "transport_choice"
 path = "tests/transport_choice.rs"
-# test-helpers: Velo::get_named, a named get without a staged send.
+# test-helpers: Velo::staged_holds and Velo::staged_payload_len.
 required-features = ["test-helpers"]
 
 [[test]]

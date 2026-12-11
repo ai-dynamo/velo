@@ -14,6 +14,7 @@ use velo::ext::{
     HealthCheckError, InstanceId, MessageType, PeerInfo, SendOutcome, Transport, TransportAdapter,
     TransportError, TransportErrorHandler, TransportKey, TransportObservability, WorkerAddress,
 };
+use velo::observability::test_helpers::MetricSnapshot;
 
 type Hook = Box<dyn FnOnce() + Send>;
 
@@ -181,9 +182,9 @@ impl Transport for CappedUds {
 /// different orders. The consumer pulls over its primary, UDS, and the
 /// owner's replies follow each pull back over UDS, which is capped at
 /// 128 KiB. The owner must size its chunks for the transport the replies
-/// take, not for its own primary.
+/// take, not for its own primary, and the read takes several chunks.
 #[tokio::test]
-async fn an_unnamed_get_sizes_chunks_for_the_consumers_primary() {
+async fn a_multi_chunk_read_over_a_capped_route_uses_the_owners_chunk_size() {
     let dir = tempfile::tempdir().unwrap();
     let consumer = node(&dir, &[Kind::Uds, Kind::Tcp]).await;
     let narrow = 128 * 1024;
@@ -198,10 +199,21 @@ async fn an_unnamed_get_sizes_chunks_for_the_consumers_primary() {
     owner.register_peer(consumer.velo.peer_info()).unwrap();
     consumer.velo.register_peer(owner.peer_info()).unwrap();
 
+    let uds_messages = || {
+        MetricSnapshot::from_registry(&consumer.reg).counter_sum(
+            "velo_transport_frames_total",
+            &[
+                ("transport", "uds"),
+                ("direction", "outbound"),
+                ("message_type", "message"),
+            ],
+        )
+    };
+    let before = uds_messages();
     let data = Bytes::from(vec![1; 300 * 1024]);
-    let handle = owner.register_data(data.clone());
-    let (fetched, _) = tokio::select! {
-        fetched = tokio::time::timeout(DEADLINE, consumer.velo.get(handle)) => {
+    let anchor = owner.data_anchor(data.clone());
+    let fetched = tokio::select! {
+        fetched = tokio::time::timeout(DEADLINE, consumer.velo.get(anchor.handle()).bytes()) => {
             fetched.unwrap().unwrap()
         }
         _ = cap.rejected.notified() => {
@@ -210,6 +222,9 @@ async fn an_unnamed_get_sizes_chunks_for_the_consumers_primary() {
         }
     };
     assert!(fetched == data);
+    // The attach and three chunk pulls. The done can leave after the reply.
+    let sent = uds_messages() - before;
+    assert!(sent >= 4.0, "{sent} messages for a read of three chunks");
 }
 
 /// A unary call whose reply is over the limit of the transport it must take.

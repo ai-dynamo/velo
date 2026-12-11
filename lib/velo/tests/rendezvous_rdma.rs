@@ -5,9 +5,8 @@
 //!
 //! Same code path as an RDMA lane with no hardware requirement, so this runs on
 //! stock CI runners. It cannot see everything a real RDMA lane can, but it can
-//! see every decision the rendezvous path makes: which path an acquire takes,
-//! what happens when a descriptor is malformed, what happens when the GET
-//! fails, and what the owner does about a consumer that never comes back.
+//! see every decision the read path makes: which path an attach takes, what
+//! happens when a GET fails, and which hold keeps the bytes while a read runs.
 //!
 //! # Assertions are on the path metric, not on timing
 //!
@@ -33,13 +32,15 @@
 //!   (`the_kill_switches_read_only_affirmatives`), the field it writes is
 //!   exercised here through [`RdmaRendezvousConfig::enabled`], and the two
 //!   together are the same statement without the harness hazard.
-//! * **Descriptor framing.** `rendezvous::descriptor`'s own tests walk every
-//!   truncation, trailing byte and lying length. Here the question is only what
-//!   velo *does* when a descriptor will not decode.
-//! * **Wire skew.** `rendezvous::protocol`'s tests round-trip against the
-//!   pre-phase struct shapes in both directions. The end-to-end half — an
-//!   acquire with no `rdma` key at all — is
-//!   `an_acquire_without_the_offer_field_is_answered_chunked` below.
+//! * **Bad arena metadata.** `rendezvous::reader`'s tests read a place past
+//!   the end of the cached arena and an arena of another incarnation. Each
+//!   reads by chunks under the same attach.
+//! * **The hold rules.** `rendezvous::store::holds`'s tests check each rule
+//!   at the store: references, attaches, the sweep and receipts.
+//!   `rendezvous::reader`'s tests check the reader's retries, renewals and
+//!   cancellation against a fake NIC.
+//! * **Wire skew.** The end-to-end half, an attach with no `rdma` key at
+//!   all, is `an_attach_without_the_offer_field_is_answered_chunked` below.
 //! * **The arena's teardown order.** `rdma::tests` checks it against the UCX
 //!   progress thread's own log: the worker is destroyed before the arena is
 //!   deregistered, and the pages stay mapped while a buffer cut from them
@@ -55,7 +56,7 @@ use prometheus::Registry;
 use velo::observability::VeloMetrics;
 use velo::rendezvous::rdma::{RdmaConfig, RdmaError, RdmaPoolConfig, RdmaRendezvousConfig};
 use velo::rendezvous::{RdmaGetGate, RdmaTestHook};
-use velo::test_helpers::AcquireResponse;
+use velo::test_helpers::StagedHolds;
 use velo::transports::ucx::UcxTransportBuilder;
 use velo::*;
 
@@ -103,6 +104,11 @@ fn ucx_with_software_get() -> UcxTransportBuilder {
 
 impl Node {
     async fn start(config: Option<RdmaConfig>) -> Self {
+        Self::start_on(Velo::builder(), config).await
+    }
+
+    /// [`Node::start`], from `builder`.
+    async fn start_on(builder: velo::VeloBuilder, config: Option<RdmaConfig>) -> Self {
         let transport = Arc::new(
             ucx_with_software_get()
                 .build()
@@ -110,7 +116,7 @@ impl Node {
         );
         let registry = Registry::new();
         let metrics = Arc::new(VeloMetrics::register(&registry).expect("register metrics"));
-        let velo = Velo::builder()
+        let velo = builder
             .metrics(metrics)
             .add_ucx_transport(transport)
             .rdma_config(sized(config))
@@ -216,28 +222,6 @@ impl Node {
         )
     }
 
-    /// Value of a bare counter.
-    fn counter(&self, name: &str) -> u64 {
-        self.registry
-            .gather()
-            .iter()
-            .filter(|family| family.name() == name)
-            .flat_map(|family| family.get_metric())
-            .map(|m| m.get_counter().value() as u64)
-            .sum()
-    }
-
-    /// Value of a bare gauge.
-    fn gauge(&self, name: &str) -> u64 {
-        self.registry
-            .gather()
-            .iter()
-            .filter(|family| family.name() == name)
-            .flat_map(|family| family.get_metric())
-            .map(|m| m.get_gauge().value() as u64)
-            .sum()
-    }
-
     /// Number of observations in a histogram.
     fn histogram_count(&self, name: &str) -> u64 {
         self.registry
@@ -336,10 +320,41 @@ fn arm_rdma_hook(velo: &Velo, hook: RdmaTestHook) {
     velo.arm_rdma_hook(hook);
 }
 
-/// Whether the owner has freed a slot. Local, so it reflects the owner's own
-/// state rather than a round trip that might race with it.
+/// Whether the owner has freed an anchor. Local, so it reflects the owner's
+/// own state rather than a round trip that might race with it.
 async fn slot_is_gone(node: &Node, handle: DataHandle) -> bool {
-    node.velo.metadata(handle).await.is_err()
+    node.velo.staged_payload_len(handle).is_none()
+}
+
+/// What holds `handle` at its owner `node`.
+fn holds(node: &Node, handle: DataHandle) -> StagedHolds {
+    node.velo
+        .staged_holds(handle)
+        .unwrap_or_else(|| panic!("{handle} is not staged"))
+}
+
+/// Whether `node` holds `handle` with this many attaches.
+fn attaches(node: &Node, handle: DataHandle, count: usize) -> bool {
+    node.velo
+        .staged_holds(handle)
+        .is_some_and(|held| held.attaches == count)
+}
+
+/// Stage `payload` on `node`. A node with RDMA on and room in its arena
+/// stages it there.
+fn stage(node: &Node, payload: &[u8]) -> DataAnchor {
+    node.velo.data_anchor(Bytes::copy_from_slice(payload))
+}
+
+/// Drop `anchor` on a plain thread with no tokio runtime, the way an owner's
+/// `Drop` would.
+fn drop_outside_any_runtime(anchor: DataAnchor) {
+    std::thread::spawn(move || {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        drop(anchor);
+    })
+    .join()
+    .expect("the owner's thread");
 }
 
 /// Register each side with the other and wait until the control plane is
@@ -359,7 +374,7 @@ async fn connect(owner: &Node, consumer: &Node) {
         T,
         consumer
             .velo
-            .wait_for_handler(owner.velo.instance_id(), "_rv_acquire"),
+            .wait_for_handler(owner.velo.instance_id(), "_rv_attach"),
     )
     .await
     .expect("owner handler list did not arrive")
@@ -368,21 +383,21 @@ async fn connect(owner: &Node, consumer: &Node) {
         T,
         owner
             .velo
-            .wait_for_handler(consumer.velo.instance_id(), "_rv_acquire"),
+            .wait_for_handler(consumer.velo.instance_id(), "_rv_attach"),
     )
     .await
     .expect("consumer handler list did not arrive")
     .expect("wait_for_handler");
-    // The keepalive rides the same list; waiting for it explicitly keeps the
-    // renewal test from racing the handler-list broadcast.
+    // The renewal rides the same list. Waiting for it keeps a renewal test
+    // from racing the handler-list broadcast.
     tokio::time::timeout(
         T,
         consumer
             .velo
-            .wait_for_handler(owner.velo.instance_id(), "_rv_lease_renew"),
+            .wait_for_handler(owner.velo.instance_id(), "_rv_renew"),
     )
     .await
-    .expect("owner keepalive handler did not arrive")
+    .expect("owner renewal handler did not arrive")
     .expect("wait_for_handler");
 }
 
@@ -422,9 +437,10 @@ async fn shutdown(pair: Pair) {
 // 1. The fast path, at several sizes
 // ---------------------------------------------------------------------------
 
-/// A pinned owner and an offering consumer take the RDMA path, and the bytes
-/// arrive intact at the threshold, well past it, and at a size that is not a
-/// multiple of the 4 KiB suballocation granule or of the chunk size.
+/// An owner with the bytes in its arena and an offering consumer take the
+/// RDMA path, and the bytes arrive intact at the threshold, well past it, and
+/// at a size that is not a multiple of the 4 KiB suballocation granule or of
+/// the chunk size.
 #[tokio::test(flavor = "multi_thread")]
 async fn pinned_owner_and_offering_consumer_take_the_rdma_path() {
     let pair = Pair::new().await;
@@ -433,30 +449,20 @@ async fn pinned_owner_and_offering_consumer_take_the_rdma_path() {
         let before_owner = pair.owner.path_count("ok");
         let before_consumer = pair.consumer.path_count("ok");
 
-        let payload = pattern(len);
-        let handle = pair.owner.velo.register_data_pinned(&payload).await;
+        let anchor = stage(&pair.owner, &pattern(len));
+        let handle = anchor.handle();
         assert!(
-            pair.consumer
-                .velo
-                .metadata(handle)
-                .await
-                .expect("metadata")
-                .pinned,
+            holds(&pair.owner, handle).in_arena,
             "the owner staged {len} B in plain memory"
         );
 
-        let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
+        let data = pair.consumer.velo.get(handle).bytes().await.expect("get");
         assert_pattern(&data, len);
-        pair.consumer
-            .velo
-            .release(handle, lease)
-            .await
-            .expect("release");
 
         assert_eq!(
             pair.owner.path_count("ok"),
             before_owner + 1,
-            "the owner did not answer {len} B with a descriptor"
+            "the owner did not answer {len} B with an arena place"
         );
         assert_eq!(
             pair.consumer.path_count("ok"),
@@ -474,29 +480,32 @@ async fn pinned_owner_and_offering_consumer_take_the_rdma_path() {
     shutdown(pair).await;
 }
 
-/// A transfer over a tcp-only lane completes over the chunked path, with no
-/// help from the caller.
+/// Test 23, a TCP-only peer. Its first read completes by chunks under one
+/// attach, with no help from the caller.
 ///
 /// Over tcp UCX has no GET in hardware. It can only emulate one in software,
 /// and UCX 1.22 can abort the owner's process in that code when the puller
 /// goes away, so velo does not use it. The first GET to the owner is refused,
-/// and the consumer falls back to the chunked path by itself. The consumer
-/// then remembers the refusal for that owner and stops offering RDMA to it, so
-/// a later transfer costs only the chunked path: no descriptor, no refused
-/// GET, no fallback.
+/// and the consumer reads every byte by chunks under the attach it has. The
+/// consumer then remembers the refusal for that owner and stops offering RDMA
+/// to it, so a later read costs only the chunked path: no arena place, no
+/// refused GET.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tcp_only_lane_moves_the_payload_chunked() {
     let pair = Pair::tcp_only().await;
-    let len = 1024 * 1024 + 7;
+    let len: usize = 1024 * 1024 + 7;
+    let chunks = len.div_ceil(512 * 1024) as u64;
 
-    let first = pair.owner.velo.register_data_pinned(&pattern(len)).await;
-    let (data, lease) = pair.consumer.velo.get(first).await.expect("first get");
-    assert_pattern(&data, len);
-    pair.consumer
+    let first = stage(&pair.owner, &pattern(len));
+    let sent = outbound_frames(&pair.consumer);
+    let data = pair
+        .consumer
         .velo
-        .release(first, lease)
+        .get(first.handle())
+        .bytes()
         .await
-        .expect("release");
+        .expect("first read");
+    assert_pattern(&data, len);
     assert_eq!(
         pair.consumer.path_count("ok"),
         0,
@@ -505,17 +514,29 @@ async fn a_tcp_only_lane_moves_the_payload_chunked() {
     assert_eq!(
         pair.consumer.path_count("get_failed"),
         1,
-        "the refused GET did not fall back to the chunked path by itself"
+        "the refused GET did not fall back to chunks by itself"
+    );
+    assert_eq!(
+        pair.owner.path_count("ok"),
+        1,
+        "the owner gave no arena place"
+    );
+    // The read waits for its done after a failed GET, so every call is out.
+    assert_eq!(
+        outbound_frames(&pair.consumer).0 - sent.0,
+        1 + chunks + 1,
+        "one attach, the pulls and one done: a second attach would show here"
     );
 
-    let second = pair.owner.velo.register_data_pinned(&pattern(len)).await;
-    let (data, lease) = pair.consumer.velo.get(second).await.expect("second get");
-    assert_pattern(&data, len);
-    pair.consumer
+    let second = stage(&pair.owner, &pattern(len));
+    let data = pair
+        .consumer
         .velo
-        .release(second, lease)
+        .get(second.handle())
+        .bytes()
         .await
-        .expect("release");
+        .expect("second read");
+    assert_pattern(&data, len);
     assert_eq!(
         pair.consumer.path_count("no_native_get"),
         1,
@@ -526,8 +547,9 @@ async fn a_tcp_only_lane_moves_the_payload_chunked() {
     assert_eq!(
         pair.owner.path_count("ok"),
         1,
-        "the owner answered the second acquire with a descriptor"
+        "the owner gave the second attach an arena place"
     );
+    assert_eq!(pair.owner.path_count("no_offer"), 1);
     shutdown(pair).await;
 }
 
@@ -552,6 +574,20 @@ fn outbound_frames(node: &Node) -> (u64, u64) {
         sum("velo_transport_frames_total"),
         sum("velo_transport_frame_bytes_total"),
     )
+}
+
+/// Wait until `node` has sent `frames` frames since `since`, and return the
+/// frames and bytes it sent. A chunked read gives the caller its bytes before
+/// its done leaves, so a count taken at once can miss the done.
+async fn frames_after(node: &Node, since: (u64, u64), frames: u64) -> (u64, u64) {
+    wait_until(
+        "every call of the read and its answer went out",
+        || async { outbound_frames(node).0 - since.0 >= frames },
+        || format!("{} frames", outbound_frames(node).0 - since.0),
+    )
+    .await;
+    let now = outbound_frames(node);
+    (now.0 - since.0, now.1 - since.1)
 }
 
 /// `Message` frames that this node's `transport` took in.
@@ -579,52 +615,55 @@ fn inbound_messages(node: &Node, transport: &str) -> u64 {
         .sum()
 }
 
-/// What one transfer costs in velo frames, on the RDMA path over tcp (software
+/// What one read costs in velo frames, on the RDMA path over tcp (software
 /// GET on) and on the chunked path a tcp-only lane takes now.
 ///
-/// Counts, not timing. Each pair first moves one payload so the endpoints and
-/// the consumer's refusal record are in place; the second transfer is the one
-/// counted. The UCX messages of a software GET are not velo frames, so they
-/// are not in these counts; the book's limitations derive them.
+/// Counts, not timing. Each pair first reads one payload so the endpoints,
+/// the cached arena and the consumer's refusal record are in place. The
+/// second read is the one counted. The UCX messages of a software GET are not
+/// velo frames, so they are not in these counts. The book's limitations
+/// derive them.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_cost_of_a_transfer_over_a_tcp_only_lane() {
     let len = 1024 * 1024 + 7;
 
-    async fn counted(pair: &Pair, len: usize) -> ((u64, u64), (u64, u64)) {
-        let warm = pair.owner.velo.register_data_pinned(&pattern(len)).await;
-        let (_, lease) = pair.consumer.velo.get(warm).await.expect("warm-up get");
-        pair.consumer
-            .velo
-            .release(warm, lease)
-            .await
-            .expect("release");
-
-        let handle = pair.owner.velo.register_data_pinned(&pattern(len)).await;
-        let (c0, o0) = (
-            outbound_frames(&pair.consumer),
-            outbound_frames(&pair.owner),
-        );
-        let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
-        assert_pattern(&data, len);
-        let (c1, o1) = (
-            outbound_frames(&pair.consumer),
-            outbound_frames(&pair.owner),
-        );
-        pair.consumer
-            .velo
-            .release(handle, lease)
-            .await
-            .expect("release");
-        ((c1.0 - c0.0, c1.1 - c0.1), (o1.0 - o0.0, o1.1 - o0.1))
+    async fn counted(pair: &Pair, len: usize, frames: u64) -> ((u64, u64), (u64, u64)) {
+        let mut cost = ((0, 0), (0, 0));
+        for _ in 0..2 {
+            let anchor = stage(&pair.owner, &pattern(len));
+            let (c0, o0) = (
+                outbound_frames(&pair.consumer),
+                outbound_frames(&pair.owner),
+            );
+            let data = pair
+                .consumer
+                .velo
+                .get(anchor.handle())
+                .bytes()
+                .await
+                .expect("get");
+            assert_pattern(&data, len);
+            // Every call has one answer, so the owner sends as many frames.
+            cost = (
+                frames_after(&pair.consumer, c0, frames).await,
+                frames_after(&pair.owner, o0, frames).await,
+            );
+        }
+        cost
     }
 
+    // The attach and the done, and their answers. The payload rides the GET.
     let rdma = Pair::new().await;
-    let (rdma_consumer, rdma_owner) = counted(&rdma, len).await;
+    let (rdma_consumer, rdma_owner) = counted(&rdma, len, 2).await;
     assert_eq!(rdma.consumer.path_count("ok"), 2, "the GET did not run");
     shutdown(rdma).await;
 
+    // The attach, one pull and its 512 KiB answer per chunk, then the done:
+    // three chunks for 1 MiB + 7 B.
+    let chunks = len.div_ceil(512 * 1024) as u64;
+    assert_eq!(chunks, 3);
     let chunked = Pair::tcp_only().await;
-    let (chunked_consumer, chunked_owner) = counted(&chunked, len).await;
+    let (chunked_consumer, chunked_owner) = counted(&chunked, len, 1 + chunks + 1).await;
     assert_eq!(chunked.consumer.path_count("no_native_get"), 1);
     shutdown(chunked).await;
 
@@ -636,15 +675,10 @@ async fn the_cost_of_a_transfer_over_a_tcp_only_lane() {
         "chunked:      consumer sent {} frames ({} B), owner sent {} frames ({} B)",
         chunked_consumer.0, chunked_consumer.1, chunked_owner.0, chunked_owner.1
     );
-    // The acquire and its answer; the payload rides the GET.
-    assert_eq!((rdma_consumer.0, rdma_owner.0), (1, 1));
-    // The acquire and its answer, then one pull and its 512 KiB answer per
-    // chunk: three chunks for 1 MiB + 7 B.
-    let chunks = len.div_ceil(512 * 1024) as u64;
-    assert_eq!(chunks, 3);
+    assert_eq!((rdma_consumer.0, rdma_owner.0), (2, 2));
     assert_eq!(
         (chunked_consumer.0, chunked_owner.0),
-        (1 + chunks, 1 + chunks)
+        (1 + chunks + 1, 1 + chunks + 1)
     );
     assert!(
         chunked_owner.1 >= len as u64,
@@ -654,10 +688,11 @@ async fn the_cost_of_a_transfer_over_a_tcp_only_lane() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Pinned slots: the chunked read, and the arena space they give back
+// 2. Anchors in the arena: the chunked read, and the space they give back
 // ---------------------------------------------------------------------------
 
-/// A pinned slot serves the chunked path to a consumer that offers no RDMA.
+/// An anchor in the arena serves the chunked path to a consumer that offers
+/// no RDMA.
 ///
 /// The length spans several chunks and is a multiple of neither a chunk nor a
 /// granule, because the offset arithmetic of the last chunk is where an
@@ -668,13 +703,13 @@ async fn a_pinned_slot_serves_the_chunked_path() {
 
     const LEN: usize = 1_300 * 1024 + 11;
     let payload = pattern(LEN);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    let anchor = stage(&pair.owner, &payload);
+    let handle = anchor.handle();
+    let held = holds(&pair.owner, handle);
+    assert!(held.in_arena, "the anchor was staged in the arena");
+    assert_eq!(held.len, LEN as u64);
 
-    let meta = pair.consumer.velo.metadata(handle).await.expect("metadata");
-    assert!(meta.pinned, "the slot was staged in the arena");
-    assert_eq!(meta.total_len, LEN as u64);
-
-    let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
+    let data = pair.consumer.velo.get(handle).bytes().await.expect("get");
     assert_eq!(
         &data[..],
         &payload[..],
@@ -687,30 +722,14 @@ async fn a_pinned_slot_serves_the_chunked_path() {
     );
     assert_eq!(pair.owner.path_count("ok"), 0);
 
-    pair.consumer
-        .velo
-        .release(handle, lease)
-        .await
-        .expect("release");
+    drop(anchor);
     wait_until(
-        "the released slot is freed",
+        "the dropped anchor is freed once the read's done arrives",
         || slot_is_gone(&pair.owner, handle),
-        || "the slot is still staged".to_string(),
+        || format!("{:?}", pair.owner.velo.staged_holds(handle)),
     )
     .await;
     shutdown(pair).await;
-}
-
-/// Give `handle` back as its owner, on a plain thread with no tokio runtime,
-/// the way an owner's `Drop` would.
-fn unregister_outside_any_runtime(velo: &Velo, handle: DataHandle) -> bool {
-    let velo = velo.clone();
-    std::thread::spawn(move || {
-        assert!(tokio::runtime::Handle::try_current().is_err());
-        velo.unregister_data(handle)
-    })
-    .join()
-    .expect("the owner's thread")
 }
 
 /// An arena with room for one [`CUT`] and not two. Below a huge page, so it
@@ -731,23 +750,24 @@ fn one_cut_arena() -> RdmaConfig {
     }
 }
 
-/// The owner's `unregister_data` frees a pinned slot with no reader at once,
-/// and its arena space with it.
+/// Dropping a `DataAnchor` that no read holds frees it at once, and its
+/// arena space with it, also on a thread with no runtime.
 ///
-/// The arena does not grow, so an allocation as large as the slot is refused
-/// while the slot lives, and fits once the slot is freed.
+/// The arena does not grow, so an allocation as large as the anchor is
+/// refused while the anchor lives, and fits once it is freed.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_call_gives_the_arena_space_back_at_once() {
     let node = Node::start(Some(one_cut_arena())).await;
-    let handle = node.velo.register_data_pinned(&pattern(CUT)).await;
-    assert!(node.velo.metadata(handle).await.unwrap().pinned);
+    let anchor = stage(&node, &pattern(CUT));
+    let handle = anchor.handle();
+    assert!(holds(&node, handle).in_arena);
     let refused = node.velo.alloc_pinned_writer(CUT).await;
     assert!(
         matches!(refused, Err(RdmaError::ArenaFull { .. })),
-        "the slot must hold its arena space; got {refused:?}"
+        "the anchor must hold its arena space; got {refused:?}"
     );
 
-    assert!(unregister_outside_any_runtime(&node.velo, handle));
+    drop_outside_any_runtime(anchor);
 
     assert!(
         slot_is_gone(&node, handle).await,
@@ -756,46 +776,8 @@ async fn the_owner_call_gives_the_arena_space_back_at_once() {
     node.velo
         .alloc_pinned_writer(CUT)
         .await
-        .expect("the freed slot's space must be reusable");
+        .expect("the freed anchor's space must be reusable");
     node.velo.shutdown(ShutdownPolicy::Timeout(T)).await;
-}
-
-/// With a reader attached, the owner's call keeps the slot, and the reader's
-/// detach frees it and its arena space.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_pinned_slot_given_back_while_read_is_freed_by_the_last_reader() {
-    let pair = Pair::with_configs(Some(one_cut_arena()), None).await;
-    let handle = pair.owner.velo.register_data_pinned(&pattern(CUT)).await;
-    let (_, lease) = pair.consumer.velo.get(handle).await.expect("get");
-
-    assert!(unregister_outside_any_runtime(&pair.owner.velo, handle));
-    assert!(
-        !slot_is_gone(&pair.owner, handle).await,
-        "the reader's lease keeps the slot"
-    );
-    let refused = pair.owner.velo.alloc_pinned_writer(CUT).await;
-    assert!(
-        matches!(refused, Err(RdmaError::ArenaFull { .. })),
-        "the slot's space came back while a reader still held it; got {refused:?}"
-    );
-
-    pair.consumer
-        .velo
-        .detach(handle, lease)
-        .await
-        .expect("detach");
-    wait_until(
-        "the last reader's detach frees the slot",
-        || slot_is_gone(&pair.owner, handle),
-        || "the slot is still staged".to_string(),
-    )
-    .await;
-    pair.owner
-        .velo
-        .alloc_pinned_writer(CUT)
-        .await
-        .expect("the freed slot's space must be reusable");
-    shutdown(pair).await;
 }
 
 /// The RDMA path is taken when UCX is registered but **not** primary.
@@ -826,11 +808,16 @@ async fn the_rdma_path_is_taken_when_ucx_is_registered_but_not_primary() {
     );
 
     let payload = pattern(512 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    let anchor = stage(&pair.owner, &payload);
 
-    let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
+    let data = pair
+        .consumer
+        .velo
+        .get(anchor.handle())
+        .bytes()
+        .await
+        .expect("get");
     assert_pattern(&data, payload.len());
-    pair.consumer.velo.release(handle, lease).await.unwrap();
 
     assert_eq!(
         pair.consumer.path_count("ok"),
@@ -846,43 +833,28 @@ async fn the_rdma_path_is_taken_when_ucx_is_registered_but_not_primary() {
 // 3. Every reason the owner declines
 // ---------------------------------------------------------------------------
 
-/// A heap-staged slot is served chunked however capable the consumer is, and
-/// the owner says why.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_heap_staged_slot_is_answered_chunked() {
-    let pair = Pair::new().await;
-
-    let payload = pattern(1024 * 1024);
-    let handle = pair.owner.velo.register_data(Bytes::from(payload.clone()));
-    assert!(!pair.consumer.velo.metadata(handle).await.unwrap().pinned);
-
-    let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
-    assert_pattern(&data, payload.len());
-    pair.consumer.velo.release(handle, lease).await.unwrap();
-
-    assert_eq!(pair.owner.path_count("not_pinned"), 1);
-    assert_eq!(pair.owner.path_count("ok"), 0);
-    assert_eq!(pair.consumer.path_count("ok"), 0);
-    shutdown(pair).await;
-}
-
-/// A pinned slot under `rdma_min_bytes` is served chunked: at that size the
-/// GET replaces a single `_rv_pull` and does not pay for itself.
+/// An anchor in the arena under `rdma_min_bytes` is served chunked: at that
+/// size the GET replaces a single `_rv_chunk` and does not pay for itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pinned_slot_below_the_threshold_is_answered_chunked() {
     let pair = Pair::new().await;
 
     let payload = pattern(8 * 1024); // well under the 64 KiB default
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    let anchor = stage(&pair.owner, &payload);
     assert!(
-        pair.consumer.velo.metadata(handle).await.unwrap().pinned,
-        "the owner should still have pinned it — the threshold is a transfer \
+        holds(&pair.owner, anchor.handle()).in_arena,
+        "the owner should still stage it in the arena: the threshold is a read \
          decision, not a staging one"
     );
 
-    let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
+    let data = pair
+        .consumer
+        .velo
+        .get(anchor.handle())
+        .bytes()
+        .await
+        .expect("get");
     assert_pattern(&data, payload.len());
-    pair.consumer.velo.release(handle, lease).await.unwrap();
 
     assert_eq!(pair.owner.path_count("below_min"), 1);
     assert_eq!(pair.owner.path_count("ok"), 0);
@@ -901,64 +873,74 @@ async fn either_kill_switch_alone_forces_the_chunked_path() {
         ..RdmaConfig::default()
     };
 
-    // Owner switched off: it has a pinned slot and a willing consumer, and
-    // still answers chunked.
+    // Owner switched off: it has an arena and a willing consumer, and still
+    // answers chunked.
     let pair = Pair::with_configs(Some(off()), None).await;
     let payload = pattern(256 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    let anchor = stage(&pair.owner, &payload);
     assert!(
-        !pair.consumer.velo.metadata(handle).await.unwrap().pinned,
-        "a switched-off owner should not spend pinned memory on a slot only the \
+        !holds(&pair.owner, anchor.handle()).in_arena,
+        "a switched-off owner should not spend arena space on bytes only the \
          chunked path will serve"
     );
-    let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
+    let data = pair
+        .consumer
+        .velo
+        .get(anchor.handle())
+        .bytes()
+        .await
+        .expect("get");
     assert_pattern(&data, payload.len());
-    pair.consumer.velo.release(handle, lease).await.unwrap();
-    // Two decisions, both recorded: the staging refused to spend pinned memory
-    // on a slot only the chunked path would serve, and the acquire refused to
-    // answer with a descriptor. Counting them separately is the point — an
-    // operator reading the series wants to see the switch acting at both, not
-    // that something somewhere declined once.
+    // Two decisions, both recorded: the staging refused to spend arena space
+    // on bytes only the chunked path would serve, and the attach refused an
+    // arena place. Counting them apart is the point: an operator reading the
+    // series wants to see the switch act at both.
     assert_eq!(
         pair.owner.path_count("kill_switch"),
         2,
-        "expected the staging decision and the acquire decision"
+        "expected the staging decision and the attach decision"
     );
     assert_eq!(pair.owner.path_count("ok"), 0);
     assert_eq!(pair.consumer.path_count("ok"), 0);
     shutdown(pair).await;
 
-    // Consumer switched off: the owner has a pinned slot and would serve it,
-    // but the acquire carries no offer.
+    // Consumer switched off: the owner has the bytes in its arena and would
+    // serve them, but the attach carries no offer.
     let pair = Pair::with_configs(None, Some(off())).await;
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
-    assert!(pair.consumer.velo.metadata(handle).await.unwrap().pinned);
-    let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
+    let anchor = stage(&pair.owner, &payload);
+    assert!(holds(&pair.owner, anchor.handle()).in_arena);
+    let data = pair
+        .consumer
+        .velo
+        .get(anchor.handle())
+        .bytes()
+        .await
+        .expect("get");
     assert_pattern(&data, payload.len());
-    pair.consumer.velo.release(handle, lease).await.unwrap();
     assert_eq!(pair.consumer.path_count("kill_switch"), 1);
     assert_eq!(pair.owner.path_count("no_offer"), 1);
     assert_eq!(pair.owner.path_count("ok"), 0);
     shutdown(pair).await;
 }
 
-/// A pinned slot answers an acquire that has no `rdma` key at all — the shape
-/// a consumer built before this phase puts on the wire.
+/// An anchor in the arena answers an attach that has no `rdma` key at all
+/// with chunks.
 ///
 /// Hand-crafted JSON rather than a struct with the field set to `None`: the
 /// claim being tested is that a *missing* field defaults to "no offer", and a
-/// struct that serialises `"rdma":null` would not test it.
+/// struct that serialises `"rdma":null` would not test it. The probe's attach
+/// is left to its deadline, which does not hold up shutdown.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_acquire_without_the_offer_field_is_answered_chunked() {
+async fn an_attach_without_the_offer_field_is_answered_chunked() {
     let pair = Pair::new().await;
 
     let payload = pattern(512 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
-    assert!(pair.consumer.velo.metadata(handle).await.unwrap().pinned);
+    let anchor = stage(&pair.owner, &payload);
+    assert!(holds(&pair.owner, anchor.handle()).in_arena);
 
     let old_wire = format!(
         r#"{{"handle":{}}}"#,
-        serde_json::to_string(&handle).expect("handle")
+        serde_json::to_string(&anchor.handle()).expect("handle")
     );
     assert!(!old_wire.contains("rdma"), "the point of the test");
 
@@ -969,119 +951,89 @@ async fn an_acquire_without_the_offer_field_is_answered_chunked() {
         .consumer
         .velo
         .messenger()
-        .unary_streaming("_rv_acquire")
+        .unary_streaming("_rv_attach")
         .raw_payload(Bytes::from(old_wire))
         .instance(pair.owner.velo.instance_id())
         .send()
         .await
-        .expect("an old-shaped acquire must still be answered");
-    let response: AcquireResponse =
-        serde_json::from_slice(&bytes).expect("the response is still an AcquireResponse");
-
-    let lease = match response {
-        AcquireResponse::Ready {
-            lease_id,
-            total_len,
-            ..
-        } => {
-            assert_eq!(total_len, payload.len() as u64);
-            lease_id
-        }
-        AcquireResponse::Rdma { .. } => {
-            panic!("an acquire carrying no offer must never be answered with a descriptor")
-        }
-    };
+        .expect("an attach with no offer field must still be answered");
+    let answer: serde_json::Value = serde_json::from_slice(&bytes).expect("an answer");
+    let grant = &answer["Ok"];
+    assert_eq!(
+        grant["len"].as_u64(),
+        Some(payload.len() as u64),
+        "{answer}"
+    );
+    assert_eq!(
+        grant["place"], "Chunked",
+        "an attach carrying no offer must never get an arena place: {answer}"
+    );
     assert_eq!(pair.owner.path_count("no_offer"), 1);
     assert_eq!(pair.owner.path_count("ok"), 0);
-
-    pair.consumer.velo.detach(handle, lease).await.unwrap();
     shutdown(pair).await;
 }
 
-/// A sub-millisecond lease timeout never puts `0` on the wire.
+/// An attach timeout under the 1 s floor reaches the wire as the floor.
 ///
-/// Zero is the "no deadline" encoding, so an owner that armed a deadline and
-/// then reported zero would get a consumer that starts no renewal ticker — and
-/// a reaper that force-releases the lease, and frees the pool slice, while the
-/// peer's NIC is still reading from it. Silent wrong data out of a config field
-/// nothing validated.
+/// A reader renews at a share of the deadline it is told. Told nothing, or
+/// nearly nothing, it would renew too late, and the owner would end the
+/// attach while a GET still read its bytes. The owner raises the timeout as
+/// it builds, and the deadline in the grant comes from the same number.
 ///
-/// Read off the wire rather than inferred, because the wire value is the whole
-/// claim: the owner's deadline and the milliseconds it reports must come from
-/// one number.
-///
-/// # Two handles, and nothing touched twice
-///
-/// A one-millisecond lease is reaped almost at once — the reaper's floor is ten
-/// milliseconds, so it force-releases on its very next tick, and a force-release
-/// is a *full* release that takes the slot's last reference with it. That is the
-/// configuration behaving as asked (see `RdmaRendezvousConfig::lease_timeout` on
-/// why a timeout this short is defined rather than sensible), but it means any
-/// slot this test acquires against may be gone moments later.
-///
-/// So the ordinary transfer runs first, against its own handle, and the
-/// wire-probing acquire runs second against a handle nothing reads again.
-/// Sharing one handle made the follow-up racy — it flaked roughly one run in
-/// fifteen — for a reason that had nothing to do with what is under test.
+/// Read off the wire rather than inferred, because the wire value is the
+/// whole claim. The ordinary read runs first, against its own anchor, so the
+/// raised timeout has not quietly turned the path off.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sub_millisecond_lease_timeout_is_clamped_before_it_reaches_the_wire() {
-    let pair = Pair::with_configs(
-        Some(RdmaConfig {
-            rendezvous: RdmaRendezvousConfig {
-                lease_timeout: Duration::from_micros(300),
-                ..RdmaRendezvousConfig::default()
-            },
-            ..RdmaConfig::default()
-        }),
+    let owner = Node::start_on(
+        Velo::builder().rendezvous_attach_timeout(Duration::from_micros(300)),
         None,
     )
     .await;
-
+    let consumer = Node::start(None).await;
+    connect(&owner, &consumer).await;
+    let pair = Pair { owner, consumer };
     let payload = pattern(512 * 1024);
 
-    // First, against its own handle: the path still works under the clamped
-    // config, rather than the clamp having quietly disabled it.
-    let transferred = pair.owner.velo.register_data_pinned(&payload).await;
-    let (data, lease) = pair.consumer.velo.get(transferred).await.expect("get");
+    let transferred = stage(&pair.owner, &payload);
+    let data = pair
+        .consumer
+        .velo
+        .get(transferred.handle())
+        .bytes()
+        .await
+        .expect("get");
     assert_pattern(&data, payload.len());
     assert_eq!(pair.consumer.path_count("ok"), 1);
-    let _ = pair.consumer.velo.release(transferred, lease).await;
 
-    // Second, the wire probe, against a handle nothing reads again — the lease
-    // it takes out is reaped within a tick or two.
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
-    let acquire = format!(
+    let probed = stage(&pair.owner, &payload);
+    let attach = format!(
         r#"{{"handle":{},"rdma":{{"backends":["ucx"]}}}}"#,
-        serde_json::to_string(&handle).expect("handle")
+        serde_json::to_string(&probed.handle()).expect("handle")
     );
     let bytes: Bytes = pair
         .consumer
         .velo
         .messenger()
-        .unary_streaming("_rv_acquire")
-        .raw_payload(Bytes::from(acquire))
+        .unary_streaming("_rv_attach")
+        .raw_payload(Bytes::from(attach))
         .instance(pair.owner.velo.instance_id())
         .send()
         .await
-        .expect("acquire");
-    let response: AcquireResponse = serde_json::from_slice(&bytes).expect("AcquireResponse");
-
-    match response {
-        AcquireResponse::Rdma {
-            lease_id,
-            lease_timeout_ms,
-            ..
-        } => {
-            assert!(
-                lease_timeout_ms >= 1,
-                "a deadline the consumer is told is absent means no renewal ticker, and a \
-                 reaper that frees the source under a live GET"
-            );
-            pair.consumer.velo.detach(handle, lease_id).await.unwrap();
-        }
-        AcquireResponse::Ready { .. } => panic!("expected the RDMA path for a pinned slot"),
-    }
-
+        .expect("attach");
+    let answer: serde_json::Value = serde_json::from_slice(&bytes).expect("an answer");
+    assert!(
+        answer["Ok"]["place"].get("Arena").is_some(),
+        "expected an arena place for an anchor in the arena: {answer}"
+    );
+    let deadline_ms = answer["Ok"]["deadline_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("a grant with a deadline: {answer}"));
+    assert!(
+        (500..=1000).contains(&deadline_ms),
+        "a 300 µs attach timeout must reach the wire as the 1 s floor, rounded \
+         down; the grant says {deadline_ms} ms"
+    );
     shutdown(pair).await;
 }
 
@@ -1089,103 +1041,56 @@ async fn a_sub_millisecond_lease_timeout_is_clamped_before_it_reaches_the_wire()
 // 4. The fallbacks
 // ---------------------------------------------------------------------------
 
-/// A descriptor the consumer cannot account for byte-for-byte is not used.
+/// A failed GET reads every byte by chunks under the same attach.
 ///
-/// Each malformation is a separate acquire, so the counts say which one was
-/// seen. The owner's side of the story is the same every time: it answered
-/// `ok`, then answered the no-offer re-acquire.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_malformed_descriptor_falls_back_to_chunked() {
-    let pair = Pair::new().await;
-    let payload = pattern(512 * 1024);
-
-    for (n, hook) in [
-        RdmaTestHook::UnknownBackend,
-        RdmaTestHook::TruncateDescriptor,
-        RdmaTestHook::TrailingByte,
-        RdmaTestHook::LyingKeyLength,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let handle = pair.owner.velo.register_data_pinned(&payload).await;
-        arm_rdma_hook(&pair.consumer.velo, hook.clone());
-
-        let (data, lease) = pair
-            .consumer
-            .velo
-            .get(handle)
-            .await
-            .unwrap_or_else(|e| panic!("{hook:?} must fall back, not fail: {e}"));
-        assert_pattern(&data, payload.len());
-        pair.consumer.velo.release(handle, lease).await.unwrap();
-
-        let seen = n as u64 + 1;
-        assert_eq!(
-            pair.consumer.path_count("decode_error"),
-            seen,
-            "{hook:?} was not recorded as a decode failure"
-        );
-        assert_eq!(
-            pair.consumer.path_count("ok"),
-            0,
-            "{hook:?} should not have completed an RDMA transfer"
-        );
-        assert_eq!(
-            pair.owner.path_count("ok"),
-            seen,
-            "{hook:?}: the owner did answer with a descriptor"
-        );
-        assert_eq!(
-            pair.owner.path_count("no_offer"),
-            seen,
-            "{hook:?}: the fallback re-acquire must carry no offer, exactly once"
-        );
-    }
-
-    shutdown(pair).await;
-}
-
-/// A failed GET detaches, re-acquires chunked, and does that **once**.
-///
-/// The retry bound is the assertion that matters: the fallback acquire carries
-/// no offer, so a second descriptor cannot arrive, and the owner's counts prove
-/// exactly two acquires happened rather than a loop.
+/// One attach is the assertion that matters: the owner gave one arena place
+/// and never answered an attach without an offer, and the consumer sent one
+/// attach, the pulls and one done. A second attach would be a retry loop in
+/// the making.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_get_falls_back_chunked_exactly_once() {
     let pair = Pair::new().await;
 
     let payload = pattern(768 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    let anchor = stage(&pair.owner, &payload);
     arm_rdma_hook(&pair.consumer.velo, RdmaTestHook::FailGet);
+    let sent = outbound_frames(&pair.consumer);
 
-    let (data, lease) = pair
+    let data = pair
         .consumer
         .velo
-        .get(handle)
+        .get(anchor.handle())
+        .bytes()
         .await
         .expect("a failed GET must fall back, not surface");
     assert_pattern(&data, payload.len());
-    pair.consumer.velo.release(handle, lease).await.unwrap();
 
     assert_eq!(pair.consumer.path_count("get_failed"), 1);
     assert_eq!(pair.consumer.path_count("ok"), 0);
     assert_eq!(
         pair.owner.path_count("ok"),
         1,
-        "the owner answered exactly one descriptor"
+        "the owner gave exactly one arena place"
     );
     assert_eq!(
         pair.owner.path_count("no_offer"),
-        1,
-        "exactly one no-offer re-acquire: more would be a retry loop"
+        0,
+        "the chunks must come under the same attach, not a second one"
     );
+    // The read waits for its done after a failed GET, so every call is out:
+    // the attach, two pulls for 768 KiB, and the done.
+    assert_eq!(outbound_frames(&pair.consumer).0 - sent.0, 1 + 2 + 1);
 
-    // And the next transfer is unaffected — the hook was one-shot.
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
-    let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
+    // And the next read is unaffected: the hook was one-shot.
+    let anchor = stage(&pair.owner, &payload);
+    let data = pair
+        .consumer
+        .velo
+        .get(anchor.handle())
+        .bytes()
+        .await
+        .expect("get");
     assert_pattern(&data, payload.len());
-    pair.consumer.velo.release(handle, lease).await.unwrap();
     assert_eq!(pair.consumer.path_count("ok"), 1);
     assert_eq!(pair.consumer.path_count("get_failed"), 1);
 
@@ -1208,302 +1113,23 @@ async fn a_full_arena_stages_on_the_heap_and_is_read_chunked() {
         .expect("fill the arena");
 
     let payload = pattern(512 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    let anchor = stage(&pair.owner, &payload);
     assert!(
-        !pair.consumer.velo.metadata(handle).await.unwrap().pinned,
+        !holds(&pair.owner, anchor.handle()).in_arena,
         "a full arena must stage in plain memory"
     );
     assert_eq!(pair.owner.path_count("pool_exhausted"), 1);
 
-    let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
+    let data = pair
+        .consumer
+        .velo
+        .get(anchor.handle())
+        .bytes()
+        .await
+        .expect("get");
     assert_pattern(&data, payload.len());
     assert_eq!(pair.owner.path_count("not_pinned"), 1);
     assert_eq!(pair.consumer.path_count("ok"), 0);
-    pair.consumer.velo.release(handle, lease).await.unwrap();
-    shutdown(pair).await;
-}
-
-/// A reader whose arena has no room for the payload reads it chunked. It
-/// offers no RDMA, so the owner never hands it a descriptor it cannot use.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_reader_with_a_full_arena_reads_chunked() {
-    let pair = Pair::with_configs(None, Some(one_cut_arena())).await;
-    let _full = pair
-        .consumer
-        .velo
-        .alloc_pinned_writer(CUT)
-        .await
-        .expect("fill the arena");
-
-    let payload = pattern(512 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
-    let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
-    assert_pattern(&data, payload.len());
-    assert_eq!(pair.consumer.path_count("pool_exhausted"), 1);
-    assert_eq!(pair.owner.path_count("no_offer"), 1);
-    assert_eq!(pair.owner.path_count("ok"), 0);
-    pair.consumer.velo.release(handle, lease).await.unwrap();
-    shutdown(pair).await;
-}
-
-/// A `get_into` a plain `Vec` needs arena room too. Its GET lands in an arena
-/// buffer and is copied out, so a reader with a full arena must not offer RDMA.
-/// If it does, the owner grants a descriptor, the reader finds no buffer, gives
-/// the lease back and acquires again for the chunked read: one more round trip
-/// and a payload-sized copy on every such transfer.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_reader_with_a_full_arena_reads_into_a_vec_chunked() {
-    let pair = Pair::with_configs(None, Some(one_cut_arena())).await;
-    let _full = pair
-        .consumer
-        .velo
-        .alloc_pinned_writer(CUT)
-        .await
-        .expect("fill the arena");
-
-    let payload = pattern(512 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
-    let mut dest: Vec<u8> = Vec::new();
-    let lease = pair
-        .consumer
-        .velo
-        .get_into(handle, &mut dest)
-        .await
-        .expect("get_into a Vec");
-    assert_pattern(&dest, payload.len());
-    assert_eq!(pair.consumer.path_count("pool_exhausted"), 1);
-    assert_eq!(pair.owner.path_count("no_offer"), 1);
-    assert_eq!(
-        pair.owner.path_count("ok"),
-        0,
-        "the owner must not grant an RDMA read the reader has no room for"
-    );
-    pair.consumer.velo.release(handle, lease).await.unwrap();
-    shutdown(pair).await;
-}
-
-/// A `get` that fails after taking the lease still gives the lease back.
-///
-/// The failure here is the *documented* one: `get_pinned` needs a registry to
-/// allocate a destination from, and an instance without a UCX transport answers
-/// `NotConfigured`. Before the lease guard that meant every single call on such
-/// an instance stranded a read lock — and a local lease carries no deadline, so
-/// the reaper could never reclaim it and the slot was immortal.
-///
-/// The assertion is indirect on purpose: a leaked read lock is invisible in
-/// metadata, and shows up only as a slot that a full release cannot free. That
-/// is exactly the shape of the bug, so it is the shape of the test.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_get_that_fails_after_taking_the_lease_returns_it() {
-    let node = Node::start_without_rdma().await;
-
-    let payload = pattern(8 * 1024);
-    let handle = node.velo.register_data(Bytes::from(payload.clone()));
-
-    for _ in 0..3 {
-        let err = node
-            .velo
-            .get_pinned(handle)
-            .await
-            .expect_err("no registry, so there is nowhere to put the bytes");
-        assert_eq!(
-            err.downcast_ref::<RdmaError>(),
-            Some(&RdmaError::NotConfigured),
-            "expected NotConfigured; got: {err}"
-        );
-    }
-
-    // One full get + release takes the last reference and the last read lock.
-    // A lease stranded above would still be holding one, and the slot would
-    // survive.
-    let (data, lease) = node.velo.get(handle).await.expect("get");
-    assert_eq!(&data[..], &payload[..]);
-    node.velo.release(handle, lease).await.expect("release");
-    assert!(
-        node.velo.metadata(handle).await.is_err(),
-        "a failed get_pinned stranded its read lock, so the slot cannot be freed"
-    );
-
-    node.velo.shutdown(ShutdownPolicy::Timeout(T)).await;
-}
-
-/// The same, for the lease the *fallback* takes out.
-///
-/// A failed GET detaches its lease and re-acquires a fresh one; the copy into
-/// the caller's destination happens after that, and a destination too small to
-/// take the payload fails there. The fresh lease is the one at risk: without
-/// the guard, it holds the slot until the owner's deadline reaps it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_failed_write_after_the_fallback_returns_its_fresh_lease() {
-    let pair = Pair::new().await;
-
-    let payload = pattern(512 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
-    arm_rdma_hook(&pair.consumer.velo, RdmaTestHook::FailGet);
-
-    let mut too_small = [0u8; 64];
-    let mut dest: &mut [u8] = &mut too_small;
-    let err = pair
-        .consumer
-        .velo
-        .get_into(handle, &mut dest)
-        .await
-        .expect_err("a 64-byte destination cannot take 512 KiB");
-    assert!(
-        err.to_string().contains("out of bounds"),
-        "expected the destination to refuse; got: {err}"
-    );
-    assert_eq!(
-        pair.consumer.path_count("get_failed"),
-        1,
-        "the fallback should have run before the write failed"
-    );
-
-    // The owner must be holding nothing: one full get + release frees the slot.
-    let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
-    assert_pattern(&data, payload.len());
-    pair.consumer
-        .velo
-        .release(handle, lease)
-        .await
-        .expect("release");
-    wait_until(
-        "the slot is freed, so no lease was stranded by the failed write",
-        || slot_is_gone(&pair.owner, handle),
-        || "the slot is still staged, so a read lock outlived its get".to_string(),
-    )
-    .await;
-
-    shutdown(pair).await;
-}
-
-// ---------------------------------------------------------------------------
-// 5. Leases: the reaper and the keepalive
-// ---------------------------------------------------------------------------
-
-/// A consumer that takes an RDMA lease and never comes back has its lease
-/// force-released, and the slot goes with it.
-///
-/// This is the leak that shipped without a lease deadline: the owner cannot
-/// see an RDMA GET finish, so a crashed consumer's read lock *and* its
-/// reference are held forever and the slot is immortal.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_reaper_force_releases_an_abandoned_lease() {
-    let pair = Pair::with_configs(
-        Some(RdmaConfig {
-            rendezvous: RdmaRendezvousConfig {
-                lease_timeout: Duration::from_millis(300),
-                ..RdmaRendezvousConfig::default()
-            },
-            ..RdmaConfig::default()
-        }),
-        None,
-    )
-    .await;
-
-    let payload = pattern(512 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
-
-    let (data, _abandoned_lease) = pair.consumer.velo.get(handle).await.expect("get");
-    assert_pattern(&data, payload.len());
-    assert_eq!(
-        pair.consumer.path_count("ok"),
-        1,
-        "this must be an RDMA lease"
-    );
-
-    wait_until(
-        "the abandoned lease is reaped and its slot freed",
-        || slot_is_gone(&pair.owner, handle),
-        || {
-            format!(
-                "slot still staged; reaped={}",
-                pair.owner
-                    .counter("velo_rendezvous_rdma_leases_reaped_total")
-            )
-        },
-    )
-    .await;
-
-    assert!(
-        pair.owner
-            .counter("velo_rendezvous_rdma_leases_reaped_total")
-            >= 1,
-        "the slot went away without the reaper being credited for it"
-    );
-    // The reaper's tick is also what samples the live-region gauge, so a run
-    // that reaped something has necessarily published one.
-    assert!(
-        pair.owner.gauge("velo_rdma_live_regions") >= 1,
-        "the reaper tick did not sample the backend's region count"
-    );
-    shutdown(pair).await;
-}
-
-/// A transfer that outlives its lease deadline several times over survives,
-/// because the consumer renews while it runs.
-///
-/// The delay is injected: over `UCX_TLS=tcp` on loopback there is no honest way
-/// to make a GET slow, and the condition the ticker exists for is precisely a
-/// transfer that takes longer than half a deadline.
-///
-/// # The deliberate exception to the no-sleep rule
-///
-/// This test and the arena-shutdown one are the only two here that depend on
-/// real time, and it is unavoidable: what is under test *is* a cadence. The
-/// consumer renews every half lease, so the slack between a renewal and its
-/// deadline is half the lease. The five-second lease leaves 2.5 s for
-/// scheduling and renewal delivery. A two-second lease left 1 s, and pausing
-/// the process for 1 to 2 s at random points got the lease reaped in 16 runs
-/// of 16: after the pause the owner's reaper ran before the late renewal
-/// arrived. The fifteen-second transfer still spans six renewal intervals and
-/// three lease periods. Without renewal, the reaper has ten seconds to free
-/// the slot before the transfer ends. A longer transfer alone would not add
-/// slack between a renewal and its deadline.
-#[tokio::test(flavor = "multi_thread")]
-async fn lease_renewal_carries_a_slow_transfer_past_several_deadlines() {
-    const TRANSFER_DELAY: Duration = Duration::from_secs(15);
-
-    let pair = Pair::with_configs(
-        Some(RdmaConfig {
-            rendezvous: RdmaRendezvousConfig {
-                lease_timeout: Duration::from_secs(5),
-                ..RdmaRendezvousConfig::default()
-            },
-            ..RdmaConfig::default()
-        }),
-        None,
-    )
-    .await;
-
-    let payload = pattern(512 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
-    arm_rdma_hook(&pair.consumer.velo, RdmaTestHook::SlowGet(TRANSFER_DELAY));
-
-    let started = std::time::Instant::now();
-    let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
-    assert!(
-        started.elapsed() >= TRANSFER_DELAY,
-        "the delay was not applied, so nothing was tested"
-    );
-    assert_pattern(&data, payload.len());
-    assert_eq!(
-        pair.consumer.path_count("ok"),
-        1,
-        "the slow transfer should have completed on the RDMA path"
-    );
-    assert_eq!(
-        pair.owner
-            .counter("velo_rendezvous_rdma_leases_reaped_total"),
-        0,
-        "a renewed lease must not be reaped, however long the transfer takes"
-    );
-    assert!(
-        pair.owner.velo.metadata(handle).await.is_ok(),
-        "the slot was freed under a live transfer"
-    );
-
-    pair.consumer.velo.release(handle, lease).await.unwrap();
     shutdown(pair).await;
 }
 
@@ -1511,370 +1137,229 @@ async fn lease_renewal_carries_a_slow_transfer_past_several_deadlines() {
 // 6. Zero-copy destinations
 // ---------------------------------------------------------------------------
 
-/// `get_pinned` hands back the registered buffer the NIC wrote into.
+/// `.pinned()` hands back the registered buffer the NIC wrote into.
 #[tokio::test(flavor = "multi_thread")]
 async fn get_pinned_returns_the_bytes_without_a_copy_out() {
     let pair = Pair::new().await;
 
     let payload = pattern(512 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    let anchor = stage(&pair.owner, &payload);
 
-    let (buf, lease) = pair
+    let buf = pair
         .consumer
         .velo
-        .get_pinned(handle)
+        .get(anchor.handle())
+        .pinned()
         .await
-        .expect("get_pinned");
+        .expect("pinned");
     assert_eq!(buf.len(), payload.len());
     assert_eq!(&buf[..], &payload[..]);
     assert_eq!(pair.consumer.path_count("ok"), 1);
 
-    pair.consumer.velo.release(handle, lease).await.unwrap();
     drop(buf);
     shutdown(pair).await;
 }
 
-/// A remote `get_pinned` on an instance with no arena fails with the typed
-/// `NotConfigured`, as a local one does. It read the payload chunked first
-/// and then failed with a message a caller could not match.
+/// A remote `.pinned()` on an instance with no arena is refused with
+/// `Destination` before any call to the owner. It once read the payload
+/// chunked first and then failed with a message a caller could not match.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_remote_get_pinned_without_an_arena_fails_with_not_configured() {
     let pair = Pair::with_incapable_consumer().await;
-    let handle = pair.owner.velo.register_data_pinned(&pattern(4096)).await;
+    let anchor = stage(&pair.owner, &pattern(4096));
+    let calls = inbound_messages(&pair.owner, "ucx");
 
     let err = pair
         .consumer
         .velo
-        .get_pinned(handle)
+        .get(anchor.handle())
+        .pinned()
         .await
         .expect_err("the consumer has no arena");
+    assert!(matches!(err, ReadError::Destination { .. }), "{err:#}");
     assert_eq!(
-        err.downcast_ref::<RdmaError>(),
-        Some(&RdmaError::NotConfigured),
-        "{err:#}"
+        inbound_messages(&pair.owner, "ucx"),
+        calls,
+        "the refused read called the owner"
     );
     shutdown(pair).await;
 }
 
-/// `get_into` a [`PinnedWriter`] lands the transfer in the caller's own
+/// `write_into` a [`PinnedWriter`] lands the read in the caller's own
 /// registered memory, with no copy at any point.
 #[tokio::test(flavor = "multi_thread")]
 async fn get_into_a_pinned_writer_takes_the_zero_copy_path() {
     let pair = Pair::new().await;
 
     let payload = pattern(768 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    let anchor = stage(&pair.owner, &payload);
 
-    let mut dest = pair
+    let dest = pair
         .consumer
         .velo
         .alloc_pinned_writer(payload.len())
         .await
         .expect("a registered destination");
-    let lease = pair
+    let dest = pair
         .consumer
         .velo
-        .get_into(handle, &mut dest)
+        .get(anchor.handle())
+        .write_into(dest)
         .await
-        .expect("get_into");
+        .expect("write_into");
 
     assert_eq!(dest.as_slice(), &payload[..]);
     assert_eq!(pair.consumer.path_count("ok"), 1);
 
-    // An ordinary destination still works, taking the copy-once branch. Sized
-    // at zero on purpose: `write_chunk` is what decides whether a destination
-    // can take the bytes, and a growable one answers by resizing — a
-    // `capacity()` check here would have sent this down the chunked fallback
-    // over a number that says nothing about whether the write would succeed.
-    let mut plain: Vec<u8> = Vec::new();
-    let lease2 = pair
+    // A heap read still rides the RDMA path: the GET lands in an arena
+    // buffer, and the bytes are copied out once.
+    let plain = pair
         .consumer
         .velo
-        .get_into(handle, &mut plain)
+        .get(anchor.handle())
+        .bytes()
         .await
-        .expect("get_into a Vec");
-    assert_eq!(plain, payload);
+        .expect("bytes");
+    assert_eq!(&plain[..], &payload[..]);
     assert_eq!(
         pair.consumer.path_count("ok"),
         2,
-        "an ordinary destination should still ride the RDMA path, with one copy"
+        "a heap read should still ride the RDMA path, with one copy"
     );
-
-    pair.consumer.velo.detach(handle, lease).await.unwrap();
-    pair.consumer.velo.release(handle, lease2).await.unwrap();
     shutdown(pair).await;
 }
 
-/// A [`PinnedWriter`] from another instance is not registered memory here.
+/// Test 21. `write_into` refuses, before any call to the owner, a writer
+/// from another instance's arena and a writer shorter than the handle. Each
+/// refusal gives the writer back, and so does a read over its `max_len`.
 ///
-/// Region ids are local to a transport, and every instance maps its arena at
-/// build. So the first writer of two instances in one process has the same
-/// region id and offset. A reader that took a foreign writer's coordinates
-/// posted its GET into its own arena, over a live buffer of its own, and left
-/// the foreign writer as it was. A foreign writer must take the copy path,
-/// like a `Vec`.
+/// Region ids are numbered per instance, so the first buffers of two
+/// instances in one process have the same region id and offset. A GET into
+/// a foreign writer's coordinates would land in this instance's own first
+/// buffer, which holds 0xEE here. The short writer ends on a granule
+/// boundary with a buffer of 0xAB after it, so a GET past its end would show
+/// there.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pinned_writer_from_another_instance_takes_the_copy_path() {
+async fn write_into_refuses_a_writer_it_cannot_fill_before_any_call() {
     let pair = Pair::new().await;
     let other = Node::start(None).await;
+    let len = 68 * 1024;
+    let payload = pattern(len);
+    let anchor = stage(&pair.owner, &payload);
+    let handle = anchor.handle();
 
-    let payload = pattern(64 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    let alloc = |node: &Node, len: usize| {
+        let velo = node.velo.clone();
+        async move {
+            velo.alloc_pinned_writer(len)
+                .await
+                .expect("a writer from the arena")
+        }
+    };
+    // First in each arena, so both sit at offset 0 of the same region id.
+    let mut first = alloc(&pair.consumer, len).await.into_inner();
+    first.fill(0xEE);
+    let foreign = alloc(&other, len).await;
+    let short = alloc(&pair.consumer, 64 * 1024).await;
+    let mut sentinel = alloc(&pair.consumer, 4096).await.into_inner();
+    sentinel.fill(0xAB);
+    let calls = inbound_messages(&pair.owner, "ucx");
 
-    // First in each arena, so both sit at offset 0 of region 1.
-    let mut mine = pair
+    let err = pair
         .consumer
         .velo
-        .alloc_pinned_writer(payload.len())
+        .get(handle)
+        .write_into(foreign)
         .await
-        .expect("a consumer writer");
-    mine.write_chunk(0, &vec![0xEE; payload.len()])
-        .expect("fill the consumer's writer");
-    let mut foreign = other
-        .velo
-        .alloc_pinned_writer(payload.len())
-        .await
-        .expect("a writer from another instance");
+        .expect_err("a writer from another instance");
+    assert!(matches!(err.error, ReadError::Destination { .. }), "{err}");
+    let foreign = err.writer.expect("the refusal gives the writer back");
 
-    let lease = pair
+    let err = pair
         .consumer
         .velo
-        .get_into(handle, &mut foreign)
+        .get(handle)
+        .write_into(short)
         .await
-        .expect("get_into a foreign writer");
+        .expect_err("a writer shorter than the handle");
+    assert!(matches!(err.error, ReadError::Destination { .. }), "{err}");
+    let short = err.writer.expect("the refusal gives the writer back");
 
-    let reached = foreign.as_slice() == &payload[..];
-    let kept = mine.as_slice().iter().all(|&b| b == 0xEE);
-    assert!(
-        reached && kept,
-        "the bytes reached the foreign writer: {reached}. The consumer's own buffer \
-         kept its bytes: {kept}"
-    );
+    let fits = alloc(&pair.consumer, len).await;
+    let err = pair
+        .consumer
+        .velo
+        .get(handle)
+        .max_len(len as u64 - 1)
+        .write_into(fits)
+        .await
+        .expect_err("a read over its max_len");
+    assert!(matches!(err.error, ReadError::TooLarge { .. }), "{err}");
+    let fits = err.writer.expect("the refusal gives the writer back");
+
     assert_eq!(
-        pair.consumer.path_count("ok"),
-        1,
-        "a foreign writer still rides the RDMA path, with one copy"
+        inbound_messages(&pair.owner, "ucx"),
+        calls,
+        "a refused read called the owner"
+    );
+    assert!(
+        first.iter().all(|&b| b == 0xEE),
+        "a GET landed in the first buffer"
+    );
+    assert!(
+        sentinel.iter().all(|&b| b == 0xAB),
+        "a GET ran past the short writer"
     );
 
-    pair.consumer.velo.release(handle, lease).await.unwrap();
-    drop((mine, foreign));
+    // The control: a writer from this arena that fits takes the read.
+    let fits = pair
+        .consumer
+        .velo
+        .get(handle)
+        .write_into(fits)
+        .await
+        .expect("a writer that fits");
+    assert_eq!(fits.as_slice(), &payload[..]);
+    assert_eq!(pair.consumer.path_count("ok"), 1);
+
+    drop((first, foreign, short, sentinel, fits));
     other.velo.shutdown(ShutdownPolicy::Timeout(T)).await;
     shutdown(pair).await;
 }
 
-/// A cancelled transfer keeps its destination reserved until the NIC is done
-/// with it.
-///
-/// UCX cannot recall a submitted RMA operation, so dropping the future
-/// abandons the notification and nothing else — the write is still landing. If
-/// the destination's granules went back to the arena at that moment, the next
-/// allocation would be handed memory a cancelled transfer is about to
-/// overwrite, and the corruption would appear in somebody else's buffer with
-/// nothing to connect it to the cancellation.
-///
-/// The arena is sized so exactly one of these allocations fits, which turns
-/// "the space is still reserved" into an observable: the retry has to fail
-/// while the abandoned transfer is running, and succeed once it is not.
-///
-/// The caller is dropped only once the transfer is seen to hold its
-/// destination, never after a fixed wait. Before that point there is nothing
-/// to keep: a timeout that fires during the acquire round trip, or while the
-/// arena is still cutting the buffer, cancels a transfer that never reserved
-/// anything, and the allocation then succeeds for an honest reason. On a slow
-/// CI runner a 60 ms timeout lost that race, and the test reported a
-/// use-after-release that had not happened. The signal is the in-flight
-/// count: the hold that raises it is taken right after the allocation, and
-/// moves into the detached transfer task with no `await` in between, so a drop
-/// after it is seen can only land once the task owns the reservation.
-///
-/// `SlowGet` sleeps inside that task before the GET is issued, so the drop
-/// lands before the NIC is asked to write. The hold covers that window and
-/// the write itself alike: it is released only after the backend returns.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cancelled_transfer_does_not_release_its_destination() {
-    let pair = Pair::with_configs(None, Some(one_cut_arena())).await;
-
-    let payload = pattern(CUT);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
-    arm_rdma_hook(
-        &pair.consumer.velo,
-        RdmaTestHook::SlowGet(Duration::from_millis(700)),
-    );
-
-    // Dropped while the transfer is still running, and only once it holds its
-    // destination.
-    let consumer = pair.consumer.velo.clone();
-    let getter = tokio::spawn(async move { consumer.get_pinned(handle).await });
-    wait_until(
-        "the transfer holds its destination",
-        || async { pair.consumer.velo.rdma_in_flight_transfers() > 0 },
-        || {
-            format!(
-                "in_flight={}",
-                pair.consumer.velo.rdma_in_flight_transfers()
-            )
-        },
-    )
-    .await;
-    getter.abort();
-    // Wait for the abort to land. Until it does, the caller's own `PinnedBuf`
-    // is still alive and would refuse the allocation below by itself, which
-    // would prove nothing about the transfer.
-    let cancelled = getter.await;
-    assert!(
-        cancelled.as_ref().is_err_and(|e| e.is_cancelled()),
-        "the transfer finished too fast to cancel; got {cancelled:?}"
-    );
-
-    // The abandoned transfer still owns the destination, and the arena has
-    // room for exactly one, so this cannot be satisfied yet.
-    let refused = pair.consumer.velo.alloc_pinned_writer(CUT).await;
-    assert!(
-        matches!(refused, Err(RdmaError::ArenaFull { .. })),
-        "the cancelled transfer released its destination while the NIC was still \
-         writing into it; got {refused:?}"
-    );
-
-    // ... and once it finishes, the space comes back on its own.
-    wait_until(
-        "the abandoned transfer releases its destination when the backend is done",
-        || async { pair.consumer.velo.alloc_pinned_writer(CUT).await.is_ok() },
-        || "the space never came back".to_string(),
-    )
-    .await;
-
-    shutdown(pair).await;
-}
-
-/// Cancelling a `get_pinned` future while an RDMA GET is in flight must not
-/// detach the owner's lease until the GET has finished (cancel before drop):
-/// the owner's pinned slot stays live while `rdma_in_flight_transfers() > 0`,
-/// and is freed once the GET completes and drops its lease guard.
-///
-/// The GET waits at a gate, and the test opens the gate after its check. A
-/// GET that only waits a fixed time can end before the check: with a 700 ms
-/// delay, a test thread that ran 550 ms late found the GET finished and the
-/// slot freed, and the test failed though nothing was wrong.
-///
-/// The owner counts the detach as it takes it. A reap frees the slot too, so
-/// a freed slot alone does not show that the guard detached the lease.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cancelled_rdma_get_keeps_the_owner_slot_until_the_get_finishes() {
-    let pair = Pair::new().await;
-    let payload = pattern(512 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
-    let gate = RdmaGetGate::default();
-    arm_rdma_hook(&pair.consumer.velo, RdmaTestHook::HoldGet(gate.clone()));
-    let detached = pair.owner.velo.rendezvous_detached_leases();
-
-    let consumer = pair.consumer.velo.clone();
-    let getter = tokio::spawn(async move { consumer.get_pinned(handle).await });
-    wait_until(
-        "the RDMA GET is in flight",
-        || async { pair.consumer.velo.rdma_in_flight_transfers() > 0 },
-        || {
-            format!(
-                "in_flight={}",
-                pair.consumer.velo.rdma_in_flight_transfers()
-            )
-        },
-    )
-    .await;
-
-    getter.abort();
-    assert!(getter.await.unwrap_err().is_cancelled());
-
-    // Owner drops its own reference while the GET is still held.
-    assert!(pair.owner.velo.unregister_data(handle));
-    // A detach that the cancel sent frees the slot well inside this time.
-    // The clock is read before each check, so the last check starts at or
-    // after `end`, however late this thread runs.
-    let end = tokio::time::Instant::now() + Duration::from_millis(200);
-    loop {
-        let waited = tokio::time::Instant::now() >= end;
-        let running = pair.consumer.velo.rdma_in_flight_transfers() > 0;
-        let freed_early = slot_is_gone(&pair.owner, handle).await;
-        assert!(
-            running && !freed_early,
-            "owner freed pinned slot while RDMA GET was still running (running={running}, freed_early={freed_early})"
-        );
-        if waited {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    // Once the GET finishes, the lease guard drops and the owner frees the slot.
-    gate.open();
-    wait_until(
-        "the owner takes the cancelled GET's detach",
-        || async { pair.owner.velo.rendezvous_detached_leases() == detached + 1 },
-        || {
-            format!(
-                "detached={}",
-                pair.owner.velo.rendezvous_detached_leases() - detached
-            )
-        },
-    )
-    .await;
-    wait_until(
-        "the owner frees the slot after the cancelled GET completes",
-        || async {
-            pair.consumer.velo.rdma_in_flight_transfers() == 0
-                && pair.owner.velo.metadata(handle).await.is_err()
-        },
-        || {
-            format!(
-                "in_flight={}",
-                pair.consumer.velo.rdma_in_flight_transfers()
-            )
-        },
-    )
-    .await;
-
-    shutdown(pair).await;
-}
-
-/// A transfer still running at shutdown ends cleanly, and shutdown deregisters
-/// the arena without waiting for it.
+/// A read still running at shutdown ends, and shutdown deregisters the arena
+/// without waiting for it.
 ///
 /// Teardown destroys the UCX worker before it deregisters the arena, so a GET
 /// posted after that fails rather than reaching a destroyed worker, and the
-/// transfer's hold keeps its destination mapped until it ends. `rdma::tests`
-/// checks that order against the progress thread's own log. This test checks
-/// the outcome end to end: shutdown returns, the arena is deregistered, and
-/// the abandoned transfer lets go of its destination.
+/// read's buffer stays mapped until the read ends. `rdma::tests` checks that
+/// order against the progress thread's own log. This test checks the outcome
+/// end to end: shutdown returns, the arena is deregistered, and the read
+/// ends.
 ///
-/// The transfer is observed in flight before the caller is dropped, never
-/// after a fixed wait. A cancel during the acquire round trip abandons
-/// nothing, and the test would then check nothing.
+/// The read waits before its GET for longer than the shutdown takes. It is
+/// seen attached before the shutdown starts, so the shutdown cannot pass by
+/// running before the read began.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transfer_alive_across_shutdown_ends_cleanly() {
     let pair = Pair::new().await;
 
     let payload = pattern(512 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    let anchor = stage(&pair.owner, &payload);
+    let handle = anchor.handle();
     arm_rdma_hook(
         &pair.consumer.velo,
         RdmaTestHook::SlowGet(Duration::from_millis(900)),
     );
 
-    // Abandoned while the transfer is running: the detached task still holds
-    // its destination inside the consumer's arena.
     let consumer = pair.consumer.velo.clone();
-    let getter = tokio::spawn(async move { consumer.get_pinned(handle).await });
+    let read = tokio::spawn(async move { consumer.get(handle).pinned().await });
     wait_until(
-        "the transfer reached the backend",
-        || async { pair.consumer.velo.rdma_in_flight_transfers() > 0 },
-        || {
-            format!(
-                "in_flight={}",
-                pair.consumer.velo.rdma_in_flight_transfers()
-            )
-        },
+        "the read attached",
+        || async { attaches(&pair.owner, handle, 1) },
+        || format!("{:?}", pair.owner.velo.staged_holds(handle)),
     )
     .await;
-    getter.abort();
 
     pair.consumer
         .velo
@@ -1885,32 +1370,29 @@ async fn a_transfer_alive_across_shutdown_ends_cleanly() {
         0,
         "teardown must deregister the arena"
     );
-    wait_until(
-        "the abandoned transfer ends and lets go of its destination",
-        || async { pair.consumer.velo.rdma_in_flight_transfers() == 0 },
-        || {
-            format!(
-                "in_flight={}",
-                pair.consumer.velo.rdma_in_flight_transfers()
-            )
-        },
-    )
-    .await;
+    let ended = tokio::time::timeout(T, read)
+        .await
+        .expect("the read did not end after shutdown")
+        .expect("the read's task panicked");
+    match ended {
+        Ok(buf) => assert_pattern(&buf, payload.len()),
+        Err(err) => assert!(matches!(err, ReadError::Transport { .. }), "{err:#}"),
+    }
 
     pair.owner.velo.shutdown(ShutdownPolicy::Timeout(T)).await;
 }
 
-/// A staged pinned slot does not hold up shutdown, and the arena is
+/// An anchor in the arena does not hold up shutdown, and the arena is
 /// deregistered under it.
 ///
-/// The slot keeps its pages mapped until the store lets it go. Deregistration
-/// does not wait for that, because teardown destroys the worker first, so no
-/// GET can reach the slot after it.
+/// The anchor keeps its pages mapped until the store lets it go.
+/// Deregistration does not wait for that, because teardown destroys the
+/// worker first, so no GET can reach the anchor after it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_staged_pinned_slot_does_not_hold_up_shutdown() {
     let node = Node::start(None).await;
-    let handle = node.velo.register_data_pinned(&pattern(256 * 1024)).await;
-    assert!(node.velo.metadata(handle).await.unwrap().pinned);
+    let anchor = stage(&node, &pattern(256 * 1024));
+    assert!(holds(&node, anchor.handle()).in_arena);
 
     let started = std::time::Instant::now();
     node.velo
@@ -1920,9 +1402,10 @@ async fn a_staged_pinned_slot_does_not_hold_up_shutdown() {
 
     assert!(
         took < Duration::from_secs(5),
-        "shutdown spent {took:?} waiting on a staged slot"
+        "shutdown spent {took:?} waiting on a staged anchor"
     );
     assert_eq!(node.velo.rdma_registered_bytes(), 0);
+    drop(anchor);
 }
 
 /// Dropping a pinned buffer returns its arena space.
@@ -2015,20 +1498,25 @@ async fn transparent_staging_rides_the_rdma_path_from_the_first_send() {
     shutdown(pair).await;
 }
 
-/// A draining owner answers a pinned slot chunked, never by RDMA. Teardown
-/// destroys the owner's UCX worker, and a GET still running then fails, so a
-/// draining owner serves chunks. The pull itself is served, because the
-/// payload was staged before the drain.
+/// A draining owner answers an anchor in its arena with chunks, never by
+/// RDMA. Teardown destroys the owner's UCX worker, and a GET still running
+/// then fails, so a draining owner serves chunks. The pulls are served,
+/// because the anchor was staged before the drain.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_draining_owner_answers_chunked() {
     let pair = Pair::new().await;
     let payload = pattern(1024 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    let anchor = stage(&pair.owner, &payload);
     pair.owner.velo.begin_drain();
 
-    let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
+    let data = pair
+        .consumer
+        .velo
+        .get(anchor.handle())
+        .bytes()
+        .await
+        .expect("get");
     assert_pattern(&data, payload.len());
-    pair.consumer.velo.release(handle, lease).await.unwrap();
 
     assert_eq!(pair.owner.path_count("draining"), 1);
     assert_eq!(pair.owner.path_count("ok"), 0);
@@ -2036,34 +1524,44 @@ async fn a_draining_owner_answers_chunked() {
     shutdown(pair).await;
 }
 
-/// `draining` counts only the acquires the drain changed. A heap-staged slot
-/// is chunked whether or not the owner drains, so a draining owner still
+/// `draining` counts only the attaches the drain changed. An anchor on the
+/// heap is chunked whether or not the owner drains, so a draining owner still
 /// records `not_pinned` for it. Counting it as `draining` would hide the
-/// staging fact behind a transient one, the same disagreement the
-/// `not_configured` label exists to avoid.
+/// staging fact behind a passing one, the same disagreement the
+/// `not_configured` label exists to avoid. A full arena puts the anchor on
+/// the heap.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_draining_owner_still_records_a_heap_staged_slot_as_not_pinned() {
-    let pair = Pair::new().await;
-    let payload = pattern(1024 * 1024);
-    let handle = pair.owner.velo.register_data(Bytes::from(payload.clone()));
-    // Read before the drain: `_rv_metadata` starts a new consumer, so the gate
-    // refuses it.
-    assert!(!pair.consumer.velo.metadata(handle).await.unwrap().pinned);
+    let pair = Pair::with_configs(Some(one_cut_arena()), None).await;
+    let _full = pair
+        .owner
+        .velo
+        .alloc_pinned_writer(CUT)
+        .await
+        .expect("fill the arena");
+    let payload = pattern(512 * 1024);
+    let anchor = stage(&pair.owner, &payload);
+    assert!(!holds(&pair.owner, anchor.handle()).in_arena);
     pair.owner.velo.begin_drain();
 
-    let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
+    let data = pair
+        .consumer
+        .velo
+        .get(anchor.handle())
+        .bytes()
+        .await
+        .expect("get");
     assert_pattern(&data, payload.len());
-    pair.consumer.velo.release(handle, lease).await.unwrap();
 
     assert_eq!(
         pair.owner.path_count("not_pinned"),
         1,
-        "the heap-staged slot was not counted as not_pinned"
+        "the heap anchor was not counted as not_pinned"
     );
     assert_eq!(
         pair.owner.path_count("draining"),
         0,
-        "the drain was counted for a slot it did not change"
+        "the drain was counted for an anchor it did not change"
     );
     assert_eq!(pair.owner.path_count("ok"), 0);
     shutdown(pair).await;
@@ -2356,117 +1854,44 @@ async fn a_named_fetch_renews_its_attach_on_the_named_transport() {
     shutdown(pair).await;
 }
 
-/// A cancelled RDMA GET keeps renewing its lease from the spawned GET task
-/// until the GET finishes, so the owner does not reap the lease while the NIC
-/// still reads the source.
+/// A renewal leaves its pinned route when the owner is no longer on it.
 ///
-/// The GET waits at a gate. Once the caller is cancelled, the consumer sends
-/// the owner nothing but renewals. So the test waits for three `Message`
-/// frames on the owner's UCX transport: the third comes after the lease would
-/// have run out. A renewal that runs in the caller's future stops with it, and
-/// the wait fails. The test counts renewals, not reaps: on a loaded host a
-/// renewal can arrive after its deadline, and the owner then reaps a lease
-/// that is still renewed.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cancelled_rdma_get_renews_its_lease_while_the_get_runs() {
-    let pair = Pair::with_configs(
-        Some(RdmaConfig {
-            rendezvous: RdmaRendezvousConfig {
-                lease_timeout: Duration::from_millis(500),
-                ..Default::default()
-            },
-            ..Default::default()
-        }),
-        None,
-    )
-    .await;
-    let payload = pattern(512 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
-    let gate = RdmaGetGate::default();
-    arm_rdma_hook(&pair.consumer.velo, RdmaTestHook::HoldGet(gate.clone()));
-
-    let consumer = pair.consumer.velo.clone();
-    let getter = tokio::spawn(async move { consumer.get_pinned(handle).await });
-    wait_until(
-        "the RDMA GET is in flight",
-        || async { pair.consumer.velo.rdma_in_flight_transfers() > 0 },
-        || {
-            format!(
-                "in_flight={}",
-                pair.consumer.velo.rdma_in_flight_transfers()
-            )
-        },
-    )
-    .await;
-
-    getter.abort();
-    assert!(getter.await.unwrap_err().is_cancelled());
-    let renewals = || inbound_messages(&pair.owner, "ucx");
-    let before = renewals();
-    wait_until(
-        "three renewals reach the owner after the caller was cancelled",
-        || async { renewals() >= before + 3 },
-        || format!("renewals={}", renewals() - before),
-    )
-    .await;
-    let running = pair.consumer.velo.rdma_in_flight_transfers();
-
-    gate.open();
-    wait_until(
-        "GET finished",
-        || async { pair.consumer.velo.rdma_in_flight_transfers() == 0 },
-        || format!("active={}", pair.consumer.velo.rdma_in_flight_transfers()),
-    )
-    .await;
-    shutdown(pair).await;
-    assert!(running > 0, "test did not hold GET open");
-}
-
-/// A lease renewal leaves its pinned route when the owner is no longer on it.
-///
-/// An unnamed GET pins the consumer's primary, TCP, and reads over UCX. The
+/// An unnamed read pins the consumer's primary, TCP, and GETs over UCX. The
 /// consumer then registers the owner again with its UCX endpoint alone. UCX
 /// keeps the endpoint that the GET uses, and TCP no longer serves the owner.
-/// A renewal that stayed on TCP was refused before it was sent. The owner
-/// reaped the lease after one timeout, with the GET still running, and a
-/// reaped lease lets the owner free the slot that the GET reads.
+/// A renewal that stayed on TCP failed before it was sent, the owner ended
+/// the attach after one timeout, and the read failed though its bytes were
+/// good. A renewal or a done whose route no longer serves the owner goes once
+/// more with no route.
 ///
 /// While the GET waits at its gate, the consumer sends the owner nothing but
-/// renewals. So the test waits for five `Message` frames on the owner's UCX
-/// transport: they span two lease timeouts. A build without the retry sends
-/// none, and the wait fails. The test counts renewals, not reaps: on a loaded
-/// host a renewal can arrive after its deadline, and the owner then reaps a
-/// lease that is still renewed.
+/// renewals. The owner's attaches live 1 s, the floor, so the reader renews
+/// about every 300 ms. The test waits for five `Message` frames on the
+/// owner's UCX transport, which span more than one attach timeout. A build
+/// without the fallback sends none, and the wait fails.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_lease_renewal_leaves_a_pinned_route_that_the_owner_lost() {
-    let owner = Node::start_split_with(Some(RdmaConfig {
-        rendezvous: RdmaRendezvousConfig {
-            lease_timeout: Duration::from_millis(500),
-            ..Default::default()
-        },
-        ..Default::default()
-    }))
+async fn a_renewal_leaves_a_pinned_route_that_the_owner_lost() {
+    let owner = Node::start_split_on(
+        Velo::builder().rendezvous_attach_timeout(Duration::from_secs(1)),
+        None,
+    )
     .await;
     let consumer = Node::start_split().await;
     connect(&owner, &consumer).await;
     let pair = Pair { owner, consumer };
     let owner_id = pair.owner.velo.instance_id();
     let payload = pattern(512 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
+    let anchor = stage(&pair.owner, &payload);
+    let handle = anchor.handle();
     let gate = RdmaGetGate::default();
     arm_rdma_hook(&pair.consumer.velo, RdmaTestHook::HoldGet(gate.clone()));
 
     let consumer = pair.consumer.velo.clone();
-    let getter = tokio::spawn(async move { consumer.get_pinned(handle).await });
+    let read = tokio::spawn(async move { consumer.get(handle).bytes().await });
     wait_until(
-        "the RDMA GET is in flight",
-        || async { pair.consumer.velo.rdma_in_flight_transfers() > 0 },
-        || {
-            format!(
-                "in_flight={}",
-                pair.consumer.velo.rdma_in_flight_transfers()
-            )
-        },
+        "the read attached",
+        || async { attaches(&pair.owner, handle, 1) },
+        || format!("{:?}", pair.owner.velo.staged_holds(handle)),
     )
     .await;
 
@@ -2496,45 +1921,44 @@ async fn a_lease_renewal_leaves_a_pinned_route_that_the_owner_lost() {
         || format!("renewals={}", renewals_over_ucx() - before),
     )
     .await;
-    let running = pair.consumer.velo.rdma_in_flight_transfers();
 
     gate.open();
-    let (data, lease) = tokio::time::timeout(T, getter)
+    let data = tokio::time::timeout(T, read)
         .await
-        .expect("the GET did not finish")
+        .expect("the read did not finish")
         .unwrap()
-        .unwrap();
+        .expect("the read completes with its attach alive");
     assert_pattern(&data, payload.len());
-    pair.consumer.velo.release(handle, lease).await.unwrap();
+    assert_eq!(pair.consumer.path_count("ok"), 1);
     shutdown(pair).await;
-    assert!(running > 0, "test did not hold GET open");
 }
 
 /// A handle whose length is not the anchor's is refused, and no GET is
-/// posted. The owner checks the length before it answers with a descriptor,
-/// so a reader that overstated it could not read past the anchor into memory
-/// staged for another. The wrong handle is made the way a peer would make
-/// it: by editing the serde form.
+/// posted. The owner checks the length before it answers with an arena
+/// place, so a reader that overstated it could not read past the anchor into
+/// memory staged for another. The wrong handle is made the way a peer would
+/// make it: by editing the serde form.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_handle_with_the_wrong_length_is_refused_before_any_get() {
     let pair = Pair::new().await;
     let payload = pattern(512 * 1024);
-    let handle = pair.owner.velo.register_data_pinned(&payload).await;
-    assert!(pair.consumer.velo.metadata(handle).await.unwrap().pinned);
-    let descriptors = pair.owner.path_count("ok");
+    let anchor = stage(&pair.owner, &payload);
+    let handle = anchor.handle();
+    assert!(holds(&pair.owner, handle).in_arena);
+    let places = pair.owner.path_count("ok");
     let gets = pair.consumer.path_count("ok") + pair.consumer.path_count("get_failed");
 
     for len in [handle.len() - 1, handle.len() + 1, 0, u64::MAX] {
         let mut wire = serde_json::to_value(handle).expect("handle");
         wire["len"] = serde_json::json!(len);
         let wrong: DataHandle = serde_json::from_value(wire).expect("handle");
-        let err = pair.consumer.velo.get(wrong).await.unwrap_err();
-        assert!(err.to_string().contains("not found"), "len {len}: {err}");
+        let err = pair.consumer.velo.get(wrong).bytes().await.unwrap_err();
+        assert!(matches!(err, ReadError::NotFound(_)), "len {len}: {err}");
     }
     assert_eq!(
         pair.owner.path_count("ok"),
-        descriptors,
-        "the owner answered a wrong length with a descriptor"
+        places,
+        "the owner answered a wrong length with an arena place"
     );
     assert_eq!(
         pair.consumer.path_count("ok") + pair.consumer.path_count("get_failed"),
@@ -2542,12 +1966,81 @@ async fn a_handle_with_the_wrong_length_is_refused_before_any_get() {
         "the consumer posted a GET for a wrong length"
     );
 
-    let (data, lease) = pair.consumer.velo.get(handle).await.expect("get");
+    let data = pair.consumer.velo.get(handle).bytes().await.expect("get");
     assert_pattern(&data, payload.len());
-    pair.consumer
+    shutdown(pair).await;
+}
+
+/// Test 15. One reader's `take` leaves another reader's attach intact, and
+/// that read completes with `Alive`. Once the owner and every reference let
+/// go, the attach alone keeps the bytes and their arena space, and the
+/// read's done frees both.
+///
+/// Reader A's GET waits at a gate on A's own node, so A holds its attach
+/// while reader B, on a third node, takes the only reference. The owner's
+/// arena has room for one payload, so a second allocation shows whether the
+/// space is still held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_leaves_another_readers_attach_to_complete() {
+    let pair = Pair::with_configs(Some(one_cut_arena()), None).await;
+    let taker = Node::start(None).await;
+    connect(&pair.owner, &taker).await;
+    let anchor = stage(&pair.owner, &pattern(CUT));
+    let handle = anchor.handle();
+    assert!(holds(&pair.owner, handle).in_arena);
+    let owned = anchor.hand_off(T);
+    drop_outside_any_runtime(anchor);
+
+    let gate = RdmaGetGate::default();
+    arm_rdma_hook(&pair.consumer.velo, RdmaTestHook::HoldGet(gate.clone()));
+    let reader = pair.consumer.velo.clone();
+    let read = tokio::spawn(async move { reader.get(handle).bytes().await });
+    wait_until(
+        "reader A attached",
+        || async { attaches(&pair.owner, handle, 1) },
+        || format!("{:?}", pair.owner.velo.staged_holds(handle)),
+    )
+    .await;
+
+    let data = taker
         .velo
-        .release(handle, lease)
+        .take(owned)
+        .bytes()
         .await
-        .expect("release");
+        .expect("reader B's take");
+    assert_pattern(&data, CUT);
+    // B's read waited for its done, which dropped the reference.
+    let held = holds(&pair.owner, handle);
+    assert_eq!(
+        (held.owner, held.refs, held.attaches),
+        (false, 0, 1),
+        "B's take must leave A's attach and nothing else"
+    );
+    let refused = pair.owner.velo.alloc_pinned_writer(CUT).await;
+    assert!(
+        matches!(refused, Err(RdmaError::ArenaFull { .. })),
+        "A's attach must keep the arena space; got {refused:?}"
+    );
+
+    gate.open();
+    let data = tokio::time::timeout(T, read)
+        .await
+        .expect("reader A did not finish")
+        .unwrap()
+        .expect("A's read completes with its attach alive");
+    assert_pattern(&data, CUT);
+    assert_eq!(pair.consumer.path_count("ok"), 1, "A's read did not GET");
+    wait_until(
+        "A's done frees the anchor",
+        || slot_is_gone(&pair.owner, handle),
+        || format!("{:?}", pair.owner.velo.staged_holds(handle)),
+    )
+    .await;
+    pair.owner
+        .velo
+        .alloc_pinned_writer(CUT)
+        .await
+        .expect("the freed anchor's space must be reusable");
+    taker.velo.shutdown(ShutdownPolicy::Timeout(T)).await;
     shutdown(pair).await;
 }

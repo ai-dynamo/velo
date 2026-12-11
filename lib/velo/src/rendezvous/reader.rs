@@ -90,70 +90,92 @@ pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// shorter receipt window still answers a done that reaches it in time.
 const MIN_DONE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Why a read failed.
+/// Why a read of a staged payload failed.
+///
+/// A read whose bytes did not arrive whole and confirmed returns no bytes.
+/// A [`take`](crate::Velo::take) keeps its reference after every error but
+/// `NotMine` and `NotFound`, where the reference is gone.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub(crate) enum ReadError {
+pub enum ReadError {
     /// Another instance answered for the handle's owner: a process replaced
-    /// the owner.
+    /// the owner, and the payload is gone with it.
     #[error("{answered} answered for {handle}, which names another instance")]
     NotMine {
+        /// The handle read.
         handle: DataHandle,
+        /// The instance that answered.
         answered: InstanceId,
     },
-    /// The owner holds no live anchor with this id and this length.
+    /// The owner holds no live payload with this id and this length.
     #[error("{0} is not staged at its owner")]
     NotFound(DataHandle),
-    /// The handle is longer than the read's limit. Refused before the
-    /// attach, because the handle carries its length.
+    /// The handle is longer than the read's [`max_len`](crate::Get::max_len).
+    /// Refused before any call, because the handle carries its length.
     #[error("{handle} is {len} bytes, over the {limit}-byte limit")]
     TooLarge {
+        /// The handle read.
         handle: DataHandle,
+        /// The handle's length.
         len: u64,
+        /// The read's limit.
         limit: u64,
     },
-    /// The attach ended before the owner confirmed the read. The bytes were
-    /// discarded, and a `take` kept its reference, so a retry can succeed.
+    /// The read's attach ended before the owner confirmed the read, so the
+    /// bytes were discarded. A retry can succeed.
     #[error("the attach on {0} ended before the owner confirmed the read")]
     AttachLapsed(DataHandle),
-    /// The owner did not say whether the attach lived until the done. The
-    /// bytes were discarded.
-    // Only a read by GETs waits for the owner's answer, and it needs `ucx`.
-    #[cfg_attr(not(all(target_os = "linux", feature = "ucx")), allow(dead_code))]
+    /// The owner did not say whether the read's attach lived until the end,
+    /// so the bytes were discarded. A `take` may have given up its
+    /// reference all the same.
     #[error("the owner of {0} did not confirm the read")]
     Indeterminate(DataHandle),
-    /// The arena has no room for the destination now.
-    // Only a pinned destination fails this way, and it needs `ucx`.
-    #[cfg_attr(not(all(target_os = "linux", feature = "ucx")), allow(dead_code))]
+    /// This instance's arena has no room for the destination now.
     #[error("the arena has no room for {requested} bytes")]
-    ArenaFull { requested: u64 },
-    /// The destination cannot take this read. Refused before the attach.
-    #[cfg_attr(not(all(target_os = "linux", feature = "ucx")), allow(dead_code))]
+    ArenaFull {
+        /// The bytes asked for.
+        requested: u64,
+    },
+    /// The destination cannot take this read. Refused before any call.
     #[error("the destination cannot take {handle}: {reason}")]
     Destination {
+        /// The handle read.
         handle: DataHandle,
+        /// Why the destination was refused.
         reason: &'static str,
     },
-    /// The read did not finish inside its time limit, and no done was
-    /// submitted. A `take` kept its reference.
+    /// The read did not finish inside its [`timeout`](crate::Get::timeout).
     #[error("the read of {0} timed out")]
     TimedOut(DataHandle),
-    /// A call failed, or the owner answered what no conforming owner sends.
+    /// A call to the owner failed, or the owner answered what no conforming
+    /// owner sends.
     #[error("reading {handle}: {cause:#}")]
     Transport {
+        /// The handle read.
         handle: DataHandle,
+        /// What failed.
         #[source]
         cause: anyhow::Error,
     },
 }
 
 impl ReadError {
-    fn transport(handle: DataHandle, cause: impl Into<anyhow::Error>) -> Self {
+    pub(crate) fn transport(handle: DataHandle, cause: impl Into<anyhow::Error>) -> Self {
         Self::Transport {
             handle,
             cause: cause.into(),
         }
     }
+}
+
+/// Whether `error` says that this node no longer has a call's peer on the
+/// transport the call named. That route can carry nothing more, and a frame
+/// with no payload bytes may leave it.
+pub(crate) fn route_lost(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<crate::transports::choice::TransportChoiceError>(),
+        Some(crate::transports::choice::TransportChoiceError::NotServedByPeer { .. })
+    )
 }
 
 /// What to read, and how.
@@ -170,9 +192,6 @@ pub(crate) struct ReadSpec {
 }
 
 /// Where a read puts the bytes.
-// Only tests read into the arena: the public API does not use the reader
-// yet, and the messenger reads into the heap.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Destination {
     /// A new `Bytes`.
     Heap,
@@ -185,9 +204,22 @@ pub(crate) enum Destination {
     Writer(PinnedWriter),
 }
 
+impl Destination {
+    /// A failure before the read made its buffer, which gives a writer back.
+    pub(crate) fn refuse(self, error: ReadError) -> ReadFailure {
+        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        if let Self::Writer(writer) = self {
+            return ReadFailure {
+                error,
+                writer: Some(writer),
+            };
+        }
+        error.into()
+    }
+}
+
 /// A read's bytes, in the destination it asked for.
 #[derive(Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum ReadOutput {
     Heap(Bytes),
     #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -205,6 +237,24 @@ impl ReadOutput {
             Self::Arena(_) | Self::Writer(_) => None,
         }
     }
+
+    /// The buffer of a read into [`Destination::Arena`].
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub(crate) fn into_arena(self) -> Option<PinnedBuf> {
+        match self {
+            Self::Arena(buf) => Some(buf),
+            Self::Heap(_) | Self::Writer(_) => None,
+        }
+    }
+
+    /// The writer of a read into [`Destination::Writer`].
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub(crate) fn into_writer(self) -> Option<PinnedWriter> {
+        match self {
+            Self::Writer(writer) => Some(writer),
+            Self::Heap(_) | Self::Arena(_) => None,
+        }
+    }
 }
 
 /// A failed read, and the caller's writer, which comes back once no
@@ -213,7 +263,6 @@ impl ReadOutput {
 pub(crate) struct ReadFailure {
     pub(crate) error: ReadError,
     #[cfg(all(target_os = "linux", feature = "ucx"))]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) writer: Option<PinnedWriter>,
 }
 
@@ -274,24 +323,21 @@ pub(crate) async fn read(
 ) -> Result<ReadOutput, ReadFailure> {
     let handle = spec.handle;
     if handle.len() > spec.max_len {
-        return Err(ReadError::TooLarge {
+        return Err(dest.refuse(ReadError::TooLarge {
             handle,
             len: handle.len(),
             limit: spec.max_len,
-        }
-        .into());
+        }));
     }
     let buffer = prepare(manager, handle, dest)?;
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     let (offer, rdma) = segments::RdmaReader::for_read(manager, &spec, &buffer);
     #[cfg(not(all(target_os = "linux", feature = "ucx")))]
     let offer = None;
-    let client = manager
-        .client()
-        .map_err(|e| ReadError::transport(handle, e))?;
-    let runtime = manager
-        .runtime()
-        .map_err(|e| ReadError::transport(handle, e))?;
+    let (client, runtime) = match (manager.client(), manager.runtime()) {
+        (Ok(client), Ok(runtime)) => (client, runtime),
+        (Err(e), _) | (_, Err(e)) => return Err(buffer.fail(ReadError::transport(handle, e))),
+    };
     let deadline = spec.timeout.and_then(|t| Instant::now().checked_add(t));
     let decision = Arc::new(Decision::default());
     let _leave = LeaveOnDrop(Arc::clone(&decision));
@@ -340,58 +386,72 @@ fn prepare(
             Ok(Buffer::Heap(BytesMut::new()))
         }
         #[cfg(all(target_os = "linux", feature = "ucx"))]
-        Destination::Arena => {
-            use crate::rendezvous::rdma::RdmaError;
-            let no_arena = ReadError::Destination {
-                handle,
-                reason: "this instance has no arena",
-            };
-            let ctx = manager.data_store().rdma().ok_or(no_arena)?;
-            let len = usize::try_from(handle.len()).map_err(|_| ReadError::ArenaFull {
-                requested: handle.len(),
-            })?;
-            match ctx.registry.alloc_pinned(len) {
-                Ok(buf) => Ok(Buffer::Pinned { buf, writer: false }),
-                Err(RdmaError::ArenaFull { requested, .. }) => {
-                    Err(ReadError::ArenaFull { requested }.into())
-                }
-                Err(RdmaError::NotConfigured) => Err(ReadError::Destination {
-                    handle,
-                    reason: "this instance has no arena",
-                }
-                .into()),
-                Err(RdmaError::OutOfRange) => Err(ReadError::Destination {
-                    handle,
-                    reason: "an arena buffer cannot be empty",
-                }
-                .into()),
-                Err(e) => Err(ReadError::transport(handle, e).into()),
-            }
-        }
+        Destination::Arena => Ok(Buffer::Pinned {
+            buf: alloc_arena(manager, handle)?,
+            writer: false,
+        }),
         #[cfg(all(target_os = "linux", feature = "ucx"))]
-        Destination::Writer(writer) => {
-            let buf = writer.into_inner();
-            // Region ids are numbered per instance, so a GET into another
-            // instance's buffer would land in a buffer of this one.
-            let reason = if !manager
-                .data_store()
-                .rdma()
-                .is_some_and(|ctx| ctx.registry.owns_buf(&buf))
-            {
-                Some("the writer is not from this instance's arena")
-            } else if (buf.len() as u64) < handle.len() {
-                Some("the writer is shorter than the handle")
-            } else {
-                None
-            };
-            match reason {
-                Some(reason) => Err(ReadFailure {
-                    error: ReadError::Destination { handle, reason },
-                    writer: Some(PinnedWriter::new(buf)),
-                }),
-                None => Ok(Buffer::Pinned { buf, writer: true }),
-            }
-        }
+        Destination::Writer(writer) => match writer_refusal(manager, handle, &writer) {
+            Some(reason) => Err(ReadFailure {
+                error: ReadError::Destination { handle, reason },
+                writer: Some(writer),
+            }),
+            None => Ok(Buffer::Pinned {
+                buf: writer.into_inner(),
+                writer: true,
+            }),
+        },
+    }
+}
+
+/// A buffer for the bytes of `handle`, cut from this instance's arena.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+pub(crate) fn alloc_arena(
+    manager: &RendezvousManager,
+    handle: DataHandle,
+) -> Result<PinnedBuf, ReadError> {
+    use crate::rendezvous::rdma::RdmaError;
+    let no_arena = ReadError::Destination {
+        handle,
+        reason: "this instance has no arena",
+    };
+    let ctx = manager.data_store().rdma().ok_or(no_arena)?;
+    let len = usize::try_from(handle.len()).map_err(|_| ReadError::ArenaFull {
+        requested: handle.len(),
+    })?;
+    ctx.registry.alloc_pinned(len).map_err(|e| match e {
+        RdmaError::ArenaFull { requested, .. } => ReadError::ArenaFull { requested },
+        RdmaError::NotConfigured => ReadError::Destination {
+            handle,
+            reason: "this instance has no arena",
+        },
+        RdmaError::OutOfRange => ReadError::Destination {
+            handle,
+            reason: "an arena buffer cannot be empty",
+        },
+        e => ReadError::transport(handle, e),
+    })
+}
+
+/// Why `writer` cannot take the bytes of `handle`, or `None` when it can.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+pub(crate) fn writer_refusal(
+    manager: &RendezvousManager,
+    handle: DataHandle,
+    writer: &PinnedWriter,
+) -> Option<&'static str> {
+    // Region ids are numbered per instance, so a GET into another
+    // instance's buffer would land in a buffer of this one.
+    if !manager
+        .data_store()
+        .rdma()
+        .is_some_and(|ctx| ctx.registry.owns_buf(writer.buf()))
+    {
+        Some("the writer is not from this instance's arena")
+    } else if (writer.len() as u64) < handle.len() {
+        Some("the writer is shorter than the handle")
+    } else {
+        None
     }
 }
 
@@ -670,7 +730,10 @@ impl Transfer {
             if timeout.is_zero() {
                 break;
             }
-            match self.call::<Answer<Verdict>>(DONE, &request, timeout).await {
+            match self
+                .call_control::<Answer<Verdict>>(DONE, &request, timeout)
+                .await
+            {
                 Ok(Ok(verdict)) => return Some(verdict),
                 Ok(Err(refusal)) => {
                     tracing::debug!(%handle, ?refusal, "rendezvous: the owner refused a done");
@@ -694,13 +757,57 @@ impl Transfer {
     where
         R: DeserializeOwned + Send + 'static,
     {
+        self.call_on(handler, payload, timeout, true).await
+    }
+
+    /// [`call`](Self::call) for a frame with no payload bytes. When this
+    /// node no longer has the owner on the read's route, the frame goes once
+    /// more with no route, to the owner's primary. A lost route can never
+    /// carry it, and the bytes of the read do not depend on its route.
+    async fn call_control<R>(
+        &self,
+        handler: &str,
+        payload: &impl Serialize,
+        timeout: Duration,
+    ) -> anyhow::Result<R>
+    where
+        R: DeserializeOwned + Send + 'static,
+    {
+        match self.call_on(handler, payload, timeout, true).await {
+            Err(e) if route_lost(&e) => {
+                tracing::debug!(
+                    handle = %self.spec.handle,
+                    handler,
+                    error = %e,
+                    "rendezvous: the read's route is lost; sending the call with no route"
+                );
+                self.call_on(handler, payload, timeout, false).await
+            }
+            other => other,
+        }
+    }
+
+    async fn call_on<R>(
+        &self,
+        handler: &str,
+        payload: &impl Serialize,
+        timeout: Duration,
+        routed: bool,
+    ) -> anyhow::Result<R>
+    where
+        R: DeserializeOwned + Send + 'static,
+    {
         let mut call = TypedUnaryBuilder::<R>::new_unchecked(Arc::clone(&self.client), handler)
             .payload(payload)?
             .worker(self.spec.handle.owner().worker_id())
-            .route(self.spec.route.route)
             .timeout(timeout);
-        if let Some(headers) = &self.headers {
-            call = call.headers(headers.clone());
+        // A call with no route is not strict: no named route is left to
+        // keep its reply on.
+        if routed {
+            call = call.route(self.spec.route.route);
+            if let Some(headers) = &self.headers {
+                call = call.headers(headers.clone());
+            }
         }
         call.send().await
     }

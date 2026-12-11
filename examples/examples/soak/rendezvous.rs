@@ -3,22 +3,24 @@
 
 //! Rendezvous soak scenarios.
 //!
-//! - **R1** inline-path soak: small payloads, register → metadata → get → release.
-//! - **R2** chunked-path soak: large payloads (up to tier max). CRC-32 verified
-//!   end-to-end so transport corruption shows up as a hard failure.
-//! - **R3** refcount fuzz: many concurrent ref / detach / release on a small
-//!   slot pool. Asserts no slot is freed while refcount > 0.
+//! - **R1** inline-path soak: small payloads, stage → hand off → take.
+//! - **R2** chunked-path soak: large payloads (up to tier max), read with
+//!   `get` while the owner's anchor holds them. CRC-32 verified end-to-end so
+//!   transport corruption shows up as a hard failure.
+//! - **R3** reference fuzz: many concurrent ref / get / release on a small
+//!   anchor pool. Asserts no anchor is freed while a reference holds it.
 //! - **R4** gauge accuracy under churn: `velo_rendezvous_active_slots` returns
-//!   to 0 once every handle is released.
+//!   to 0 once every reference is released.
 //!
 //! Faults:
 //! - **F1r** consumer disconnect mid-pull: drop the consumer Velo while
-//!   `get()` is in flight; owner-side cleanup must drain refcount + lock.
-//! - **F2r** owner death between metadata and pull: drop the owner Velo;
-//!   consumer's `get()` must error cleanly, no panics.
+//!   `get()` is in flight. Owner-side cleanup must end the read's attach.
+//! - **F2r** owner death between a reference and the pull: drop the owner
+//!   Velo. The consumer's `get()` must end cleanly, with no panic.
 //!
-//! The owner frees a slot in its `_rv_release` handler, which runs after the
-//! consumer's `release` returns, so the gauge checks wait for it to settle.
+//! The owner frees an anchor in its `_rv_done` or `_rv_ref_drop` handler,
+//! which runs after the reader's call returns, so the gauge checks wait for
+//! it to settle.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -33,6 +35,10 @@ use crate::harness::oracle::{
     Oracle, ScenarioReport, rendezvous_active_slots, settle_until, snapshot,
 };
 use crate::harness::{ScenarioCtx, build_pair};
+
+/// How long a handed-off reference lives. Every scenario gives its
+/// references up long before.
+const TTL: Duration = Duration::from_secs(60);
 
 pub async fn run_all(ctx: &ScenarioCtx) -> Result<Vec<ScenarioReport>> {
     let mut out = Vec::new();
@@ -85,10 +91,11 @@ pub async fn run_r1_inline(ctx: &ScenarioCtx) -> Result<ScenarioReport> {
 
     for i in 0..cycles {
         let payload = make_payload(64, i as u32);
-        let handle = owner.register_data(payload.clone());
+        // The take's reference is the only hold once the anchor drops.
+        let owned = owner.data_anchor(payload.clone()).hand_off(TTL);
         oracle.inc_sent();
 
-        let (data, lease) = consumer.get(handle).await?;
+        let data = consumer.take(owned).bytes().await?;
         if data != payload {
             return Err(anyhow!(
                 "R1[{i}]: payload mismatch ({} vs {} bytes)",
@@ -96,12 +103,11 @@ pub async fn run_r1_inline(ctx: &ScenarioCtx) -> Result<ScenarioReport> {
                 payload.len()
             ));
         }
-        consumer.release(handle, lease).await?;
         oracle.inc_received();
     }
 
     slots_settle_to_zero(&pair.server.registry).await?;
-    let note = format!("{cycles} inline cycles, slots back to 0");
+    let note = format!("{cycles} inline cycles, anchors back to 0");
 
     drop(pair);
     Ok(ScenarioReport::from_oracle(
@@ -132,17 +138,17 @@ pub async fn run_r2_chunked(ctx: &ScenarioCtx) -> Result<ScenarioReport> {
         for i in 0..cycles_per {
             let payload = make_payload(size, i as u32);
             let crc_owner = crc32fast::hash(&payload);
-            let handle = owner.register_data(payload);
+            let anchor = owner.data_anchor(payload);
             oracle.inc_sent();
 
-            let (data, lease) = consumer.get(handle).await?;
+            let data = consumer.get(anchor.handle()).bytes().await?;
             let crc_consumer = crc32fast::hash(&data);
             if crc_owner != crc_consumer {
                 return Err(anyhow!(
                     "R2[size={size},i={i}]: CRC mismatch owner={crc_owner:x} consumer={crc_consumer:x}"
                 ));
             }
-            consumer.release(handle, lease).await?;
+            drop(anchor);
             oracle.inc_received();
         }
     }
@@ -157,7 +163,7 @@ pub async fn run_r2_chunked(ctx: &ScenarioCtx) -> Result<ScenarioReport> {
 }
 
 // ---------------------------------------------------------------------------
-// R3 — refcount fuzz
+// R3 — reference fuzz
 // ---------------------------------------------------------------------------
 
 pub async fn run_r3_refcount(ctx: &ScenarioCtx) -> Result<ScenarioReport> {
@@ -168,17 +174,18 @@ pub async fn run_r3_refcount(ctx: &ScenarioCtx) -> Result<ScenarioReport> {
     let owner = pair.server.velo.clone();
     let consumer = pair.client.velo.clone();
 
-    // Small pool of long-lived handles. Each iteration: ref + get + release on
-    // a randomly-picked one. Asserts the runtime never drops a slot while
-    // refs are live.
+    // Small pool of long-lived anchors, each held only by one reference of
+    // the consumer's. Each iteration: ref + get + release on one of them. A
+    // get on a freed anchor fails, so every get asserts that the runtime
+    // never frees an anchor while a reference holds it.
     let pool_size = 16;
     let mut handles = Vec::with_capacity(pool_size);
+    let mut held = Vec::with_capacity(pool_size);
     for i in 0..pool_size {
-        let payload = make_payload(1024, i as u32);
-        // Default refcount is 1. Bump to 2 so the initial register lives past
-        // the first release.
-        let h = owner.register_data(payload);
-        consumer.ref_handle(h).await?; // refcount → 2
+        let anchor = owner.data_anchor(make_payload(1024, i as u32));
+        let h = anchor.handle();
+        held.push(consumer.ref_handle(h, TTL).await?);
+        drop(anchor);
         handles.push(h);
     }
 
@@ -193,8 +200,9 @@ pub async fn run_r3_refcount(ctx: &ScenarioCtx) -> Result<ScenarioReport> {
         set.spawn(async move {
             for i in 0..per_worker {
                 let h = handles[((w as u64 + i) as usize) % handles.len()];
-                let (_, lease) = consumer.get(h).await?;
-                consumer.detach(h, lease).await?; // keeps refcount, releases lock
+                let extra = consumer.ref_handle(h, TTL).await?;
+                consumer.get(h).bytes().await?;
+                consumer.release(extra).await?;
                 oracle.inc_sent();
                 oracle.inc_received();
             }
@@ -205,28 +213,23 @@ pub async fn run_r3_refcount(ctx: &ScenarioCtx) -> Result<ScenarioReport> {
         r??;
     }
 
-    // Drain refs so slots free.
-    for &h in &handles {
-        // We added one ref above (refcount=2) and need to release fully.
-        // First release — drops refcount to 1, frees lock if held.
-        let (_, lease) = consumer.get(h).await?;
-        consumer.release(h, lease).await?;
-        // Second release — refcount to 0, slot freed.
-        let (_, lease) = consumer.get(h).await?;
-        consumer.release(h, lease).await?;
+    // Take each anchor's last reference, so every anchor frees.
+    for owned in held {
+        consumer.take(owned).bytes().await?;
     }
+    slots_settle_to_zero(&pair.server.registry).await?;
 
     drop(pair);
     Ok(ScenarioReport::from_oracle(
         "R3",
         started.elapsed(),
         &oracle,
-        format!("refcount fuzz across {workers} workers"),
+        format!("reference fuzz across {workers} workers"),
     ))
 }
 
 /// Wait up to 5 s for the owner's `velo_rendezvous_active_slots` to read 0,
-/// once every handle has been released.
+/// once every anchor has been released.
 async fn slots_settle_to_zero(registry: &prometheus::Registry) -> Result<()> {
     settle_until(Duration::from_secs(5), Duration::from_millis(20), || {
         let active = rendezvous_active_slots(&snapshot(registry));
@@ -234,7 +237,7 @@ async fn slots_settle_to_zero(registry: &prometheus::Registry) -> Result<()> {
             Ok(())
         } else {
             Err(anyhow!(
-                "velo_rendezvous_active_slots={active} with every handle released"
+                "velo_rendezvous_active_slots={active} with every anchor released"
             ))
         }
     })
@@ -253,14 +256,15 @@ pub async fn run_r4_gauge(ctx: &ScenarioCtx) -> Result<ScenarioReport> {
     let owner = pair.server.velo.clone();
     let consumer = pair.client.velo.clone();
 
-    // The peak is for diagnostics: a release frees its slot on the owner
-    // after `release` returns, so a sample can count slots still in flight.
+    // The peak is for diagnostics: a read's done frees its attach on the
+    // owner after the read returns, so a sample can count anchors still in
+    // flight.
     let cycles = ctx.tier.budget().rendezvous_cycles;
     let mut peak_active: f64 = 0.0;
     for i in 0..cycles {
-        let h = owner.register_data(make_payload(256, i as u32));
-        let (_, lease) = consumer.get(h).await?;
-        consumer.release(h, lease).await?;
+        let owned = owner.data_anchor(make_payload(256, i as u32)).hand_off(TTL);
+        consumer.get(owned.handle()).bytes().await?;
+        consumer.release(owned).await?;
         oracle.inc_sent();
         oracle.inc_received();
         if i.is_multiple_of(64) {
@@ -295,14 +299,14 @@ pub async fn run_f1r_consumer_drop(ctx: &ScenarioCtx) -> Result<ScenarioReport> 
         ctx.tier.budget().rendezvous_max_bytes.min(8 * 1024 * 1024),
         0,
     );
-    let h = owner.register_data(payload.clone());
+    let anchor = owner.data_anchor(payload);
+    let h = anchor.handle();
     oracle.inc_sent();
 
     // Run pull on the consumer in a task; drop the consumer `Velo` handle mid-way.
     let consumer_velo = pair.client.velo.clone();
     let pull_task: tokio::task::JoinHandle<Result<usize>> = tokio::spawn(async move {
-        let (data, lease) = consumer_velo.get(h).await?;
-        let _ = consumer_velo.release(h, lease).await;
+        let data = consumer_velo.get(h).bytes().await?;
         Ok(data.len())
     });
 
@@ -313,17 +317,31 @@ pub async fn run_f1r_consumer_drop(ctx: &ScenarioCtx) -> Result<ScenarioReport> 
     let _ = pull_task.await;
     oracle.fault_injected.store(1, Ordering::Relaxed);
 
-    // Owner side should clean up: active_slots drops once outstanding refs
-    // drain. Allow generous settle time because the cleanup path is async.
+    // Owner side should clean up: active_slots drops once outstanding holds
+    // end. Allow generous settle time because the cleanup path is async.
     settle_until(Duration::from_secs(20), Duration::from_millis(200), || {
         let snap = snapshot(&pair.server.registry);
         let active = rendezvous_active_slots(&snap);
-        // The owner's slot may live until refcount reaches zero. We at least
-        // assert that it doesn't grow unbounded past 1.
+        // The owner's anchor lives until it drops. We at least assert that
+        // the count doesn't grow unbounded past 1.
         if active <= 1.0 {
             Ok(())
         } else {
             Err(anyhow!("active={active}"))
+        }
+    })
+    .await?;
+    // With the anchor gone, the read's attach is the only hold left, and its
+    // done or its deadline (10 s by default) ends it.
+    drop(anchor);
+    settle_until(Duration::from_secs(20), Duration::from_millis(200), || {
+        let active = rendezvous_active_slots(&snapshot(&pair.server.registry));
+        if active == 0.0 {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "active={active} after the owner dropped its anchor"
+            ))
         }
     })
     .await?;
@@ -338,7 +356,7 @@ pub async fn run_f1r_consumer_drop(ctx: &ScenarioCtx) -> Result<ScenarioReport> 
 }
 
 // ---------------------------------------------------------------------------
-// F2r — owner death between metadata and pull
+// F2r — owner death between a reference and the pull
 // ---------------------------------------------------------------------------
 
 pub async fn run_f2r_owner_death(ctx: &ScenarioCtx) -> Result<ScenarioReport> {
@@ -349,11 +367,12 @@ pub async fn run_f2r_owner_death(ctx: &ScenarioCtx) -> Result<ScenarioReport> {
     let owner = pair.server.velo.clone();
     let consumer_velo: Velo = pair.client.velo.clone();
     let payload = make_payload(64 * 1024, 7);
-    let h = owner.register_data(payload);
+    let anchor = owner.data_anchor(payload);
+    let h = anchor.handle();
     oracle.inc_sent();
 
-    // Read metadata first.
-    let _meta = consumer_velo.metadata(h).await?;
+    // Take a reference first. Dropped, it sends nothing: its deadline ends it.
+    let _owned = consumer_velo.ref_handle(h, TTL).await?;
 
     // Drop the owner.
     drop(pair.server);
@@ -363,7 +382,7 @@ pub async fn run_f2r_owner_death(ctx: &ScenarioCtx) -> Result<ScenarioReport> {
     // where the rendezvous machinery has already cached the data on the
     // consumer side, an Ok with the original bytes. Both are acceptable
     // outcomes; only timeout / panic count as failure.
-    let res = tokio::time::timeout(Duration::from_secs(10), consumer_velo.get(h)).await;
+    let res = tokio::time::timeout(Duration::from_secs(10), consumer_velo.get(h).bytes()).await;
     let outcome = match res {
         Ok(Ok(_)) => "completed via local cache",
         Ok(Err(_)) => "errored cleanly",
@@ -371,11 +390,12 @@ pub async fn run_f2r_owner_death(ctx: &ScenarioCtx) -> Result<ScenarioReport> {
     };
 
     oracle.fault_injected.store(1, Ordering::Relaxed);
+    drop(anchor);
     drop(pair.client);
     Ok(ScenarioReport::from_oracle(
         "F2r",
         started.elapsed(),
         &oracle,
-        format!("owner death after metadata: {outcome}"),
+        format!("owner death after a reference: {outcome}"),
     ))
 }

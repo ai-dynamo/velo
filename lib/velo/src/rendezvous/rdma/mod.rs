@@ -142,6 +142,8 @@ pub(crate) struct RdmaRegistry {
     backend: Arc<dyn RdmaBackend>,
     /// Captured at construction, so a transfer can run on a detached task
     /// that does not depend on whoever awaits it.
+    // The lease API has no caller now. It goes with the lease handlers.
+    #[allow(dead_code)]
     runtime: tokio::runtime::Handle,
     budget: Arc<Budget>,
     /// `None` when the arena size is zero, the arena failed to map, or
@@ -225,6 +227,8 @@ impl RdmaRegistry {
     /// Region ids are local to a transport, and every instance maps its
     /// arena at build, so a destination cut from another instance's arena
     /// can name a region here by accident.
+    // The lease API has no caller now. It goes with the lease handlers.
+    #[allow(dead_code)]
     pub(crate) fn owns(&self, dest: &crate::rendezvous::write::RdmaDestination<'_>) -> bool {
         self.arena
             .read()
@@ -257,6 +261,8 @@ impl RdmaRegistry {
     /// owner-authored descriptor. The backend keeps `hold` until the
     /// transfer can no longer write the destination, which can be after
     /// this returns: see [`TransferHold`].
+    // The lease API has no caller now. It goes with the lease handlers.
+    #[allow(dead_code)]
     pub(crate) async fn get(&self, req: BackendGet, hold: Keepalive) -> Result<(), RdmaError> {
         self.backend.get(req, hold).await
     }
@@ -269,6 +275,8 @@ impl RdmaRegistry {
 
     /// The runtime this registry was built on. A transfer must be able to
     /// outlive the caller that started it: see [`TransferHold`].
+    // The lease API has no caller now. It goes with the lease handlers.
+    #[allow(dead_code)]
     pub(crate) fn runtime(&self) -> &tokio::runtime::Handle {
         &self.runtime
     }

@@ -364,7 +364,7 @@ impl Messenger {
     /// Unary builder returning raw bytes that bypasses handler name validation.
     ///
     /// Intended for internal subsystems (e.g., `velo-rendezvous`) to send
-    /// unary requests to underscore-prefixed handlers like `_rv_pull`.
+    /// unary requests to underscore-prefixed handlers like `_rv_chunk`.
     pub fn unary_streaming(
         &self,
         handler: &str,

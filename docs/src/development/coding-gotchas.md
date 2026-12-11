@@ -452,7 +452,7 @@ stalled hosts:
 - A 500 ms rendezvous lease on a CI runner, in a test that checked that the
   owner reaped nothing. The test now counts the renewals that reach the
   owner. Two 1 s `SIGSTOP` stalls fail the old check every time
-  (`a_lease_renewal_leaves_a_pinned_route_that_the_owner_lost`,
+  (`a_renewal_leaves_a_pinned_route_that_the_owner_lost`,
   `lib/velo/tests/rendezvous_rdma.rs`).
 - `TCP_USER_TIMEOUT`, against a peer that never reads, when a test took over
   30 s to encode.

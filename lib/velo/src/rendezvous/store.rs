@@ -207,6 +207,22 @@ impl SlotBody {
             Self::Pinned(slot) => slot.to_bytes(),
         }
     }
+
+    /// Copy the whole body into the front of `dest`. False, and nothing
+    /// copied, when `dest` is shorter than the body.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub(crate) fn copy_into(&self, dest: &mut [u8]) -> bool {
+        match self {
+            Self::InMemory(data) => match dest.get_mut(..data.len()) {
+                Some(dest) => {
+                    dest.copy_from_slice(data);
+                    true
+                }
+                None => false,
+            },
+            Self::Pinned(slot) => slot.copy_into(dest),
+        }
+    }
 }
 
 /// A single slot in the data store registry.
@@ -219,6 +235,8 @@ pub(crate) struct DataSlot {
     pub read_lock_count: AtomicU32,
     /// Set once the owner has dropped the reference `register` gave it, so a
     /// second owner call cannot take a reader's reference instead.
+    // The lease API has no caller now. It goes with the lease handlers.
+    #[allow(dead_code)]
     pub owner_released: AtomicBool,
     /// Cached total length for metadata queries.
     pub total_len: u64,
@@ -414,6 +432,8 @@ pub(crate) type DoneRecord = (
 
 /// Options for registering data.
 #[derive(Debug, Clone)]
+// The lease API has no caller now. It goes with the lease handlers.
+#[allow(dead_code)]
 pub struct RegisterOptions {
     /// Optional time-to-live for the staged data. When it is up, the slot is
     /// freed and every lease on it ended, whether or not a consumer is still
@@ -421,6 +441,8 @@ pub struct RegisterOptions {
     pub ttl: Option<Duration>,
 }
 
+// The lease API has no caller now. It goes with the lease handlers.
+#[allow(dead_code)]
 impl RegisterOptions {
     pub fn new() -> Self {
         Self { ttl: None }
@@ -795,6 +817,8 @@ impl DataStore {
     ///
     /// The staging path, arena or plain bytes, decides the body. Everything
     /// after that is the same slot.
+    // The lease API has no caller now. It goes with the lease handlers.
+    #[allow(dead_code)]
     pub(crate) fn register_body(
         &self,
         body: SlotBody,
@@ -1465,6 +1489,8 @@ impl DataStore {
     /// which compares both counts under the shard's write lock.
     ///
     /// Synchronous and runtime-free, so an owner can call it from `Drop`.
+    // The lease API has no caller now. It goes with the lease handlers.
+    #[allow(dead_code)]
     pub(crate) fn release_owner_reference(&self, local_id: AnchorId) -> bool {
         {
             let Some(slot) = self.slots.get(&local_id) else {
@@ -1505,6 +1531,8 @@ impl DataStore {
     /// Free for an in-memory slot (a refcount bump) and a copy for a pinned
     /// one, because the caller gets bytes it may hold indefinitely and pinned
     /// staging cannot promise to outlive them.
+    // The lease API has no caller now. It goes with the lease handlers.
+    #[allow(dead_code)]
     pub fn get_data(&self, local_id: AnchorId) -> Option<Bytes> {
         self.slots
             .get(&local_id)

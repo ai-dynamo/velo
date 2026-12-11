@@ -64,11 +64,11 @@ pub struct RdmaPoolConfig {
     /// hosts) when it is at least one huge page. The arena is resident from
     /// build: 64 MiB by default.
     ///
-    /// Zero maps no arena. Pinned staging then stages on the heap, reads go
-    /// chunked, and the calls that must hand out registered memory
-    /// ([`Velo::get_pinned`](crate::Velo::get_pinned),
-    /// [`Velo::alloc_pinned_writer`](crate::Velo::alloc_pinned_writer))
-    /// fail with [`RdmaError::NotConfigured`].
+    /// Zero maps no arena. Anchors then stage on the heap and reads go
+    /// chunked. [`Velo::alloc_pinned_writer`](crate::Velo::alloc_pinned_writer)
+    /// fails with [`RdmaError::NotConfigured`], and
+    /// [`Get::pinned`](crate::Get::pinned) of another instance's handle fails
+    /// with [`ReadError::Destination`](crate::ReadError::Destination).
     ///
     /// The suballocator rounds a request up to a size class, and the classes
     /// are 7% to 12.5% apart. So one payload needs a free range up to 12.5%
@@ -360,7 +360,7 @@ impl Drop for TransferHold {
 ///
 /// # This is registered memory
 ///
-/// Obtained from [`Velo::get_pinned`](crate::Velo::get_pinned) or
+/// Obtained from [`Get::pinned`](crate::Get::pinned) or
 /// [`Velo::alloc_pinned_writer`](crate::Velo::alloc_pinned_writer). The arena
 /// is registered for RMA, so any peer holding its key can *write* these bytes
 /// at any moment. UCP carries no enforceable protection field, so the

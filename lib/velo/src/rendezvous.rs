@@ -1,68 +1,57 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Rendezvous data staging and large payload transfer for velo.
+//! Rendezvous: stage bytes at one instance and let other instances read them.
 //!
-//! Stage data at one worker (the *owner*), pass a compact [`DataHandle`] to
-//! consumers by any means, and let each consumer pull it. The consumer drives
-//! every transfer; the owner only ever answers.
+//! The *owner* stages bytes in a [`DataAnchor`](crate::DataAnchor) and passes
+//! a [`DataHandle`] or an [`OwnedHandle`](crate::OwnedHandle)
+//! to readers by any means. Each reader pulls the bytes. The owner only
+//! answers.
 //!
 //! ```text
-//! metadata(handle)  →  size and refcount, no lock
-//! get(handle)       →  acquire a read lock, move the bytes, return a lease
-//! detach(handle, lease)   release the lock, keep the handle usable
-//! release(handle, lease)  release the lock and one reference; freed at zero
+//! data_anchor(bytes)      the owner's hold. Dropping the anchor ends it.
+//! anchor.hand_off(ttl)    one reference with a deadline, as an OwnedHandle
+//! get(handle)             read while another hold keeps the bytes
+//! take(owned)             read, then drop the reference
+//! release(owned)          drop the reference without a read
 //! ```
+//!
+//! The owner frees the bytes when no hold is left: no anchor, no reference,
+//! and no read in progress.
+//!
+//! # One read
+//!
+//! A read of another instance's handle has three steps. `_rv_attach` adds
+//! an attach hold with a deadline, and its answer says how the bytes move.
+//! Then the bytes move. Then `_rv_done` ends the attach and, for a take,
+//! drops the reference. Until the done, one task per instance renews each
+//! attach with `_rv_renew`. A read of this instance's own handle makes no
+//! call.
 //!
 //! # Two ways the bytes move
 //!
-//! `_rv_acquire` takes the read lock and, in the same round trip, decides how
-//! the payload will travel. Both answers end in the same detach-or-release, so
-//! a caller writes the same code either way.
+//! * **Chunks.** The reader pulls `_rv_chunk` answers of at most 512 KiB,
+//!   sized for the route that the answers take. Every owner serves chunks.
+//! * **RDMA.** The reader's NIC reads the bytes with GETs into the reader's
+//!   arena. The owner answers with an arena place when the anchor is in its
+//!   arena, the reader offered RDMA, the payload is at least
+//!   [`rdma_min_bytes`](rdma::RdmaRendezvousConfig::rdma_min_bytes), and
+//!   neither side has switched the RDMA path off. The bytes are good only if
+//!   the done's answer says that the attach was alive. A failed GET reads
+//!   every byte again by chunks, under the same attach.
 //!
-//! * **Chunked** (`AcquireResponse::Ready`)
-//!   — the owner opens a transfer and the consumer pulls `_rv_pull` chunks of
-//!   `DEFAULT_CHUNK_SIZE` (512 KiB) until it has them all.
-//!   Always available, for every slot and every consumer.
+//! # Deadlines
 //!
-//! * **RDMA** (`AcquireResponse::Rdma`) —
-//!   the owner answers with a [descriptor](descriptor::RdmaDescriptor) naming
-//!   an address, a length and a packed remote key, and the consumer's NIC reads
-//!   the bytes directly with a single `ucp_get_nbx`. No chunk round trips, no
-//!   copy through the owner's handler.
-//!
-//! The RDMA answer requires four things at once, and any one of them missing
-//! means chunked: the slot is staged in the registered arena
-//! ([`Velo::register_data_pinned`](crate::Velo::register_data_pinned), or a
-//! large message sent through the messenger),
-//! the consumer advertised a backend the owner can serve, the payload is at
-//! least [`rdma_min_bytes`](rdma::RdmaRendezvousConfig::rdma_min_bytes), and
-//! neither side has the RDMA path switched off. GET-first and decided at
-//! acquire time, so the owner revalidates the registration on every transfer
-//! and there is no cross-node invalidation protocol to get wrong.
-//!
-//! **Pinned slots are never RDMA-only.** They answer the chunked path exactly
-//! as heap-staged slots do, which is what lets an old consumer, a consumer
-//! without a UCX endpoint, and a consumer whose GET failed all read the same
-//! slot without the owner knowing in advance which it is talking to.
-//!
-//! # Leases
-//!
-//! A `get` returns a lease the caller passes back to `detach` or `release`.
-//! **A remote lease carries a deadline**, and the owner force-releases a
-//! lease whose deadline passed. A chunked lease has the deadline its fetch
-//! asked for, or else the owner's `chunked_lease_timeout`, and each pull
-//! renews it. An RDMA lease has the RDMA config's `lease_timeout`, because the
-//! transfer is issued by the consumer's NIC and the owner cannot see it
-//! finish, fail, or never start: a consumer with a slow transfer keeps its
-//! lease alive with `_rv_lease_renew` for as long as the transfer is running.
-//! Holding a lease idle past its deadline is not supported. Hold it briefly,
-//! or take the data and release. A lease on this node's own data has no
-//! deadline.
+//! An attach ends at its deadline unless it is renewed. A reference ends at
+//! its deadline unless [`Velo::renew`](crate::Velo::renew) extends it. The
+//! builder sets the attach timeout, the receipt window in which a done
+//! that got no answer can be sent again, and the hand-off timeout.
 
 #[cfg(test)]
 mod active_slots_tests;
 pub(crate) mod anchor;
+// The lease API has no caller now. It goes with the lease handlers.
+#[allow(dead_code)]
 pub(crate) mod consumer;
 /// The RDMA transfer descriptor. Runtime-internal: it is a wire format velo
 /// owns end to end, and nothing outside the crate constructs or reads one.
@@ -93,6 +82,7 @@ mod ttl_tests;
 // The RDMA registration layer, gated exactly as `transports::ucx` is.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 pub mod rdma;
+pub(crate) mod read;
 pub(crate) mod reader;
 pub(crate) mod store;
 pub(crate) mod transparent;
@@ -278,6 +268,8 @@ impl RdmaTestHook {
     /// struct: what is under test is the decoder's accounting of the bytes on
     /// the wire, and re-encoding a mutated struct would only ever produce blobs
     /// the encoder considers well-formed.
+    // The lease API has no caller now. It goes with the lease handlers.
+    #[allow(dead_code)]
     fn corrupt(&self, mut descriptor: Vec<u8>) -> Vec<u8> {
         match self {
             Self::UnknownBackend => {
@@ -322,6 +314,8 @@ pub(crate) struct RdmaContext {
     pub(crate) transport: velo_ext::TransportKey,
 }
 
+// The lease API has no caller now. It goes with the lease handlers.
+#[allow(dead_code)]
 impl RendezvousManager {
     /// Create a new `RendezvousManager` for the given instance.
     #[cfg(test)]
@@ -651,6 +645,88 @@ impl RendezvousManager {
             Err(protocol::Refusal::NotMine { this }) => Err(anyhow::anyhow!(
                 "{this} answered for {handle}, which names another instance"
             )),
+        }
+    }
+
+    /// Backs [`Velo::ref_handle`](crate::Velo::ref_handle), whose docs
+    /// carry the contract.
+    pub(crate) async fn add_ref(
+        &self,
+        handle: DataHandle,
+        ttl: std::time::Duration,
+    ) -> Result<anchor::OwnedHandle> {
+        let started = Instant::now();
+        let result = if self.is_local(&handle) {
+            self.store
+                .add_ref(&handle, store::holds::new_hold_id(), ttl)
+                .map(|(ref_id, _)| anchor::OwnedHandle::new(handle, ref_id))
+                .map_err(Into::into)
+        } else {
+            self.add_ref_remote(handle, ttl).await
+        };
+        self.record(RendezvousOp::Ref, started, result.is_ok());
+        result
+    }
+
+    async fn add_ref_remote(
+        &self,
+        handle: DataHandle,
+        ttl: std::time::Duration,
+    ) -> Result<anchor::OwnedHandle> {
+        let request = protocol::RvRefAddRequest {
+            handle,
+            ttl_ms: handlers::holds::millis(ttl),
+        };
+        // A unary call has no deadline of its own.
+        let answer =
+            crate::TypedUnaryBuilder::<protocol::Answer<protocol::RefGrant>>::new_unchecked(
+                self.client()?,
+                handlers::holds::REF_ADD,
+            )
+            .payload(request)?
+            .worker(handle.owner().worker_id())
+            .timeout(reader::CALL_TIMEOUT)
+            .send()
+            .await?;
+        match answer {
+            Ok(grant) => Ok(anchor::OwnedHandle::new(handle, grant.ref_id)),
+            Err(protocol::Refusal::NotFound) => {
+                Err(anyhow::anyhow!("{handle} is not staged at its owner"))
+            }
+            Err(protocol::Refusal::NotMine { this }) => Err(anyhow::anyhow!(
+                "{this} answered for {handle}, which names another instance"
+            )),
+        }
+    }
+
+    /// Backs [`Velo::release`](crate::Velo::release), whose docs carry the
+    /// contract.
+    pub(crate) async fn release_ref(&self, owned: anchor::OwnedHandle) -> Result<()> {
+        let started = Instant::now();
+        let handle = owned.handle();
+        let result = if self.is_local(&handle) {
+            self.store
+                .drop_ref(&handle, owned.ref_id())
+                .map_err(Into::into)
+        } else {
+            match self.client() {
+                Ok(client) => drop_ref_remote(client, handle, owned.ref_id(), None).await,
+                Err(e) => Err(e),
+            }
+        };
+        self.record(RendezvousOp::Release, started, result.is_ok());
+        result
+    }
+
+    /// Count one rendezvous call and its time.
+    fn record(&self, op: RendezvousOp, started: Instant, ok: bool) {
+        if let Some(m) = &self.metrics {
+            let outcome = if ok {
+                HandlerOutcome::Success
+            } else {
+                HandlerOutcome::Error
+            };
+            m.record_rendezvous_operation(op, outcome, started.elapsed());
         }
     }
 
@@ -1078,8 +1154,8 @@ impl RendezvousManager {
     /// Unlike the staging APIs there is no fallback here, because there is
     /// nothing to fall back *to*: the caller asked for registered memory
     /// specifically, and an ordinary `Vec` would silently not be one. A caller
-    /// that can live with a copy should use a `Vec` directly, which works and
-    /// still rides the RDMA path.
+    /// that can live with a copy should use [`Get::bytes`](crate::Get::bytes),
+    /// which still rides the RDMA path.
     ///
     /// Dropping the writer releases its claim on the arena space, but a
     /// transfer into it that is still outstanding holds a claim of its own, so
@@ -1438,6 +1514,8 @@ fn normalize_lease_timeout(configured: std::time::Duration) -> std::time::Durati
 ///
 /// The spawn fails only on an error path taken while the runtime shuts down.
 #[must_use = "the lease is released when this is dropped; call disarm() to keep it"]
+// The lease API has no caller now. It goes with the lease handlers.
+#[allow(dead_code)]
 pub(crate) struct LeaseGuard {
     store: Arc<store::DataStore>,
     lease: Lease,
@@ -1448,6 +1526,8 @@ pub(crate) struct LeaseGuard {
 }
 
 /// Where a guarded lease lives, and so how it is released.
+// The lease API has no caller now. It goes with the lease handlers.
+#[allow(dead_code)]
 enum Lease {
     /// On this instance's own store, released without touching the network.
     Local,
@@ -1459,6 +1539,8 @@ enum Lease {
     ),
 }
 
+// The lease API has no caller now. It goes with the lease handlers.
+#[allow(dead_code)]
 impl LeaseGuard {
     /// Keep the lease and hand its id back. The success path.
     pub(crate) fn disarm(mut self) -> u64 {
@@ -1687,28 +1769,37 @@ mod lease_timeout_tests {
 }
 
 /// Drop the hand-off `ref_id` of `handle` at its owner, over `route` when
-/// there is one. A reference that is already gone is not an error.
+/// there is one. When this node no longer has the owner on that route, the
+/// drop goes once more with no route. A reference that is already gone is
+/// not an error.
 async fn drop_ref_remote(
     client: Arc<crate::messenger::ActiveMessageClient>,
     handle: DataHandle,
     ref_id: store::holds::HoldId,
     route: Option<consumer::TransferRoute>,
 ) -> Result<()> {
-    let mut call = crate::TypedUnaryBuilder::<protocol::Answer<()>>::new_unchecked(
-        client,
-        handlers::holds::REF_DROP,
-    )
-    .payload(protocol::RvRefDropRequest { handle, ref_id })?
-    .worker(handle.owner().worker_id())
-    // A unary call has no deadline of its own.
-    .timeout(reader::CALL_TIMEOUT);
-    if let Some(route) = route {
-        call = call.route(route.route);
-        if let Some(headers) = protocol::transfer_headers(route.named, None) {
-            call = call.headers(headers);
+    let send = |route: Option<consumer::TransferRoute>| -> Result<_> {
+        let mut call = crate::TypedUnaryBuilder::<protocol::Answer<()>>::new_unchecked(
+            Arc::clone(&client),
+            handlers::holds::REF_DROP,
+        )
+        .payload(protocol::RvRefDropRequest { handle, ref_id })?
+        .worker(handle.owner().worker_id())
+        // A unary call has no deadline of its own.
+        .timeout(reader::CALL_TIMEOUT);
+        if let Some(route) = route {
+            call = call.route(route.route);
+            if let Some(headers) = protocol::transfer_headers(route.named, None) {
+                call = call.headers(headers);
+            }
         }
-    }
-    match call.send().await? {
+        Ok(call.send())
+    };
+    let answer = match send(route)?.await {
+        Err(e) if route.is_some() && reader::route_lost(&e) => send(None)?.await,
+        other => other,
+    };
+    match answer? {
         Ok(()) | Err(protocol::Refusal::NotFound) => Ok(()),
         Err(protocol::Refusal::NotMine { this }) => Err(anyhow::anyhow!(
             "{this} answered for {handle}, which names another instance"

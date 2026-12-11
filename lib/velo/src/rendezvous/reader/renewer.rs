@@ -713,6 +713,11 @@ fn ended_by(answer: Answer<RenewAnswer>, entries: &[RenewEntry]) -> Vec<HoldId> 
 }
 
 /// One `_rv_renew` call, over the reads' own route and with their headers.
+///
+/// When this node no longer has the owner on that route, the call goes once
+/// more with no route, to the owner's primary. Its reply was sized for the
+/// reads' route, so it can fail there. Then the attaches can lapse, and their
+/// reads fail with no bytes: the fallback can cost a read, never its bytes.
 async fn renew(
     client: Arc<ActiveMessageClient>,
     key: GroupKey,
@@ -720,15 +725,33 @@ async fn renew(
     deadline: Duration,
     headers: Option<HashMap<String, String>>,
 ) -> anyhow::Result<Answer<RenewAnswer>> {
-    let mut call = TypedUnaryBuilder::<Answer<RenewAnswer>>::new_unchecked(client, RENEW)
-        .payload(request)?
-        .worker(key.owner.worker_id())
-        .route(key.route)
-        .timeout(deadline);
-    if let Some(headers) = headers {
-        call = call.headers(headers);
+    let send = |route: Option<TransportRoute>| -> anyhow::Result<_> {
+        let mut call =
+            TypedUnaryBuilder::<Answer<RenewAnswer>>::new_unchecked(Arc::clone(&client), RENEW)
+                .payload(request)?
+                .worker(key.owner.worker_id())
+                .timeout(deadline);
+        // A call with no route is not strict: no named route is left to
+        // keep its reply on.
+        if let Some(route) = route {
+            call = call.route(route);
+            if let Some(headers) = &headers {
+                call = call.headers(headers.clone());
+            }
+        }
+        Ok(call.send())
+    };
+    match send(Some(key.route))?.await {
+        Err(e) if super::route_lost(&e) => {
+            tracing::debug!(
+                owner = %key.owner,
+                error = %e,
+                "rendezvous: the renewals' route is lost; sending the call with no route"
+            );
+            send(None)?.await
+        }
+        other => other,
     }
-    call.send().await
 }
 
 #[cfg(test)]

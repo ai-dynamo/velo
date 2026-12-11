@@ -5267,7 +5267,7 @@ async fn bench_am_send() {
     }
 }
 
-/// A `_rv_lease_renew` frame, as a transport's `send_message` gets it.
+/// A `_rv_renew` frame, as a transport's `send_message` gets it.
 type RenewalFrame = (
     InstanceId,
     Bytes,
@@ -5276,8 +5276,8 @@ type RenewalFrame = (
     Arc<dyn TransportErrorHandler>,
 );
 
-/// The messenger transport of a lease renewal test's consumer: TCP, with
-/// every `_rv_lease_renew` frame given to `renewal` in place of TCP's send.
+/// The messenger transport of a renewal test's consumer: TCP, with every
+/// `_rv_renew` frame given to `renewal` in place of TCP's send.
 struct RenewalTrap<F> {
     tcp: Arc<dyn Transport>,
     renewal: F,
@@ -5307,10 +5307,7 @@ where
         ty: MessageType,
         err: Arc<dyn TransportErrorHandler>,
     ) -> SendOutcome {
-        if ty == MessageType::Message
-            && h.windows(b"_rv_lease_renew".len())
-                .any(|w| w == b"_rv_lease_renew")
-        {
+        if ty == MessageType::Message && h.windows(b"_rv_renew".len()).any(|w| w == b"_rv_renew") {
             return (self.renewal)((id, h, p, ty, err));
         }
         self.tcp.send_message(id, h, p, ty, err)
@@ -5349,7 +5346,7 @@ fn loopback_tcp() -> Arc<dyn Transport> {
     )
 }
 
-/// The two ends of a lease renewal test.
+/// The two ends of a renewal test.
 struct RenewalRig {
     owner: crate::Velo,
     consumer: crate::Velo,
@@ -5359,18 +5356,17 @@ struct RenewalRig {
     dst: Arc<UcxTransport>,
     /// A pinned payload on the owner. Each of its bytes is 17.
     handle: crate::DataHandle,
+    /// Keeps the payload staged.
+    anchor: crate::DataAnchor,
 }
 
 /// An owner with a pinned payload, and a consumer that sends its messages on
 /// `messenger_transport`. Both have a UCX transport for the GET.
 ///
-/// The owner's 10 s lease timeout puts the first renewal 5 s in, and keeps
-/// its reaper out of the test. One GET has run when this returns: it wires up
-/// UCX, so the next GET is only a GET, and it ends long before a renewal is
-/// due.
+/// The owner's 10 s attach timeout puts the first renewal 3 s in. One GET
+/// has run when this returns: it wires up UCX, so the next GET is only a
+/// GET, and it ends long before a renewal is due.
 async fn renewal_rig(messenger_transport: Arc<dyn Transport>) -> RenewalRig {
-    use crate::rendezvous::rdma::{RdmaConfig, RdmaRendezvousConfig};
-
     let make_ucx = || {
         Arc::new(
             UcxTransportBuilder::new()
@@ -5386,13 +5382,7 @@ async fn renewal_rig(messenger_transport: Arc<dyn Transport>) -> RenewalRig {
         .add_transport(loopback_tcp())
         .add_ucx_transport(src.clone())
         .rdma_arena_bytes(8 << 20)
-        .rdma_config(RdmaConfig {
-            rendezvous: RdmaRendezvousConfig {
-                lease_timeout: Duration::from_secs(10),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
+        .rendezvous_attach_timeout(Duration::from_secs(10))
         .build()
         .await
         .unwrap();
@@ -5406,13 +5396,13 @@ async fn renewal_rig(messenger_transport: Arc<dyn Transport>) -> RenewalRig {
     consumer.register_peer(owner.peer_info()).unwrap();
     owner.register_peer(consumer.peer_info()).unwrap();
     consumer
-        .wait_for_handler(owner.instance_id(), "_rv_lease_renew")
+        .wait_for_handler(owner.instance_id(), "_rv_renew")
         .await
         .unwrap();
-    let handle = owner.register_data_pinned(&vec![17; 512 * 1024]).await;
-    let (warm, id) = consumer.get_pinned(handle).await.unwrap();
+    let anchor = owner.data_anchor(Bytes::from(vec![17; 512 * 1024]));
+    let handle = anchor.handle();
+    let warm = consumer.get(handle).pinned().await.unwrap();
     assert_eq!(warm[0], 17);
-    consumer.detach(handle, id).await.unwrap();
     drop(warm);
     RenewalRig {
         owner,
@@ -5420,6 +5410,7 @@ async fn renewal_rig(messenger_transport: Arc<dyn Transport>) -> RenewalRig {
         src,
         dst,
         handle,
+        anchor,
     }
 }
 
@@ -5432,20 +5423,20 @@ enum GetCaller {
     Waits,
 }
 
-/// An RDMA GET ends when UCX finishes it, also while a lease renewal waits
-/// for admission: the destination's hold is released, and a waiting caller
-/// gets its data.
+/// An RDMA GET ends when UCX finishes it, also while a renewal waits for
+/// admission: the destination's hold is released, and a waiting caller gets
+/// its data.
 ///
-/// The GET's task renews the lease beside the GET. It once renewed in a
-/// `select!` arm, and an arm's body runs alone. While a renewal waited for
-/// admission on a full send channel, the task did not poll the GET, so a
-/// finished GET kept its destination pinned, and its caller waited, until the
-/// renewal was admitted.
+/// A GET's task once renewed in a `select!` arm, and an arm's body runs
+/// alone. While a renewal waited for admission on a full send channel, the
+/// task did not poll the GET, so a finished GET kept its destination pinned,
+/// and its caller waited, until the renewal was admitted. Renewals now run in
+/// the instance's renewer task.
 ///
-/// The consumer's messenger transport holds every `_rv_lease_renew` frame at
-/// a gate whose channel nobody reads. The owner's progress thread is held, so
+/// The consumer's messenger transport holds every `_rv_renew` frame at a
+/// gate whose channel nobody reads. The owner's progress thread is held, so
 /// the GET cannot finish before a renewal waits. See [`renewal_rig`] for the
-/// lease timeout.
+/// attach timeout.
 async fn a_finished_get_ends_while_its_renewal_waits(caller: GetCaller) {
     use crate::ShutdownPolicy;
     use crate::ext::AdmissionGate;
@@ -5472,6 +5463,7 @@ async fn a_finished_get_ends_while_its_renewal_waits(caller: GetCaller) {
         src,
         dst,
         handle,
+        anchor: _anchor,
     } = renewal_rig(slow).await;
     let owner_hold = hold_at(
         &src.shared.progress_hold,
@@ -5480,7 +5472,7 @@ async fn a_finished_get_ends_while_its_renewal_waits(caller: GetCaller) {
     )
     .await;
     let v = consumer.clone();
-    let mut getter = tokio::spawn(async move { v.get_pinned(handle).await });
+    let mut getter = tokio::spawn(async move { v.get(handle).pinned().await });
     assert!(
         wait_until(T, || dst.live_rkeys() > 0).await,
         "GET must be posted"
@@ -5521,9 +5513,6 @@ async fn a_finished_get_ends_while_its_renewal_waits(caller: GetCaller) {
         }
         None => None,
     };
-    if let Some(Ok((_, id))) = &got {
-        consumer.detach(handle, *id).await.unwrap();
-    }
     assert!(wait_until(T, || consumer.rdma_in_flight_transfers() == 0).await);
     consumer.shutdown(ShutdownPolicy::Timeout(T)).await;
     owner.shutdown(ShutdownPolicy::Timeout(T)).await;
@@ -5532,7 +5521,7 @@ async fn a_finished_get_ends_while_its_renewal_waits(caller: GetCaller) {
         "{caller:?}: UCX finished the GET, but the waiting renewal kept its destination"
     );
     if let GetCaller::Waits = caller {
-        let (data, _) = got
+        let data = got
             .expect("the caller waited for the renewal after UCX finished the GET")
             .expect("the GET failed");
         assert_eq!(data[0], 17);
@@ -5551,19 +5540,19 @@ async fn a_waiting_caller_gets_its_data_while_its_renewal_waits() {
     a_finished_get_ends_while_its_renewal_waits(GetCaller::Waits).await;
 }
 
-/// A lease renewal whose send panics does not end the GET's task.
+/// A renewal whose send panics does not end the GET's task.
 ///
-/// The task that runs an RDMA GET also renews the lease, and it owns the
-/// destination's reservation (`TransferHold`) and the lease guard. A panic
-/// in the renewal's send once unwound that task. That dropped the
-/// reservation while UCX still wrote into the destination, so the next
-/// allocation could get memory that a GET was still filling. It also
-/// detached the lease while the NIC still read the source. Dropping the
-/// GET's future does not stop UCX: it only drops the completion receiver.
+/// The task that runs an RDMA GET owns the destination's reservation
+/// (`TransferHold`). When that task also renewed the lease, a panic in the
+/// renewal's send unwound it. That dropped the reservation while UCX still
+/// wrote into the destination, so the next allocation could get memory that
+/// a GET was still filling. It also ended the lease while the NIC still read
+/// the source. Dropping the GET's future does not stop UCX: it only drops the
+/// completion receiver.
 ///
 /// The consumer's messenger transport panics in `send_message` for every
-/// `_rv_lease_renew` frame. The owner's progress thread is held, so the GET
-/// cannot finish before a renewal is sent. See [`renewal_rig`] for the lease
+/// `_rv_renew` frame. The owner's progress thread is held, so the GET cannot
+/// finish before a renewal is sent. See [`renewal_rig`] for the attach
 /// timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_renewal_that_panics_keeps_the_destination_of_a_running_get() {
@@ -5628,7 +5617,7 @@ async fn a_subscriber_that_panics_on_a_renewals_panic_keeps_the_destination_of_a
     }
     let seen = Arc::new(AtomicUsize::new(0));
     tracing::subscriber::set_global_default(PanicsOn {
-        text: "a lease renewal panicked",
+        text: "a renewal panicked",
         seen: seen.clone(),
     })
     .expect("the child process sets the only global subscriber");
@@ -5650,7 +5639,7 @@ async fn a_get_outlives_a_renewal_that_panics() {
             let panicked = panicked.clone();
             move |_: RenewalFrame| -> SendOutcome {
                 panicked.notify_one();
-                panic!("a transport that panics in a lease renewal's send");
+                panic!("a transport that panics in a renewal's send");
             }
         },
     });
@@ -5660,6 +5649,7 @@ async fn a_get_outlives_a_renewal_that_panics() {
         src,
         dst,
         handle,
+        anchor: _anchor,
     } = renewal_rig(faulty).await;
     let owner_hold = hold_at(
         &src.shared.progress_hold,
@@ -5668,7 +5658,7 @@ async fn a_get_outlives_a_renewal_that_panics() {
     )
     .await;
     let v = consumer.clone();
-    let mut getter = tokio::spawn(async move { v.get_pinned(handle).await });
+    let mut getter = tokio::spawn(async move { v.get(handle).pinned().await });
     assert!(
         wait_until(T, || dst.live_rkeys() > 0).await,
         "GET must be posted"
@@ -5689,10 +5679,6 @@ async fn a_get_outlives_a_renewal_that_panics() {
         "UCX never finished the GET"
     );
     let got = tokio::time::timeout(T, &mut getter).await;
-    if let Ok(Ok(Ok((_, id)))) = &got {
-        // Best effort: on the broken path this lease is a second, chunked one.
-        let _ = consumer.detach(handle, *id).await;
-    }
     assert!(wait_until(T, || consumer.rdma_in_flight_transfers() == 0).await);
     consumer.shutdown(ShutdownPolicy::Timeout(T)).await;
     owner.shutdown(ShutdownPolicy::Timeout(T)).await;
@@ -5701,7 +5687,7 @@ async fn a_get_outlives_a_renewal_that_panics() {
         !released,
         "a renewal's panic released the destination while UCX still ran the GET"
     );
-    let (data, _) = got
+    let data = got
         .expect("the GET did not end")
         .expect("the GET's caller panicked")
         .expect("the GET failed");

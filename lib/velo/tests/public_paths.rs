@@ -34,11 +34,11 @@ use velo::discovery::{PeerDiscovery, ServiceDiscovery, ServiceEvent};
 
 // deepseek-ultrafast: rendezvous and the RDMA staging surface.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
-use velo::PinnedWriter;
-#[cfg(all(target_os = "linux", feature = "ucx"))]
 use velo::rendezvous::rdma::{PinnedBuf, RdmaConfig, RdmaPoolConfig, RdmaRendezvousConfig};
 use velo::{AnchorBuf, DataAnchor, OwnedHandle};
-use velo::{DataHandle, RdmaDestination, RendezvousWrite};
+use velo::{DataHandle, Get, ReadError, Take, TakeError};
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+use velo::{PinnedWriter, WriteIntoError};
 
 // Metrics, at its one path.
 use velo::observability::VeloMetrics;
@@ -60,12 +60,27 @@ fn ticket_fields(ticket: &StreamOpenTicket) -> (u64, u64, u32, u32, u16) {
 }
 
 /// The `Velo` methods that replaced reaching through the removed managers.
-fn velo_methods(velo: &velo::Velo, handle: DataHandle) -> (bool, usize, usize) {
-    (
-        velo.unregister_data(handle),
-        velo.staging_threshold(),
-        velo.active_anchor_count(),
-    )
+fn velo_methods(velo: &velo::Velo) -> (usize, usize) {
+    (velo.staging_threshold(), velo.active_anchor_count())
+}
+
+/// The reads that replaced the lease calls in 0.23.0, and the errors a
+/// caller matches.
+fn reader_methods(velo: &velo::Velo, handle: DataHandle, owned: OwnedHandle) -> (Get, Take) {
+    let second = std::time::Duration::from_secs(1);
+    let get = velo.get(handle).timeout(second).max_len(4).transport("tcp");
+    let take = velo.take(owned).timeout(second).max_len(4);
+    drop(velo.ref_handle(handle, second));
+    (get, take)
+}
+
+fn read_errors(error: &ReadError, take: TakeError) -> (bool, Option<OwnedHandle>) {
+    (matches!(error, ReadError::NotFound { .. }), take.owned)
+}
+
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+fn write_into_error(error: WriteIntoError) -> (ReadError, Option<PinnedWriter>) {
+    (error.error, error.writer)
 }
 
 /// Staging in the RDMA arena, which replaced the caller's own regions in
@@ -98,7 +113,11 @@ fn arena_staging(builder: velo::VeloBuilder, bytes: u64) -> (velo::VeloBuilder, 
 #[test]
 fn consumer_paths_resolve() {
     let _ = ticket_fields as fn(&StreamOpenTicket) -> _;
-    let _ = velo_methods as fn(&velo::Velo, DataHandle) -> _;
+    let _ = velo_methods as fn(&velo::Velo) -> _;
+    let _ = reader_methods as fn(&velo::Velo, DataHandle, OwnedHandle) -> _;
+    let _ = read_errors as fn(&ReadError, TakeError) -> _;
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    let _ = write_into_error as fn(WriteIntoError) -> _;
     let _ = owner_methods as fn(&velo::Velo, velo::VeloBuilder) -> _;
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     let _ = arena_staging as fn(velo::VeloBuilder, u64) -> _;

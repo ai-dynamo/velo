@@ -15,6 +15,8 @@ use bytes::BytesMut;
 /// Each chunk arrives with an offset indicating where it belongs in the
 /// contiguous output. Implementations must handle writing the chunk at
 /// the correct position.
+// The lease API has no caller now. It goes with the lease handlers.
+#[allow(dead_code)]
 pub trait RendezvousWrite {
     /// Write a chunk at the given byte offset.
     ///
@@ -63,6 +65,8 @@ pub trait RendezvousWrite {
 /// The lifetime is the point: it borrows the destination mutably for as long as
 /// it exists, so the buffer cannot be read or written by anything else while a
 /// transfer into it is outstanding.
+// The lease API has no caller now. It goes with the lease handlers.
+#[allow(dead_code)]
 pub struct RdmaDestination<'a> {
     region_id: u64,
     offset: u64,
@@ -88,6 +92,8 @@ pub struct RdmaDestination<'a> {
     marker: std::marker::PhantomData<&'a mut [u8]>,
 }
 
+// The lease API has no caller now. It goes with the lease handlers.
+#[allow(dead_code)]
 impl RdmaDestination<'_> {
     /// Describe `buf`, and hand the transfer the reservation that keeps it
     /// out of the arena's free list.
@@ -201,31 +207,22 @@ impl RendezvousWrite for Vec<u8> {
     }
 }
 
-/// A [`RendezvousWrite`] destination cut from the RDMA arena, so a
-/// `get_into` lands the bytes without a copy.
+/// A buffer cut from this instance's RDMA arena, for a read to land its
+/// bytes in with no copy: [`Get::write_into`](crate::Get::write_into) and
+/// [`Take::write_into`](crate::Take::write_into).
 ///
 /// Obtained from [`Velo::alloc_pinned_writer`](crate::Velo::alloc_pinned_writer).
-/// It is the only destination that answers
-/// [`rdma_destination`](RendezvousWrite::rdma_destination) with `Some`, and it
-/// still implements the chunked path, so the same value works whichever way the
-/// owner answers.
+/// Only the instance that cut it can read into it. Another instance refuses
+/// it before any call, because region ids are numbered per instance.
 ///
-/// The copy is saved only on the instance that allocated it. Another
-/// instance in the same process treats it as ordinary memory: its GET lands
-/// in that instance's own arena and is copied once.
+/// Holding one holds arena space. Drop it, or take the buffer with
+/// [`into_inner`](Self::into_inner), once the bytes have been used.
 ///
-/// Holding one holds arena space; drop it or take the buffer with
-/// [`into_inner`](Self::into_inner) once the bytes have been consumed.
+/// # A dropped read keeps it until its GETs end
 ///
-/// # Dropping it does not cancel a transfer into it
-///
-/// If a `get_into` future is dropped while its transfer is outstanding, the
-/// transfer still completes — that is UCX's contract, not a choice — and the
-/// destination's arena space stays reserved until it does. What the writer holds
-/// is one claim among two; releasing it early is safe and simply does not free
-/// anything yet. The bytes may still change after the future is dropped, so a
-/// writer recovered from a cancelled transfer must be treated as having
-/// unspecified contents.
+/// UCX cannot recall a posted GET. A read whose future is dropped while a
+/// GET writes the writer keeps the writer until every GET has let go of
+/// it, and then frees it.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 pub struct PinnedWriter {
     buf: super::rdma::PinnedBuf,
@@ -235,6 +232,11 @@ pub struct PinnedWriter {
 impl PinnedWriter {
     pub(crate) fn new(buf: super::rdma::PinnedBuf) -> Self {
         Self { buf }
+    }
+
+    /// The arena buffer.
+    pub(crate) fn buf(&self) -> &super::rdma::PinnedBuf {
+        &self.buf
     }
 
     /// Length of the destination in bytes.

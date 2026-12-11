@@ -115,6 +115,21 @@ impl PinnedSlot {
         self.read_at(0, usize::try_from(self.remote.len).ok()?)
     }
 
+    /// Copy the whole staged range into the front of `dest`. False, and
+    /// nothing copied, when `dest` is shorter.
+    pub(crate) fn copy_into(&self, dest: &mut [u8]) -> bool {
+        let Ok(len) = usize::try_from(self.remote.len) else {
+            return false;
+        };
+        match (self.buf.get(..len), dest.get_mut(..len)) {
+            (Some(src), Some(dest)) => {
+                dest.copy_from_slice(src);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Reporting mode for [`DataMetadata`](super::protocol::DataMetadata).
     pub(crate) fn stage_mode(&self) -> StageMode {
         StageMode::Pinned

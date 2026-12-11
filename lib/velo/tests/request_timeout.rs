@@ -223,7 +223,7 @@ fn a_staged_send_created_outside_tokio_still_expires_on_its_owner() {
 ///
 /// A payload over the staging threshold does not travel in the request. The
 /// sender stages it, and the receiver fetches it with unary calls of its own
-/// to the sender (`_rv_acquire`, then `_rv_pull`) before the handler runs.
+/// to the sender (`_rv_attach`, then `_rv_chunk`) before the handler runs.
 /// Each of those calls holds one of the receiver's response slots until the
 /// sender answers. When the sender stalls, the caller's `.timeout` ends the
 /// call on the caller's side, but nothing ended the fetch: the receiver kept

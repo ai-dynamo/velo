@@ -17,7 +17,7 @@ use crate::discovery::PeerDiscovery;
 use crate::messenger::MessengerParts;
 use crate::observability::VeloMetrics;
 #[cfg(all(target_os = "linux", feature = "ucx"))]
-use crate::rendezvous::rdma::{PinnedBuf, RdmaError};
+use crate::rendezvous::rdma::RdmaError;
 use anyhow::Result;
 
 // ── Subsystem modules (each was previously a sibling crate) ────────────────
@@ -104,18 +104,13 @@ pub use crate::streaming::sender::StreamSender;
 // Rendezvous
 pub use crate::rendezvous::anchor::{AnchorBuf, DataAnchor, OwnedHandle};
 pub use crate::rendezvous::handle::{DataHandle, ParseHandleError};
-pub use crate::rendezvous::protocol::DataMetadata;
-pub use crate::rendezvous::store::RegisterOptions;
-pub use crate::rendezvous::write::RendezvousWrite;
+pub use crate::rendezvous::read::{Get, Take, TakeError};
+pub use crate::rendezvous::reader::ReadError;
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
+pub use crate::rendezvous::read::WriteIntoError;
+#[cfg(all(target_os = "linux", feature = "ucx"))]
 pub use crate::rendezvous::write::PinnedWriter;
-/// The registered `get_into` destination, and the capability that describes it.
-///
-/// `RdmaDestination` is unconditional so the [`RendezvousWrite`] trait has one
-/// shape in every build; only velo can construct one, so a build without the
-/// RDMA path simply never does.
-pub use crate::rendezvous::write::RdmaDestination;
 
 /// Configuration for TCP streaming transport.
 ///
@@ -1189,10 +1184,11 @@ impl Velo {
     /// can see it end, and a destroyed worker serves no GET. This order was
     /// checked over `UCX_TLS=tcp`.
     ///
-    /// A draining owner answers new acquires chunked. The pages stay mapped
-    /// until the last [`PinnedBuf`] cut from them is dropped, so a buffer held
-    /// across shutdown stays readable. An instance dropped without `shutdown`
-    /// runs the same teardown on its progress thread.
+    /// A draining owner answers new attaches with chunks. The pages stay
+    /// mapped until the last [`PinnedBuf`](crate::rendezvous::rdma::PinnedBuf)
+    /// cut from them is dropped, so a buffer held across shutdown stays
+    /// readable. An instance dropped without `shutdown` runs the same
+    /// teardown on its progress thread.
     ///
     /// # Called once, even from clones
     ///
@@ -1772,183 +1768,55 @@ impl Velo {
         self.inner.rendezvous_manager.renew(owned, ttl).await
     }
 
-    /// Stage data at this worker and return a [`DataHandle`].
-    ///
-    /// The handle encodes this worker's ID and a local slot ID. Pass it to
-    /// consumers via any channel (AM, event, typed message field).
-    /// Default refcount is 1.
-    pub fn register_data(&self, data: bytes::Bytes) -> DataHandle {
-        self.inner.rendezvous_manager.register_data(data)
+    /// A read of the payload `handle` names, which holds no reference of
+    /// its own. Set its options, then run it: see [`Get`].
+    pub fn get(&self, handle: DataHandle) -> Get {
+        Get::new(Arc::clone(&self.inner.rendezvous_manager), handle)
     }
 
-    /// Stage data with options (TTL, etc.) and return a [`DataHandle`].
-    pub fn register_data_with(&self, data: bytes::Bytes, opts: RegisterOptions) -> DataHandle {
-        self.inner.rendezvous_manager.register_data_with(data, opts)
+    /// A read of the payload `owned` names, which gives up the reference
+    /// once the bytes are confirmed. See [`Take`].
+    pub fn take(&self, owned: OwnedHandle) -> Take {
+        Take::new(Arc::clone(&self.inner.rendezvous_manager), owned)
     }
 
-    /// Stage data in the RDMA-registered arena, so consumers that can issue
-    /// an RDMA GET read it without a chunk round trip.
-    ///
-    /// # This never fails
-    ///
-    /// It returns a [`DataHandle`], not a `Result`, and that is the contract.
-    /// A full arena, a switched-off kill switch, an instance with no arena or
-    /// no UCX transport at all: each stages the data in plain memory instead
-    /// and records the reason on `velo_rendezvous_rdma_path_total`. Pinning is
-    /// a transfer optimisation, and a *staging* call that failed because the
-    /// arena was busy would push a fallback onto every caller.
-    ///
-    /// The slot is readable either way: a pinned slot still answers the chunked
-    /// path, so falling back changes how fast the data moves and never whether
-    /// it can be reached.
-    ///
-    /// # Cost
-    ///
-    /// One copy, always: the bytes are copied into registered memory here so a
-    /// peer's NIC can read them later, and the fallback copies them into a
-    /// `Bytes`. Zero-length data is staged in plain memory: there is nothing
-    /// for a GET to transfer.
-    pub async fn register_data_pinned(&self, data: &[u8]) -> DataHandle {
-        self.inner
-            .rendezvous_manager
-            .register_data_pinned(data)
-            .await
-    }
-
-    /// Query metadata about the data behind a handle (no lock acquired).
-    pub async fn metadata(&self, handle: DataHandle) -> Result<DataMetadata> {
-        self.inner.rendezvous_manager.metadata(handle).await
-    }
-
-    /// Pull data from a handle. Acquires a read lock on the owner side.
-    ///
-    /// Returns `(data, lease_id)`. The `lease_id` must be passed to
-    /// [`detach()`](Self::detach) or [`release()`](Self::release) when done.
-    ///
-    /// End the lease soon. The owner of a remote handle reaps a lease that
-    /// is held idle past its deadline, 30 s by default
-    /// ([`VeloBuilder::chunked_lease_timeout`]). The reap drops the owner's
-    /// own reference unless this instance took one with
-    /// [`ref_handle`](Self::ref_handle), so the owner's data can be freed.
-    pub async fn get(&self, handle: DataHandle) -> Result<(bytes::Bytes, u64)> {
-        self.inner.rendezvous_manager.get(handle).await
-    }
-
-    /// Pull data from a handle into registered memory, with no copy out.
-    ///
-    /// The zero-copy counterpart to [`get`](Self::get): where the owner answers
-    /// with an RDMA descriptor, the bytes land in the returned buffer written
-    /// by this instance's NIC and are never copied. Where it answers chunked —
-    /// a heap-staged slot, a payload under the threshold, a kill switch, an
-    /// owner without the RDMA path — the chunks are pulled and copied into an
-    /// arena buffer, so the return type does not depend on what the owner
-    /// decided.
-    ///
-    /// # Holding the buffer
-    ///
-    /// Dropping the [`PinnedBuf`] returns its space to the arena. Nothing else
-    /// is required and nothing is unregistered. Until then the space is out of
-    /// the arena, so hold it for as long as the bytes are being used and no
-    /// longer.
-    ///
-    /// The lease is a separate matter, and this does **not** hold it open for
-    /// you: the renewal ticker is scoped to the transfer, so a caller that
-    /// keeps the buffer past the lease deadline will find the owner has
-    /// force-released the lease, as [`get`](Self::get) describes. This holds
-    /// for an RDMA lease and a chunked one. Release it as soon as the transfer
-    /// is done — the returned buffer stays valid, because it is this
-    /// instance's memory.
+    /// A new handed-off reference to the payload `handle` names. It ends
+    /// `ttl` from now unless [`renew`](Self::renew) moves it, and a `ttl`
+    /// over a year is cut to a year. The payload stays staged while the
+    /// reference lives, also after its owner drops its [`DataAnchor`].
     ///
     /// # Errors
     ///
-    /// Everything [`get`](Self::get) can fail with, plus
-    /// [`RdmaError::NotConfigured`] when this instance has no arena to
-    /// allocate a destination from, and [`RdmaError::ArenaFull`] when the
-    /// arena has no room. Both apply to a purely local handle too, which still
-    /// needs somewhere pinned to copy into.
-    ///
-    /// # Cancellation
-    ///
-    /// Dropping this future does not stop the transfer. UCX has no way to
-    /// recall a submitted RMA operation, so the NIC keeps writing into the
-    /// destination until it is done; what the drop abandons is the
-    /// notification, not the work.
-    ///
-    /// Velo makes that safe: the destination's arena space is reserved by the
-    /// *transfer*, not by this future, so it is returned when the backend
-    /// finishes and never while a write is still landing in it. Without that
-    /// a cancelled transfer would silently overwrite whatever the arena handed
-    /// the space to next.
-    ///
-    /// The visible cost is that the space stays spoken for a little after the
-    /// cancellation. A caller that drops one of these and at once retries at
-    /// the same size can find a nearly full arena has no room, until the
-    /// abandoned transfer completes. That is the reservation working, not a
-    /// leak.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub async fn get_pinned(&self, handle: DataHandle) -> Result<(PinnedBuf, u64)> {
-        self.inner.rendezvous_manager.get_pinned(handle).await
+    /// When the payload is no longer staged, when its owner cannot be
+    /// reached, or when the handle names an owner that no longer runs.
+    pub async fn ref_handle(
+        &self,
+        handle: DataHandle,
+        ttl: std::time::Duration,
+    ) -> Result<OwnedHandle> {
+        self.inner.rendezvous_manager.add_ref(handle, ttl).await
     }
 
-    /// Allocate a registered [`get_into`](Self::get_into) destination, so an
-    /// RDMA transfer into it costs no copy at all.
+    /// Give up the reference `owned` without a read. A reference that has
+    /// ended already is not an error.
+    ///
+    /// # Errors
+    ///
+    /// When the owner cannot be reached, or when the handle names an owner
+    /// that no longer runs. The reference then ends at its deadline.
+    pub async fn release(&self, owned: OwnedHandle) -> Result<()> {
+        self.inner.rendezvous_manager.release_ref(owned).await
+    }
+
+    /// A buffer of `len` bytes cut from this instance's RDMA arena, for
+    /// [`Get::write_into`] and [`Take::write_into`].
+    ///
+    /// # Errors
+    ///
+    /// When this instance has no arena, or the arena has no room.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub async fn alloc_pinned_writer(&self, len: usize) -> Result<PinnedWriter, RdmaError> {
         self.inner.rendezvous_manager.alloc_pinned_writer(len).await
-    }
-
-    /// Pull data from a handle into an explicit destination buffer.
-    ///
-    /// Returns `lease_id`. End the lease soon, as for [`get`](Self::get).
-    pub async fn get_into(
-        &self,
-        handle: DataHandle,
-        dest: &mut impl RendezvousWrite,
-    ) -> Result<u64> {
-        self.inner.rendezvous_manager.get_into(handle, dest).await
-    }
-
-    /// Increment the refcount on a handle (for additional consumers).
-    pub async fn ref_handle(&self, handle: DataHandle) -> Result<()> {
-        self.inner.rendezvous_manager.ref_handle(handle).await
-    }
-
-    /// Release the read lock WITHOUT decrementing refcount.
-    /// The handle remains alive and can be `get()`-ed again.
-    pub async fn detach(&self, handle: DataHandle, lease_id: u64) -> Result<()> {
-        self.inner.rendezvous_manager.detach(handle, lease_id).await
-    }
-
-    /// Release the read lock AND decrement refcount.
-    /// Data is freed when both refcount and read_lock_count reach zero.
-    ///
-    /// This is the reader's call: it ends the lease that [`get`](Self::get)
-    /// returned. The owner drops its own reference with
-    /// [`unregister_data`](Self::unregister_data).
-    pub async fn release(&self, handle: DataHandle, lease_id: u64) -> Result<()> {
-        self.inner
-            .rendezvous_manager
-            .release(handle, lease_id)
-            .await
-    }
-
-    /// Drop the owner's reference to data this node staged.
-    ///
-    /// This is the owner's call. [`register_data`](Self::register_data) and
-    /// the other `register_data_*` calls give the owner one reference; this
-    /// gives it back. A reader ends its own lease with
-    /// [`release`](Self::release) or [`detach`](Self::detach) instead.
-    ///
-    /// If no reader holds a lease, the slot is freed now. Otherwise it is freed
-    /// when the last reader detaches or releases, or when its lease expires
-    /// and is reaped.
-    ///
-    /// Synchronous: it does not `await` and needs no tokio runtime, so an
-    /// owner can call it from `Drop`. Returns true if this call dropped the
-    /// owner's reference. A second call, or a handle this node did not stage
-    /// or no longer holds, does nothing and returns false.
-    pub fn unregister_data(&self, handle: DataHandle) -> bool {
-        self.inner.rendezvous_manager.unregister_data(handle)
     }
 
     /// The payload size above which this node stages a message through
@@ -2095,6 +1963,21 @@ impl Velo {
         store.get_total_len(id)
     }
 
+    /// What holds the payload this instance staged under `handle`, or
+    /// `None` once it is gone or when the owner would refuse `handle`.
+    ///
+    /// Exposed for tests only, for a test that checks which hold keeps a
+    /// payload: the owner's anchor, a handed-off reference, or a read's
+    /// attach.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub fn staged_holds(&self, handle: DataHandle) -> Option<test_helpers::StagedHolds> {
+        self.inner
+            .rendezvous_manager
+            .data_store()
+            .staged_holds(&handle)
+    }
+
     /// The lengths of every payload this instance holds staged, in no order.
     ///
     /// Exposed for tests only, for a test that cannot name the handles.
@@ -2153,22 +2036,6 @@ impl Velo {
     #[doc(hidden)]
     pub fn arm_rdma_hook(&self, hook: crate::rendezvous::RdmaTestHook) {
         self.inner.rendezvous_manager.arm_rdma_hook(hook);
-    }
-
-    /// Fetch a handle over a named transport, for tests without a staged send.
-    #[cfg(feature = "test-helpers")]
-    #[doc(hidden)]
-    pub async fn get_named(
-        &self,
-        handle: DataHandle,
-        transport: &str,
-    ) -> anyhow::Result<(bytes::Bytes, u64)> {
-        let (data, lease, _) = self
-            .inner
-            .rendezvous_manager
-            .get_within(handle, u64::MAX, None, Some(transport))
-            .await?;
-        Ok((data, lease))
     }
 
     // -----------------------------------------------------------------------

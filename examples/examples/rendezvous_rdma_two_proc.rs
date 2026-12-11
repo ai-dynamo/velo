@@ -18,8 +18,8 @@
 //! # What it demonstrates
 //!
 //! * **UCX is not the control plane.** Both instances register a TCP transport
-//!   *and* a UCX one. The acquire, the pull and the release are ordinary
-//!   messages; only the payload moves over UCX. That is the deployment the
+//!   *and* a UCX one. The attach and the done are ordinary messages. Only the
+//!   payload moves over UCX. That is the deployment the
 //!   eligibility rule was written for — a consumer offers the RDMA path because
 //!   UCX is *registered* for the owner, not because it is primary.
 //! * **Which path was actually taken.** Both sides print
@@ -168,14 +168,13 @@ async fn run(args: Args) -> Result<()> {
 async fn owner(args: Args) -> Result<()> {
     let (velo, registry) = build(args.size).await?;
 
-    // Staged in registered memory, so a capable consumer can read it with one
-    // GET. This never fails: when the arena has no room it stages in plain
-    // memory and the consumer pulls chunks instead.
-    let payload = pattern(args.size);
-    let handle = velo.register_data_pinned(&payload).await;
-    let staged_pinned = velo.metadata(handle).await?.pinned;
+    // Staged in the RDMA arena, so a capable consumer can read it with one
+    // GET. This never fails: when the arena has no room, the bytes stay on
+    // the heap and the consumer pulls chunks instead. The anchor holds the
+    // payload until this side drops it, after the consumer is done.
+    let anchor = velo.data_anchor(bytes::Bytes::from(pattern(args.size)));
     println!(
-        "owner: staged {} MiB, pinned={staged_pinned}, registered_bytes={}",
+        "owner: staged {} MiB, registered_bytes={}",
         args.size / (1024 * 1024),
         velo.rdma_registered_bytes()
     );
@@ -184,7 +183,7 @@ async fn owner(args: Args) -> Result<()> {
         &args.dir.join("owner.json"),
         &OwnerCard {
             peer: velo.peer_info(),
-            handle: handle.to_string(),
+            handle: anchor.handle().to_string(),
             size: args.size,
         },
     )?;
@@ -199,18 +198,19 @@ async fn owner(args: Args) -> Result<()> {
 
     println!("owner: {}", path_summary(&registry));
     // Read before shutting down, and asserted the same way the consumer does:
-    // the owner is the side that *decides* whether a descriptor goes out, so an
-    // owner that quietly answered chunked is exactly the failure this example
-    // exists to make visible.
+    // the owner is the side that *decides* whether an arena place goes out, so
+    // an owner that quietly answered chunked is exactly the failure this
+    // example exists to make visible.
     let served_rdma = path_count(&registry, "ok") > 0;
 
+    drop(anchor);
     velo.shutdown(ShutdownPolicy::Timeout(Duration::from_secs(30)))
         .await;
 
     if !served_rdma {
         bail!(
-            "the owner answered chunked rather than with a descriptor; see the reason label \
-             above"
+            "the owner answered chunked rather than with an arena place; see the reason \
+             label above"
         );
     }
     Ok(())
@@ -238,16 +238,15 @@ async fn consumer(args: Args) -> Result<()> {
     // arrives, so there is nothing to sleep for.
     tokio::time::timeout(
         RENDEZVOUS_TIMEOUT,
-        velo.wait_for_handler(owner_instance, "_rv_acquire"),
+        velo.wait_for_handler(owner_instance, "_rv_attach"),
     )
     .await
     .context("the owner's handler list never arrived")??;
 
     let handle: DataHandle = card.handle.parse()?;
     let started = Instant::now();
-    let (data, lease) = velo.get(handle).await?;
+    let data = velo.get(handle).bytes().await?;
     let elapsed = started.elapsed();
-    velo.release(handle, lease).await?;
 
     if data.len() != card.size {
         bail!("expected {} bytes, got {}", card.size, data.len());

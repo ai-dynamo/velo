@@ -444,10 +444,14 @@ pub(crate) enum RendezvousOp {
     /// Data retrieved (get/get_into).
     Get,
     /// Read lock released without decrementing refcount.
+    // The lease API has no caller now. It goes with the lease handlers.
+    #[allow(dead_code)]
     Detach,
     /// Read lock released and refcount decremented.
     Release,
     /// Metadata queried.
+    // The lease API has no caller now. It goes with the lease handlers.
+    #[allow(dead_code)]
     Metadata,
     /// Refcount incremented.
     Ref,

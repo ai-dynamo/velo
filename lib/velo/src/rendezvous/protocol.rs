@@ -220,6 +220,8 @@ pub enum AcquireResponse {
     },
 }
 
+// The lease API has no caller now. It goes with the lease handlers.
+#[allow(dead_code)]
 impl AcquireResponse {
     pub(crate) fn lease_id(&self) -> u64 {
         match *self {

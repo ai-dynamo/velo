@@ -9,10 +9,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tokio::sync::oneshot;
 use velo::ext::{PeerInfo, Transport, WorkerAddress};
 use velo::observability::VeloMetrics;
 use velo::observability::test_helpers::MetricSnapshot;
-use velo::{Handler, Velo};
+use velo::{DataHandle, Handler, OwnedHandle, ReadError, Velo};
 
 fn reply_reroutes(reg: &Registry) -> u64 {
     let mut total = 0;
@@ -77,7 +78,9 @@ async fn node_with_transports(transports: Vec<Arc<dyn Transport>>) -> Node {
 }
 
 /// When the receiver has the sender registered only on TCP, a staged call named
-/// on UDS must not fetch over TCP; the fetch fails on UDS instead.
+/// on UDS must not fetch over TCP. The fetch fails on UDS instead. The
+/// receiver's drop of the sender's reference is the one message TCP carries,
+/// so the sender frees the payload at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_staged_fetch_does_not_leave_a_named_route() {
     let dir = tempfile::tempdir().unwrap();
@@ -111,6 +114,10 @@ async fn a_staged_fetch_does_not_leave_a_named_route() {
                 .send()
                 .await,
         );
+        // The drop leaves from a detached task, so wait for the free.
+        while active_slots(&a.reg) != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     })
     .await;
     assert!(
@@ -120,8 +127,9 @@ async fn a_staged_fetch_does_not_leave_a_named_route() {
     assert_eq!(seen.a_to_b.get(&("uds".into(), "message".into())), Some(&1));
     assert_eq!(
         seen.b_to_a.get(&("tcp".into(), "message".into())),
-        None,
-        "TCP carried fetch requests for a staged UDS call. Result: {response:?}",
+        Some(&1),
+        "TCP carried more than the reference drop for a staged UDS call. Result: \
+         {response:?}",
     );
     shutdown([&a, &b]).await;
 }
@@ -203,8 +211,8 @@ async fn every_staged_frame_follows_the_call_route() {
     }
 }
 
-/// When the owner loses the requester's arrival transport after granting
-/// `_rv_acquire` and before answering `_rv_pull`, strict replies refuse to
+/// When the owner loses the reader's arrival transport after granting
+/// `_rv_attach` and before answering `_rv_chunk`, strict replies refuse to
 /// move the staged chunks onto TCP and return a short error reply instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn staged_bytes_do_not_reroute_after_the_owner_loses_the_named_route() {
@@ -227,9 +235,9 @@ async fn staged_bytes_do_not_reroute_after_the_owner_loses_the_named_route() {
         consumer_id,
         WorkerAddress::from_encoded(Bytes::from(filtered)),
     );
-    // The consumer's 1st outbound UDS message is `_rv_acquire` (which the owner
-    // grants on UDS) and its 2nd is `_rv_pull`. Drop UDS on the owner right
-    // before `_rv_pull` leaves the consumer so only `_rv_pull`'s strict reply
+    // The consumer's 1st outbound UDS message is `_rv_attach` (which the owner
+    // grants on UDS) and its 2nd is `_rv_chunk`. Drop UDS on the owner right
+    // before `_rv_chunk` leaves the consumer so only `_rv_chunk`'s strict reply
     // keeps the 300 KiB chunk off TCP.
     let owner_velo = owner.velo.clone();
     *consumer_uds.before_message.lock() = Some((
@@ -272,7 +280,7 @@ async fn staged_bytes_do_not_reroute_after_the_owner_loses_the_named_route() {
             .copied()
             .unwrap_or(0)
             >= 2,
-        "expected both _rv_acquire and _rv_pull on UDS: {:?}",
+        "expected both _rv_attach and _rv_chunk on UDS: {:?}",
         seen.b_to_a
     );
     let rerouted_bytes = response_bytes(&owner.reg, "tcp") - before;
@@ -352,11 +360,92 @@ async fn a_done_refused_at_admission_on_the_named_route_is_sent_again() {
     shutdown([&sender, &receiver]).await;
 }
 
-/// When the consumer loses its pinned route after `_rv_acquire`, `_rv_pull`
-/// fails without leaving the pinned route, and the cleanup detach takes one
-/// unrouted retry over the primary so the public lease is reclaimed.
+/// When the receiver of a named staged send loses the named route after
+/// `_rv_attach`, its chunk pull fails on that route. Its done and its
+/// `_rv_ref_drop` then go once more with no route, over TCP, so the sender
+/// frees the payload at once.
+///
+/// The wait is half the attach timeout and far below the hand-off timeout,
+/// so only those two calls can free the payload in time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lost_route_after_acquire_still_ends_the_public_lease() {
+async fn a_receiver_that_loses_the_named_route_ends_its_holds_over_the_primary() {
+    let dir = tempfile::tempdir().unwrap();
+    let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
+    let sender = node_with_transports(vec![transport(Kind::Tcp, &dir), uds.clone()]).await;
+    let receiver = node(&dir, &[Kind::Tcp, Kind::Uds]).await;
+    let sender_id = sender.velo.instance_id();
+    let receiver_id = receiver.velo.instance_id();
+    sender
+        .velo
+        .register_peer(receiver.velo.peer_info())
+        .unwrap();
+    receiver
+        .velo
+        .register_peer(sender.velo.peer_info())
+        .unwrap();
+    sender.velo.available_handlers(receiver_id).await.unwrap();
+    receiver.velo.available_handlers(sender_id).await.unwrap();
+
+    // The sender's next response over UDS answers the receiver's attach.
+    let info = sender.velo.peer_info();
+    let tcp = info.worker_address().get_entry("tcp").unwrap().unwrap();
+    let encoded = rmp_serde::to_vec(&BTreeMap::from([("tcp", tcp)])).unwrap();
+    let tcp_only_sender =
+        PeerInfo::new(sender_id, WorkerAddress::from_encoded(Bytes::from(encoded)));
+    let peer = receiver.velo.clone();
+    *uds.before_response.lock() = Some(Box::new(move || {
+        peer.register_peer(tcp_only_sender).unwrap();
+        assert_eq!(peer.peer_transports(sender_id), Some(vec!["tcp".into()]));
+    }));
+    let tcp_messages = || {
+        MetricSnapshot::from_registry(&receiver.reg).counter_sum(
+            "velo_transport_frames_total",
+            &[
+                ("transport", "tcp"),
+                ("direction", "outbound"),
+                ("message_type", "message"),
+            ],
+        )
+    };
+    let tcp_before = tcp_messages();
+
+    let reply = sender
+        .velo
+        .unary("echo_len")
+        .unwrap()
+        .transport("uds")
+        .raw_payload(Bytes::from(vec![0x3c; 300 * 1024]))
+        .instance(receiver_id)
+        .timeout(DEADLINE)
+        .send()
+        .await;
+    assert!(
+        reply.is_err(),
+        "the receiver read over a lost route: {reply:?}"
+    );
+    let freed = tokio::time::timeout(Duration::from_secs(5), async {
+        while active_slots(&sender.reg) != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let on_tcp = tcp_messages() - tcp_before;
+    shutdown([&sender, &receiver]).await;
+    assert!(freed.is_ok(), "the sender kept the payload");
+    assert_eq!(
+        on_tcp, 2.0,
+        "the done and the reference drop must each go once over TCP"
+    );
+}
+
+/// When the reader loses its pinned route after `_rv_attach`, the
+/// `_rv_chunk` pull fails without leaving the route, and the done takes one
+/// unrouted retry over the primary, so the attach ends at once.
+///
+/// The wait for the attach to end is half the owner's attach timeout, so
+/// only the done can end it in time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_route_after_attach_still_ends_the_attach() {
     let dir = tempfile::tempdir().unwrap();
     let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
     let owner = node_with_transports(vec![transport(Kind::Tcp, &dir), uds.clone()]).await;
@@ -377,47 +466,56 @@ async fn a_lost_route_after_acquire_still_ends_the_public_lease() {
     }));
 
     let before_tcp_resp = response_bytes(&owner.reg, "tcp");
-    let data = Bytes::from(vec![7; 300 * 1024]);
-    let handle = owner.velo.register_data(data.clone());
-    let mut fetched = false;
+    let anchor = owner.velo.data_anchor(Bytes::from(vec![7; 300 * 1024]));
+    let handle = anchor.handle();
+    let mut result = None;
     let seen = traffic(&consumer.reg, &owner.reg, async {
-        let result = tokio::time::timeout(DEADLINE, consumer.velo.get(handle))
-            .await
-            .expect("get reached no result before its deadline");
-        if let Ok((bytes, _)) = result {
-            assert!(bytes == data);
-            fetched = true;
-        }
+        result = Some(
+            tokio::time::timeout(DEADLINE, consumer.velo.get(handle).bytes())
+                .await
+                .expect("get reached no result before its deadline"),
+        );
     })
     .await;
+    let result = result.unwrap();
+    assert!(
+        matches!(result, Err(ReadError::Transport { .. })),
+        "the pull must fail on the lost route: {result:?}"
+    );
     assert_eq!(seen.a_to_b.get(&("uds".into(), "message".into())), Some(&1));
-    // the one unrouted detach; payload frames never leave the pinned route
+    // The one unrouted done. No chunk pull leaves the pinned route.
     assert_eq!(
         seen.a_to_b.get(&("tcp".into(), "message".into())),
         Some(&1),
-        "expected only the one unrouted detach on TCP; payload returned: {fetched}",
+        "expected only the one unrouted done on TCP",
     );
     assert!(
         response_bytes(&owner.reg, "tcp") - before_tcp_resp < 1024,
         "owner-to-consumer TCP response bytes exceeded 1024"
     );
-    assert!(!fetched);
-    assert!(owner.velo.unregister_data(handle));
-    // `traffic` returns when the owner has counted the detach frame in, and
-    // that is before `_rv_detach` runs. So wait for the slot to go.
-    let deadline = tokio::time::Instant::now() + DEADLINE;
-    while owner.velo.metadata(handle).await.is_ok() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "undeliverable detach left a live slot after unregister_data"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        while owner
+            .velo
+            .staged_holds(handle)
+            .is_some_and(|held| held.attaches != 0)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the undeliverable done left the attach");
+    let held = owner
+        .velo
+        .staged_holds(handle)
+        .expect("the anchor holds the payload");
+    assert!(held.owner, "the done took the owner's hold: {held:?}");
+    drop(anchor);
+    assert_eq!(owner.velo.staged_payload_len(handle), None);
     shutdown([&owner, &consumer]).await;
 }
 
 /// An unnamed `get` is not strict, so when the owner loses the arrival
-/// transport during `_rv_acquire`, the reply falls back to the owner's primary
+/// transport during `_rv_attach`, the reply falls back to the owner's primary
 /// transport and the transfer succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unnamed_get_whose_owner_loses_the_arrival_transport_is_answered_over_the_primary() {
@@ -446,8 +544,8 @@ async fn an_unnamed_get_whose_owner_loses_the_arrival_transport_is_answered_over
     }));
 
     let data = Bytes::from(vec![0xab; 300 * 1024]);
-    let handle = owner.velo.register_data(data.clone());
-    let (fetched, lease) = tokio::time::timeout(DEADLINE, consumer.velo.get(handle))
+    let anchor = owner.velo.data_anchor(data.clone());
+    let fetched = tokio::time::timeout(DEADLINE, consumer.velo.get(anchor.handle()).bytes())
         .await
         .expect("get timed out")
         .expect("unnamed get must succeed via primary fallback");
@@ -456,11 +554,11 @@ async fn an_unnamed_get_whose_owner_loses_the_arrival_transport_is_answered_over
         reply_reroutes(&owner.reg) >= 1,
         "expected at least one reply reroute on owner"
     );
-    consumer.velo.detach(handle, lease).await.unwrap();
+    drop(anchor);
     shutdown([&owner, &consumer]).await;
 }
 
-/// When a strict acquire reply is refused with `NotServedByPeer` and the
+/// When a strict attach reply is refused with `NotServedByPeer` and the
 /// ordinary fallback transport is tiny (32 B), `send_refused_reply` cuts the
 /// replacement error text to fit the fallback transport so the caller fails
 /// at once instead of hanging.
@@ -495,14 +593,15 @@ async fn a_strict_refusal_is_answered_within_a_small_fallback() {
     }));
 
     let len = 300 * 1024;
-    let handle = owner.velo.register_data(Bytes::from(vec![0xab; len]));
+    let anchor = owner.velo.data_anchor(Bytes::from(vec![0xab; len]));
     let _error = tokio::time::timeout(
         Duration::from_secs(2),
-        consumer.velo.get_named(handle, "uds"),
+        consumer.velo.get(anchor.handle()).transport("uds").bytes(),
     )
     .await
-    .expect("get_named timed out")
-    .expect_err("get_named must fail when strict acquire reply is refused");
+    .expect("the named get timed out")
+    .expect_err("the named get must fail when the strict attach reply is refused");
+    drop(anchor);
     shutdown([&owner, &consumer]).await;
 }
 
@@ -557,71 +656,95 @@ async fn a_peer_learned_by_hello_keeps_its_routed_fetch_support() {
     shutdown([&a, &b]).await;
 }
 
-/// Cancelling a public `get` after it has learned its lease id (while a chunk
-/// pull is in flight) drops the armed `LeaseGuard` and ends the lease on the
-/// owner.
+/// Holds the owner's first chunk answer until the returned sender lets it
+/// go. The receiver fires once the answer is held.
+fn hold_first_chunk(uds: &CappedUds) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (reached, started) = oneshot::channel();
+    let (resume, pause) = std::sync::mpsc::channel::<()>();
+    *uds.hold_chunk.lock() = Some(Box::new(move || {
+        reached.send(()).unwrap();
+        pause.recv_timeout(Duration::from_secs(8)).unwrap();
+    }));
+    (started, resume)
+}
+
+/// Whether the attaches on `handle` reach `count` within half the owner's
+/// attach timeout, so that no attach can expire in the wait.
+async fn attaches_reach(owner: &Node, handle: DataHandle, count: usize) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner
+            .velo
+            .staged_holds(handle)
+            .is_some_and(|held| held.attaches != count)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// A `get` cancelled while a chunk pull is in flight ends its attach with an
+/// abandoned done, and the owner's hold stays.
+///
+/// The read's task outlives the caller. It takes the held chunk answer, sees
+/// that the caller left, and sends the done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_get_cancelled_during_a_pull_ends_its_lease() {
+async fn a_get_cancelled_during_a_pull_ends_its_attach() {
     let dir = tempfile::tempdir().unwrap();
     let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
     let owner = node_with_transports(vec![uds.clone()]).await;
     let reader = node(&dir, &[Kind::Uds]).await;
     owner.velo.register_peer(reader.velo.peer_info()).unwrap();
     reader.velo.register_peer(owner.velo.peer_info()).unwrap();
-    let handle = owner.velo.register_data(Bytes::from(vec![1; 300 * 1024]));
-    let (reached, started) = tokio::sync::oneshot::channel();
-    let (resume, pause) = std::sync::mpsc::channel();
-    *uds.hold_chunk.lock() = Some(Box::new(move || {
-        reached.send(()).unwrap();
-        pause.recv_timeout(Duration::from_secs(8)).unwrap();
-    }));
+    let anchor = owner.velo.data_anchor(Bytes::from(vec![1; 300 * 1024]));
+    let handle = anchor.handle();
+    let (started, resume) = hold_first_chunk(&uds);
     let client = reader.velo.clone();
-    let read = tokio::spawn(async move { client.get(handle).await });
+    let read = tokio::spawn(async move { client.get(handle).bytes().await });
     tokio::time::timeout(DEADLINE, started)
         .await
         .unwrap()
         .unwrap();
+    assert!(attaches_reach(&owner, handle, 1).await);
     read.abort();
     assert!(read.await.unwrap_err().is_cancelled());
     resume.send(()).unwrap();
-    assert!(owner.velo.unregister_data(handle));
-    let removed = tokio::time::timeout(DEADLINE, async {
-        while owner.velo.metadata(handle).await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .is_ok();
+    let ended = attaches_reach(&owner, handle, 0).await;
+    let held = owner.velo.staged_holds(handle);
     shutdown([&owner, &reader]).await;
+    assert!(ended, "the attach outlived a get cancelled during a pull");
     assert!(
-        removed,
-        "owner retained the lease after the reader dropped get during pull"
+        held.is_some_and(|held| held.owner),
+        "the abandoned done took the owner's hold: {held:?}"
     );
 }
 
-/// Cancelling a public `get_into` after it has learned its lease id (while a
-/// chunk pull is in flight) drops the armed `LeaseGuard` and ends the lease on
-/// the owner.
+/// A `take` cancelled while a chunk pull is in flight sends an abandoned
+/// done, so its attach ends and its reference stays. A later take with the
+/// same reference reads the bytes and frees the payload.
+///
+/// The payload is two chunks, so the read's task sees that the caller left
+/// before it pulls the second one. The `get` test above has one chunk, and
+/// sees it after the last one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_get_into_cancelled_during_a_pull_ends_its_lease() {
+async fn a_take_cancelled_during_a_pull_keeps_its_reference() {
     let dir = tempfile::tempdir().unwrap();
     let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
     let owner = node_with_transports(vec![uds.clone()]).await;
     let reader = node(&dir, &[Kind::Uds]).await;
     owner.velo.register_peer(reader.velo.peer_info()).unwrap();
     reader.velo.register_peer(owner.velo.peer_info()).unwrap();
-    let handle = owner.velo.register_data(Bytes::from(vec![1; 300 * 1024]));
-    let (reached, started) = tokio::sync::oneshot::channel();
-    let (resume, pause) = std::sync::mpsc::channel();
-    *uds.hold_chunk.lock() = Some(Box::new(move || {
-        reached.send(()).unwrap();
-        pause.recv_timeout(Duration::from_secs(8)).unwrap();
-    }));
+    let data = Bytes::from(vec![1; 600 * 1024]);
+    let anchor = owner.velo.data_anchor(data.clone());
+    let handle = anchor.handle();
+    // Two copies of one reference: the cancelled take consumes the first.
+    let wire = anchor.hand_off(Duration::from_secs(3600)).into_wire();
+    drop(anchor);
+    let (started, resume) = hold_first_chunk(&uds);
     let client = reader.velo.clone();
-    let read = tokio::spawn(async move {
-        let mut dest = Vec::new();
-        client.get_into(handle, &mut dest).await
-    });
+    let owned = OwnedHandle::from_wire(&wire).unwrap();
+    let read = tokio::spawn(async move { client.take(owned).bytes().await });
     tokio::time::timeout(DEADLINE, started)
         .await
         .unwrap()
@@ -629,17 +752,29 @@ async fn a_get_into_cancelled_during_a_pull_ends_its_lease() {
     read.abort();
     assert!(read.await.unwrap_err().is_cancelled());
     resume.send(()).unwrap();
-    assert!(owner.velo.unregister_data(handle));
-    let removed = tokio::time::timeout(DEADLINE, async {
-        while owner.velo.metadata(handle).await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(
+        attaches_reach(&owner, handle, 0).await,
+        "the attach outlived a take cancelled during a pull"
+    );
+    let held = owner
+        .velo
+        .staged_holds(handle)
+        .expect("the reference holds the payload");
+    assert_eq!((held.owner, held.refs), (false, 1), "{held:?}");
+
+    let spare = OwnedHandle::from_wire(&wire).unwrap();
+    let bytes = tokio::time::timeout(DEADLINE, reader.velo.take(spare).bytes())
+        .await
+        .expect("the second take timed out")
+        .expect("the reference survived the cancelled take");
+    assert!(bytes == data);
+    // A take by chunks replies before its done leaves, so wait for the free.
+    let freed = tokio::time::timeout(DEADLINE, async {
+        while owner.velo.staged_payload_len(handle).is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
-    .await
-    .is_ok();
+    .await;
     shutdown([&owner, &reader]).await;
-    assert!(
-        removed,
-        "owner retained the lease after the reader dropped get_into during pull"
-    );
+    assert!(freed.is_ok(), "the confirmed take left the payload");
 }

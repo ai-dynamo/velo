@@ -243,6 +243,27 @@ pub(crate) struct AttachTerms {
     pub(crate) rdma: bool,
 }
 
+/// What holds a staged anchor, as [`Velo::staged_holds`] reports it. For
+/// tests only.
+///
+/// [`Velo::staged_holds`]: crate::Velo::staged_holds
+#[cfg(feature = "test-helpers")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StagedHolds {
+    /// The anchor's length, in bytes.
+    pub len: u64,
+    /// The bytes sit in this instance's arena.
+    pub in_arena: bool,
+    /// The owner still holds its reference: its `DataAnchor` lives.
+    pub owner: bool,
+    /// Handed-off references, live or past their deadline.
+    pub refs: usize,
+    /// Attaches, live or past their deadline.
+    pub attaches: usize,
+}
+
 /// An anchor a new attach may name, as the owner's handler sees it before it
 /// sizes its answer.
 pub(crate) struct AnchorView {
@@ -895,6 +916,28 @@ impl DataStore {
             .get(&handle.id())
             .filter(|anchor| anchor.len == handle.len())
             .map(|anchor| anchor.len)
+    }
+
+    /// What holds the anchor `handle` names, while any hold keeps it.
+    /// `None` once it is freed, or when the owner would refuse `handle`.
+    #[cfg(feature = "test-helpers")]
+    pub(crate) fn staged_holds(&self, handle: &DataHandle) -> Option<StagedHolds> {
+        self.check_owner(handle).ok()?;
+        let anchor = self.anchors.get(&handle.id())?;
+        if anchor.len != handle.len() {
+            return None;
+        }
+        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        let in_arena = matches!(*anchor.body, SlotBody::Pinned(_));
+        #[cfg(not(all(target_os = "linux", feature = "ucx")))]
+        let in_arena = false;
+        Some(StagedHolds {
+            len: anchor.len,
+            in_arena,
+            owner: anchor.owner_ref,
+            refs: anchor.refs.len(),
+            attaches: anchor.attaches.len(),
+        })
     }
 
     /// The lengths of every anchor this store holds, in no order.
