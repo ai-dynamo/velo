@@ -1147,7 +1147,7 @@ async fn a_full_arena_stages_on_the_heap_and_is_read_chunked() {
 
 /// `.pinned()` hands back the registered buffer the NIC wrote into.
 #[tokio::test(flavor = "multi_thread")]
-async fn get_pinned_returns_the_bytes_without_a_copy_out() {
+async fn a_pinned_read_returns_the_bytes_without_a_copy_out() {
     let pair = Pair::new().await;
 
     let payload = pattern(512 * 1024);
@@ -1172,7 +1172,7 @@ async fn get_pinned_returns_the_bytes_without_a_copy_out() {
 /// `Destination` before any call to the owner. It once read the payload
 /// chunked first and then failed with a message a caller could not match.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_remote_get_pinned_without_an_arena_fails_with_not_configured() {
+async fn a_remote_pinned_read_without_an_arena_is_refused_before_any_call() {
     let pair = Pair::with_incapable_consumer().await;
     let anchor = stage(&pair.owner, &pattern(4096));
     let calls = inbound_messages(&pair.owner, "ucx");
@@ -1196,7 +1196,7 @@ async fn a_remote_get_pinned_without_an_arena_fails_with_not_configured() {
 /// `write_into` a [`PinnedWriter`] lands the read in the caller's own
 /// registered memory, with no copy at any point.
 #[tokio::test(flavor = "multi_thread")]
-async fn get_into_a_pinned_writer_takes_the_zero_copy_path() {
+async fn write_into_a_pinned_writer_takes_the_zero_copy_path() {
     let pair = Pair::new().await;
 
     let payload = pattern(768 * 1024);
