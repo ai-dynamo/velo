@@ -46,7 +46,7 @@ let handle = anchor.handle();
 
 - `build` maps the arena, so a transparent send takes the RDMA path from the first one. A staging call at startup to map the first arena is no longer needed.
 - A transparent send that stages its payload now copies it into the arena inside `send_message`, which is synchronous. Before, a process that staged only transparent sends had no arena, and it kept the `Bytes` with no copy. On one host with the source in cache, the copy took 10 µs at 1 MiB and 2.33 ms at 64 MiB (see [Holds against leases on one host](../operations/rdma-performance.md#holds-against-leases-on-one-host)).
-- Each instance faults its whole arena in at build: 64 MiB of resident memory by default, and locked memory on an RDMA NIC. Size it with `rdma_arena_bytes`, and give a process that runs many instances a smaller arena.
-- A payload that the arena has no room for is staged on the heap and read chunked. See [the limitation](../appendix/limitations.md#a-payload-larger-than-the-arenas-free-room-is-read-chunked).
+- Each instance faults its whole arena in at build, with its reserve of bounce buffers: 72 MiB of resident memory by default, and locked memory on an RDMA NIC. Size it with `rdma_arena_bytes`, and give a process that runs many instances a smaller arena.
+- A payload that the arena has no room for is staged on the heap, and moves through bounce buffers. See [the limitation](../appendix/limitations.md#a-payload-larger-than-the-arenas-free-room-moves-through-bounce-buffers).
 - Shutdown no longer copies pinned slots to the heap. A `PinnedBuf` held across shutdown stays readable until it drops.
 - `velo_rdma_registrations_total` has no `external` kind. `velo_rdma_arena_bytes{tier}` and `velo_rdma_arena_huge_page_bytes` are new.

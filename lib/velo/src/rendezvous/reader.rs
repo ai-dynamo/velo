@@ -35,6 +35,11 @@
 //! good only if the owner answers that the attach was alive. A failed GET
 //! reads every byte again by chunks, under the same attach.
 //!
+//! An owner whose anchor is on the heap can answer with a bounce place: the
+//! reader asks it to fill its bounce buffers, one chunk at a time, and GETs
+//! each chunk from there. A destination with no room takes the GETs through
+//! this instance's own bounce buffers. See `bounce`.
+//!
 //! # Renewals
 //!
 //! From its grant until its done, an attach is renewed by the instance's

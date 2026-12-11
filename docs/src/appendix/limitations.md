@@ -258,13 +258,15 @@ emulation can be turned back on. The test
 `software_get_aborts_an_owner_whose_puller_vanishes` in
 `lib/velo/src/transports/ucx/tests.rs` fails when that happens.
 
-## A payload larger than the arena's free room is read chunked
+## A payload larger than the arena's free room moves through bounce buffers
 
 **What happens.** `data_anchor` and a transparent send stage a payload on the
-heap when the arena has no room for it, and a peer reads it chunked. The
-owner counts `pool_exhausted`. A reader whose arena has no room for the
-payload offers no RDMA and reads it chunked, and counts `pool_exhausted`
-too.
+heap when the arena has no room for it. The owner counts `pool_exhausted`. A
+peer reads the payload through the owner's bounce buffers, at the cost of a
+`_rv_fill` round trip and a copy on the owner for each chunk. A reader whose
+arena has no room reads through its own bounce buffers, with a copy of each
+byte. A side that needs a bounce buffer and has none free, or has them off,
+moves the payload by chunks and counts `pool_exhausted`.
 
 **When.** The payload is larger than `arena_bytes` (64 MiB by default), or
 larger than the room that live anchors and buffers leave in the arena.
@@ -275,7 +277,8 @@ the empty ones could unmap an arena under a late GET. See
 
 **Workaround.** Raise `VeloBuilder::rdma_arena_bytes`, within
 `registered_bytes_budget` and the memlock limit. Drop anchors, and release
-references, as soon as their readers are done.
+references, as soon as their readers are done. When many such reads run at
+once, raise `rdma_bounce_reserve_bytes` or `rdma_bounce_temporary_bytes`.
 
 **Lifted by.** A registration of its own for a large object, deregistered
 only when no reader can reach it.
