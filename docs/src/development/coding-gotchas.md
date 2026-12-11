@@ -50,6 +50,16 @@ again after the call that can change it.
   hung, the caller's `_hello` registered it again. The lookup ran out and
   dropped a reply that had a route, and a discovery refusal did the same. Read
   the table again before acting on the failure.
+- A check made before a wait is stale after it. A named send checked that the
+  peer can fetch a staged payload on its route, then waited for a response
+  slot. The peer was forgotten and registered again with a bare record during
+  the wait, which removed the capability. The send staged anyway, and sent a
+  handle that the peer could not fetch. Check where the act happens:
+  `send_message` checks again where the payload stages, so the fast path, a
+  slot wait, and the slow path's handshake all meet the check. To test it,
+  take every slot, start the send, register the peer again, then free the
+  slots
+  (`transports::choice::messenger_tests::a_queued_named_send_uses_the_current_routed_fetch_capability`).
 - A list of due items is stale when each item is acted on. A sweep listed
   the expired leases, then reaped each. A renewal between the two moved the
   deadline and returned true, and the lease was reaped anyway. The hold
