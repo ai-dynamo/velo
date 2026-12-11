@@ -97,11 +97,21 @@ pub(crate) const DEFAULT_RECEIPT_WINDOW: Duration = Duration::from_secs(30);
 /// builder sets another timeout.
 pub(crate) const DEFAULT_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long an attach lives, and how long its receipt is kept.
+/// The deadline of a staged message's reference when its send has none,
+/// unless the builder sets another.
+pub(crate) const DEFAULT_HANDOFF_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The shortest attach timeout. The reader renews at 30% of it, so a shorter
+/// one would renew faster than a round trip on a loaded host.
+pub(crate) const MIN_ATTACH_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long an attach lives, how long its receipt is kept, and the deadline
+/// of a staged message's reference when its send has none.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HoldTimeouts {
     pub(crate) attach: Duration,
     pub(crate) receipt_window: Duration,
+    pub(crate) handoff: Duration,
 }
 
 impl Default for HoldTimeouts {
@@ -109,6 +119,7 @@ impl Default for HoldTimeouts {
         Self {
             attach: DEFAULT_ATTACH_TIMEOUT,
             receipt_window: DEFAULT_RECEIPT_WINDOW,
+            handoff: DEFAULT_HANDOFF_TIMEOUT,
         }
     }
 }
@@ -190,8 +201,9 @@ impl SlotBody {
         }
     }
 
-    /// Copy the whole body out.
-    fn to_bytes(&self) -> Option<Bytes> {
+    /// The whole body: the same `Bytes` for heap bytes, a copy of arena
+    /// bytes.
+    pub(crate) fn to_bytes(&self) -> Option<Bytes> {
         match self {
             Self::InMemory(data) => Some(data.clone()),
             #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -471,6 +483,8 @@ pub struct DataStore {
     receipt_window: Duration,
     /// How long an attach lives without a renewal or a chunk pull.
     attach_timeout: Duration,
+    /// The deadline of a staged message's reference when its send has none.
+    handoff_timeout: Duration,
     /// References and attaches with a deadline, by the bucket of that
     /// deadline. Times come from `clock`.
     hold_wheel: DeadlineWheel<holds::HoldKey>,
@@ -597,6 +611,7 @@ impl DataStore {
             receipts: holds::Receipts::default(),
             receipt_window: DEFAULT_RECEIPT_WINDOW,
             attach_timeout: DEFAULT_ATTACH_TIMEOUT,
+            handoff_timeout: DEFAULT_HANDOFF_TIMEOUT,
             hold_wheel: DeadlineWheel::new(),
             clock: holds::Clock::default(),
             cutoff: std::sync::OnceLock::new(),
@@ -657,8 +672,9 @@ impl DataStore {
 
     /// This store, with `timeouts` for its attaches and receipts.
     pub(crate) fn with_hold_timeouts(mut self, timeouts: HoldTimeouts) -> Self {
-        self.attach_timeout = timeouts.attach;
+        self.attach_timeout = timeouts.attach.max(MIN_ATTACH_TIMEOUT);
         self.receipt_window = timeouts.receipt_window;
+        self.handoff_timeout = timeouts.handoff;
         self
     }
 

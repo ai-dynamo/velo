@@ -37,6 +37,7 @@ use velo::discovery::{PeerDiscovery, ServiceDiscovery, ServiceEvent};
 use velo::PinnedWriter;
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 use velo::rendezvous::rdma::{PinnedBuf, RdmaConfig, RdmaPoolConfig, RdmaRendezvousConfig};
+use velo::{AnchorBuf, DataAnchor, OwnedHandle};
 use velo::{DataHandle, RdmaDestination, RendezvousWrite};
 
 // Metrics, at its one path.
@@ -69,6 +70,22 @@ fn velo_methods(velo: &velo::Velo, handle: DataHandle) -> (bool, usize, usize) {
 
 /// Staging in the RDMA arena, which replaced the caller's own regions in
 /// 0.23.0. The arena's size is the one pool field left besides the budget.
+fn owner_methods(
+    velo: &velo::Velo,
+    builder: velo::VeloBuilder,
+) -> (DataAnchor, AnchorBuf, velo::VeloBuilder) {
+    let second = std::time::Duration::from_secs(1);
+    let anchor = velo.data_anchor(bytes::Bytes::new());
+    let owned: OwnedHandle = anchor.hand_off(second);
+    drop(velo.renew(&owned, second));
+    let _ = OwnedHandle::from_wire(&owned.into_wire());
+    let builder = builder
+        .rendezvous_attach_timeout(second)
+        .rendezvous_receipt_window(second)
+        .rendezvous_handoff_timeout(second);
+    (anchor, velo.data_anchor_buf(4), builder)
+}
+
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 fn arena_staging(builder: velo::VeloBuilder, bytes: u64) -> (velo::VeloBuilder, RdmaPoolConfig) {
     let pool = RdmaPoolConfig {
@@ -82,6 +99,7 @@ fn arena_staging(builder: velo::VeloBuilder, bytes: u64) -> (velo::VeloBuilder, 
 fn consumer_paths_resolve() {
     let _ = ticket_fields as fn(&StreamOpenTicket) -> _;
     let _ = velo_methods as fn(&velo::Velo, DataHandle) -> _;
+    let _ = owner_methods as fn(&velo::Velo, velo::VeloBuilder) -> _;
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     let _ = arena_staging as fn(velo::VeloBuilder, u64) -> _;
 

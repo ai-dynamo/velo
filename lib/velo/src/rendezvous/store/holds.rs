@@ -334,6 +334,7 @@ impl DataStore {
     /// Stage `body` as a new anchor that the owner holds, and return its
     /// handle.
     pub(crate) fn insert_anchor(&self, body: SlotBody) -> DataHandle {
+        let started = Instant::now();
         let id = new_anchor_id();
         let len = body.total_len();
         // Counted in before the insert, so a free on another thread cannot
@@ -351,6 +352,17 @@ impl DataStore {
                 attaches: HashMap::new(),
             },
         );
+        if let Some(m) = &self.metrics {
+            m.record_rendezvous_operation(
+                crate::observability::RendezvousOp::Register,
+                crate::observability::HandlerOutcome::Success,
+                started.elapsed(),
+            );
+            m.record_rendezvous_bytes(
+                crate::observability::RendezvousOp::Register,
+                usize::try_from(len).unwrap_or(usize::MAX),
+            );
+        }
         DataHandle::new(self.owner(), id, len)
     }
 
@@ -857,6 +869,11 @@ impl DataStore {
     /// How long the receipt of an ended attach is kept.
     pub(crate) fn receipt_window(&self) -> Duration {
         self.receipt_window
+    }
+
+    /// The deadline of a staged message's reference when its send has none.
+    pub(crate) fn handoff_timeout(&self) -> Duration {
+        self.handoff_timeout
     }
 
     /// Anchors this store holds.

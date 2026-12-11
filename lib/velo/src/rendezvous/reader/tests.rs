@@ -1165,10 +1165,7 @@ async fn a_renewal_reply_held_at_the_owner_cannot_revive_its_attach() {
 async fn lossy_pair() -> (Pair, Arc<Capped>) {
     let owner = crate::Velo::builder()
         .add_transport(tcp_transport())
-        .hold_timeouts(
-            crate::rendezvous::store::DEFAULT_ATTACH_TIMEOUT,
-            SHORT_WINDOW,
-        )
+        .rendezvous_receipt_window(SHORT_WINDOW)
         .build()
         .await
         .unwrap();
@@ -2713,10 +2710,7 @@ mod over_ucx {
         let owner = crate::Velo::builder()
             .add_ucx_transport(ucx_transport())
             .rdma_arena_bytes(ARENA)
-            .hold_timeouts(
-                crate::rendezvous::store::DEFAULT_ATTACH_TIMEOUT,
-                receipt_window,
-            )
+            .rendezvous_receipt_window(receipt_window)
             .build()
             .await
             .expect("build velo");

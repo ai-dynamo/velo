@@ -156,32 +156,68 @@ impl FromStr for DataHandle {
     type Err = ParseHandleError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(ParseHandleError::Legacy(text.to_string()));
-        }
-        let malformed = || ParseHandleError::Malformed(text.to_string());
-        let mut parts = text
-            .strip_prefix(TEXT_PREFIX)
-            .ok_or_else(malformed)?
-            .split('.');
-        let (Some(owner), Some(id), Some(len), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return Err(malformed());
-        };
-        // `Uuid::try_parse` takes four forms; the text form has one.
-        let uuid = |hex: &str| {
-            (hex.len() == 32)
-                .then(|| Uuid::try_parse(hex).ok())
-                .flatten()
-                .ok_or_else(malformed)
-        };
-        let len = (!len.starts_with('+'))
-            .then(|| len.parse::<u64>().ok())
-            .flatten()
-            .ok_or_else(malformed)?;
-        Ok(Self::new(InstanceId::from(uuid(owner)?), uuid(id)?, len))
+        parse_text(text, TEXT_PREFIX, false).map(|(handle, _)| handle)
     }
+}
+
+/// The text form of a handed-off reference: the handle's fields, then the
+/// reference's id, after a prefix of its own.
+const OWNED_TEXT_PREFIX: &str = "o1.";
+
+/// The text form of a handed-off reference to `handle`.
+pub(crate) fn owned_text(handle: &DataHandle, ref_id: Uuid) -> String {
+    format!(
+        "{OWNED_TEXT_PREFIX}{}.{}.{}.{}",
+        handle.owner.as_uuid().simple(),
+        handle.id.simple(),
+        handle.len,
+        ref_id.simple()
+    )
+}
+
+/// Read the text form of a handed-off reference.
+pub(crate) fn parse_owned_text(text: &str) -> Result<(DataHandle, Uuid), ParseHandleError> {
+    let (handle, ref_id) = parse_text(text, OWNED_TEXT_PREFIX, true)?;
+    let ref_id = ref_id.ok_or_else(|| ParseHandleError::Malformed(text.to_string()))?;
+    Ok((handle, ref_id))
+}
+
+/// Parse `<prefix><owner>.<id>.<len>`, with `.<ref>` after it when
+/// `with_ref`. An all-digit text is a velo 0.22 handle.
+fn parse_text(
+    text: &str,
+    prefix: &str,
+    with_ref: bool,
+) -> Result<(DataHandle, Option<Uuid>), ParseHandleError> {
+    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ParseHandleError::Legacy(text.to_string()));
+    }
+    let malformed = || ParseHandleError::Malformed(text.to_string());
+    let mut parts = text.strip_prefix(prefix).ok_or_else(malformed)?.split('.');
+    let (Some(owner), Some(id), Some(len)) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(malformed());
+    };
+    let reference = if with_ref {
+        Some(parts.next().ok_or_else(malformed)?)
+    } else {
+        None
+    };
+    if parts.next().is_some() {
+        return Err(malformed());
+    }
+    // `Uuid::try_parse` takes four forms; the text form has one.
+    let uuid = |hex: &str| {
+        (hex.len() == 32)
+            .then(|| Uuid::try_parse(hex).ok())
+            .flatten()
+            .ok_or_else(malformed)
+    };
+    let len = (!len.starts_with('+'))
+        .then(|| len.parse::<u64>().ok())
+        .flatten()
+        .ok_or_else(malformed)?;
+    let handle = DataHandle::new(InstanceId::from(uuid(owner)?), uuid(id)?, len);
+    Ok((handle, reference.map(uuid).transpose()?))
 }
 
 /// Why an owner refused a handle.

@@ -102,6 +102,7 @@ pub use crate::streaming::handle::StreamAnchorHandle;
 pub use crate::streaming::sender::StreamSender;
 
 // Rendezvous
+pub use crate::rendezvous::anchor::{AnchorBuf, DataAnchor, OwnedHandle};
 pub use crate::rendezvous::handle::{DataHandle, ParseHandleError};
 pub use crate::rendezvous::protocol::DataMetadata;
 pub use crate::rendezvous::store::RegisterOptions;
@@ -396,22 +397,6 @@ impl VeloBuilder {
         self
     }
 
-    /// Give attaches `attach` to live and keep their receipts for
-    /// `receipt_window`, in place of the defaults. For tests only, until the
-    /// builder has public settings for them.
-    #[cfg(test)]
-    pub(crate) fn hold_timeouts(
-        mut self,
-        attach: std::time::Duration,
-        receipt_window: std::time::Duration,
-    ) -> Self {
-        self.hold_timeouts = crate::rendezvous::store::HoldTimeouts {
-            attach,
-            receipt_window,
-        };
-        self
-    }
-
     /// Add a transport to the system.
     pub fn add_transport(mut self, transport: Arc<dyn Transport>) -> Self {
         self.inner = self.inner.add_transport(transport);
@@ -631,6 +616,39 @@ impl VeloBuilder {
     /// first sweep after its last pull.
     pub fn chunked_lease_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.chunked_lease_timeout = timeout;
+        self
+    }
+
+    /// How long a read's attach lives at this instance without a renewal
+    /// or a chunk pull.
+    ///
+    /// A reader renews its attaches while its reads run, at 30% of this
+    /// timeout. An attach that nothing renews ends, and the read under it
+    /// fails, so a reader that stopped does not hold the bytes it was
+    /// reading. Default 10 s. A timeout under 1 s is raised to 1 s.
+    pub fn rendezvous_attach_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.hold_timeouts.attach = timeout;
+        self
+    }
+
+    /// How long this instance keeps the verdict of a read that may have
+    /// used RDMA, so a reader that lost the answer can ask again.
+    ///
+    /// A reader that asks after the window gets no verdict, and its read
+    /// fails as indeterminate. Default 30 s.
+    pub fn rendezvous_receipt_window(mut self, window: std::time::Duration) -> Self {
+        self.hold_timeouts.receipt_window = window;
+        self
+    }
+
+    /// The deadline of the reference that a large message staged by this
+    /// instance hands to its receiver, when the send has no timeout.
+    ///
+    /// A send with a timeout gives the reference what is left of it. A
+    /// payload that no receiver reads is freed at this deadline. Default
+    /// 60 s.
+    pub fn rendezvous_handoff_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.hold_timeouts.handoff = timeout;
         self
     }
 
@@ -1704,6 +1722,36 @@ impl Velo {
     // -----------------------------------------------------------------------
     // Rendezvous API
     // -----------------------------------------------------------------------
+
+    /// Stage `data` on this instance for other instances to read.
+    ///
+    /// The bytes go into this instance's RDMA arena when it has one with
+    /// room, so a reader can fetch them with one GET. Otherwise the `Bytes`
+    /// is kept as it is, with no copy, and readers pull it in chunks. The
+    /// returned [`DataAnchor`] holds the owner's reference: drop it to give
+    /// the bytes up. Pass [`DataAnchor::handle`] to readers, or hand off a
+    /// reference of their own with [`DataAnchor::hand_off`].
+    pub fn data_anchor(&self, data: bytes::Bytes) -> DataAnchor {
+        self.inner.rendezvous_manager.data_anchor(data)
+    }
+
+    /// A zeroed buffer of `len` bytes to write a new anchor into, cut from
+    /// this instance's RDMA arena when it has room and from the heap
+    /// otherwise. [`AnchorBuf::seal`] makes it an anchor with no copy.
+    pub fn data_anchor_buf(&self, len: usize) -> AnchorBuf {
+        self.inner.rendezvous_manager.data_anchor_buf(len)
+    }
+
+    /// Move the deadline of a handed-off reference to `ttl` from now. A
+    /// `ttl` over a year is cut to a year. The deadline can move earlier.
+    ///
+    /// # Errors
+    ///
+    /// When the reference has ended, when its owner cannot be reached, or
+    /// when the handle names an owner that no longer runs.
+    pub async fn renew(&self, owned: &OwnedHandle, ttl: std::time::Duration) -> Result<()> {
+        self.inner.rendezvous_manager.renew(owned, ttl).await
+    }
 
     /// Stage data at this worker and return a [`DataHandle`].
     ///

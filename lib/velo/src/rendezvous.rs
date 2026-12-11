@@ -62,6 +62,7 @@
 
 #[cfg(test)]
 mod active_slots_tests;
+pub(crate) mod anchor;
 pub(crate) mod consumer;
 /// The RDMA transfer descriptor. Runtime-internal: it is a wire format velo
 /// owns end to end, and nothing outside the crate constructs or reads one.
@@ -549,6 +550,100 @@ impl RendezvousManager {
             m.record_rendezvous_bytes(RendezvousOp::Register, data_len);
         }
         handle
+    }
+
+    /// Backs [`Velo::data_anchor`](crate::Velo::data_anchor), whose docs
+    /// carry the contract.
+    pub(crate) fn data_anchor(&self, data: Bytes) -> anchor::DataAnchor {
+        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        if let Some(mut buf) = self.arena_buf(data.len()) {
+            buf.copy_from_slice(&data);
+            return buf.seal();
+        }
+        let handle = self.store.insert_anchor(store::SlotBody::InMemory(data));
+        anchor::DataAnchor::new(handle, Arc::clone(&self.store))
+    }
+
+    /// Backs [`Velo::data_anchor_buf`](crate::Velo::data_anchor_buf), whose
+    /// docs carry the contract.
+    pub(crate) fn data_anchor_buf(&self, len: usize) -> anchor::AnchorBuf {
+        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        if let Some(buf) = self.arena_buf(len) {
+            return buf;
+        }
+        anchor::AnchorBuf::heap(len, Arc::clone(&self.store))
+    }
+
+    /// A buffer of `len` bytes cut from this instance's arena, when it has
+    /// one with RDMA on and room. Otherwise `None`, and the path metric
+    /// counts why.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    fn arena_buf(&self, len: usize) -> Option<anchor::AnchorBuf> {
+        use crate::observability::RdmaPathReason;
+        if len == 0 {
+            return None;
+        }
+        let ctx = self.store.rdma()?;
+        if !ctx.config.enabled {
+            self.store.record_path(RdmaPathReason::KillSwitch);
+            return None;
+        }
+        match ctx.registry.alloc_pinned(len) {
+            Ok(buf) => Some(anchor::AnchorBuf::arena(
+                buf,
+                ctx.backend,
+                Arc::clone(&self.store),
+            )),
+            Err(e) => {
+                self.store.record_path(rdma::refusal_reason(&e));
+                tracing::debug!(
+                    bytes = len,
+                    error = %e,
+                    "rendezvous: no arena room for an anchor; staging it on the heap"
+                );
+                None
+            }
+        }
+    }
+
+    /// Backs [`Velo::renew`](crate::Velo::renew), whose docs carry the
+    /// contract.
+    pub(crate) async fn renew(
+        &self,
+        owned: &anchor::OwnedHandle,
+        ttl: std::time::Duration,
+    ) -> Result<()> {
+        let handle = owned.handle();
+        let ended = || anyhow::anyhow!("the reference to {handle} has ended");
+        if self.is_local(&handle) {
+            return match self.store.renew_ref(&handle, owned.ref_id(), ttl)? {
+                Some(_) => Ok(()),
+                None => Err(ended()),
+            };
+        }
+        let request = protocol::RvRefRenewRequest {
+            handle,
+            ref_id: owned.ref_id(),
+            ttl_ms: handlers::holds::millis(ttl),
+        };
+        // A unary call has no deadline of its own.
+        let answer =
+            crate::TypedUnaryBuilder::<protocol::Answer<protocol::RefRenewal>>::new_unchecked(
+                self.client()?,
+                handlers::holds::REF_RENEW,
+            )
+            .payload(request)?
+            .worker(handle.owner().worker_id())
+            .timeout(reader::CALL_TIMEOUT)
+            .send()
+            .await?;
+        match answer {
+            Ok(protocol::RefRenewal::Renewed { .. }) => Ok(()),
+            Ok(protocol::RefRenewal::Ended) | Err(protocol::Refusal::NotFound) => Err(ended()),
+            Err(protocol::Refusal::NotMine { this }) => Err(anyhow::anyhow!(
+                "{this} answered for {handle}, which names another instance"
+            )),
+        }
     }
 
     /// Whether `handle` names data this instance staged.

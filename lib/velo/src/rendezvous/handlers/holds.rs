@@ -218,7 +218,7 @@ fn forced_offer(
 }
 
 /// A duration in whole milliseconds, rounded down.
-fn millis(d: Duration) -> u64 {
+pub(crate) fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 

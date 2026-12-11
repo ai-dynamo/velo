@@ -84,7 +84,7 @@ pub(crate) use arena_cache::ArenaCache;
 pub(crate) use renewer::Renewer;
 
 /// The deadline of a call when the read has no time limit.
-const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The shortest wait for each attempt of a done. An owner that states a
 /// shorter receipt window still answers a done that reaches it in time.
