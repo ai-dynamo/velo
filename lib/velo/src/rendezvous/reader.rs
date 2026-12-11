@@ -701,6 +701,14 @@ impl Transfer {
                 );
                 self.read_chunks(&grant, &plan, buffer, reply).await;
             }
+            Place::Bounce { .. } if !self.offer.as_ref().is_some_and(|offer| offer.bounce) => {
+                tracing::warn!(
+                    %handle,
+                    "rendezvous: the owner gave a bounce place to an attach that offered no \
+                     bounce buffers; reading by chunks under the same attach"
+                );
+                self.read_chunks(&grant, &plan, buffer, reply).await;
+            }
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             Place::Arena {
                 offset,
@@ -714,8 +722,26 @@ impl Transfer {
                 };
                 self.read_arena(&grant, &plan, place, buffer, reply).await;
             }
+            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            Place::Bounce {
+                buffers,
+                buffer_bytes,
+                incarnation,
+                arena,
+            } => {
+                let place = bounce::BouncePlace {
+                    buffers: buffers.clone(),
+                    buffer_bytes: *buffer_bytes,
+                    incarnation: *incarnation,
+                    arena: arena.clone(),
+                };
+                self.read_owner_bounce(&grant, &plan, place, buffer, reply)
+                    .await;
+            }
             #[cfg(not(all(target_os = "linux", feature = "ucx")))]
-            Place::Arena { .. } => self.read_chunks(&grant, &plan, buffer, reply).await,
+            Place::Arena { .. } | Place::Bounce { .. } => {
+                self.read_chunks(&grant, &plan, buffer, reply).await
+            }
         }
     }
 

@@ -1545,6 +1545,7 @@ mod over_ucx {
     fn offer() -> RdmaOffer {
         RdmaOffer {
             backends: vec!["ucx".to_string()],
+            bounce: false,
         }
     }
 
@@ -2316,10 +2317,11 @@ mod over_ucx {
     /// A chunk read into a writer that stops partway gives the writer back
     /// with the read's range set to zero, as a read by GETs does. The first
     /// pull waits at the owner while its clock passes the attach's
-    /// deadline, so the second pull is refused.
+    /// deadline, so the second pull is refused. The reader has bounce
+    /// buffers off, so the heap anchor is read by chunks.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_chunk_read_that_stops_zeroes_its_writer() {
-        let (pair, _registry) = ucx_pair().await;
+        let (pair, _registry) = ucx_pair_without_bounce().await;
         let len = 2 * DEFAULT_CHUNK_SIZE as usize + 1;
         let handle = pair.stage(pattern(len));
         let store = pair.store();
@@ -3272,4 +3274,5 @@ mod over_ucx {
     }
 
     mod bounce;
+    mod owner_bounce;
 }

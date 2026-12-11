@@ -159,15 +159,17 @@ pub(crate) struct HoldKey {
 }
 
 /// One read in progress.
-#[derive(Clone, Copy, Debug)]
 struct Attach {
     deadline: Instant,
     /// How far a renewal or a chunk pull moves the deadline.
     timeout: Duration,
     /// The chunk size the owner chose for this attach's reply route.
     chunk_size: u32,
-    /// Granted an arena place, so a GET may read under it.
+    /// Granted an arena or a bounce place, so a GET may read under it.
     rdma: bool,
+    /// The owner's bounce buffers, for a bounce place. They go back when
+    /// the attach ends.
+    bounce: Option<OwnerBounce>,
 }
 
 /// What keeps one anchor's bytes. See the module docs.
@@ -215,9 +217,11 @@ impl Anchor {
             if attach.deadline > now {
                 return Due::Later(attach.deadline);
             }
-            let receipt = attach.rdma;
-            self.attaches.remove(&hold);
-            return Due::AttachEnded { receipt };
+            let ended = self.attaches.remove(&hold);
+            return Due::AttachEnded {
+                receipt: ended.as_ref().is_some_and(|attach| attach.rdma),
+                bounce: ended.and_then(|attach| attach.bounce),
+            };
         }
         match self.refs.get(&hold) {
             Some(r) if r.filed != bucket => Due::Stale,
@@ -243,8 +247,12 @@ impl Anchor {
 enum Due {
     /// The hold lives on: renewed since its key was filed.
     Later(Instant),
-    /// The attach ended now. An arena attach leaves a receipt.
-    AttachEnded { receipt: bool },
+    /// The attach ended now. An arena or a bounce attach leaves a receipt.
+    /// Its bounce buffers go back after the anchor's entry is let go.
+    AttachEnded {
+        receipt: bool,
+        bounce: Option<OwnerBounce>,
+    },
     /// The reference ended now.
     RefEnded,
     /// The reference has a live key in another bucket.
@@ -319,7 +327,7 @@ pub(crate) struct AttachTerms {
     pub(crate) id: HoldId,
     pub(crate) timeout: Duration,
     pub(crate) chunk_size: u32,
-    /// The answer gives an arena place.
+    /// The answer gives an arena or a bounce place.
     pub(crate) rdma: bool,
 }
 
@@ -615,12 +623,24 @@ impl DataStore {
         }
     }
 
-    /// Start an attach on the anchor `handle` names. Returns its deadline.
-    /// `NotFound` when the anchor has no live reference.
+    /// As [`attach_owning`](Self::attach_owning), with no bounce buffers.
+    #[cfg(test)]
     pub(crate) fn attach(
         self: &Arc<Self>,
         handle: &DataHandle,
         terms: AttachTerms,
+    ) -> Result<Instant, HandleRefusal> {
+        self.attach_owning(handle, terms, None)
+    }
+
+    /// Start an attach on the anchor `handle` names. Returns its deadline.
+    /// `NotFound` when the anchor has no live reference. The attach owns
+    /// `bounce` until it ends. A refused attach gives the buffers back.
+    pub(crate) fn attach_owning(
+        self: &Arc<Self>,
+        handle: &DataHandle,
+        terms: AttachTerms,
+        bounce: Option<OwnerBounce>,
     ) -> Result<Instant, HandleRefusal> {
         let not_found = HandleRefusal::NotFound { handle: *handle };
         let (deadline, at) = {
@@ -651,6 +671,7 @@ impl DataStore {
                     timeout: terms.timeout,
                     chunk_size: terms.chunk_size,
                     rdma: terms.rdma,
+                    bounce,
                 },
             );
             (deadline, filed_at(deadline, now))
@@ -742,6 +763,9 @@ impl DataStore {
     ) -> Result<Verdict, HandleRefusal> {
         let anchor_id = handle.id();
         let mut held = false;
+        // Given back after the anchor's entry is let go, so the arena's
+        // locks never nest under it.
+        let mut _released = None;
         let verdict = match self.anchor_mut(handle)? {
             Some(mut anchor) => {
                 let now = self.clock.now();
@@ -755,6 +779,7 @@ impl DataStore {
                         if attach.rdma {
                             self.record_receipt(attach_id, handle, Some((request, verdict)), now);
                         }
+                        _released = attach.bounce;
                         (verdict, true)
                     }
                     None => self.replay(handle, attach_id, request, now),
@@ -932,6 +957,9 @@ impl DataStore {
             hook(self);
         }
         let mut later = Vec::new();
+        // Given back after the anchor's entry is let go, so the arena's
+        // locks never nest under it.
+        let mut released = Vec::new();
         for (anchor_id, holds) in due {
             {
                 let Some(mut anchor) = self.anchors.get_mut(&anchor_id) else {
@@ -954,16 +982,18 @@ impl DataStore {
                                 at,
                             ));
                         }
-                        Due::AttachEnded { receipt } => {
+                        Due::AttachEnded { receipt, bounce } => {
                             sweep.expired_attaches += 1;
                             if receipt {
                                 self.record_receipt(hold, &handle, None, now);
                             }
+                            released.extend(bounce);
                         }
                         Due::RefEnded | Due::Stale | Due::Gone => {}
                     }
                 }
             }
+            released.clear();
             if self.free_if_dead(anchor_id) {
                 sweep.freed += 1;
             }
@@ -1178,6 +1208,18 @@ impl DataStore {
             .map_or(0, |anchor| anchor.attaches.len())
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+mod bounce;
+#[cfg(all(test, target_os = "linux", feature = "ucx"))]
+pub(crate) use bounce::FillSeams;
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+pub(crate) use bounce::{FillRefusal, OwnerBounce};
+
+/// No build without the RDMA path has bounce buffers, so no attach owns
+/// any.
+#[cfg(not(all(target_os = "linux", feature = "ucx")))]
+pub(crate) enum OwnerBounce {}
 
 #[cfg(test)]
 mod tests;

@@ -84,6 +84,36 @@ impl RdmaReader {
         self.cache.incarnation(handle.owner())
     }
 
+    /// The arena metadata of `handle`'s owner at `incarnation`: the one its
+    /// answer sent, which the cache keeps, or the cached one. `None` when
+    /// neither exists or the memory is not host memory, and the read goes by
+    /// chunks.
+    pub(super) fn owner_meta(
+        &self,
+        handle: DataHandle,
+        incarnation: u64,
+        sent: Option<ArenaMeta>,
+    ) -> Option<ArenaMeta> {
+        let owner = handle.owner();
+        let meta = match sent {
+            Some(meta) => {
+                self.cache.put(owner, incarnation, meta.clone());
+                Some(meta)
+            }
+            None => self.cache.get(owner, incarnation),
+        };
+        let meta = meta.filter(|meta| meta.mem_type == MemType::Dram);
+        if meta.is_none() {
+            tracing::debug!(
+                %handle,
+                incarnation,
+                "rendezvous: no usable arena metadata for the owner's incarnation; reading by \
+                 chunks under the same attach"
+            );
+        }
+        meta
+    }
+
     /// Apply a transfer fault a test armed: fail the GETs without posting
     /// them, or post them only once a delay or a gate ends.
     #[cfg(feature = "test-helpers")]
@@ -180,6 +210,7 @@ fn rdma_offer(
     }
     Some(RdmaOffer {
         backends: vec![ctx.backend.key().to_string()],
+        bounce: ctx.registry.bounce().enabled(),
     })
 }
 
@@ -236,20 +267,7 @@ impl Transfer {
         };
         let handle = self.spec.handle;
         let owner = handle.owner();
-        let meta = match place.arena {
-            Some(meta) => {
-                rdma.cache.put(owner, place.incarnation, meta.clone());
-                Some(meta)
-            }
-            None => rdma.cache.get(owner, place.incarnation),
-        };
-        let Some(meta) = meta.filter(|meta| meta.mem_type == MemType::Dram) else {
-            tracing::debug!(
-                %handle,
-                incarnation = place.incarnation,
-                "rendezvous: no usable arena metadata for the owner's incarnation; reading by \
-                 chunks under the same attach"
-            );
+        let Some(meta) = rdma.owner_meta(handle, place.incarnation, place.arena) else {
             rdma.store.record_path(RdmaPathReason::DecodeError);
             return self.read_chunks(grant, chunks, buffer, reply).await;
         };
@@ -490,6 +508,12 @@ pub(super) enum PlanError {
     Coverage { len: u64 },
     #[error("an address of the read wraps")]
     Wraps,
+    #[error("the owner named {count} bounce buffers")]
+    Buffers { count: usize },
+    #[error("the owner stated bounce chunks of 0 bytes")]
+    EmptyChunks,
+    #[error("the owner's bounce buffers overlap")]
+    Overlap,
 }
 
 /// Plan the GETs of `segments` for an anchor of `len` bytes at `offset` in

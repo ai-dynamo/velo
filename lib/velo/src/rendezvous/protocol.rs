@@ -66,6 +66,9 @@ pub struct RdmaOffer {
     /// Backends this reader can GET with, most preferred first. The owner
     /// serves the first one it can.
     pub backends: Vec<String>,
+    /// The reader can read a [`Place::Bounce`]: it has bounce buffers on.
+    #[serde(default)]
+    pub bounce: bool,
 }
 
 /// How a read ended, as its `_rv_done` reports it.
@@ -185,6 +188,20 @@ pub(crate) enum Place {
     },
     /// Pull the bytes with `_rv_chunk`.
     Chunked,
+    /// GET each chunk from one of the owner's bounce buffers, after an
+    /// `_rv_fill` answered that the buffer holds it. Chunk i goes through
+    /// buffer i mod `buffers.len()`.
+    Bounce {
+        /// Each buffer's offset in the owner's arena.
+        buffers: Vec<u64>,
+        /// The size of each chunk but the last.
+        buffer_bytes: u64,
+        /// The owner's UCX worker incarnation, as for an arena place.
+        incarnation: u64,
+        /// The arena's metadata, when the reader holds none for this
+        /// incarnation.
+        arena: Option<ArenaMeta>,
+    },
 }
 
 /// Where the owner's arena is and the key that reads it. It stays valid for
@@ -257,6 +274,26 @@ pub(crate) struct RvChunkRequest {
     pub(crate) handle: DataHandle,
     pub(crate) attach_id: HoldId,
     pub(crate) chunk_index: u32,
+}
+
+/// Request payload for the `_rv_fill` typed-unary handler: copy chunk
+/// `chunk_index` into bounce buffer `buffer` of the attach.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct RvFillRequest {
+    pub(crate) handle: DataHandle,
+    pub(crate) attach_id: HoldId,
+    pub(crate) buffer: u32,
+    pub(crate) chunk_index: u32,
+}
+
+/// The answer to an `_rv_fill`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Fill {
+    /// The buffer holds the chunk in its first `len` bytes, and keeps it
+    /// until a fill of a later chunk.
+    Filled { len: u64 },
+    /// The attach has ended. The done that follows gets its verdict.
+    Ended,
 }
 
 /// Request payload for the `_rv_ref_add` typed-unary handler.
@@ -431,6 +468,19 @@ mod tests {
             req.rdma.expect("offer").backends,
             vec!["nixl".to_string(), "libfabric".to_string()]
         );
+    }
+
+    /// A reader from before bounce buffers sends no `bounce`. Its offer
+    /// reads as one without them, so the owner never answers it with a
+    /// bounce place it cannot decode.
+    #[test]
+    fn an_offer_without_bounce_reads_as_no_bounce() {
+        let json = format!(
+            r#"{{"handle":{},"rdma":{{"backends":["ucx"]}}}}"#,
+            serde_json::to_string(&handle()).unwrap()
+        );
+        let req: RvAttachRequest = serde_json::from_str(&json).expect("deserialize");
+        assert!(!req.rdma.expect("offer").bounce);
     }
 
     /// A deadline on the wire is rounded down, never up: a reader that

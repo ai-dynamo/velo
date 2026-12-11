@@ -67,14 +67,7 @@ impl PinnedSlot {
 
     /// The arena's metadata, for a reader that holds none for this owner.
     pub(crate) fn arena_meta(&self) -> ArenaMeta {
-        let arena = self.buf.arena_region();
-        ArenaMeta {
-            base: arena.base,
-            len: arena.len,
-            packed_key: arena.packed_key,
-            mem_type: MemType::Dram,
-            device_id: 0,
-        }
+        meta_of(self.buf.arena_region())
     }
 
     /// Copy `len` staged bytes starting at `offset` into fresh memory, or
@@ -126,5 +119,16 @@ impl std::fmt::Debug for PinnedSlot {
             .field("len", &self.remote.len)
             .field("generation", &self.remote.generation)
             .finish()
+    }
+}
+
+/// The metadata a reader needs to GET from `arena`.
+pub(crate) fn meta_of(arena: crate::rendezvous::rdma::arena::ArenaRegion) -> ArenaMeta {
+    ArenaMeta {
+        base: arena.base,
+        len: arena.len,
+        packed_key: arena.packed_key,
+        mem_type: MemType::Dram,
+        device_id: 0,
     }
 }

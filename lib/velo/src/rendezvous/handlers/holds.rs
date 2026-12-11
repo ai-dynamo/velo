@@ -10,6 +10,7 @@
 //! | `_rv_renew` | `Answer<RenewAnswer>` | exempt |
 //! | `_rv_done` | `Answer<Verdict>` | exempt |
 //! | `_rv_chunk` | the chunk's bytes | exempt |
+//! | `_rv_fill` | `Answer<Fill>` | exempt |
 //! | `_rv_ref_add` | `Answer<RefGrant>` | gated |
 //! | `_rv_ref_drop` | `Answer<()>` | exempt |
 //! | `_rv_ref_renew` | `Answer<RefRenewal>` | exempt |
@@ -21,7 +22,9 @@
 //! reply carries only text, and the reader acts on which refusal it got.
 //! `_rv_chunk` answers raw bytes, so its refusals are error replies. A reader
 //! whose pull fails sends its done, and the verdict says whether the attach
-//! had ended.
+//! had ended. A fill that breaks the refill rule, names no buffer, or starts
+//! past the anchor's end gets an error reply too: no conforming reader sends
+//! one.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,9 +32,9 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::rendezvous::protocol::{
-    Answer, AttachGrant, Place, RefGrant, RefRenewal, Refusal, RenewAnswer, RvAttachRequest,
-    RvChunkRequest, RvDoneRequest, RvRefAddRequest, RvRefDropRequest, RvRefRenewRequest,
-    RvRenewRequest, Verdict, millis_until,
+    Answer, AttachGrant, Fill, Place, RefGrant, RefRenewal, Refusal, RenewAnswer, RvAttachRequest,
+    RvChunkRequest, RvDoneRequest, RvFillRequest, RvRefAddRequest, RvRefDropRequest,
+    RvRefRenewRequest, RvRenewRequest, Verdict, millis_until,
 };
 use crate::rendezvous::store::holds::{AttachTerms, DoneRequest, new_hold_id};
 use crate::rendezvous::store::{DEFAULT_CHUNK_SIZE, DataStore};
@@ -40,6 +43,7 @@ pub(crate) const ATTACH: &str = "_rv_attach";
 pub(crate) const RENEW: &str = "_rv_renew";
 pub(crate) const DONE: &str = "_rv_done";
 pub(crate) const CHUNK: &str = "_rv_chunk";
+pub(crate) const FILL: &str = "_rv_fill";
 pub(crate) const REF_ADD: &str = "_rv_ref_add";
 pub(crate) const REF_DROP: &str = "_rv_ref_drop";
 pub(crate) const REF_RENEW: &str = "_rv_ref_renew";
@@ -108,23 +112,27 @@ pub(crate) fn serve_attach(
     };
 
     #[cfg(all(target_os = "linux", feature = "ucx"))]
-    let reason = match arena_place(store, &view, request, draining) {
-        Ok(place) => {
-            let arena = AttachGrant {
-                place,
+    let (reason, bounce) = match rdma_place(store, &view, request, draining) {
+        Ok(placed) => {
+            let rdma = AttachGrant {
+                place: placed.place,
                 ..grant.clone()
             };
-            if fits(&arena)? {
-                grant = arena;
-                crate::observability::RdmaPathReason::Ok
+            // A place that does not fit drops its bounce buffers here.
+            if fits(&rdma)? {
+                grant = rdma;
+                (placed.reason, placed.bounce)
             } else {
-                crate::observability::RdmaPathReason::RouteTooSmall
+                (crate::observability::RdmaPathReason::RouteTooSmall, None)
             }
         }
-        Err(reason) => reason,
+        Err(reason) => (reason, None),
     };
     #[cfg(not(all(target_os = "linux", feature = "ucx")))]
-    let _ = draining;
+    let bounce = {
+        let _ = draining;
+        None
+    };
 
     if !fits(&grant)? {
         let needs = serde_json::to_vec(&Answer::Ok(&grant))?.len();
@@ -138,9 +146,9 @@ pub(crate) fn serve_attach(
         id: grant.attach_id,
         timeout,
         chunk_size,
-        rdma: matches!(grant.place, Place::Arena { .. }),
+        rdma: !matches!(grant.place, Place::Chunked),
     };
-    let deadline = match store.attach(&handle, terms) {
+    let deadline = match store.attach_owning(&handle, terms, bounce) {
         Ok(deadline) => deadline,
         Err(refusal) => return Ok(Err(refusal.into())),
     };
@@ -150,14 +158,29 @@ pub(crate) fn serve_attach(
     Ok(Ok(grant))
 }
 
-/// The arena place for an attach on `view`, or why it gets chunks.
+/// An RDMA place for an attach, the owner's bounce buffers it holds, and
+/// the reason the owner records for it.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
-fn arena_place(
+struct Placed {
+    place: Place,
+    bounce: Option<crate::rendezvous::store::holds::OwnerBounce>,
+    reason: crate::observability::RdmaPathReason,
+}
+
+/// The RDMA place for an attach on `view`, or why it gets chunks.
+///
+/// An anchor in the arena gets an arena place. A heap anchor gets a bounce
+/// place when the reader offers bounce buffers and the owner can cut at
+/// least one of its own. It passes the same checks as an arena place,
+/// the drain among them.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+fn rdma_place(
     store: &DataStore,
     view: &crate::rendezvous::store::holds::AnchorView,
     request: &RvAttachRequest,
     draining: bool,
-) -> Result<Place, crate::observability::RdmaPathReason> {
+) -> Result<Placed, crate::observability::RdmaPathReason> {
+    use crate::observability::RdmaPathReason;
     use crate::rendezvous::store::SlotBody;
 
     let pinned = match &*view.body {
@@ -165,21 +188,54 @@ fn arena_place(
         SlotBody::InMemory(_) => None,
     };
     let forced = forced_offer(store, request);
+    let offer = request.rdma.as_ref().or(forced.as_ref());
+    // An owner with bounce buffers off answers a heap anchor `NotPinned`,
+    // as before they existed.
+    let can_bounce = offer.is_some_and(|offer| offer.bounce)
+        && store
+            .rdma()
+            .is_some_and(|rdma| rdma.registry.bounce().enabled());
     let rdma = super::rdma_gate(
         store,
-        request.rdma.as_ref().or(forced.as_ref()),
-        || pinned.is_some(),
+        offer,
+        || pinned.is_some() || can_bounce,
         view.len,
         draining,
     )?;
-    let slot = pinned
-        .filter(|slot| slot.backend() == rdma.backend)
-        .ok_or(crate::observability::RdmaPathReason::NotPinned)?;
     let incarnation = rdma.registry.incarnation();
-    Ok(Place::Arena {
-        offset: slot.arena_offset(),
-        incarnation,
-        arena: (request.cached_arena != Some(incarnation)).then(|| slot.arena_meta()),
+    let Some(slot) = pinned else {
+        let buffers = rdma.registry.bounce_buffers(view.len);
+        let Some(first) = buffers.first() else {
+            return Err(RdmaPathReason::PoolExhausted);
+        };
+        let buffer_bytes = rdma.registry.bounce().buffer_bytes;
+        let place = Place::Bounce {
+            buffers: buffers.iter().map(|buf| buf.arena_offset()).collect(),
+            buffer_bytes,
+            incarnation,
+            arena: (request.cached_arena != Some(incarnation))
+                .then(|| crate::rendezvous::pinned::meta_of(first.arena_region())),
+        };
+        return Ok(Placed {
+            place,
+            bounce: Some(crate::rendezvous::store::holds::OwnerBounce::new(
+                buffers,
+                buffer_bytes,
+            )),
+            reason: RdmaPathReason::BounceOwner,
+        });
+    };
+    let slot = Some(slot)
+        .filter(|slot| slot.backend() == rdma.backend)
+        .ok_or(RdmaPathReason::NotPinned)?;
+    Ok(Placed {
+        place: Place::Arena {
+            offset: slot.arena_offset(),
+            incarnation,
+            arena: (request.cached_arena != Some(incarnation)).then(|| slot.arena_meta()),
+        },
+        bounce: None,
+        reason: RdmaPathReason::Ok,
     })
 }
 
@@ -201,6 +257,7 @@ fn forced_offer(
         .rdma()
         .map(|rdma| crate::rendezvous::protocol::RdmaOffer {
             backends: vec![rdma.backend.key().to_string()],
+            bounce: false,
         })
 }
 
@@ -298,6 +355,49 @@ fn serve_chunk(store: &DataStore, request: &RvChunkRequest) -> anyhow::Result<By
             request.handle
         )
     })
+}
+
+/// Build the `_rv_fill` handler.
+pub(crate) fn create_rv_fill_handler(store: Arc<DataStore>) -> crate::Handler {
+    crate::Handler::typed_unary_async(FILL, move |ctx: crate::TypedContext<RvFillRequest>| {
+        let store = Arc::clone(&store);
+        async move { serve_fill(&store, &ctx.input).await }
+    })
+    .strict_reply_when_marked()
+    .build()
+}
+
+/// What the `_rv_fill` handler answers: `Filled` once the buffer holds the
+/// chunk, or `Ended` when the attach has ended.
+async fn serve_fill(store: &DataStore, request: &RvFillRequest) -> anyhow::Result<Answer<Fill>> {
+    #[cfg(test)]
+    store.note_fill_request(request.buffer, request.chunk_index);
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    {
+        use crate::rendezvous::store::holds::FillRefusal;
+        let hold = match store.fill(
+            &request.handle,
+            request.attach_id,
+            request.buffer,
+            request.chunk_index,
+        ) {
+            Ok(hold) => hold,
+            Err(FillRefusal::Handle(refusal)) => return Ok(Err(refusal.into())),
+            Err(FillRefusal::Ended { .. }) => return Ok(Ok(Fill::Ended)),
+            Err(other) => return Err(other.into()),
+        };
+        let len = hold.fill().await?;
+        Ok(Ok(Fill::Filled { len }))
+    }
+    // No owner without the RDMA path grants a bounce place.
+    #[cfg(not(all(target_os = "linux", feature = "ucx")))]
+    {
+        let _ = store;
+        anyhow::bail!(
+            "this owner has no bounce buffers, so it fills none for {}",
+            request.handle
+        )
+    }
 }
 
 /// Build the `_rv_ref_add` handler.

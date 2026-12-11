@@ -419,11 +419,18 @@ impl RdmaRegistry {
     /// as a segment. Fewer, or none, when the reserve and the temporary
     /// limit run out.
     pub(crate) fn bounce_buffers(&self, len: u64) -> Vec<PinnedBuf> {
-        if !self.bounce.enabled() || len == 0 {
+        self.bounce_buffers_of(len, self.bounce.buffer_bytes, self.bounce.buffers)
+    }
+
+    /// As [`bounce_buffers`](Self::bounce_buffers), for segments of `size`
+    /// bytes and at most `most` buffers: a read through both sides' buffers
+    /// cuts its own at the owner's size. Never more buffers than this
+    /// instance's configured count.
+    pub(crate) fn bounce_buffers_of(&self, len: u64, size: u64, most: usize) -> Vec<PinnedBuf> {
+        if !self.bounce.enabled() || len == 0 || size == 0 {
             return Vec::new();
         }
-        let size = self.bounce.buffer_bytes;
-        let count = len.div_ceil(size).min(self.bounce.buffers as u64);
+        let count = len.div_ceil(size).min(self.bounce.buffers.min(most) as u64);
         let Ok(each) = usize::try_from(size.min(len)) else {
             return Vec::new();
         };
