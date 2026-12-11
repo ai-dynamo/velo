@@ -645,9 +645,12 @@ fn a_long_reference_is_filed_again_until_its_deadline() {
     assert_eq!(store.hold_wheel.filed(), 0);
 }
 
+/// A reference whose deadline moves back and forth has one key after the
+/// next sweep. Each renewal to an earlier deadline filed a new key, and the
+/// sweep filed every one of them again, so the keys of one reference never
+/// went away while it lived.
 #[test]
-#[ignore = "review: rescheduling one live reference preserves duplicate wheel entries"]
-fn review_a_retimed_reference_has_one_key_after_the_next_sweep() {
+fn a_retimed_reference_has_one_key_after_the_next_sweep() {
     let store = store();
     let handle = stage(&store, 1);
     let (reference, _) = store
@@ -661,6 +664,11 @@ fn review_a_retimed_reference_has_one_key_after_the_next_sweep() {
                 .is_some()
         );
     }
+    assert_eq!(
+        store.hold_wheel.filed(),
+        1,
+        "a renewal filed a key in the bucket of the live one"
+    );
     store.clock().advance(HOLD_HORIZON + Duration::from_secs(1));
     sweep(&store);
     assert!(store.holds_ref(handle.id(), reference));
@@ -669,6 +677,38 @@ fn review_a_retimed_reference_has_one_key_after_the_next_sweep() {
         1,
         "one live reference must be re-filed once"
     );
+}
+
+/// The key that a renewal to an earlier deadline leaves behind is dropped
+/// when it comes due, not filed again. The renewal files a key before the
+/// old one, and the sweep files that key again at the reference's later
+/// deadline. The old key then comes due while the reference lives, and
+/// filing it again too would keep two keys for one reference.
+#[test]
+fn a_stale_key_is_dropped_when_it_comes_due() {
+    let store = store();
+    let handle = stage(&store, 1);
+    let (reference, _) = store
+        .add_ref(&handle, new_hold_id(), HOLD_HORIZON * 8)
+        .unwrap();
+    store
+        .renew_ref(&handle, reference, HOLD_HORIZON / 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.hold_wheel.filed(), 2, "no key before the old one");
+    store
+        .renew_ref(&handle, reference, HOLD_HORIZON * 4)
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.hold_wheel.filed(), 2, "a later deadline filed a key");
+
+    store.clock().advance(HOLD_HORIZON / 2 + MS);
+    sweep(&store);
+    assert_eq!(store.hold_wheel.filed(), 2);
+    store.clock().advance(HOLD_HORIZON / 2);
+    sweep(&store);
+    assert!(store.holds_ref(handle.id(), reference));
+    assert_eq!(store.hold_wheel.filed(), 1, "the stale key was filed again");
 }
 
 /// A reference released after the sweep filed it again leaves no key past

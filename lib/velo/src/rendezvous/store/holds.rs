@@ -186,6 +186,10 @@ pub(crate) struct Anchor {
 /// A handed-off reference.
 struct Ref {
     deadline: Instant,
+    /// The wheel bucket of its live key. A due key from another bucket is
+    /// left from before a renewal to an earlier deadline, which filed a new
+    /// key, and the sweep drops it.
+    filed: u64,
     /// A transparent send handed it off. Shutdown's drain waits for it,
     /// and a reader takes it once it has the payload. Other references on
     /// the same anchor belong to the application, which shutdown does not
@@ -205,8 +209,8 @@ impl Anchor {
     }
 
     /// End `hold` if its deadline has passed at `now`. Looks at that hold
-    /// only.
-    fn end_if_due(&mut self, hold: HoldId, now: Instant) -> Due {
+    /// only. `bucket` is the bucket of the key that came due.
+    fn end_if_due(&mut self, hold: HoldId, bucket: u64, now: Instant) -> Due {
         if let Some(attach) = self.attaches.get(&hold) {
             if attach.deadline > now {
                 return Due::Later(attach.deadline);
@@ -216,12 +220,21 @@ impl Anchor {
             return Due::AttachEnded { receipt };
         }
         match self.refs.get(&hold) {
+            Some(r) if r.filed != bucket => Due::Stale,
             Some(r) if r.deadline > now => Due::Later(r.deadline),
             Some(_) => {
                 self.refs.remove(&hold);
                 Due::RefEnded
             }
             None => Due::Gone,
+        }
+    }
+
+    /// Note that `hold`'s live key is now in `bucket`. An attach has only
+    /// one key, so only a reference keeps the bucket.
+    fn note_filed(&mut self, hold: HoldId, bucket: u64) {
+        if let Some(r) = self.refs.get_mut(&hold) {
+            r.filed = bucket;
         }
     }
 }
@@ -234,6 +247,8 @@ enum Due {
     AttachEnded { receipt: bool },
     /// The reference ended now.
     RefEnded,
+    /// The reference has a live key in another bucket.
+    Stale,
     /// A done, a release or an earlier key already ended it.
     Gone,
 }
@@ -502,17 +517,25 @@ impl DataStore {
         sent: bool,
     ) -> Result<(HoldId, Instant), HandleRefusal> {
         let not_found = HandleRefusal::NotFound { handle: *handle };
-        let (deadline, now) = {
+        let (deadline, at) = {
             let mut anchor = self.anchor_mut(handle)?.ok_or(not_found)?;
             let now = self.clock.now();
             if !anchor.has_live_ref(now) {
                 return Err(not_found);
             }
             let deadline = now.checked_add(ttl.min(MAX_REF_TTL)).ok_or(not_found)?;
-            anchor.refs.insert(id, Ref { deadline, sent });
-            (deadline, now)
+            let (at, filed) = self.key_at(deadline, now);
+            anchor.refs.insert(
+                id,
+                Ref {
+                    deadline,
+                    filed,
+                    sent,
+                },
+            );
+            (deadline, at)
         };
-        self.file_hold(handle.id(), id, deadline, now);
+        self.file_hold(handle.id(), id, at);
         Ok((id, deadline))
     }
 
@@ -543,29 +566,33 @@ impl DataStore {
         ref_id: HoldId,
         ttl: Duration,
     ) -> Result<Option<Instant>, HandleRefusal> {
-        let (renewed, earlier, now) = {
+        let (renewed, new_key) = {
             let Some(mut anchor) = self.anchor_mut(handle)? else {
                 return Ok(None);
             };
             let now = self.clock.now();
-            let Some(Ref { deadline, .. }) = anchor.refs.get_mut(&ref_id) else {
+            let Some(r) = anchor.refs.get_mut(&ref_id) else {
                 return Ok(None);
             };
-            if *deadline <= now {
+            if r.deadline <= now {
                 return Ok(None);
             }
             let Some(target) = now.checked_add(ttl.min(MAX_REF_TTL)) else {
-                return Ok(Some(*deadline));
+                return Ok(Some(r.deadline));
             };
-            let earlier = target < *deadline;
-            *deadline = target;
-            (target, earlier, now)
+            r.deadline = target;
+            // The sweep looks at a hold no earlier than its key. A key due
+            // before the live one needs a key of its own, and the old key
+            // turns stale. A later deadline keeps the key it has.
+            let (at, bucket) = self.key_at(target, now);
+            let new_key = (bucket < r.filed).then(|| {
+                r.filed = bucket;
+                at
+            });
+            (target, new_key)
         };
-        // The wheel holds this reference at its old deadline. The sweep
-        // looks at a hold no earlier than its key, so an earlier deadline
-        // needs a key of its own.
-        if earlier {
-            self.file_hold(handle.id(), ref_id, renewed, now);
+        if let Some(at) = new_key {
+            self.file_hold(handle.id(), ref_id, at);
         }
         Ok(Some(renewed))
     }
@@ -596,7 +623,7 @@ impl DataStore {
         terms: AttachTerms,
     ) -> Result<Instant, HandleRefusal> {
         let not_found = HandleRefusal::NotFound { handle: *handle };
-        let (deadline, now) = {
+        let (deadline, at) = {
             let mut anchor = self.anchor_mut(handle)?.ok_or(not_found)?;
             let now = self.clock.now();
             if !anchor.has_live_ref(now) {
@@ -626,9 +653,9 @@ impl DataStore {
                     rdma: terms.rdma,
                 },
             );
-            (deadline, now)
+            (deadline, filed_at(deadline, now))
         };
-        self.file_hold(handle.id(), terms.id, deadline, now);
+        self.file_hold(handle.id(), terms.id, at);
         Ok(deadline)
     }
 
@@ -824,19 +851,18 @@ impl DataStore {
         self.receipts.queue.lock().push_back((evict_at, attach_id));
     }
 
-    /// File a hold in the deadline wheel, no later than its deadline, and
-    /// make sure a sweep runs. `now` is the time the caller set the
-    /// deadline at.
-    fn file_hold(
-        self: &Arc<Self>,
-        anchor: AnchorId,
-        hold: HoldId,
-        deadline: Instant,
-        now: Instant,
-    ) {
-        self.hold_wheel
-            .file(HoldKey { anchor, hold }, filed_at(deadline, now));
+    /// File a hold's key in the deadline wheel at `at`, from
+    /// [`filed_at`], and make sure a sweep runs.
+    fn file_hold(self: &Arc<Self>, anchor: AnchorId, hold: HoldId, at: Instant) {
+        self.hold_wheel.file(HoldKey { anchor, hold }, at);
         ensure_reaper(self);
+    }
+
+    /// Where the key of a hold with `deadline`, set at `now`, goes: the
+    /// time, and its bucket in the wheel.
+    fn key_at(&self, deadline: Instant, now: Instant) -> (Instant, u64) {
+        let at = filed_at(deadline, now);
+        (at, self.hold_wheel.bucket_of(at))
     }
 
     /// Free the anchor if nothing holds it, and return whether this call
@@ -895,9 +921,11 @@ impl DataStore {
     /// scan per key made the sweep quadratic in them.
     pub(crate) fn sweep_holds(&self, now: Instant) -> HoldSweep {
         let mut sweep = HoldSweep::default();
-        let mut due: HashMap<AnchorId, Vec<HoldId>> = HashMap::new();
-        for key in self.hold_wheel.take_due(now).into_values().flatten() {
-            due.entry(key.anchor).or_default().push(key.hold);
+        let mut due: HashMap<AnchorId, Vec<(u64, HoldId)>> = HashMap::new();
+        for (bucket, keys) in self.hold_wheel.take_due(now) {
+            for key in keys {
+                due.entry(key.anchor).or_default().push((bucket, key.hold));
+            }
         }
         #[cfg(test)]
         if let Some(hook) = self.sweep_listed.get() {
@@ -913,15 +941,17 @@ impl DataStore {
                 self.hold_sweep_entries
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let handle = DataHandle::new(self.owner(), anchor_id, anchor.len);
-                for hold in holds {
-                    match anchor.end_if_due(hold, now) {
+                for (bucket, hold) in holds {
+                    match anchor.end_if_due(hold, bucket, now) {
                         Due::Later(deadline) => {
+                            let (at, next) = self.key_at(deadline, now);
+                            anchor.note_filed(hold, next);
                             later.push((
                                 HoldKey {
                                     anchor: anchor_id,
                                     hold,
                                 },
-                                filed_at(deadline, now),
+                                at,
                             ));
                         }
                         Due::AttachEnded { receipt } => {
@@ -930,7 +960,7 @@ impl DataStore {
                                 self.record_receipt(hold, &handle, None, now);
                             }
                         }
-                        Due::RefEnded | Due::Gone => {}
+                        Due::RefEnded | Due::Stale | Due::Gone => {}
                     }
                 }
             }

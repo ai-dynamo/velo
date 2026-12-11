@@ -203,7 +203,9 @@ const BUCKET_WIDTH: Duration = Duration::from_millis(10);
 ///
 /// An index, not a record: the sweep reads each deadline from the anchor's
 /// holds, so a key filed at an old deadline, or filed twice, or left by a
-/// hold that ended, costs one lookup and never ends a hold early.
+/// hold that ended, costs one lookup and never ends a hold early. A
+/// reference keeps the bucket of its live key, and the sweep drops a key
+/// from any other bucket, so a stale key is not filed again.
 struct DeadlineWheel<K> {
     /// Bucket 0 starts here.
     epoch: Instant,
