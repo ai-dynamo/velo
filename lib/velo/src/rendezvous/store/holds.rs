@@ -70,6 +70,18 @@ pub(crate) fn new_hold_id() -> HoldId {
     new_anchor_id()
 }
 
+/// The farthest ahead the wheel files a hold. A hold that lives longer is
+/// filed again when its key comes due. The key of a reference released early
+/// then stays at most this long, not for the rest of a time to live that can
+/// be a year, and a store left with no hold stops its reaper.
+const HOLD_HORIZON: Duration = Duration::from_secs(60);
+
+/// Where the wheel files a hold whose deadline is `deadline`, at `now`.
+fn filed_at(deadline: Instant, now: Instant) -> Instant {
+    now.checked_add(HOLD_HORIZON)
+        .map_or(deadline, |far| deadline.min(far))
+}
+
 /// The owner's clock for holds.
 ///
 /// `Instant::now()`, plus an offset that tests move. `tokio::time::pause`
@@ -367,7 +379,7 @@ impl DataStore {
     ) -> Result<(HoldId, Instant), HandleRefusal> {
         let not_found = HandleRefusal::NotFound { handle: *handle };
         let id = new_hold_id();
-        let deadline = {
+        let (deadline, now) = {
             let mut anchor = self.anchor_mut(handle)?.ok_or(not_found)?;
             let now = self.clock.now();
             if !anchor.has_live_ref(now) {
@@ -375,9 +387,9 @@ impl DataStore {
             }
             let deadline = now.checked_add(ttl.min(MAX_REF_TTL)).ok_or(not_found)?;
             anchor.refs.insert(id, deadline);
-            deadline
+            (deadline, now)
         };
-        self.file_hold(handle.id(), id, deadline);
+        self.file_hold(handle.id(), id, deadline, now);
         Ok((id, deadline))
     }
 
@@ -408,7 +420,7 @@ impl DataStore {
         ref_id: HoldId,
         ttl: Duration,
     ) -> Result<Option<Instant>, HandleRefusal> {
-        let (renewed, earlier) = {
+        let (renewed, earlier, now) = {
             let Some(mut anchor) = self.anchor_mut(handle)? else {
                 return Ok(None);
             };
@@ -424,13 +436,13 @@ impl DataStore {
             };
             let earlier = target < *deadline;
             *deadline = target;
-            (target, earlier)
+            (target, earlier, now)
         };
         // The wheel holds this reference at its old deadline. The sweep
         // looks at a hold no earlier than its key, so an earlier deadline
         // needs a key of its own.
         if earlier {
-            self.file_hold(handle.id(), ref_id, renewed);
+            self.file_hold(handle.id(), ref_id, renewed, now);
         }
         Ok(Some(renewed))
     }
@@ -461,7 +473,7 @@ impl DataStore {
         terms: AttachTerms,
     ) -> Result<Instant, HandleRefusal> {
         let not_found = HandleRefusal::NotFound { handle: *handle };
-        let deadline = {
+        let (deadline, now) = {
             let mut anchor = self.anchor_mut(handle)?.ok_or(not_found)?;
             let now = self.clock.now();
             if !anchor.has_live_ref(now) {
@@ -481,9 +493,9 @@ impl DataStore {
                     rdma: terms.rdma,
                 },
             );
-            deadline
+            (deadline, now)
         };
-        self.file_hold(handle.id(), terms.id, deadline);
+        self.file_hold(handle.id(), terms.id, deadline, now);
         Ok(deadline)
     }
 
@@ -679,9 +691,18 @@ impl DataStore {
         self.receipts.queue.lock().push_back((evict_at, attach_id));
     }
 
-    /// File a hold in the deadline wheel, and make sure a sweep runs.
-    fn file_hold(self: &Arc<Self>, anchor: AnchorId, hold: HoldId, deadline: Instant) {
-        self.hold_wheel.file(HoldKey { anchor, hold }, deadline);
+    /// File a hold in the deadline wheel, no later than its deadline, and
+    /// make sure a sweep runs. `now` is the time the caller set the
+    /// deadline at.
+    fn file_hold(
+        self: &Arc<Self>,
+        anchor: AnchorId,
+        hold: HoldId,
+        deadline: Instant,
+        now: Instant,
+    ) {
+        self.hold_wheel
+            .file(HoldKey { anchor, hold }, filed_at(deadline, now));
         ensure_reaper(self);
     }
 
@@ -767,7 +788,7 @@ impl DataStore {
                                     anchor: anchor_id,
                                     hold,
                                 },
-                                deadline,
+                                filed_at(deadline, now),
                             ));
                         }
                         Due::Ended { receipt: true } => {

@@ -386,9 +386,11 @@ fn the_sweep_ends_an_expired_attach_and_never_a_reference() {
     assert_eq!(store.anchor_count(), 0);
 }
 
+/// A reference released long before its deadline leaves no work behind. Its
+/// key stayed in the wheel until the deadline it was filed at, a year here,
+/// and kept the reaper of an empty store running.
 #[test]
-#[ignore = "a released reference stays in the deadline wheel until its original deadline"]
-fn review_an_idle_store_forgets_released_reference_deadlines() {
+fn an_idle_store_forgets_a_released_reference() {
     let store = store();
     let handle = stage(&store, 1);
     let (reference, _) = store.add_ref(&handle, MAX_REF_TTL).unwrap();
@@ -434,6 +436,42 @@ fn a_sweep_takes_each_anchor_once() {
         64,
         "each arena attach left a receipt"
     );
+}
+
+/// Keys of released references go within the horizon, while the anchor
+/// they were on lives on. Each long handoff that was used and released kept
+/// its key for its whole time to live, so the wheel grew with the handoff
+/// rate times the TTL.
+#[test]
+fn released_references_leave_no_keys_on_a_live_anchor() {
+    let store = store();
+    let handle = stage(&store, 1);
+    for _ in 0..100 {
+        let (reference, _) = store.add_ref(&handle, MAX_REF_TTL).unwrap();
+        store.drop_ref(&handle, reference).unwrap();
+    }
+    store.clock().advance(HOLD_HORIZON + MS);
+    sweep(&store);
+    assert_eq!(store.hold_wheel.filed(), 0);
+    assert_eq!(store.anchor_count(), 1, "the owner still holds it");
+}
+
+/// A live reference past the horizon is filed again, once, and still ends at
+/// its own deadline.
+#[test]
+fn a_long_reference_is_filed_again_until_its_deadline() {
+    let store = store();
+    let handle = stage(&store, 1);
+    let ttl = HOLD_HORIZON * 3;
+    store.add_ref(&handle, ttl).unwrap();
+    store.clock().advance(HOLD_HORIZON + MS);
+    sweep(&store);
+    assert_eq!(store.ref_count(handle.id()), 1);
+    assert_eq!(store.hold_wheel.filed(), 1);
+    store.clock().advance(ttl);
+    sweep(&store);
+    assert_eq!(store.ref_count(handle.id()), 0);
+    assert_eq!(store.hold_wheel.filed(), 0);
 }
 
 /// The owner's own reference has no deadline.
