@@ -555,6 +555,38 @@ impl Buffer {
         error.into()
     }
 
+    /// A failure after the read wrote the buffer. A writer comes back with
+    /// its first `len` bytes set to zero: they can hold bytes the owner did
+    /// not confirm, or part of the payload.
+    async fn fail_written(self, error: ReadError, len: u64) -> ReadFailure {
+        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        if let Self::Pinned {
+            mut buf,
+            writer: true,
+        } = self
+        {
+            let end = usize::try_from(len).map_or(buf.len(), |len| len.min(buf.len()));
+            // A pass over the whole range, so a large writer does not hold a
+            // runtime thread.
+            return match tokio::task::spawn_blocking(move || {
+                buf[..end].fill(0);
+                buf
+            })
+            .await
+            {
+                Ok(buf) => ReadFailure {
+                    error,
+                    writer: Some(PinnedWriter::new(buf)),
+                },
+                // The task dropped the buffer, which frees it.
+                Err(_) => error.into(),
+            };
+        }
+        #[cfg(not(all(target_os = "linux", feature = "ucx")))]
+        let _ = len;
+        self.fail(error)
+    }
+
     /// The arena range a GET writes, and how to make the buffer again
     /// from it. A heap buffer has no range, and comes back as it was.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -687,7 +719,7 @@ impl Transfer {
                     Some(Verdict::Alive) | None => ReadError::transport(handle, cause),
                     Some(Verdict::Ended | Verdict::Unknown) => ReadError::AttachLapsed(handle),
                 };
-                let _ = reply.send(Err(buffer.fail(error)));
+                let _ = reply.send(Err(buffer.fail_written(error, handle.len()).await));
             }
         }
     }

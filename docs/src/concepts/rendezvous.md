@@ -29,7 +29,7 @@ A read runs when its caller says where the bytes go:
 
 Before it runs, a read takes options: `.timeout(bound)`, `.max_len(max)` and `.transport(key)`. `max_len` refuses a longer handle before any call, because the handle carries the length. A read of this instance's own handle makes no call.
 
-A failed `get` returns a `ReadError`. A failed `take` returns a `TakeError`, whose `owned` field gives the reference back unless the owner answered `NotMine` or `NotFound`. A `take` that is dropped before it ends gives nothing back, and its reference can stay at the owner until its deadline. A failed `write_into` gives the writer back, unless the read timed out while a GET still wrote it. The read then frees the writer when the GET ends.
+A failed `get` returns a `ReadError`. A failed `take` returns a `TakeError`, whose `owned` field gives the reference back unless the owner answered `NotMine` or `NotFound`. A `take` that is dropped before it ends gives nothing back, and its reference can stay at the owner until its deadline. A failed `write_into` gives the writer back, unless the read timed out while a GET still wrote it. The read then frees the writer when the GET ends. If the read wrote the writer, it sets the writer's first bytes, as many as the payload is long, to zero before it gives the writer back. So no unconfirmed byte reaches the caller.
 
 An `OwnedHandle` is neither `Copy` nor `Clone`, because two copies would release one reference twice. It crosses to another process only as text: `owned.into_wire()` consumes it, and `OwnedHandle::from_wire(&text)` reads it back. Dropping one sends nothing. Its deadline ends the reference.
 

@@ -2069,13 +2069,16 @@ mod over_ucx {
         );
     }
 
+    /// A writer that comes back with an error holds none of the bytes the
+    /// owner did not confirm. After `Ended` the GET's range may hold another
+    /// payload's bytes, so the read sets it to zero before it gives the
+    /// writer back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "review: rejected GET data remains readable in the returned writer"]
-    async fn review_an_ended_verdict_discards_the_read_in_a_returned_writer() {
+    async fn an_ended_verdict_zeroes_the_read_in_a_returned_writer() {
         let (pair, _registry) = ucx_pair().await;
         let data = pattern(256 << 10);
         let handle = pair.stage_pinned(&data);
-        let dest = PinnedWriter::new(writer(&pair.reader, data.len(), 0));
+        let dest = PinnedWriter::new(writer(&pair.reader, data.len(), 0x5A));
         pair.store().on_done_request(|store| {
             store
                 .clock()
@@ -2087,8 +2090,8 @@ mod over_ucx {
         assert_eq!(pair.store().dones(), [(ReadOutcome::Read, Verdict::Ended)]);
         let writer = failure.writer.expect("the settled writer comes back");
         assert!(
-            writer.as_slice() != data.as_ref(),
-            "the failed read returned all the GET bytes through its error"
+            writer.iter().all(|&b| b == 0),
+            "the failed read gave back bytes through its error"
         );
     }
 
@@ -2224,7 +2227,9 @@ mod over_ucx {
 
     /// Test 22, a worker that shuts down. The GET answers `ShuttingDown`
     /// before UCX is done with the writer. The read keeps the writer until
-    /// the GET lets go, puts no chunk into it, and sends an abandoned done.
+    /// the GET lets go, pulls no chunk, and sends an abandoned done. The
+    /// writer comes back with the read's range set to zero, because the GET
+    /// may have written part of it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_shutting_down_answer_waits_for_the_get_and_reads_no_chunk() {
         let (pair, _registry) = ucx_pair().await;
@@ -2256,11 +2261,45 @@ mod over_ucx {
             failure.error
         );
         let back = failure.writer.expect("the writer came back");
-        assert!(
-            back.iter().all(|&b| b == 0xEE),
-            "a chunk went into the writer"
-        );
+        assert!(back.iter().all(|&b| b == 0), "the writer was not cleared");
+        assert_eq!(pair.store().chunk_requests(), 0, "a chunk was pulled");
         assert_eq!(pair.dones(1).await[0].0, ReadOutcome::Abandoned);
+    }
+
+    /// A chunk read into a writer that stops partway gives the writer back
+    /// with the read's range set to zero, as a read by GETs does. The first
+    /// pull waits at the owner while its clock passes the attach's
+    /// deadline, so the second pull is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_chunk_read_that_stops_zeroes_its_writer() {
+        let (pair, _registry) = ucx_pair().await;
+        let len = 2 * DEFAULT_CHUNK_SIZE as usize + 1;
+        let handle = pair.stage(pattern(len));
+        let store = pair.store();
+        let held = Blocker::default();
+        store.on_chunk({
+            let held = held.clone();
+            move |_| held.wait()
+        });
+        let dest = PinnedWriter::new(writer(&pair.reader, len, 0x5A));
+
+        let read = pair.spawn_read(handle, Destination::Writer(dest)).await;
+        assert!(
+            wait_until(T, || store.chunk_requests() == 1).await,
+            "no pull"
+        );
+        store
+            .clock()
+            .advance(store.attach_timeout() + Duration::from_secs(1));
+        held.open();
+
+        let failure = read.await.expect("the read task").expect_err("a lapse");
+        assert_eq!(store.chunk_requests(), 2, "{:?}", failure.error);
+        let back = failure.writer.expect("the writer came back");
+        assert!(
+            back.iter().all(|&b| b == 0),
+            "the writer kept part of the read"
+        );
     }
 
     /// Test 23, the rest. A heap read whose arena is full before the read

@@ -324,7 +324,7 @@ impl Transfer {
             Posted::ShuttingDown => {
                 self.end(grant, ReadOutcome::Abandoned, None, false).await;
                 let error = ReadError::transport(handle, RdmaError::ShuttingDown);
-                let _ = reply.send(Err(buffer.fail(error)));
+                let _ = reply.send(Err(buffer.fail_written(error, handle.len()).await));
             }
             Posted::Failed(e) => {
                 tracing::debug!(
@@ -399,12 +399,15 @@ impl Transfer {
         let verdict = self
             .end(grant, ReadOutcome::Read, self.spec.drop_ref, true)
             .await;
-        let result = match verdict {
-            Some(Verdict::Alive) => Ok(buffer.into_output()),
-            Some(Verdict::Ended) => Err(buffer.fail(ReadError::AttachLapsed(handle))),
-            Some(Verdict::Unknown) | None => Err(buffer.fail(ReadError::Indeterminate(handle))),
+        let error = match verdict {
+            Some(Verdict::Alive) => {
+                let _ = reply.send(Ok(buffer.into_output()));
+                return;
+            }
+            Some(Verdict::Ended) => ReadError::AttachLapsed(handle),
+            Some(Verdict::Unknown) | None => ReadError::Indeterminate(handle),
         };
-        let _ = reply.send(result);
+        let _ = reply.send(Err(buffer.fail_written(error, handle.len()).await));
     }
 }
 

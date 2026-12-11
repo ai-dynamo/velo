@@ -164,8 +164,10 @@ impl Get {
     /// # Errors
     ///
     /// The writer comes back in [`WriteIntoError::writer`] once no transfer
-    /// can write it. A writer from another instance, or one shorter than the
-    /// handle, is refused with [`ReadError::Destination`] before any call.
+    /// can write it. If the read wrote it, its first `handle.len()` bytes
+    /// come back set to zero. A writer from another instance, or one shorter
+    /// than the handle, is refused with [`ReadError::Destination`] before
+    /// any call.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub async fn write_into(self, writer: PinnedWriter) -> Result<PinnedWriter, WriteIntoError> {
         let dest = Destination::Writer(writer);
@@ -235,7 +237,7 @@ impl Take {
     /// # Errors
     ///
     /// See [`TakeError`]. The writer comes back in [`TakeError::writer`]
-    /// once no transfer can write it.
+    /// once no transfer can write it, as for [`Get::write_into`].
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub async fn write_into(self, writer: PinnedWriter) -> Result<PinnedWriter, TakeError> {
         let (handle, result) = self.run(Destination::Writer(writer)).await;
@@ -291,6 +293,8 @@ pub struct TakeError {
     /// [`ReadError::Indeterminate`] the owner may have dropped it already.
     pub owned: Option<OwnedHandle>,
     /// The writer of [`Take::write_into`], once no transfer can write it.
+    /// If the read wrote it, its first bytes, as many as the handle is long,
+    /// are set to zero.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub writer: Option<PinnedWriter>,
 }
@@ -341,7 +345,8 @@ pub struct WriteIntoError {
     pub error: ReadError,
     /// The writer, once no transfer can write it. `None` when the read
     /// timed out while a GET still wrote it: the read frees it when the GET
-    /// ends.
+    /// ends. If the read wrote it, its first bytes, as many as the handle is
+    /// long, are set to zero.
     pub writer: Option<PinnedWriter>,
 }
 
