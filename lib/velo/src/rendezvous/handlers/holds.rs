@@ -234,13 +234,15 @@ pub(crate) fn create_rv_renew_handler(store: Arc<DataStore>) -> crate::Handler {
 /// What the `_rv_renew` handler answers: the entries it could not renew.
 fn serve_renew(store: &DataStore, request: &RvRenewRequest) -> Answer<RenewAnswer> {
     #[cfg(test)]
-    store.note_renew(request.entries.len());
+    store.note_renew(request.entries.iter().map(|entry| entry.attach));
     if request.owner != store.owner() {
         return Err(Refusal::NotMine {
             this: store.owner(),
         });
     }
     let ended = store.renew_attaches(request.entries.iter().map(|e| (e.anchor, e.attach)));
+    #[cfg(test)]
+    store.note_renewed();
     Ok(RenewAnswer { ended })
 }
 

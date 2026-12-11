@@ -499,13 +499,17 @@ pub struct DataStore {
     /// answers, so a test can hold the answer.
     #[cfg(test)]
     done_taken: std::sync::OnceLock<StoreHook>,
-    /// The entries of each `_rv_renew` request the handler took, in order.
+    /// The attaches of each `_rv_renew` request the handler took, in order.
     #[cfg(test)]
-    renew_batches: parking_lot::Mutex<Vec<usize>>,
+    renew_batches: parking_lot::Mutex<Vec<Vec<holds::HoldId>>>,
     /// Runs when the `_rv_renew` handler takes a request, before it renews,
     /// so a test can hold the renewal.
     #[cfg(test)]
     renew_taken: std::sync::OnceLock<StoreHook>,
+    /// Runs after the `_rv_renew` handler renewed, before it answers, so a
+    /// test can hold the answer.
+    #[cfg(test)]
+    renewed: std::sync::OnceLock<StoreHook>,
     /// `_rv_chunk` requests the handler took, served or not.
     #[cfg(test)]
     chunk_requests: AtomicU64,
@@ -600,6 +604,8 @@ impl DataStore {
             renew_batches: parking_lot::Mutex::default(),
             #[cfg(test)]
             renew_taken: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            renewed: std::sync::OnceLock::new(),
             #[cfg(test)]
             chunk_requests: AtomicU64::new(0),
             #[cfg(test)]
@@ -1169,23 +1175,48 @@ impl DataStore {
         self.dones.lock().clone()
     }
 
-    /// Record a `_rv_renew` request of `entries` entries, then run the renew
+    /// Record the attaches of a `_rv_renew` request, then run the renew
     /// hook.
     #[cfg(test)]
-    pub(crate) fn note_renew(&self, entries: usize) {
-        self.renew_batches.lock().push(entries);
+    pub(crate) fn note_renew(&self, attaches: impl Iterator<Item = holds::HoldId>) {
+        self.renew_batches.lock().push(attaches.collect());
         if let Some(hook) = self.renew_taken.get() {
             hook(self);
         }
     }
 
+    /// Run the hook for a renewal that is done and not yet answered.
+    #[cfg(test)]
+    pub(crate) fn note_renewed(&self) {
+        if let Some(hook) = self.renewed.get() {
+            hook(self);
+        }
+    }
+
+    /// Run `hook` each time the `_rv_renew` handler renewed, before it
+    /// answers. Set once.
+    #[cfg(test)]
+    pub(crate) fn on_renewed(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
+        assert!(
+            self.renewed.set(Box::new(hook)).is_ok(),
+            "a renewed hook is already set"
+        );
+    }
+
+    /// The attaches of every `_rv_renew` request the handler took, in order.
+    #[cfg(test)]
+    pub(crate) fn renewed_ids(&self) -> Vec<holds::HoldId> {
+        self.renew_batches
+            .lock()
+            .iter()
+            .flatten()
+            .copied()
+            .collect()
+    }
+
     /// Run `hook` each time the `_rv_renew` handler takes a request, before
     /// it renews. Set once.
     #[cfg(test)]
-    #[cfg_attr(
-        not(all(target_os = "linux", feature = "ucx")),
-        expect(dead_code, reason = "only the RDMA reader's tests use it")
-    )]
     pub(crate) fn on_renew(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
         assert!(
             self.renew_taken.set(Box::new(hook)).is_ok(),
@@ -1195,12 +1226,8 @@ impl DataStore {
 
     /// The entries of each `_rv_renew` request the handler took, in order.
     #[cfg(test)]
-    #[cfg_attr(
-        not(all(target_os = "linux", feature = "ucx")),
-        expect(dead_code, reason = "only the RDMA reader's tests use it")
-    )]
     pub(crate) fn renewals(&self) -> Vec<usize> {
-        self.renew_batches.lock().clone()
+        self.renew_batches.lock().iter().map(Vec::len).collect()
     }
 
     /// Count a `_rv_chunk` request the handler took.

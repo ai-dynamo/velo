@@ -6,9 +6,11 @@
 //! public API that stages and reads them comes with the swap.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -23,6 +25,12 @@ use crate::rendezvous::store::{DEFAULT_CHUNK_SIZE, DataStore, SlotBody};
 
 /// Generous ceiling for anything that should resolve promptly.
 const T: Duration = Duration::from_secs(10);
+
+/// The deadline the renewer is told for the attaches a test registers
+/// itself. The renewer's clock also runs in real time, and this interval
+/// is 18 minutes of it, so one advance by the deadline sends exactly one
+/// round. The owner's own deadline does not change.
+const REGISTERED_DEADLINE: Duration = Duration::from_secs(3600);
 
 /// Bytes that differ from one offset to the next, so a chunk written at the
 /// wrong place does not match.
@@ -153,6 +161,63 @@ impl Pair {
         self.read_spec(spec, dest).await
     }
 
+    async fn spawn_read(
+        &self,
+        handle: DataHandle,
+        dest: Destination,
+    ) -> tokio::task::JoinHandle<Result<ReadOutput, ReadFailure>> {
+        let spec = self.spec(handle).await;
+        let reader = self.reader.clone();
+        tokio::spawn(async move { read(&reader.inner.rendezvous_manager, spec, dest).await })
+    }
+
+    /// Stage `count` small anchors and attach each, then register every
+    /// attach with the reader's renewer, as a read does after its grant,
+    /// but with [`REGISTERED_DEADLINE`]. The attaches are renewed while the
+    /// returned renewals live, once for each [`Pair::renew_registered`].
+    async fn renewed_attaches(&self, count: usize) -> (Vec<HoldId>, Vec<renewer::Renewal>) {
+        self.renewed_attaches_on(count, false).await
+    }
+
+    /// [`Pair::renewed_attaches`], for reads on a named route when `named`.
+    async fn renewed_attaches_on(
+        &self,
+        count: usize,
+        named: bool,
+    ) -> (Vec<HoldId>, Vec<renewer::Renewal>) {
+        let mut grants = Vec::with_capacity(count);
+        for _ in 0..count {
+            let handle = self.stage(pattern(16));
+            let grant = self.attach(handle, None).await;
+            let route = self.spec(handle).await.route;
+            let route = if named {
+                crate::rendezvous::consumer::TransferRoute::named(route.route)
+            } else {
+                route
+            };
+            grants.push((handle, route, grant));
+        }
+        let deadline_ms = u64::try_from(REGISTERED_DEADLINE.as_millis()).expect("ms");
+        let ids = grants.iter().map(|(_, _, grant)| grant.attach_id).collect();
+        let renewals = grants
+            .into_iter()
+            .map(|(handle, route, grant)| {
+                let grant = AttachGrant {
+                    deadline_ms,
+                    ..grant
+                };
+                self.renewer().register(handle, route, &grant)
+            })
+            .collect();
+        (ids, renewals)
+    }
+
+    /// Send one round of renewals for the attaches registered by
+    /// [`Pair::renewed_attaches`].
+    fn renew_registered(&self) {
+        self.renewer().advance(REGISTERED_DEADLINE);
+    }
+
     /// One typed call from the reader to the owner.
     async fn call<R>(&self, handler: &str, payload: &impl Serialize) -> anyhow::Result<R>
     where
@@ -214,6 +279,158 @@ impl Pair {
 
 async fn tcp_pair() -> Pair {
     Pair::connect(tcp_node().await, tcp_node().await)
+}
+
+/// A transport that refuses a frame over its cap, and reports the cap
+/// as its limit, once the test sets one. Counts what it refused, and
+/// keeps the size of the largest frame it sent under the cap.
+struct Capped {
+    inner: Arc<dyn velo_ext::Transport>,
+    /// 0 is no cap.
+    cap: AtomicUsize,
+    refused: AtomicUsize,
+    largest: AtomicUsize,
+}
+
+impl Capped {
+    fn new(inner: Arc<dyn velo_ext::Transport>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            cap: AtomicUsize::new(0),
+            refused: AtomicUsize::new(0),
+            largest: AtomicUsize::new(0),
+        })
+    }
+
+    fn set_cap(&self, bytes: usize) {
+        self.cap.store(bytes, Ordering::SeqCst);
+    }
+
+    fn refused(&self) -> usize {
+        self.refused.load(Ordering::SeqCst)
+    }
+
+    fn largest(&self) -> usize {
+        self.largest.load(Ordering::SeqCst)
+    }
+
+    /// Refuse a frame over the cap through its error handler.
+    fn refuse(
+        &self,
+        header: &Bytes,
+        payload: &Bytes,
+        on_error: &Arc<dyn velo_ext::TransportErrorHandler>,
+    ) -> bool {
+        let cap = self.cap.load(Ordering::SeqCst);
+        let size = header.len() + payload.len();
+        if cap == 0 {
+            return false;
+        }
+        if size <= cap {
+            self.largest.fetch_max(size, Ordering::SeqCst);
+            return false;
+        }
+        self.refused.fetch_add(1, Ordering::SeqCst);
+        on_error.on_error(
+            header.clone(),
+            payload.clone(),
+            format!("a frame of {size} bytes passes the {cap}-byte cap"),
+        );
+        true
+    }
+}
+
+impl velo_ext::Transport for Capped {
+    fn key(&self) -> velo_ext::TransportKey {
+        self.inner.key()
+    }
+
+    fn address(&self) -> velo_ext::WorkerAddress {
+        self.inner.address()
+    }
+
+    fn register(&self, peer: velo_ext::PeerInfo) -> Result<(), velo_ext::TransportError> {
+        self.inner.register(peer)
+    }
+
+    fn unregister(&self, instance_id: InstanceId) {
+        self.inner.unregister(instance_id)
+    }
+
+    fn send_message(
+        &self,
+        instance_id: InstanceId,
+        header: Bytes,
+        payload: Bytes,
+        message_type: velo_ext::MessageType,
+        on_error: Arc<dyn velo_ext::TransportErrorHandler>,
+    ) -> velo_ext::SendOutcome {
+        if self.refuse(&header, &payload, &on_error) {
+            return velo_ext::SendOutcome::Admitted;
+        }
+        self.inner
+            .send_message(instance_id, header, payload, message_type, on_error)
+    }
+
+    fn lanes(&self, target: InstanceId) -> std::num::NonZeroU16 {
+        self.inner.lanes(target)
+    }
+
+    fn send_message_on_lane(
+        &self,
+        instance_id: InstanceId,
+        lane: u16,
+        header: Bytes,
+        payload: Bytes,
+        message_type: velo_ext::MessageType,
+        on_error: Arc<dyn velo_ext::TransportErrorHandler>,
+    ) -> velo_ext::SendOutcome {
+        if self.refuse(&header, &payload, &on_error) {
+            return velo_ext::SendOutcome::Admitted;
+        }
+        self.inner
+            .send_message_on_lane(instance_id, lane, header, payload, message_type, on_error)
+    }
+
+    fn max_message_size(&self, target: InstanceId) -> Option<usize> {
+        match self.cap.load(Ordering::SeqCst) {
+            0 => self.inner.max_message_size(target),
+            cap => Some(cap),
+        }
+    }
+
+    fn start(
+        &self,
+        instance_id: InstanceId,
+        adapter: velo_ext::TransportAdapter,
+        runtime: tokio::runtime::Handle,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.inner.start(instance_id, adapter, runtime)
+    }
+
+    fn shutdown(&self) {
+        self.inner.shutdown()
+    }
+
+    fn closed(&self) -> BoxFuture<'_, ()> {
+        self.inner.closed()
+    }
+
+    fn set_observability(&self, observability: Arc<dyn velo_ext::TransportObservability>) {
+        self.inner.set_observability(observability)
+    }
+
+    fn begin_drain(&self) {
+        self.inner.begin_drain()
+    }
+
+    fn check_health(
+        &self,
+        instance_id: InstanceId,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<(), velo_ext::HealthCheckError>> {
+        self.inner.check_health(instance_id, timeout)
+    }
 }
 
 /// A peer with no RDMA path is read by chunks under one attach, and the
@@ -438,6 +655,428 @@ async fn a_renewal_that_says_ended_stops_the_next_chunk_pull() {
     );
 }
 
+/// The JSON size of a renewal request of `entries` entries.
+fn renew_request_len(entries: usize) -> usize {
+    let request = RvRenewRequest {
+        owner: InstanceId::new_v4(),
+        entries: (0..entries)
+            .map(|_| RenewEntry {
+                anchor: new_anchor_id(),
+                attach: crate::rendezvous::store::holds::new_hold_id(),
+            })
+            .collect(),
+    };
+    serde_json::to_vec(&request).expect("encode").len()
+}
+
+/// The payload a renewal from the reader to the owner can carry inline,
+/// with the headers of a read on a named route when `named`.
+async fn renew_budget(pair: &Pair, named: bool) -> usize {
+    let owner = pair.owner.instance_id();
+    let route = pair
+        .reader
+        .inner
+        .rendezvous_manager
+        .transfer_route(owner.worker_id(), None)
+        .await
+        .expect("a route to the owner");
+    pair.reader.messenger().client().effective_eager_payload(
+        owner,
+        crate::transports::choice::Route::Named(route.route.origin),
+        RENEW,
+        crate::rendezvous::protocol::transfer_headers(named, None).as_ref(),
+    )
+}
+
+/// The most entries a renewal request of at most `budget` bytes can carry.
+fn renewals_within(budget: usize) -> usize {
+    (1..)
+        .take_while(|&entries| renew_request_len(entries) <= budget)
+        .count()
+}
+
+/// An owner and a reader on TCP, each behind its own [`Capped`], so a test
+/// can cap the request way and the reply way apart. The owner refuses a
+/// staged payload over 1 KiB, so a renewal that was too large for the
+/// route and staged fails its call.
+async fn capped_pair(reader_threshold: usize) -> (Pair, Arc<Capped>, Arc<Capped>) {
+    let owner_tcp = Capped::new(tcp_transport());
+    let reader_tcp = Capped::new(tcp_transport());
+    let owner = crate::Velo::builder()
+        .add_transport(owner_tcp.clone())
+        .staged_payload_max(1 << 10)
+        .build()
+        .await
+        .unwrap();
+    let reader = crate::Velo::builder()
+        .add_transport(reader_tcp.clone())
+        .staging_threshold(reader_threshold)
+        .build()
+        .await
+        .unwrap();
+    (Pair::connect(owner, reader), owner_tcp, reader_tcp)
+}
+
+/// Every attach in `ids` was renewed exactly once.
+fn renewed_once(store: &DataStore, ids: &[HoldId]) {
+    let renewed = store.renewed_ids();
+    assert_eq!(renewed.len(), ids.len(), "{:?}", store.renewals());
+    let renewed: std::collections::HashSet<HoldId> = renewed.into_iter().collect();
+    assert_eq!(renewed, ids.iter().copied().collect());
+}
+
+/// Test 29. The reader stages a payload over 4 KiB, and the renewals of
+/// 100 attaches need about 10 KB. They go in calls that each fit the
+/// reader's inline budget, so none is staged, and the owner renews every
+/// attach once. The owner refuses a staged payload over 1 KiB, so a
+/// renewal that was staged would fail its call.
+#[tokio::test(flavor = "multi_thread")]
+async fn renewals_past_the_staging_threshold_go_in_calls_under_it() {
+    const ATTACHES: usize = 100;
+    let owner = crate::Velo::builder()
+        .add_transport(tcp_transport())
+        .staged_payload_max(1 << 10)
+        .build()
+        .await
+        .unwrap();
+    let reader = crate::Velo::builder()
+        .add_transport(tcp_transport())
+        .staging_threshold(4 << 10)
+        .build()
+        .await
+        .unwrap();
+    let pair = Pair::connect(owner, reader);
+    let (ids, _renewals) = pair.renewed_attaches(ATTACHES).await;
+    let store = pair.store();
+    let budget = renew_budget(&pair, false).await;
+    assert!(renew_request_len(ATTACHES) > 2 * budget);
+
+    pair.renew_registered();
+    assert!(
+        wait_until(T, || store.renewed_ids().len() >= ATTACHES).await,
+        "{:?}",
+        store.renewals()
+    );
+    renewed_once(store, &ids);
+    let calls = store.renewals();
+    assert!(calls.len() >= 3, "{calls:?}");
+    for &entries in &calls {
+        assert!(renew_request_len(entries) <= budget, "{calls:?}");
+    }
+    assert_eq!(pair.renewer().failed(), 0, "a renewal call failed");
+    let reader_store = pair.reader.inner.rendezvous_manager.data_store();
+    assert_eq!(reader_store.slots.len(), 0, "a renewal was staged");
+}
+
+/// Test 50, the request way. After the attaches, the reader's route to
+/// the owner carries frames of 2 KiB at most, under a staging threshold of
+/// 32 KiB. The renewals of 60 attaches go in calls that each fit: no frame
+/// is refused, the fullest call is within one entry of the cap, and the
+/// owner renews every attach once.
+#[tokio::test(flavor = "multi_thread")]
+async fn renewal_calls_fit_a_small_request_route() {
+    const CAP: usize = 2 << 10;
+    const ATTACHES: usize = 60;
+    let (pair, owner_tcp, reader_tcp) = capped_pair(32 << 10).await;
+    let (ids, _renewals) = pair.renewed_attaches(ATTACHES).await;
+    reader_tcp.set_cap(CAP);
+
+    pair.renew_registered();
+    let store = pair.store();
+    assert!(
+        wait_until(T, || store.renewed_ids().len() >= ATTACHES).await,
+        "{:?}",
+        store.renewals()
+    );
+    renewed_once(store, &ids);
+    assert!(store.renewals().len() >= 3, "{:?}", store.renewals());
+    assert_eq!(reader_tcp.refused(), 0, "a request passed the cap");
+    assert!(
+        reader_tcp.largest() + renew_request_len(2) - renew_request_len(1) > CAP,
+        "no call filled the route: {}",
+        reader_tcp.largest()
+    );
+    assert_eq!(owner_tcp.refused(), 0);
+    assert_eq!(pair.renewer().failed(), 0, "a renewal call failed");
+    let reader_store = pair.reader.inner.rendezvous_manager.data_store();
+    assert_eq!(reader_store.slots.len(), 0, "a renewal was staged");
+}
+
+/// Test 50, the request way on a named route. A named read's renewals
+/// carry the strict marker in their headers, and each call fits what the
+/// route leaves after them. The cap is picked so that the headers decide
+/// the last entry: a call sized without them takes one more entry and
+/// passes the cap. The fullest call is within one entry of the cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn named_renewal_calls_leave_room_for_their_headers() {
+    const ATTACHES: usize = 60;
+    let (pair, owner_tcp, reader_tcp) = capped_pair(32 << 10).await;
+    let (ids, _renewals) = pair.renewed_attaches_on(ATTACHES, true).await;
+    let mut cap = 2 << 10;
+    loop {
+        reader_tcp.set_cap(cap);
+        if renewals_within(renew_budget(&pair, true).await)
+            < renewals_within(renew_budget(&pair, false).await)
+        {
+            break;
+        }
+        cap += 1;
+        assert!(cap < 3 << 10, "the headers never decide the last entry");
+    }
+
+    pair.renew_registered();
+    let store = pair.store();
+    assert!(
+        wait_until(T, || store.renewed_ids().len() >= ATTACHES).await,
+        "{:?}",
+        store.renewals()
+    );
+    renewed_once(store, &ids);
+    assert_eq!(reader_tcp.refused(), 0, "a request passed the cap");
+    assert!(
+        reader_tcp.largest() + renew_request_len(2) - renew_request_len(1) > cap,
+        "no call filled the route: {}",
+        reader_tcp.largest()
+    );
+    assert_eq!(owner_tcp.refused(), 0);
+    assert_eq!(pair.renewer().failed(), 0, "a renewal call failed");
+}
+
+/// Test 50, the reply way. The owner's route back carries frames of 1 KiB
+/// at most, set before the attaches, so each grant states the room that is
+/// left. Every attach ends at the owner before the renewals, so each reply
+/// names every attach of its call. No reply frame is refused, the fullest
+/// reply is within one id of the cap, and the reader marks every attach
+/// ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn renewal_replies_fit_a_small_reply_route() {
+    const CAP: usize = 1 << 10;
+    const ATTACHES: usize = 60;
+    let (pair, owner_tcp, reader_tcp) = capped_pair(32 << 10).await;
+    owner_tcp.set_cap(CAP);
+    let (ids, _renewals) = pair.renewed_attaches(ATTACHES).await;
+    let store = pair.store();
+    store
+        .clock()
+        .advance(store.attach_timeout() + Duration::from_secs(1));
+
+    pair.renew_registered();
+    assert!(
+        wait_until(T, || pair.renewer().marked_ended() == ATTACHES).await,
+        "{} marked ended, calls {:?}",
+        pair.renewer().marked_ended(),
+        store.renewals()
+    );
+    renewed_once(store, &ids);
+    assert!(store.renewals().len() >= 3, "{:?}", store.renewals());
+    assert_eq!(owner_tcp.refused(), 0, "a reply passed the cap");
+    let id = serde_json::to_vec(&ids[0]).expect("encode").len() + 1;
+    assert!(
+        owner_tcp.largest() + id > CAP,
+        "no reply filled the route: {}",
+        owner_tcp.largest()
+    );
+    assert_eq!(reader_tcp.refused(), 0);
+    assert_eq!(pair.renewer().failed(), 0, "a renewal call failed");
+}
+
+/// Test 50, a route that cannot carry one renewal. After the attaches, the
+/// reader's route to the owner is capped below a call of one entry. The
+/// renewer sends nothing and counts the round: no renewal reaches the
+/// owner, and no frame is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_too_small_for_one_renewal_gets_no_call() {
+    let (pair, _owner_tcp, reader_tcp) = capped_pair(32 << 10).await;
+    let (_ids, _renewals) = pair.renewed_attaches(3).await;
+    reader_tcp.set_cap(renew_request_len(1));
+
+    pair.renew_registered();
+    assert!(
+        wait_until(T, || pair.renewer().unfit() == 1).await,
+        "the round was not found unfit"
+    );
+    assert!(pair.store().renewals().is_empty(), "a renewal went out");
+    assert_eq!(reader_tcp.refused(), 0, "a frame passed the cap");
+}
+
+/// One reader that reads from owners A and B. Each owner holds its first
+/// chunk pull, so both reads stay registered, and no renewal call times
+/// out while the test runs: the call deadline is real time, and the test
+/// moves only the clocks.
+struct Stall {
+    a: Pair,
+    b: Pair,
+    pulls_a: Blocker,
+    pulls_b: Blocker,
+    data: Bytes,
+}
+
+impl Stall {
+    async fn new() -> Self {
+        let reader = tcp_node().await;
+        let a = Pair::connect(tcp_node().await, reader.clone());
+        let b = Pair::connect(tcp_node().await, reader);
+        a.renewer().set_call_deadline(T * 3);
+        let (pulls_a, pulls_b) = (Blocker::default(), Blocker::default());
+        for (pair, held) in [(&a, &pulls_a), (&b, &pulls_b)] {
+            let held = held.clone();
+            pair.store().on_chunk(move |_| held.wait());
+        }
+        Self {
+            a,
+            b,
+            pulls_a,
+            pulls_b,
+            data: pattern(2 * DEFAULT_CHUNK_SIZE as usize),
+        }
+    }
+
+    /// Start a read from each owner, and wait until both pulls are held.
+    async fn reads(&self) -> [tokio::task::JoinHandle<Result<ReadOutput, ReadFailure>>; 2] {
+        let mut reads = Vec::new();
+        for pair in [&self.a, &self.b] {
+            let handle = pair.stage(self.data.clone());
+            reads.push(pair.spawn_read(handle, Destination::Heap).await);
+        }
+        let (a, b) = (self.a.store(), self.b.store());
+        assert!(
+            wait_until(T, || a.chunk_requests() == 1 && b.chunk_requests() == 1).await,
+            "a pull did not start"
+        );
+        reads.try_into().map_err(|_| ()).expect("two reads")
+    }
+
+    /// Move the renewal clock and both owners' clocks four steps, past an
+    /// attach deadline. B is renewed every step, and A only ever gets its
+    /// first call, because a group's next round waits for its last.
+    async fn steps(&self, a_took_it: impl Fn() -> bool) {
+        let (a, b) = (self.a.store(), self.b.store());
+        let step = self.a.renewal_step();
+        for i in 1..=4 {
+            self.a.renewer().advance(step);
+            assert!(
+                wait_until(T, || b.renewals().len() >= i).await,
+                "B's renewal {i}"
+            );
+            if i == 1 {
+                assert!(wait_until(T, &a_took_it).await, "A's first renewal");
+            }
+            assert_eq!(a.renewals().len(), 1, "a second call reached A at step {i}");
+            a.clock().advance(step);
+            b.clock().advance(step);
+        }
+        assert!(step * 4 > a.attach_timeout());
+        assert!(
+            !wait_until(Duration::from_millis(200), || a.renewals().len() > 1).await,
+            "a second call reached A"
+        );
+    }
+
+    /// Let both pulls go. B's read completes, and A's read fails
+    /// `AttachLapsed`.
+    async fn finish(self, reads: [tokio::task::JoinHandle<Result<ReadOutput, ReadFailure>>; 2]) {
+        self.pulls_a.open();
+        self.pulls_b.open();
+        let [read_a, read_b] = reads;
+        let failure = read_a.await.expect("A's read task").expect_err("a lapse");
+        assert!(
+            matches!(failure.error, ReadError::AttachLapsed(_)),
+            "{:?}",
+            failure.error
+        );
+        let output = read_b.await.expect("B's read task").expect("B's read");
+        assert!(output.into_heap().expect("heap bytes") == self.data);
+        // `Unknown` when A's sweep removed the attach first: a chunked
+        // attach keeps no receipt.
+        let dones = self.a.store().dones();
+        assert!(
+            matches!(
+                dones[..],
+                [(ReadOutcome::Abandoned, Verdict::Ended | Verdict::Unknown)]
+            ),
+            "{dones:?}"
+        );
+        // B's caller has its bytes before the done leaves.
+        let b = self.b.store();
+        assert!(
+            wait_until(T, || !b.dones().is_empty()).await,
+            "B's done never came"
+        );
+        assert_eq!(b.dones(), [(ReadOutcome::Chunks, Verdict::Alive)]);
+        assert_eq!(self.a.renewer().spawned(), 1, "more than one renewal task");
+    }
+}
+
+/// Test 51, a stall before the renewal. Owner A holds every renewal at
+/// admission. B keeps its attach alive through four steps, while A's
+/// attach passes its deadline. Released, A answers that its attach ended,
+/// which stops A's read before its next pull.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_held_at_admission_holds_up_only_its_owner() {
+    let stall = Stall::new().await;
+    let held = Blocker::default();
+    stall.a.store().on_renew({
+        let held = held.clone();
+        move |_| held.wait()
+    });
+    let reads = stall.reads().await;
+    let a = stall.a.store();
+    stall.steps(|| a.renewals().len() == 1).await;
+
+    held.open();
+    let renewer = stall.a.renewer();
+    assert!(
+        wait_until(T, || renewer.marked_ended() == 1).await,
+        "A's Ended never came back"
+    );
+    let a = Arc::clone(stall.a.store());
+    stall.finish(reads).await;
+    assert_eq!(a.chunk_requests(), 1, "A's read pulled after Ended");
+}
+
+/// Test 51, a stall after the renewal. Owner A renews the first call and
+/// holds its reply, and holds any later call at admission. B keeps its
+/// attach alive through four steps, while A's attach passes the deadline
+/// that renewal set. Released, the reply names nothing ended, and it
+/// cannot revive the attach: A's read pulls again, A refuses the pull, and
+/// the done says the attach is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_reply_held_at_the_owner_cannot_revive_its_attach() {
+    let stall = Stall::new().await;
+    let (replied, admitted) = (Blocker::default(), Blocker::default());
+    let renewed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    stall.a.store().on_renew({
+        let admitted = admitted.clone();
+        move |store| {
+            if store.renewals().len() > 1 {
+                admitted.wait();
+            }
+        }
+    });
+    stall.a.store().on_renewed({
+        let (replied, renewed) = (replied.clone(), Arc::clone(&renewed));
+        move |_| {
+            if !renewed.swap(true, Ordering::SeqCst) {
+                replied.wait();
+            }
+        }
+    });
+    let reads = stall.reads().await;
+    stall.steps(|| renewed.load(Ordering::SeqCst)).await;
+
+    // The reply is taken in before the group's next call goes out.
+    replied.open();
+    let a = Arc::clone(stall.a.store());
+    assert!(
+        wait_until(T, || a.renewals().len() == 2).await,
+        "A's reply never came back"
+    );
+    assert_eq!(stall.a.renewer().marked_ended(), 0);
+    stall.finish(reads).await;
+    assert_eq!(a.chunk_requests(), 2, "A's read did not pull again");
+    admitted.open();
+}
+
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 mod over_ucx {
     use super::*;
@@ -448,7 +1087,6 @@ mod over_ucx {
     use futures::future::BoxFuture;
     use prometheus::Registry;
     use tokio::sync::watch;
-    use tokio::task::JoinHandle;
 
     use crate::observability::VeloMetrics;
     use crate::observability::test_helpers::MetricSnapshot;
@@ -579,16 +1217,6 @@ mod over_ucx {
 
         /// Start a read of `handle` on its own task, so the test can act
         /// while it runs.
-        async fn spawn_read(
-            &self,
-            handle: DataHandle,
-            dest: Destination,
-        ) -> JoinHandle<Result<ReadOutput, ReadFailure>> {
-            let spec = self.spec(handle).await;
-            let reader = self.reader.clone();
-            tokio::spawn(async move { read(&reader.inner.rendezvous_manager, spec, dest).await })
-        }
-
         async fn read_heap(&self, handle: DataHandle) -> Bytes {
             self.read(handle, Destination::Heap)
                 .await
@@ -1466,164 +2094,6 @@ mod over_ucx {
             .register_peer(pair.owner.peer_info())
             .expect("register the owner again");
         assert_eq!(pair.cache().incarnation(owner), None, "after a register");
-    }
-
-    /// A transport that refuses a frame over its cap, and reports the cap
-    /// as its limit, once the test sets one. Counts what it refused, and
-    /// keeps the size of the largest frame it sent under the cap.
-    struct Capped {
-        inner: Arc<dyn velo_ext::Transport>,
-        /// 0 is no cap.
-        cap: AtomicUsize,
-        refused: AtomicUsize,
-        largest: AtomicUsize,
-    }
-
-    impl Capped {
-        fn new(inner: Arc<dyn velo_ext::Transport>) -> Arc<Self> {
-            Arc::new(Self {
-                inner,
-                cap: AtomicUsize::new(0),
-                refused: AtomicUsize::new(0),
-                largest: AtomicUsize::new(0),
-            })
-        }
-
-        fn set_cap(&self, bytes: usize) {
-            self.cap.store(bytes, Ordering::SeqCst);
-        }
-
-        fn refused(&self) -> usize {
-            self.refused.load(Ordering::SeqCst)
-        }
-
-        fn largest(&self) -> usize {
-            self.largest.load(Ordering::SeqCst)
-        }
-
-        /// Refuse a frame over the cap through its error handler.
-        fn refuse(
-            &self,
-            header: &Bytes,
-            payload: &Bytes,
-            on_error: &Arc<dyn velo_ext::TransportErrorHandler>,
-        ) -> bool {
-            let cap = self.cap.load(Ordering::SeqCst);
-            let size = header.len() + payload.len();
-            if cap == 0 {
-                return false;
-            }
-            if size <= cap {
-                self.largest.fetch_max(size, Ordering::SeqCst);
-                return false;
-            }
-            self.refused.fetch_add(1, Ordering::SeqCst);
-            on_error.on_error(
-                header.clone(),
-                payload.clone(),
-                format!("a frame of {size} bytes passes the {cap}-byte cap"),
-            );
-            true
-        }
-    }
-
-    impl velo_ext::Transport for Capped {
-        fn key(&self) -> velo_ext::TransportKey {
-            self.inner.key()
-        }
-
-        fn address(&self) -> velo_ext::WorkerAddress {
-            self.inner.address()
-        }
-
-        fn register(&self, peer: velo_ext::PeerInfo) -> Result<(), velo_ext::TransportError> {
-            self.inner.register(peer)
-        }
-
-        fn unregister(&self, instance_id: InstanceId) {
-            self.inner.unregister(instance_id)
-        }
-
-        fn send_message(
-            &self,
-            instance_id: InstanceId,
-            header: Bytes,
-            payload: Bytes,
-            message_type: velo_ext::MessageType,
-            on_error: Arc<dyn velo_ext::TransportErrorHandler>,
-        ) -> velo_ext::SendOutcome {
-            if self.refuse(&header, &payload, &on_error) {
-                return velo_ext::SendOutcome::Admitted;
-            }
-            self.inner
-                .send_message(instance_id, header, payload, message_type, on_error)
-        }
-
-        fn lanes(&self, target: InstanceId) -> std::num::NonZeroU16 {
-            self.inner.lanes(target)
-        }
-
-        fn send_message_on_lane(
-            &self,
-            instance_id: InstanceId,
-            lane: u16,
-            header: Bytes,
-            payload: Bytes,
-            message_type: velo_ext::MessageType,
-            on_error: Arc<dyn velo_ext::TransportErrorHandler>,
-        ) -> velo_ext::SendOutcome {
-            if self.refuse(&header, &payload, &on_error) {
-                return velo_ext::SendOutcome::Admitted;
-            }
-            self.inner.send_message_on_lane(
-                instance_id,
-                lane,
-                header,
-                payload,
-                message_type,
-                on_error,
-            )
-        }
-
-        fn max_message_size(&self, target: InstanceId) -> Option<usize> {
-            match self.cap.load(Ordering::SeqCst) {
-                0 => self.inner.max_message_size(target),
-                cap => Some(cap),
-            }
-        }
-
-        fn start(
-            &self,
-            instance_id: InstanceId,
-            adapter: velo_ext::TransportAdapter,
-            runtime: tokio::runtime::Handle,
-        ) -> BoxFuture<'_, anyhow::Result<()>> {
-            self.inner.start(instance_id, adapter, runtime)
-        }
-
-        fn shutdown(&self) {
-            self.inner.shutdown()
-        }
-
-        fn closed(&self) -> BoxFuture<'_, ()> {
-            self.inner.closed()
-        }
-
-        fn set_observability(&self, observability: Arc<dyn velo_ext::TransportObservability>) {
-            self.inner.set_observability(observability)
-        }
-
-        fn begin_drain(&self) {
-            self.inner.begin_drain()
-        }
-
-        fn check_health(
-            &self,
-            instance_id: InstanceId,
-            timeout: Duration,
-        ) -> BoxFuture<'_, Result<(), velo_ext::HealthCheckError>> {
-            self.inner.check_health(instance_id, timeout)
-        }
     }
 
     /// Test 19, the reader half. The reader registers the owner's id again

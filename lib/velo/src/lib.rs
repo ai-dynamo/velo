@@ -350,6 +350,9 @@ pub struct VeloBuilder {
     rdma_config: Option<crate::rendezvous::rdma::RdmaConfig>,
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     rdma_arena_bytes: Option<u64>,
+    /// The staging threshold in place of the default, for tests.
+    #[cfg(test)]
+    staging_threshold: Option<usize>,
 }
 
 impl VeloBuilder {
@@ -377,7 +380,17 @@ impl VeloBuilder {
             rdma_config: None,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             rdma_arena_bytes: None,
+            #[cfg(test)]
+            staging_threshold: None,
         }
+    }
+
+    /// Stage a payload over `bytes` in place of the default threshold. For
+    /// tests only: the public builder has no setting for it.
+    #[cfg(test)]
+    pub(crate) fn staging_threshold(mut self, bytes: usize) -> Self {
+        self.staging_threshold = Some(bytes);
+        self
     }
 
     /// Add a transport to the system.
@@ -778,9 +791,13 @@ impl VeloBuilder {
         rendezvous_manager.register_handlers(Arc::clone(&messenger))?;
 
         // Enable transparent large payload support
-        let stager = Arc::new(crate::rendezvous::RendezvousStager::new(Arc::clone(
-            &rendezvous_manager,
-        )));
+        let stager = crate::rendezvous::RendezvousStager::new(Arc::clone(&rendezvous_manager));
+        #[cfg(test)]
+        let stager = match self.staging_threshold {
+            Some(bytes) => stager.with_threshold(bytes),
+            None => stager,
+        };
+        let stager = Arc::new(stager);
         let resolver = crate::rendezvous::RendezvousResolver::new(Arc::clone(&rendezvous_manager))
             .with_fetch_timeout(self.staged_fetch_timeout);
         let resolver = Arc::new(match self.staged_payload_max {
