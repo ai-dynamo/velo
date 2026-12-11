@@ -609,6 +609,21 @@ async fn the_arena_gauge_reads_zero_after_shutdown() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "closing one instance clears a shared collector for the other live arena"]
+async fn review_closing_an_instance_keeps_the_live_arena_gauge() {
+    let registry = prometheus::Registry::new();
+    let metrics = Arc::new(crate::observability::VeloMetrics::register(&registry).unwrap());
+    let first = ucx_velo_with(&ucx_transport(), Some(metrics.clone())).await;
+    let second = ucx_velo_with(&ucx_transport(), Some(metrics)).await;
+    first.shutdown(ShutdownPolicy::Timeout(T)).await;
+    let charged = second.rdma_registered_bytes();
+    let reported = arena_bytes(&registry);
+    second.shutdown(ShutdownPolicy::Timeout(T)).await;
+    assert_eq!(charged, SMALL_ARENA);
+    assert_eq!(reported, SMALL_ARENA as f64);
+}
+
 /// A probe on `velo`'s arena pages.
 fn velo_pages(velo: &crate::Velo) -> Weak<ArenaMemory> {
     pages(velo.rdma().expect("registry"))
