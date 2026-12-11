@@ -1917,6 +1917,35 @@ mod over_ucx {
         );
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "review: write_into loses its writer before an attach is sent"]
+    async fn review_a_timeout_before_attach_returns_the_unused_writer() {
+        let (pair, _registry) = ucx_pair().await;
+        let handle = pair.stage(pattern(4096));
+        let dest = pair.reader.alloc_pinned_writer(4096).await.unwrap();
+        pair.reader
+            .inner
+            .rendezvous_manager
+            .set_attach_delay(Duration::from_secs(60));
+        tokio::time::pause();
+
+        let read = pair
+            .reader
+            .get(handle)
+            .timeout(Duration::from_secs(1))
+            .write_into(dest);
+        tokio::pin!(read);
+        assert!(futures::poll!(&mut read).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let failure = read.await.unwrap_err();
+        assert!(matches!(failure.error, ReadError::TimedOut(h) if h == handle));
+        assert_eq!(pair.store().attach_requests(), 0);
+        assert!(
+            failure.writer.is_some(),
+            "no GET could have acquired this writer"
+        );
+    }
+
     /// A pinned read by chunks returns a buffer from this instance's arena.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pinned_read_by_chunks_returns_a_buffer_from_this_arena() {
