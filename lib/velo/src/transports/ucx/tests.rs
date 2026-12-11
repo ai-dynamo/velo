@@ -1341,20 +1341,23 @@ async fn unmap_waits_for_inflight() {
         }));
     }
     // Wait until all eight are posted rather than sleeping a guessed interval.
-    // `inflight_ops` is incremented on the progress thread at post time, so
-    // reaching CHUNKS proves every GET is on the wire and the unmap that follows
-    // cannot win the FIFO race — the property a fixed sleep only made likely.
+    // `inflight_ops` rises when the progress thread posts a GET and falls when
+    // the GET ends, so a fast GET can end before the last one is posted. A GET
+    // in flight or finished was posted, so their sum reaching CHUNKS proves
+    // every GET was posted, and the unmap that follows cannot win the FIFO race.
     assert!(
         wait_until(T, || {
-            pair.puller
+            let finished = gets.iter().filter(|get| get.is_finished()).count();
+            let inflight = pair
+                .puller
                 .transport
                 .shared
                 .inflight_ops
-                .load(Ordering::SeqCst)
-                >= CHUNKS
+                .load(Ordering::SeqCst);
+            inflight + finished >= CHUNKS
         })
         .await,
-        "all {CHUNKS} GETs must be in flight before the unmap is issued"
+        "all {CHUNKS} GETs must be posted before the unmap is issued"
     );
 
     let mut unmap = Box::pin(pair.puller_rma.unmap_region(local.region_id));
