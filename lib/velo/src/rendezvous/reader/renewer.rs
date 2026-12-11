@@ -20,11 +20,14 @@
 //! The task runs only while an attach is registered or a call is out. It
 //! leaves when neither holds, and the next registration starts a new one.
 //! Both decisions are made under the state lock, so no registration is left
-//! without a task. The task waits for the calls it sent, so an answer that
-//! comes after its read left is still taken in, and found to name nothing.
-//! A task that unwinds, or that its runtime drops, clears its flags as it
-//! goes, so the next registration replaces it. The task holds the messenger
-//! weakly, and so keeps no `Velo` alive.
+//! without a task. A registration wakes a running task only when its attach
+//! is due before the task's next planned round, because a wake makes the task
+//! plan again, and a plan walks every registered attach. The task waits for
+//! the calls it sent, so an answer that comes after its read left is still
+//! taken in, and found to name nothing. A task that unwinds, or that its
+//! runtime drops, clears its flags as it goes, so the next registration
+//! replaces it. The task holds the messenger weakly, and so keeps no `Velo`
+//! alive.
 //!
 //! # Calls
 //!
@@ -152,6 +155,9 @@ struct State {
     groups: HashMap<GroupKey, Group>,
     /// A task runs, or is about to.
     running: bool,
+    /// When the task plans again unless something wakes it, as its last
+    /// plan set it. `None` when no plan set a time.
+    wake_at: Option<Instant>,
 }
 
 impl State {
@@ -184,6 +190,9 @@ pub(crate) struct Renewer {
     /// Tasks started.
     #[cfg(test)]
     spawned: std::sync::atomic::AtomicUsize,
+    /// Wakes that registrations sent the task.
+    #[cfg(test)]
+    woken: std::sync::atomic::AtomicUsize,
     /// Entries a renewal answer marked ended.
     #[cfg(test)]
     marked_ended: std::sync::atomic::AtomicUsize,
@@ -223,14 +232,15 @@ impl Renewer {
         };
         let ended = Arc::new(AtomicBool::new(false));
         let interval = interval(grant.deadline_ms);
+        let due = self.clock.now() + interval;
         let entry = Entry {
             anchor: handle.id(),
             ended: Arc::clone(&ended),
             interval,
             reply_room: usize::try_from(grant.chunk_size).unwrap_or(usize::MAX),
-            due: self.clock.now() + interval,
+            due,
         };
-        let start = {
+        let (start, wake) = {
             let mut state = self.state.lock();
             state
                 .groups
@@ -238,11 +248,18 @@ impl Renewer {
                 .or_default()
                 .entries
                 .insert(grant.attach_id, entry);
-            !std::mem::replace(&mut state.running, true)
+            let start = !std::mem::replace(&mut state.running, true);
+            // A running task plans again at `wake_at`, and that plan reads
+            // this entry. A wake makes it plan now, which walks every entry,
+            // so wake it only for an entry due before then.
+            let wake = !start && state.wake_at.is_none_or(|at| due < at);
+            (start, wake)
         };
         if start {
             self.start();
-        } else {
+        } else if wake {
+            #[cfg(test)]
+            self.woken.fetch_add(1, Ordering::SeqCst);
             self.wake.notify_one();
         }
         Renewal {
@@ -295,6 +312,7 @@ impl Renewer {
         if state.idle() {
             state.groups.clear();
             state.running = false;
+            state.wake_at = None;
             return Next::Leave;
         }
         let now = self.clock.now();
@@ -340,6 +358,7 @@ impl Renewer {
                 reply_room,
             });
         }
+        state.wake_at = wake_at;
         Next::Work { rounds, wake_at }
     }
 
@@ -588,6 +607,7 @@ impl Drop for Task {
                 !group.entries.is_empty()
             });
             state.running = false;
+            state.wake_at = None;
         }
     }
 }
@@ -635,6 +655,7 @@ impl Task {
         let mut state = self.renewer.state.lock();
         state.groups.clear();
         state.running = false;
+        state.wake_at = None;
         self.left = true;
     }
 }
@@ -758,7 +779,7 @@ async fn renew(
 mod tests {
     use super::*;
     use crate::rendezvous::handle::new_anchor_id;
-    use crate::rendezvous::protocol::Refusal;
+    use crate::rendezvous::protocol::{Place, Refusal};
     use crate::rendezvous::store::holds::new_hold_id;
     use velo_ext::TransportOrigin;
 
@@ -1008,6 +1029,54 @@ mod tests {
         let state = renewer.state.lock();
         assert!(!state.running);
         assert!(state.groups.is_empty());
+    }
+
+    /// A grant from `handle`'s owner for an attach that lives `deadline_ms`.
+    fn grant(handle: DataHandle, deadline_ms: u64) -> AttachGrant {
+        AttachGrant {
+            attach_id: new_hold_id(),
+            deadline_ms,
+            receipt_window_ms: 30_000,
+            len: handle.len(),
+            chunk_size: 512 << 10,
+            place: Place::Chunked,
+        }
+    }
+
+    /// A registration wakes the renewer's task only when its attach is due
+    /// before the task's planned wake, or when the task has no plan yet.
+    /// Every read registers, and each wake makes the task plan again, which
+    /// walks every registered attach under the renewer's lock. So N reads
+    /// that start together cost N walks of up to N attaches. A new attach is
+    /// due one interval from now, after the attaches already waiting, so it
+    /// needs no wake.
+    #[test]
+    fn a_registration_wakes_the_task_only_for_an_earlier_due() {
+        let renewer = Arc::new(Renewer::default());
+        let handle = DataHandle::new(InstanceId::new_v4(), new_anchor_id(), 1 << 20);
+        let route = TransferRoute::primary(TransportRoute {
+            owner: handle.owner(),
+            origin: TransportOrigin::new(0),
+        });
+        let woken = || renewer.woken.load(Ordering::SeqCst);
+        // A task runs and has planned nothing, so the first attach wakes it.
+        renewer.state.lock().running = true;
+        let mut renewals = vec![renewer.register(handle, route, &grant(handle, 30_000))];
+        assert_eq!(woken(), 1);
+        assert!(no_round(&renewer), "an attach was due at once");
+
+        for _ in 0..64 {
+            renewals.push(renewer.register(handle, route, &grant(handle, 30_000)));
+        }
+        assert_eq!(
+            woken(),
+            1,
+            "an attach due after the planned wake woke the task"
+        );
+
+        // An attach with a shorter deadline is due before the planned wake.
+        renewals.push(renewer.register(handle, route, &grant(handle, 1_000)));
+        assert_eq!(woken(), 2);
     }
 
     #[test]
