@@ -982,6 +982,26 @@ async fn a_route_too_small_for_one_renewal_gets_no_call() {
     assert_eq!(reader_tcp.refused(), 0, "a frame passed the cap");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "review: a round with no call leaves the renewer parked"]
+async fn review_a_renewal_round_retries_after_its_route_recovers() {
+    let (pair, _owner_tcp, reader_tcp) = capped_pair(32 << 10).await;
+    let handle = pair.stage(pattern(16));
+    let mut grant = pair.attach(handle, None).await;
+    let route = pair.spec(handle).await.route;
+    grant.deadline_ms = 1000;
+    reader_tcp.set_cap(renew_request_len(1));
+    let _renewal = pair.renewer().register(handle, route, &grant);
+    assert!(wait_until(T, || pair.renewer().unfit() == 1).await);
+    assert!(pair.store().renewed_ids().is_empty());
+
+    reader_tcp.set_cap(32 << 10);
+    assert!(
+        wait_until(T, || pair.store().renewed_ids().contains(&grant.attach_id)).await,
+        "a restored route carried no renewal in the next rounds"
+    );
+}
+
 /// One reader that reads from owners A and B. Each owner holds its first
 /// chunk pull, so both reads stay registered, and no renewal call times
 /// out while the test runs: the call deadline is real time, and the test
