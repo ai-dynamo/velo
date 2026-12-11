@@ -65,8 +65,8 @@ use crate::rendezvous::reader::TransferRoute;
 use crate::rendezvous::store::holds::{Clock, HoldId};
 use crate::transports::choice::{Route, TransportRoute};
 
-/// The share of an attach's deadline between two renewals, in percent: 3 s
-/// of the default 10 s.
+/// The share of an attach's deadline between two renewals, in percent: 9 s
+/// of the default 30 s.
 const SHARE_PERCENT: u32 = 30;
 
 /// The shortest interval. A grant near its owner's shutdown cutoff states a
@@ -1012,6 +1012,7 @@ mod tests {
 
     #[test]
     fn the_interval_is_30_percent_of_the_deadline_and_at_least_the_floor() {
+        assert_eq!(interval(30_000), Duration::from_secs(9));
         assert_eq!(interval(10_000), Duration::from_secs(3));
         assert_eq!(interval(1_000), Duration::from_millis(300));
         assert_eq!(interval(100), MIN_INTERVAL);

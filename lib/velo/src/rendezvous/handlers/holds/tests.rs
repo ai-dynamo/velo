@@ -422,6 +422,18 @@ fn a_renewal_batch_renews_the_live_attaches_and_names_the_rest() {
     );
 }
 
+/// An owner built with no attach timeout grants each attach 30 s, the
+/// owner's default. The reader renews at 30% of the deadline the grant
+/// states, every 9 s, so a reader that misses two renewals still holds its
+/// attach. The wire value is checked, because the reader sees only that.
+#[test]
+fn a_default_owner_grants_a_thirty_second_attach() {
+    let store = Arc::new(DataStore::new());
+    let handle = staged(&store, 4096);
+    let grant = granted(serve_attach(&store, &attach_request(handle), None, false).unwrap());
+    assert!((29_000..=30_000).contains(&grant.deadline_ms), "{grant:?}");
+}
+
 /// A reference is added with its time to live, renewed, and dropped. A
 /// second drop answers Ok, and a renewal after the drop answers `Ended`. A
 /// time to live too long for the clock is cut to [`MAX_REF_TTL`], not

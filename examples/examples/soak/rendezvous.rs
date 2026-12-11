@@ -332,9 +332,10 @@ pub async fn run_f1r_consumer_drop(ctx: &ScenarioCtx) -> Result<ScenarioReport> 
     })
     .await?;
     // With the anchor gone, the read's attach is the only hold left, and its
-    // done or its deadline (10 s by default) ends it.
+    // done or its deadline (30 s by default) ends it, and the next sweep
+    // frees the anchor.
     drop(anchor);
-    settle_until(Duration::from_secs(20), Duration::from_millis(200), || {
+    settle_until(Duration::from_secs(45), Duration::from_millis(200), || {
         let active = rendezvous_active_slots(&snapshot(&pair.server.registry));
         if active == 0.0 {
             Ok(())

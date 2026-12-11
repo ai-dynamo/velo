@@ -60,7 +60,7 @@ pub(crate) const DEFAULT_RECEIPT_WINDOW: Duration = Duration::from_secs(30);
 
 /// How long an attach lives without a renewal or a chunk pull, unless the
 /// builder sets another timeout.
-pub(crate) const DEFAULT_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_ATTACH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The deadline of a staged message's reference when its send has none,
 /// unless the builder sets another.

@@ -255,6 +255,8 @@ async fn the_builder_sets_the_hold_timeouts_and_floors_the_attach() {
     assert_eq!(store.handoff_timeout(), Duration::from_secs(9));
 }
 
+/// The defaults the owner set: an attach lives 30 s without a renewal or a
+/// pull, a receipt 30 s, and a staged message's reference 60 s.
 #[tokio::test]
 async fn the_hold_timeouts_default_to_the_plan() {
     let velo = crate::Velo::builder()
@@ -263,7 +265,7 @@ async fn the_hold_timeouts_default_to_the_plan() {
         .await
         .expect("build velo");
     let store = velo.inner.rendezvous_manager.data_store();
-    assert_eq!(store.attach_timeout(), Duration::from_secs(10));
+    assert_eq!(store.attach_timeout(), Duration::from_secs(30));
     assert_eq!(store.receipt_window(), Duration::from_secs(30));
     assert_eq!(store.handoff_timeout(), Duration::from_secs(60));
 }

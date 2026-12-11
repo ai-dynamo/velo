@@ -603,7 +603,7 @@ impl VeloBuilder {
     /// A reader renews its attaches while its reads run, at 30% of this
     /// timeout. An attach that nothing renews ends, and the read under it
     /// fails, so a reader that stopped does not hold the bytes it was
-    /// reading. Default 10 s. A timeout under 1 s is raised to 1 s.
+    /// reading. Default 30 s. A timeout under 1 s is raised to 1 s.
     pub fn rendezvous_attach_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.hold_timeouts.attach = timeout;
         self
