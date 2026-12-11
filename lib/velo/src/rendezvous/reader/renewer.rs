@@ -350,6 +350,10 @@ impl Renewer {
                 deadline = deadline.min(entry.interval);
                 reply_room = reply_room.min(entry.reply_room);
             }
+            // A round that sends no call gets no answer to wake the task,
+            // so the group keeps a wake at its next due time.
+            let next_due = now + deadline;
+            wake_at = Some(wake_at.map_or(next_due, |at| at.min(next_due)));
             group.calls_out = 1;
             rounds.push(RoundPlan {
                 key: *key,

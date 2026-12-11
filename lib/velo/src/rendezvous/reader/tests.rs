@@ -982,9 +982,13 @@ async fn a_route_too_small_for_one_renewal_gets_no_call() {
     assert_eq!(reader_tcp.refused(), 0, "a frame passed the cap");
 }
 
+/// A renewal round that sends no call still leaves the task a wake. The
+/// route cannot carry one renewal, so the round sends nothing, and no
+/// answer comes back to wake the task. Once the route can carry a call
+/// again, the next round renews the attach. With no wake, the task slept
+/// until the attach lapsed at the owner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "review: a round with no call leaves the renewer parked"]
-async fn review_a_renewal_round_retries_after_its_route_recovers() {
+async fn a_renewal_round_retries_after_its_route_recovers() {
     let (pair, _owner_tcp, reader_tcp) = capped_pair(32 << 10).await;
     let handle = pair.stage(pattern(16));
     let mut grant = pair.attach(handle, None).await;
