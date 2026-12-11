@@ -1782,6 +1782,87 @@ async fn a_segment_is_refused_when_its_reads_endpoint_was_replaced() {
     assert_rma_balanced(&owner);
 }
 
+/// A test that moves the reaper clock as soon as its GET returns sees the
+/// endpoint closed once the clock is past the timeout.
+///
+/// A GET answers its caller inside `ucp_worker_progress`. The pass stamps the
+/// GET's endpoint later, with the clock it reads after the progress call. A
+/// clock moved between the two stamps the GET at the moved time. The endpoint
+/// then never looks idle, and a test that waits for its idle close fails.
+/// Under a full parallel run, that failed
+/// `a_segment_is_refused_when_its_reads_endpoint_was_replaced`. So [`advance`]
+/// waits for the pass under way to end before it moves the clock. Here each
+/// pass sleeps 300 ms between its progress call and its clock read, which is
+/// far longer than the test takes to move the clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_get_is_stamped_before_the_test_moves_the_reaper_clock() {
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    const LEN: usize = 4096;
+    let mut src = PageBuf::new(LEN);
+    let dst = PageBuf::new(LEN);
+    src.fill_pattern();
+
+    let puller = start_node_with(|b| software_rma(b).ep_idle_timeout(Some(TIMEOUT))).await;
+    skip_setup(&puller);
+    hold_reaper_clock(&puller);
+    let owner = start_node().await;
+    cross_register(&puller, &owner);
+    let owner_rma = owner.transport.rdma_endpoint();
+    let puller_rma = puller.transport.rdma_endpoint();
+    let remote = owner_rma
+        .map_region(src.addr(), LEN, keeps_nothing())
+        .await
+        .expect("map src");
+    let local = puller_rma
+        .map_region(dst.addr(), LEN, keeps_nothing())
+        .await
+        .expect("map dst");
+    let req = RmaGetRequest {
+        peer: owner.instance_id,
+        remote_addr: src.addr() as u64,
+        packed_rkey: remote.packed_rkey.clone(),
+        local_region: local.region_id,
+        local_offset: 0,
+        len: LEN as u64,
+        incarnation: owner_rma.incarnation(),
+        endpoint: None,
+    };
+
+    // A warm GET wires the endpoint up before the passes slow down.
+    puller_rma
+        .get(req.clone(), keeps_nothing())
+        .await
+        .expect("the warm GET");
+    settle(&puller).await;
+    assert_eq!(eps_open(&puller), 1);
+
+    let stall = &puller.transport.shared.post_progress_stall_ms;
+    stall.store(300, Ordering::Relaxed);
+    puller_rma.get(req, keeps_nothing()).await.expect("the GET");
+    let closed = eps_closed_idle(&puller);
+    advance(&puller, TIMEOUT * 2).await;
+    stall.store(0, Ordering::Relaxed);
+    assert!(
+        wait_until(T, || eps_closed_idle(&puller) > closed).await,
+        "the endpoint was never closed: its GET was stamped at the moved time"
+    );
+    assert_eq!(eps_open(&puller), 0);
+    assert_eq!(dst.as_slice(), src.as_slice());
+
+    puller_rma
+        .unmap_region(local.region_id)
+        .await
+        .expect("unmap dst");
+    owner_rma
+        .unmap_region(remote.region_id)
+        .await
+        .expect("unmap src");
+    puller.transport.shutdown();
+    owner.transport.shutdown();
+    assert_rma_balanced(&puller);
+    assert_rma_balanced(&owner);
+}
+
 /// A read with more than one segment gets its endpoint before it posts, so
 /// all of its segments can be in flight at once on that one endpoint.
 ///
@@ -3582,8 +3663,8 @@ fn hold_reaper_clock(node: &Node) {
     shared.reaper_clock.manual().freeze();
 }
 
-/// Move `node`'s reaper clock forward, then wait until the progress thread
-/// has scanned at the new time.
+/// Wait for the pass under way to end, move `node`'s reaper clock forward,
+/// then wait until the progress thread has scanned at the new time.
 async fn advance(node: &Node, by: Duration) {
     node.transport.advance_reaper_clock(by).await;
 }

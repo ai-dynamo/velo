@@ -508,7 +508,9 @@ the clock, wait for work in flight that reads it.
 
 **Failure.** On the real clock a stall ends a timer inside the check. UCX
 tests that count a peer's frames as use failed under load, though each reap was
-right: no frame from B had reached A for the 500 ms timeout.
+right: no frame from B had reached A for the 500 ms timeout. On the frozen
+clock, a UCX test that moved the clock as soon as its GET returned waited for
+an idle close that never came, in a full parallel run only.
 
 **Test.** Move the clock a quarter timeout at a time, with a scan after each
 move. The count `eps_reaped_while_active` must stay 0, and rise when the
@@ -519,7 +521,17 @@ completion made late by a 300 ms sleep in `send_trampoline` stamps the moved
 time, and the endpoint is idle for exactly the timeout, which a reap must
 exceed.
 
+A GET answers its caller inside `ucp_worker_progress`, and the pass stamps the
+GET's endpoint after its next clock read. So `advance_reaper_clock` waits for
+two passes before it moves the clock, too. A 300 ms sleep between the progress
+call and that clock read (`post_progress_stall_ms`) holds the gap open: without
+the first wait, the GET is stamped at the moved time in each of three runs, and
+the endpoint never closes.
+
 Test: `transports::ucx::transport::tests::a_peer_that_keeps_sending_responses_keeps_its_endpoint`
+(`lib/velo/src/transports/ucx/tests.rs`).
+
+Test: `transports::ucx::transport::tests::a_get_is_stamped_before_the_test_moves_the_reaper_clock`
 (`lib/velo/src/transports/ucx/tests.rs`).
 
 ## 11. Check a log line in a process of its own

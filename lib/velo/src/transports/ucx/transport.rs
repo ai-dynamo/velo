@@ -209,6 +209,8 @@ impl UcxTransport {
             #[cfg(test)]
             pre_progress_held: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            post_progress_stall_ms: AtomicU64::new(0),
+            #[cfg(test)]
             passes: AtomicU64::new(0),
             #[cfg(test)]
             ep_setup_bound_ms: AtomicU64::new(super::worker::EP_SETUP_BOUND.as_millis() as u64),
@@ -312,11 +314,25 @@ impl UcxTransport {
         self.shared.reaper_clock.manual().freeze();
     }
 
-    /// Move the reaper clock forward by `by`, then wait for two more passes
-    /// of the progress thread: one may have read the clock before it moved.
+    /// Wait for two passes of the progress thread, move the reaper clock
+    /// forward by `by`, then wait for two more passes: one may have read the
+    /// clock before it moved.
+    ///
+    /// The first wait is for the pass under way. A GET answers its caller
+    /// inside `ucp_worker_progress`, and the pass stamps its endpoint later,
+    /// with the clock it reads after that call. A clock moved in between
+    /// stamps the GET at the moved time, and the endpoint never looks idle
+    /// (`a_get_is_stamped_before_the_test_moves_the_reaper_clock`).
     #[cfg(test)]
     pub(crate) async fn advance_reaper_clock(&self, by: Duration) {
+        self.two_more_passes().await;
         self.shared.reaper_clock.manual().advance(by);
+        self.two_more_passes().await;
+    }
+
+    /// Wait until the progress thread has ended two passes after this call.
+    #[cfg(test)]
+    async fn two_more_passes(&self) {
         let passes = self.shared.passes.load(Ordering::Acquire);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {

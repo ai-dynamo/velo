@@ -697,6 +697,12 @@ pub(crate) struct WorkerShared {
     /// Test seam: `true` while the progress loop waits on `pre_progress_hold`.
     #[cfg(test)]
     pub pre_progress_held: AtomicBool,
+    /// Test seam: while not zero, each pass sleeps this many milliseconds
+    /// after `ucp_worker_progress` and before it reads the pass clock again.
+    /// A GET answered in that progress call waits that long for its endpoint
+    /// stamp.
+    #[cfg(test)]
+    pub post_progress_stall_ms: AtomicU64,
     /// Test seam: the setup bound the reaper uses, in milliseconds; starts at
     /// [`EP_SETUP_BOUND`]. A reaper test whose subject is not setup sets it to
     /// zero, so an endpoint counts as set up as soon as it is created.
@@ -2220,6 +2226,13 @@ fn run_loop(mut state: WorkerState, mut ring_rx: CommandReceiver) {
         // SAFETY: worker owned by this thread.
         while unsafe { sys::ucp_worker_progress(state.worker) } != 0 {
             last_activity = Instant::now();
+        }
+        #[cfg(test)]
+        {
+            let ms = state.shared.post_progress_stall_ms.load(Ordering::Relaxed);
+            if ms != 0 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
         }
         // Read the clock again: one progress loop was measured at 526-573 ms
         // under load. Without this, the flush drain and `stamp_inbound_use`
