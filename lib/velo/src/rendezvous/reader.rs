@@ -86,9 +86,15 @@ pub(crate) use renewer::Renewer;
 /// The deadline of a call when the read has no time limit.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The shortest wait for each attempt of a done. An owner that states a
-/// shorter receipt window still answers a done that reaches it in time.
+/// A done's two attempts wait at least twice this in all. An owner that
+/// states a shorter receipt window still answers a done that reaches it in
+/// time.
 const MIN_DONE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The shortest first attempt of a done. A shorter one could time out on
+/// a reply that is only slow, and then fail a read that the owner
+/// confirmed, once its receipt is gone.
+const MIN_FIRST_DONE: Duration = Duration::from_millis(100);
 
 /// Why a read of a staged payload failed.
 ///
@@ -794,10 +800,16 @@ impl Transfer {
             source_quiet: true,
         };
         let deadline = self.done_deadline(grant, caller_waits);
+        let window = Duration::from_millis(grant.receipt_window_ms);
         for retry in [false, true] {
             let left = deadline.saturating_duration_since(Instant::now());
-            // The first attempt leaves half for the retry.
-            let timeout = if retry { left } else { left / 2 };
+            // The first attempt leaves half for the retry, and ends inside
+            // the receipt window, so the retry finds the owner's verdict.
+            let timeout = if retry {
+                left
+            } else {
+                (window / 2).max(MIN_FIRST_DONE).min(left / 2)
+            };
             if timeout.is_zero() {
                 break;
             }

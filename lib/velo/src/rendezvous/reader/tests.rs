@@ -2931,9 +2931,14 @@ mod over_ucx {
         replies.open();
     }
 
+    /// A lost done reply is retried inside a short receipt window. The
+    /// owner keeps the verdict for 500 ms and holds its first reply. The
+    /// first attempt waits half the window, so the retry still finds the
+    /// verdict and the read returns its bytes. A first attempt of 1 s sent
+    /// the retry after the receipt was gone, and the read failed though the
+    /// owner had confirmed it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "review: the done retry misses a short advertised receipt window"]
-    async fn review_a_lost_done_reply_is_retried_inside_a_short_receipt_window() {
+    async fn a_lost_done_reply_is_retried_inside_a_short_receipt_window() {
         let pair = ucx_pair_window(Duration::from_millis(500)).await;
         let data = pattern(256 << 10);
         let handle = pair.stage_pinned(&data);
@@ -2946,6 +2951,20 @@ mod over_ucx {
             pair.store().dones(),
             [(ReadOutcome::Read, Verdict::Alive); 2]
         );
+        assert!(result.unwrap() == data);
+    }
+
+    /// An owner with no receipt window still gets the done. Half of a zero
+    /// window is no wait at all, and a first attempt of zero would skip the
+    /// done, so the read would fail with no verdict.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_zero_receipt_window_still_sends_the_done() {
+        let pair = ucx_pair_window(Duration::ZERO).await;
+        let data = pattern(256 << 10);
+        let handle = pair.stage_pinned(&data);
+
+        let result = pair.reader.get(handle).bytes().await;
+        assert_eq!(pair.store().dones(), [(ReadOutcome::Read, Verdict::Alive)]);
         assert!(result.unwrap() == data);
     }
 
