@@ -380,6 +380,13 @@ enum Count {
 #[cfg(test)]
 type StoreHook = Box<dyn Fn(&DataStore) + Send + Sync>;
 
+/// A done the `_rv_done` handler answered: its outcome and the verdict.
+#[cfg(test)]
+pub(crate) type DoneRecord = (
+    crate::rendezvous::protocol::ReadOutcome,
+    crate::rendezvous::protocol::Verdict,
+);
+
 /// Options for registering data.
 #[derive(Debug, Clone)]
 pub struct RegisterOptions {
@@ -481,6 +488,13 @@ pub struct DataStore {
     /// `_rv_attach` requests the handler served, granted or not.
     #[cfg(test)]
     attach_requests: AtomicU64,
+    /// Runs when the `_rv_attach` handler takes a request, so a test can act
+    /// between a reader's request and its answer.
+    #[cfg(test)]
+    attach_taken: std::sync::OnceLock<StoreHook>,
+    /// The dones the `_rv_done` handler answered, in order.
+    #[cfg(test)]
+    dones: parking_lot::Mutex<Vec<DoneRecord>>,
     /// Observability, for the decisions taken inside the handlers this store
     /// backs. `None` when the instance was built without metrics.
     metrics: Option<Arc<VeloMetrics>>,
@@ -558,6 +572,10 @@ impl DataStore {
             reap_warnings: AtomicU64::new(0),
             #[cfg(test)]
             attach_requests: AtomicU64::new(0),
+            #[cfg(test)]
+            attach_taken: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            dones: parking_lot::Mutex::default(),
             metrics: None,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             rdma: std::sync::OnceLock::new(),
@@ -1074,6 +1092,39 @@ impl DataStore {
     #[cfg(test)]
     pub(crate) fn note_attach_request(&self) {
         self.attach_requests.fetch_add(1, Ordering::SeqCst);
+        if let Some(hook) = self.attach_taken.get() {
+            hook(self);
+        }
+    }
+
+    /// Run `hook` each time the `_rv_attach` handler takes a request. Set
+    /// once.
+    #[cfg(test)]
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "ucx")),
+        expect(dead_code, reason = "only the RDMA reader's tests use it")
+    )]
+    pub(crate) fn on_attach_request(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
+        assert!(
+            self.attach_taken.set(Box::new(hook)).is_ok(),
+            "an attach hook is already set"
+        );
+    }
+
+    /// Record a done the `_rv_done` handler answered.
+    #[cfg(test)]
+    pub(crate) fn note_done(&self, done: DoneRecord) {
+        self.dones.lock().push(done);
+    }
+
+    /// The dones the `_rv_done` handler answered, in order.
+    #[cfg(test)]
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "ucx")),
+        expect(dead_code, reason = "only the RDMA reader's tests use it")
+    )]
+    pub(crate) fn dones(&self) -> Vec<DoneRecord> {
+        self.dones.lock().clone()
     }
 
     /// `_rv_attach` requests the handler served, granted or not.

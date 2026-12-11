@@ -186,6 +186,13 @@ pub(crate) trait RdmaBackend: Send + Sync {
     /// until the transfer can no longer write the destination.
     fn get(&self, req: BackendGet, hold: Keepalive) -> BoxFuture<'_, Result<(), RdmaError>>;
 
+    /// The connection to `peer`, made now if there is none. A read of more
+    /// than one segment asks for it before it posts any, and names it in
+    /// each [`BackendGet::endpoint`]. Refused when `peer` is registered
+    /// under another incarnation.
+    fn endpoint(&self, peer: InstanceId, incarnation: u64)
+    -> BoxFuture<'_, Result<u64, RdmaError>>;
+
     /// The incarnation of this backend's worker. A reader GETs only over an
     /// endpoint to the incarnation an attach names, and caches the arena's
     /// key under it.
@@ -286,6 +293,19 @@ impl RdmaBackend for UcxBackend {
                     },
                     hold,
                 )
+                .await
+                .map_err(rma_error)
+        })
+    }
+
+    fn endpoint(
+        &self,
+        peer: InstanceId,
+        incarnation: u64,
+    ) -> BoxFuture<'_, Result<u64, RdmaError>> {
+        Box::pin(async move {
+            self.endpoint
+                .endpoint(peer, incarnation)
                 .await
                 .map_err(rma_error)
         })

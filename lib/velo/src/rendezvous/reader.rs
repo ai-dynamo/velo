@@ -20,6 +20,14 @@
 //! read's limit, or [`CALL_TIMEOUT`] when it has none. A unary call has no
 //! deadline of its own, so an owner that never answered would hold the read
 //! for good.
+//!
+//! # GETs
+//!
+//! A reader with an arena offers RDMA. An owner that answers with an arena
+//! place gets its bytes read by GETs into this instance's arena, and the
+//! done waits until every GET has let go of the destination. The bytes are
+//! good only if the owner answers that the attach was alive. A failed GET
+//! reads every byte again by chunks, under the same attach.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -40,8 +48,8 @@ use crate::rendezvous::consumer::TransferRoute;
 use crate::rendezvous::handle::DataHandle;
 use crate::rendezvous::handlers::holds::{ATTACH, DONE};
 use crate::rendezvous::protocol::{
-    Answer, AttachGrant, Place, ReadOutcome, Refusal, RvAttachRequest, RvDoneRequest, Verdict,
-    transfer_headers,
+    Answer, AttachGrant, Place, RdmaOffer, ReadOutcome, Refusal, RvAttachRequest, RvDoneRequest,
+    Verdict, transfer_headers,
 };
 use crate::rendezvous::store::holds::HoldId;
 
@@ -50,9 +58,16 @@ use crate::rendezvous::rdma::PinnedBuf;
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 use crate::rendezvous::write::PinnedWriter;
 
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+mod arena_cache;
 mod chunks;
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+mod segments;
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+pub(crate) use arena_cache::ArenaCache;
 
 /// The deadline of a call when the read has no time limit.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -87,6 +102,12 @@ pub(crate) enum ReadError {
     /// discarded, and a `take` kept its reference, so a retry can succeed.
     #[error("the attach on {0} ended before the owner confirmed the read")]
     AttachLapsed(DataHandle),
+    /// The owner did not say whether the attach lived until the done. The
+    /// bytes were discarded.
+    // Only a read by GETs waits for the owner's answer, and it needs `ucx`.
+    #[cfg_attr(not(all(target_os = "linux", feature = "ucx")), allow(dead_code))]
+    #[error("the owner of {0} did not confirm the read")]
+    Indeterminate(DataHandle),
     /// The arena has no room for the destination now.
     // Only a pinned destination fails this way, and it needs `ucx`.
     #[cfg_attr(not(all(target_os = "linux", feature = "ucx")), allow(dead_code))]
@@ -242,6 +263,10 @@ pub(crate) async fn read(
         .into());
     }
     let buffer = prepare(manager, handle, dest)?;
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    let (offer, rdma) = segments::RdmaReader::for_read(manager, &spec, &buffer);
+    #[cfg(not(all(target_os = "linux", feature = "ucx")))]
+    let offer = None;
     let client = manager
         .client()
         .map_err(|e| ReadError::transport(handle, e))?;
@@ -258,6 +283,9 @@ pub(crate) async fn read(
         spec,
         deadline,
         decision: Arc::clone(&decision),
+        offer,
+        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        rdma,
     };
     runtime.spawn(transfer.run(buffer, reply));
     let answered = match deadline {
@@ -350,6 +378,10 @@ fn prepare(
 enum Buffer {
     /// Sized once the owner has confirmed the length.
     Heap(BytesMut),
+    /// A heap read that GETs into this instance's arena, and copies out
+    /// once the owner confirms it.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    Landing(PinnedBuf),
     /// Cut before the attach, at least the handle's length.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     Pinned { buf: PinnedBuf, writer: bool },
@@ -364,7 +396,7 @@ impl Buffer {
                 *buf = BytesMut::zeroed(len);
             }
             #[cfg(all(target_os = "linux", feature = "ucx"))]
-            Self::Pinned { .. } => {}
+            Self::Landing(_) | Self::Pinned { .. } => {}
         }
         Ok(())
     }
@@ -374,7 +406,7 @@ impl Buffer {
         let bytes: &mut [u8] = match self {
             Self::Heap(buf) => buf,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
-            Self::Pinned { buf, .. } => buf,
+            Self::Landing(buf) | Self::Pinned { buf, .. } => buf,
         };
         let start = usize::try_from(offset)?;
         let available = bytes.len();
@@ -394,6 +426,9 @@ impl Buffer {
     fn into_output(self) -> ReadOutput {
         match self {
             Self::Heap(buf) => ReadOutput::Heap(buf.freeze()),
+            // One copy out, so the arena space goes back at once.
+            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            Self::Landing(buf) => ReadOutput::Heap(Bytes::copy_from_slice(&buf)),
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             Self::Pinned { buf, writer: false } => ReadOutput::Arena(buf),
             #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -413,7 +448,27 @@ impl Buffer {
         }
         error.into()
     }
+
+    /// The arena range a GET writes, and how to make the buffer again
+    /// from it. A heap buffer has no range, and comes back as it was.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    fn into_pinned(self) -> Result<(PinnedBuf, Rebuild), BytesMut> {
+        match self {
+            Self::Heap(heap) => Err(heap),
+            Self::Landing(buf) => Ok((buf, Self::Landing)),
+            Self::Pinned { buf, writer: true } => {
+                Ok((buf, |buf| Self::Pinned { buf, writer: true }))
+            }
+            Self::Pinned { buf, writer: false } => {
+                Ok((buf, |buf| Self::Pinned { buf, writer: false }))
+            }
+        }
+    }
 }
+
+/// Makes a buffer again from the arena range [`Buffer::into_pinned`] took.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+type Rebuild = fn(PinnedBuf) -> Buffer;
 
 /// One read, run by its own task.
 struct Transfer {
@@ -424,12 +479,17 @@ struct Transfer {
     spec: ReadSpec,
     deadline: Option<Instant>,
     decision: Arc<Decision>,
+    /// The RDMA the attach offers. None asks for chunks.
+    offer: Option<RdmaOffer>,
+    /// What reads an arena place. Set whenever `offer` is.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    rdma: Option<segments::RdmaReader>,
 }
 
 type Reply = oneshot::Sender<Result<ReadOutput, ReadFailure>>;
 
 impl Transfer {
-    async fn run(self, mut buffer: Buffer, reply: Reply) {
+    async fn run(self, buffer: Buffer, reply: Reply) {
         let handle = self.spec.handle;
         let grant = match self.attach().await {
             Ok(grant) => grant,
@@ -438,9 +498,7 @@ impl Transfer {
                 return;
             }
         };
-        let plan = match chunks::ChunkPlan::new(handle, &grant)
-            .and_then(|plan| buffer.size_for(plan.len).map(|()| plan))
-        {
+        let plan = match chunks::ChunkPlan::new(handle, &grant) {
             Ok(plan) => plan,
             Err(e) => {
                 self.end(&grant, ReadOutcome::Abandoned, None, false).await;
@@ -448,20 +506,70 @@ impl Transfer {
                 return;
             }
         };
-        if let Place::Arena { .. } = grant.place {
-            tracing::warn!(
-                %handle,
-                "rendezvous: the owner gave an arena place to an attach that offered no RDMA; \
-                 reading by chunks under the same attach"
-            );
-        }
-        match self.pull_chunks(&plan, &mut buffer).await {
-            Ok(()) => self.finish_chunks(&grant, buffer, reply).await,
-            Err(chunks::Stop::Left) => {
-                self.end(&grant, ReadOutcome::Abandoned, None, false).await;
+        match &grant.place {
+            Place::Chunked => self.read_chunks(&grant, &plan, buffer, reply).await,
+            Place::Arena { .. } if self.offer.is_none() => {
+                tracing::warn!(
+                    %handle,
+                    "rendezvous: the owner gave an arena place to an attach that offered no \
+                     RDMA; reading by chunks under the same attach"
+                );
+                self.read_chunks(&grant, &plan, buffer, reply).await;
             }
-            Err(chunks::Stop::Failed(cause)) => {
-                let error = match self.end(&grant, ReadOutcome::Abandoned, None, true).await {
+            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            Place::Arena {
+                offset,
+                incarnation,
+                arena,
+            } => {
+                let place = segments::ArenaPlace {
+                    offset: *offset,
+                    incarnation: *incarnation,
+                    arena: arena.clone(),
+                };
+                self.read_arena(&grant, &plan, place, buffer, reply).await;
+            }
+            #[cfg(not(all(target_os = "linux", feature = "ucx")))]
+            Place::Arena { .. } => self.read_chunks(&grant, &plan, buffer, reply).await,
+        }
+    }
+
+    /// Read every byte by chunks. No GET wrote the buffer, so the bytes are
+    /// good whatever the verdict.
+    async fn read_chunks(
+        &self,
+        grant: &AttachGrant,
+        plan: &chunks::ChunkPlan,
+        mut buffer: Buffer,
+        reply: Reply,
+    ) {
+        let handle = self.spec.handle;
+        if let Err(e) = buffer.size_for(plan.len) {
+            self.end(grant, ReadOutcome::Abandoned, None, false).await;
+            let _ = reply.send(Err(buffer.fail(ReadError::transport(handle, e))));
+            return;
+        }
+        match self.pull_chunks(plan, &mut buffer).await {
+            Ok(()) => self.finish_chunks(grant, buffer, reply).await,
+            Err(stop) => self.stop_chunks(grant, stop, buffer, reply).await,
+        }
+    }
+
+    /// The pulls stopped short. A caller that left gets no answer.
+    async fn stop_chunks(
+        &self,
+        grant: &AttachGrant,
+        stop: chunks::Stop,
+        buffer: Buffer,
+        reply: Reply,
+    ) {
+        let handle = self.spec.handle;
+        match stop {
+            chunks::Stop::Left => {
+                self.end(grant, ReadOutcome::Abandoned, None, false).await;
+            }
+            chunks::Stop::Failed(cause) => {
+                let error = match self.end(grant, ReadOutcome::Abandoned, None, true).await {
                     Some(Verdict::Alive) | None => ReadError::transport(handle, cause),
                     Some(Verdict::Ended | Verdict::Unknown) => ReadError::AttachLapsed(handle),
                 };
@@ -488,7 +596,10 @@ impl Transfer {
         let handle = self.spec.handle;
         let request = RvAttachRequest {
             handle,
-            rdma: None,
+            rdma: self.offer.clone(),
+            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            cached_arena: self.rdma.as_ref().and_then(|rdma| rdma.cached(handle)),
+            #[cfg(not(all(target_os = "linux", feature = "ucx")))]
             cached_arena: None,
         };
         match self

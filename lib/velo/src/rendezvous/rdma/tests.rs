@@ -136,6 +136,14 @@ impl RdmaBackend for MockBackend {
         })
     }
 
+    fn endpoint(
+        &self,
+        _peer: velo_ext::InstanceId,
+        _incarnation: u64,
+    ) -> BoxFuture<'_, Result<u64, RdmaError>> {
+        Box::pin(async { Ok(1) })
+    }
+
     fn live_registrations(&self) -> Option<usize> {
         Some(self.live())
     }

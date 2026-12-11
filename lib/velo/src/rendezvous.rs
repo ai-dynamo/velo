@@ -135,6 +135,21 @@ pub(crate) struct RendezvousManager {
     /// [`arm_rdma_hook`](Self::arm_rdma_hook).
     #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
     test_hook: parking_lot::Mutex<Option<RdmaTestHook>>,
+    /// The arena metadata of the owners this instance reads from.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    arena_cache: Arc<reader::ArenaCache>,
+    /// What a test puts in place of the reader's GETs.
+    #[cfg(all(test, target_os = "linux", feature = "ucx"))]
+    reader_seam: parking_lot::Mutex<ReaderSeam>,
+}
+
+/// What a test puts in place of the reader's GETs: a backend for `endpoint`
+/// and `get`, and the number of segments a read is split into.
+#[cfg(all(test, target_os = "linux", feature = "ucx"))]
+#[derive(Default, Clone)]
+pub(crate) struct ReaderSeam {
+    pub(crate) backend: Option<Arc<dyn rdma::RdmaBackend>>,
+    pub(crate) segments: Option<u64>,
 }
 
 /// The messenger is held weakly: its owner, not this manager, keeps it alive.
@@ -329,7 +344,41 @@ impl RendezvousManager {
             reaper_shutdown: tokio_util::sync::CancellationToken::new(),
             #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
             test_hook: parking_lot::Mutex::new(None),
+            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            arena_cache: Arc::default(),
+            #[cfg(all(test, target_os = "linux", feature = "ucx"))]
+            reader_seam: parking_lot::Mutex::default(),
         }
+    }
+
+    /// The arena metadata of the owners this instance reads from. `build`
+    /// gives it to the backend's peer table, which drops an owner's entry
+    /// when the owner registers again.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub(crate) fn arena_cache(&self) -> &Arc<reader::ArenaCache> {
+        &self.arena_cache
+    }
+
+    /// Put `seam` in place of the reader's GETs.
+    #[cfg(all(test, target_os = "linux", feature = "ucx"))]
+    pub(crate) fn set_reader_seam(&self, seam: ReaderSeam) {
+        *self.reader_seam.lock() = seam;
+    }
+
+    /// What the reader posts its GETs through, and into how many segments
+    /// it splits a read.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    fn reader_gets(&self, registry: &rdma::RdmaRegistry) -> (Arc<dyn rdma::RdmaBackend>, u64) {
+        #[cfg(test)]
+        {
+            let seam = self.reader_seam.lock().clone();
+            (
+                seam.backend.unwrap_or_else(|| registry.backend()),
+                seam.segments.unwrap_or(1),
+            )
+        }
+        #[cfg(not(test))]
+        (registry.backend(), 1)
     }
 
     /// Register the rendezvous control-plane handlers on the messenger.

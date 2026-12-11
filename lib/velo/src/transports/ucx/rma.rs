@@ -446,8 +446,6 @@ impl RdmaEndpoint {
     /// segments can all be in flight at once, and none goes over an endpoint
     /// that replaced this one. Refused with [`RmaError::PeerChanged`], and no
     /// endpoint is made, when `peer` is registered under another incarnation.
-    // Until the reader calls it, only its tests do.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn endpoint(
         &self,
         peer: InstanceId,

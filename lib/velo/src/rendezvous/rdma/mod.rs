@@ -248,6 +248,11 @@ impl RdmaRegistry {
         self.arena.read().as_ref().is_some_and(|a| a.could_fit(len))
     }
 
+    /// The backend, for a reader that posts the GETs of one read itself.
+    pub(crate) fn backend(&self) -> Arc<dyn RdmaBackend> {
+        Arc::clone(&self.backend)
+    }
+
     /// Read remote memory into a locally registered destination, from an
     /// owner-authored descriptor. The backend keeps `hold` until the
     /// transfer can no longer write the destination, which can be after

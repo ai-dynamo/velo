@@ -245,6 +245,24 @@ pub(crate) trait PeerTableObserver: Send + Sync {
     fn unregistered(&self, instance_id: InstanceId);
 }
 
+/// Tells each observer in turn. The backend holds one observer, and more
+/// than one table follows the peers.
+pub(crate) struct PeerObservers(pub(crate) Vec<Arc<dyn PeerTableObserver>>);
+
+impl PeerTableObserver for PeerObservers {
+    fn registered(&self, peer: &PeerInfo) {
+        for observer in &self.0 {
+            observer.registered(peer);
+        }
+    }
+
+    fn unregistered(&self, instance_id: InstanceId) {
+        for observer in &self.0 {
+            observer.unregistered(instance_id);
+        }
+    }
+}
+
 /// Stop completed transports if construction fails or is cancelled.
 struct StartupTransports {
     transports: HashMap<TransportKey, Arc<dyn Transport>>,

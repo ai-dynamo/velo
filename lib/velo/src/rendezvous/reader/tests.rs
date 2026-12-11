@@ -30,14 +30,18 @@ fn pattern(len: usize) -> Bytes {
     Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<u8>>())
 }
 
-/// Poll `cond` until it holds or `budget` runs out.
+/// Poll `cond` until it holds or `budget` runs out. The last check starts
+/// at or after the deadline, so a thread that runs late cannot leave
+/// without one: a test that waits for an event that must not happen
+/// relies on that.
 async fn wait_until(budget: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let deadline = tokio::time::Instant::now() + budget;
     loop {
+        let now = tokio::time::Instant::now();
         if cond() {
             return true;
         }
-        if tokio::time::Instant::now() >= deadline {
+        if now >= deadline {
             return false;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -351,11 +355,23 @@ async fn a_handle_the_owner_does_not_hold_is_not_found() {
 mod over_ucx {
     use super::*;
 
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures::future::BoxFuture;
     use prometheus::Registry;
+    use tokio::sync::watch;
+    use tokio::task::JoinHandle;
 
     use crate::observability::VeloMetrics;
     use crate::observability::test_helpers::MetricSnapshot;
+    use crate::rendezvous::ReaderSeam;
     use crate::rendezvous::pinned::PinnedSlot;
+    use crate::rendezvous::protocol::ArenaMeta;
+    use crate::rendezvous::rdma::backend::BackendRegion;
+    use crate::rendezvous::rdma::{
+        BackendGet, Keepalive, PinnedBuf, RdmaBackend, RdmaConfig, RdmaError, RdmaRendezvousConfig,
+    };
 
     /// The arena of each instance: room for a few anchors and buffers.
     const ARENA: u64 = 4 << 20;
@@ -370,9 +386,10 @@ mod over_ucx {
         )
     }
 
-    async fn ucx_node(metrics: Option<Arc<VeloMetrics>>) -> crate::Velo {
+    async fn ucx_node(metrics: Option<Arc<VeloMetrics>>, config: RdmaConfig) -> crate::Velo {
         let mut builder = crate::Velo::builder()
             .add_ucx_transport(ucx_transport())
+            .rdma_config(config)
             .rdma_arena_bytes(ARENA);
         if let Some(metrics) = metrics {
             builder = builder.metrics(metrics);
@@ -382,9 +399,15 @@ mod over_ucx {
 
     /// Two UCX instances, and the registry the owner's metrics go to.
     async fn ucx_pair() -> (Pair, Registry) {
+        ucx_pair_with(RdmaConfig::default()).await
+    }
+
+    /// Two UCX instances, the reader built with `reader`.
+    async fn ucx_pair_with(reader: RdmaConfig) -> (Pair, Registry) {
         let registry = Registry::new();
         let metrics = Arc::new(VeloMetrics::register(&registry).expect("register metrics"));
-        let pair = Pair::connect(ucx_node(Some(metrics)).await, ucx_node(None).await);
+        let owner = ucx_node(Some(metrics), RdmaConfig::default()).await;
+        let pair = Pair::connect(owner, ucx_node(None, reader).await);
         (pair, registry)
     }
 
@@ -407,23 +430,318 @@ mod over_ucx {
     impl Pair {
         /// Stage `data` in the owner's arena.
         fn stage_pinned(&self, data: &[u8]) -> DataHandle {
+            self.stage_pinned_at(data).0
+        }
+
+        /// Stage `data` in the owner's arena. Also returns the address of
+        /// its first byte and the arena's metadata.
+        fn stage_pinned_at(&self, data: &[u8]) -> (DataHandle, u64, ArenaMeta) {
             let ctx = self.store().rdma().expect("an rdma context");
             let mut buf = ctx
                 .registry
                 .alloc_pinned(data.len())
                 .expect("room in the owner's arena");
             buf.copy_from_slice(data);
-            self.store()
-                .insert_anchor(SlotBody::Pinned(PinnedSlot::from_pool(buf, ctx.backend)))
+            let addr = buf.addr();
+            let slot = PinnedSlot::from_pool(buf, ctx.backend);
+            let meta = slot.arena_meta();
+            let handle = self.store().insert_anchor(SlotBody::Pinned(slot));
+            (handle, addr, meta)
+        }
+
+        /// Start a read of `handle` on its own task, so the test can act
+        /// while it runs.
+        async fn spawn_read(
+            &self,
+            handle: DataHandle,
+            dest: Destination,
+        ) -> JoinHandle<Result<ReadOutput, ReadFailure>> {
+            let spec = self.spec(handle).await;
+            let reader = self.reader.clone();
+            tokio::spawn(async move { read(&reader.inner.rendezvous_manager, spec, dest).await })
+        }
+
+        async fn read_heap(&self, handle: DataHandle) -> Bytes {
+            self.read(handle, Destination::Heap)
+                .await
+                .expect("the read")
+                .into_heap()
+                .expect("heap bytes")
+        }
+
+        /// The reader's cache of arena metadata.
+        fn cache(&self) -> &Arc<ArenaCache> {
+            self.reader.inner.rendezvous_manager.arena_cache()
+        }
+
+        /// The owner's worker incarnation, which its arena places name.
+        fn owner_incarnation(&self) -> u64 {
+            registry_of(&self.owner).incarnation()
+        }
+
+        /// Wait for `count` dones at the owner, and return them. A read by
+        /// chunks answers its caller before its done is answered.
+        async fn dones(&self, count: usize) -> Vec<crate::rendezvous::store::DoneRecord> {
+            assert!(
+                wait_until(T, || self.store().dones().len() >= count).await,
+                "the owner answered {:?}, not {count} dones",
+                self.store().dones()
+            );
+            self.store().dones()
+        }
+    }
+
+    /// A writer of `len` bytes from `velo`'s arena, every byte `fill`.
+    fn writer(velo: &crate::Velo, len: usize, fill: u8) -> PinnedBuf {
+        let mut buf = registry_of(velo)
+            .alloc_pinned(len)
+            .expect("room in the arena");
+        buf.fill(fill);
+        buf
+    }
+
+    /// A gate a fake GET waits at until the test opens it.
+    #[derive(Clone)]
+    struct Gate(Arc<watch::Sender<bool>>);
+
+    impl Gate {
+        fn new() -> Self {
+            Self(Arc::new(watch::channel(false).0))
+        }
+
+        fn open(&self) {
+            self.0.send_replace(true);
+        }
+
+        async fn wait(&self) {
+            let mut open = self.0.subscribe();
+            // The sender lives in `self`, so the wait cannot fail.
+            let _ = open.wait_for(|open| *open).await;
+        }
+    }
+
+    /// Moves a GET's source from one anchor to the same offset of another.
+    #[derive(Clone, Copy)]
+    struct Redirect {
+        from: u64,
+        to: u64,
+    }
+
+    impl Redirect {
+        fn apply(self, get: &BackendGet) -> BackendGet {
+            BackendGet {
+                remote_addr: get.remote_addr - self.from + self.to,
+                ..get.clone()
+            }
+        }
+    }
+
+    /// What the fake NIC does with one GET. The GETs of a read take the
+    /// steps in the order they were posted, and `Forward` when none is left.
+    enum Step {
+        /// Pass the GET to the real backend.
+        Forward,
+        /// Wait at the gate, then pass the GET on.
+        ForwardAfter(Gate),
+        /// Pass the GET on, then open the gate.
+        ForwardThenOpen(Gate),
+        /// Pass the GET on and answer, but keep the destination until the
+        /// gate opens, as UCX can before it is done with it.
+        ForwardHoldUntil(Gate),
+        /// Wait at the gate, then read another anchor's bytes instead.
+        ReadOtherAfter(Gate, Redirect),
+        /// Read the first half of the segment from another anchor, then fail.
+        ReadHalfOtherAndFail(Redirect),
+        /// Answer at once. When the gate opens, read another anchor's bytes
+        /// into the segment, then let the destination go.
+        AnswerThenReadOtherAfter(Gate, Redirect),
+        /// Answer `ShuttingDown` at once, and keep the destination until the
+        /// gate opens.
+        ShuttingDownHoldUntil(Gate),
+    }
+
+    /// A NIC the test scripts, in place of the reader's GETs. It passes the
+    /// GETs to the real backend, and can hold, reorder or fail them, or read
+    /// other bytes into the destination, as a NIC can. Every byte it writes
+    /// goes through the real backend.
+    struct FakeNic {
+        real: Arc<dyn RdmaBackend>,
+        steps: parking_lot::Mutex<VecDeque<Step>>,
+        /// Every GET the reader posted, in order.
+        posted: parking_lot::Mutex<Vec<BackendGet>>,
+        /// Each GET's answer, by its place in `posted`, in answer order.
+        answers: parking_lot::Mutex<Vec<(usize, Result<(), RdmaError>)>>,
+        endpoint_calls: AtomicUsize,
+        /// Name a connection that is not the peer's in each `endpoint` answer.
+        stale_endpoint: bool,
+    }
+
+    impl FakeNic {
+        /// Put a fake in place of `reader`'s GETs, which split each read
+        /// into `segments`.
+        fn install(
+            reader: &crate::Velo,
+            segments: u64,
+            steps: impl IntoIterator<Item = Step>,
+        ) -> Arc<Self> {
+            Self::install_with(reader, segments, steps.into_iter().collect(), false)
+        }
+
+        /// As `install`, but each `endpoint` answer names a connection that
+        /// is not the peer's: it changed after the read asked for it.
+        fn install_stale(reader: &crate::Velo, segments: u64) -> Arc<Self> {
+            Self::install_with(reader, segments, VecDeque::new(), true)
+        }
+
+        fn install_with(
+            reader: &crate::Velo,
+            segments: u64,
+            steps: VecDeque<Step>,
+            stale_endpoint: bool,
+        ) -> Arc<Self> {
+            let nic = Arc::new(Self {
+                real: registry_of(reader).backend(),
+                steps: parking_lot::Mutex::new(steps),
+                posted: parking_lot::Mutex::default(),
+                answers: parking_lot::Mutex::default(),
+                endpoint_calls: AtomicUsize::new(0),
+                stale_endpoint,
+            });
+            reader.inner.rendezvous_manager.set_reader_seam(ReaderSeam {
+                backend: Some(Arc::clone(&nic) as Arc<dyn RdmaBackend>),
+                segments: Some(segments),
+            });
+            nic
+        }
+
+        fn posted(&self) -> Vec<BackendGet> {
+            self.posted.lock().clone()
+        }
+
+        fn answers(&self) -> Vec<(usize, Result<(), RdmaError>)> {
+            self.answers.lock().clone()
+        }
+
+        fn endpoint_calls(&self) -> usize {
+            self.endpoint_calls.load(Ordering::SeqCst)
+        }
+
+        async fn run(&self, step: Step, get: BackendGet, hold: Keepalive) -> Result<(), RdmaError> {
+            match step {
+                Step::Forward => self.real.get(get, hold).await,
+                Step::ForwardAfter(gate) => {
+                    gate.wait().await;
+                    self.real.get(get, hold).await
+                }
+                Step::ForwardThenOpen(gate) => {
+                    let answer = self.real.get(get, hold).await;
+                    gate.open();
+                    answer
+                }
+                Step::ForwardHoldUntil(gate) => {
+                    let answer = self.real.get(get, Arc::clone(&hold)).await;
+                    tokio::spawn(async move {
+                        gate.wait().await;
+                        drop(hold);
+                    });
+                    answer
+                }
+                Step::ReadOtherAfter(gate, redirect) => {
+                    gate.wait().await;
+                    self.real.get(redirect.apply(&get), hold).await
+                }
+                Step::ReadHalfOtherAndFail(redirect) => {
+                    let half = BackendGet {
+                        len: get.len / 2,
+                        ..redirect.apply(&get)
+                    };
+                    self.real.get(half, hold).await?;
+                    Err(RdmaError::Backend(
+                        "the fake NIC failed the GET".to_string(),
+                    ))
+                }
+                Step::AnswerThenReadOtherAfter(gate, redirect) => {
+                    let real = Arc::clone(&self.real);
+                    tokio::spawn(async move {
+                        gate.wait().await;
+                        let _ = real.get(redirect.apply(&get), hold).await;
+                    });
+                    Ok(())
+                }
+                Step::ShuttingDownHoldUntil(gate) => {
+                    tokio::spawn(async move {
+                        gate.wait().await;
+                        drop(hold);
+                    });
+                    Err(RdmaError::ShuttingDown)
+                }
+            }
+        }
+    }
+
+    impl RdmaBackend for FakeNic {
+        fn key(&self) -> &str {
+            self.real.key()
+        }
+
+        fn map(
+            &self,
+            ptr: usize,
+            len: usize,
+            keepalive: Keepalive,
+        ) -> BoxFuture<'_, Result<BackendRegion, RdmaError>> {
+            self.real.map(ptr, len, keepalive)
+        }
+
+        fn get(&self, get: BackendGet, hold: Keepalive) -> BoxFuture<'_, Result<(), RdmaError>> {
+            let index = {
+                let mut posted = self.posted.lock();
+                posted.push(get.clone());
+                posted.len() - 1
+            };
+            let step = self.steps.lock().pop_front().unwrap_or(Step::Forward);
+            Box::pin(async move {
+                let answer = self.run(step, get, hold).await;
+                self.answers.lock().push((index, answer.clone()));
+                answer
+            })
+        }
+
+        fn endpoint(
+            &self,
+            peer: InstanceId,
+            incarnation: u64,
+        ) -> BoxFuture<'_, Result<u64, RdmaError>> {
+            self.endpoint_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let endpoint = self.real.endpoint(peer, incarnation).await?;
+                Ok(if self.stale_endpoint {
+                    endpoint.wrapping_add(1)
+                } else {
+                    endpoint
+                })
+            })
+        }
+
+        fn incarnation(&self) -> u64 {
+            self.real.incarnation()
         }
     }
 
     /// An owner that gives an arena place to an attach that offered no RDMA
     /// is read by chunks under that same attach. Without the fault, the same
-    /// attach gets chunks.
+    /// attach gets chunks. The reader's kill switch is on, so it offers
+    /// nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_arena_place_for_an_attach_that_offered_nothing_is_read_by_chunks() {
-        let (pair, registry) = ucx_pair().await;
+        let off = RdmaConfig {
+            rendezvous: RdmaRendezvousConfig {
+                enabled: false,
+                ..RdmaRendezvousConfig::default()
+            },
+            ..RdmaConfig::default()
+        };
+        let (pair, registry) = ucx_pair_with(off).await;
         let data = pattern(256 << 10);
         let handle = pair.stage_pinned(&data);
 
@@ -571,5 +889,454 @@ mod over_ucx {
         };
         assert!(buf[..] == data[..], "the bytes differ from the anchor's");
         assert!(registry_of(&pair.reader).owns_buf(&buf));
+    }
+
+    /// A pinned anchor is read by one GET under one attach, into each
+    /// destination. A heap read lands in this instance's arena and is copied
+    /// out. A read of one segment asks for no endpoint.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pinned_anchor_is_read_by_one_get_into_each_destination() {
+        let (pair, registry) = ucx_pair().await;
+        let len = 256 << 10;
+        let data = pattern(len);
+        let handle = pair.stage_pinned(&data);
+        let nic = FakeNic::install(&pair.reader, 1, []);
+
+        assert!(pair.read_heap(handle).await == data, "the heap read");
+        let output = pair
+            .read(handle, Destination::Arena)
+            .await
+            .expect("the pinned read");
+        let ReadOutput::Arena(pinned) = output else {
+            panic!("expected an arena buffer, got {output:?}");
+        };
+        assert!(pinned[..] == data[..], "the pinned read");
+        let dest = PinnedWriter::new(writer(&pair.reader, len + 4096, 0xEE));
+        let output = pair
+            .read(handle, Destination::Writer(dest))
+            .await
+            .expect("the writer read");
+        let ReadOutput::Writer(written) = output else {
+            panic!("expected the writer back, got {output:?}");
+        };
+        assert!(written[..len] == data[..], "the writer read");
+        assert!(
+            written[len..].iter().all(|&b| b == 0xEE),
+            "the read wrote past the handle's length"
+        );
+
+        assert_eq!(arena_answers(&registry), 3.0);
+        assert_eq!(pair.store().attach_requests(), 3);
+        let posted = nic.posted();
+        assert_eq!(posted.len(), 3, "{posted:?}");
+        assert!(
+            posted
+                .iter()
+                .all(|get| get.len == len as u64 && get.endpoint.is_none()),
+            "{posted:?}"
+        );
+        assert_eq!(nic.endpoint_calls(), 0);
+        assert_eq!(
+            pair.store().dones(),
+            [(ReadOutcome::Read, Verdict::Alive); 3]
+        );
+    }
+
+    /// Test 9. The attach lapses while the GET runs, and the GET then lands
+    /// another anchor's bytes, as it can once the owner reused the range.
+    /// The owner answers the done `Ended`, and the read fails with
+    /// `AttachLapsed`. A reader that ignored the verdict would return the
+    /// other anchor's bytes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_whose_attach_lapsed_during_the_get_fails() {
+        let (pair, _registry) = ucx_pair().await;
+        let len = 256 << 10;
+        let (handle, addr, _) = pair.stage_pinned_at(&pattern(len));
+        let (_, other, _) = pair.stage_pinned_at(&vec![0xC3; len]);
+        let gate = Gate::new();
+        let redirect = Redirect {
+            from: addr,
+            to: other,
+        };
+        let nic = FakeNic::install(
+            &pair.reader,
+            1,
+            [Step::ReadOtherAfter(gate.clone(), redirect)],
+        );
+
+        let read = pair.spawn_read(handle, Destination::Heap).await;
+        assert!(wait_until(T, || nic.posted().len() == 1).await);
+        let store = pair.store();
+        store
+            .clock()
+            .advance(store.attach_timeout() + Duration::from_secs(1));
+        gate.open();
+
+        let failure = read.await.expect("the read task").expect_err("a lapse");
+        assert!(
+            matches!(failure.error, ReadError::AttachLapsed(h) if h == handle),
+            "{:?}",
+            failure.error
+        );
+        assert_eq!(store.dones(), [(ReadOutcome::Read, Verdict::Ended)]);
+    }
+
+    /// Test 11. The done leaves only after every GET let go of the
+    /// destination. One GET answers but keeps the destination, as UCX can
+    /// before it is done with it, and no done reaches the owner until it
+    /// lets go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_done_waits_until_every_get_lets_go_of_the_destination() {
+        let (pair, _registry) = ucx_pair().await;
+        let data = pattern(300_001);
+        let handle = pair.stage_pinned(&data);
+        let gate = Gate::new();
+        let nic = FakeNic::install(
+            &pair.reader,
+            2,
+            [Step::Forward, Step::ForwardHoldUntil(gate.clone())],
+        );
+
+        let read = pair.spawn_read(handle, Destination::Heap).await;
+        assert!(wait_until(T, || nic.answers().len() == 2).await);
+        assert!(
+            !wait_until(Duration::from_millis(300), || !pair
+                .store()
+                .dones()
+                .is_empty())
+            .await,
+            "the done left while a GET still held the destination"
+        );
+        gate.open();
+
+        let output = read.await.expect("the read task").expect("the read");
+        assert!(output.into_heap().expect("heap bytes") == data);
+        assert_eq!(pair.store().dones(), [(ReadOutcome::Read, Verdict::Alive)]);
+    }
+
+    /// Test 18. A cached arena too short for the place the owner answers is
+    /// refused before any GET is posted, and the read goes by chunks under
+    /// the same attach.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_place_past_the_cached_arena_end_is_read_by_chunks() {
+        let (pair, registry) = ucx_pair().await;
+        let data = pattern(256 << 10);
+        let (handle, _, meta) = pair.stage_pinned_at(&data);
+        let nic = FakeNic::install(&pair.reader, 1, []);
+        let short = ArenaMeta { len: 4096, ..meta };
+        pair.cache()
+            .put(handle.owner(), pair.owner_incarnation(), short);
+
+        assert!(pair.read_heap(handle).await == data);
+        assert!(nic.posted().is_empty(), "{:?}", nic.posted());
+        assert_eq!(
+            arena_answers(&registry),
+            1.0,
+            "the owner gave no arena place"
+        );
+        assert_eq!(pair.store().attach_requests(), 1, "the read attached again");
+        assert_eq!(pair.dones(1).await, [(ReadOutcome::Chunks, Verdict::Alive)]);
+    }
+
+    /// Test 22, a caller that leaves. The writer stays out of the arena
+    /// until the GET lets go of it, and the done after it is abandoned.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_writer_whose_caller_left_is_held_until_the_get_ends() {
+        let (pair, _registry) = ucx_pair().await;
+        let len = 256 << 10;
+        let handle = pair.stage_pinned(&pattern(len));
+        let gate = Gate::new();
+        let nic = FakeNic::install(&pair.reader, 1, [Step::ForwardAfter(gate.clone())]);
+        let arena = registry_of(&pair.reader).arena().expect("an arena");
+        let dest = PinnedWriter::new(writer(&pair.reader, len, 0xEE));
+        let live = arena.live();
+
+        let read = pair.spawn_read(handle, Destination::Writer(dest)).await;
+        assert!(wait_until(T, || nic.posted().len() == 1).await);
+        read.abort();
+        let _ = read.await;
+        assert!(
+            !wait_until(Duration::from_millis(300), || arena.live() < live
+                || !pair.store().dones().is_empty())
+            .await,
+            "the writer went back, or the done left, while the GET could write it"
+        );
+        assert_eq!(arena.in_flight(), 1);
+
+        gate.open();
+        assert!(
+            wait_until(T, || arena.live() == live - 1).await,
+            "the writer never went back"
+        );
+        assert_eq!(arena.in_flight(), 0);
+        assert_eq!(pair.dones(1).await[0].0, ReadOutcome::Abandoned);
+    }
+
+    /// Test 22, a worker that shuts down. The GET answers `ShuttingDown`
+    /// before UCX is done with the writer. The read keeps the writer until
+    /// the GET lets go, puts no chunk into it, and sends an abandoned done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shutting_down_answer_waits_for_the_get_and_reads_no_chunk() {
+        let (pair, _registry) = ucx_pair().await;
+        let len = 256 << 10;
+        let handle = pair.stage_pinned(&pattern(len));
+        let gate = Gate::new();
+        let nic = FakeNic::install(&pair.reader, 1, [Step::ShuttingDownHoldUntil(gate.clone())]);
+        let dest = PinnedWriter::new(writer(&pair.reader, len, 0xEE));
+
+        let mut read = pair.spawn_read(handle, Destination::Writer(dest)).await;
+        assert!(wait_until(T, || nic.answers().len() == 1).await);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut read)
+                .await
+                .is_err(),
+            "the read ended while the GET held the writer"
+        );
+        assert!(pair.store().dones().is_empty());
+        gate.open();
+
+        let failure = read.await.expect("the read task").expect_err("shutdown");
+        assert!(
+            matches!(
+                &failure.error,
+                ReadError::Transport { cause, .. }
+                    if cause.downcast_ref::<RdmaError>() == Some(&RdmaError::ShuttingDown)
+            ),
+            "{:?}",
+            failure.error
+        );
+        let back = failure.writer.expect("the writer came back");
+        assert!(
+            back.iter().all(|&b| b == 0xEE),
+            "a chunk went into the writer"
+        );
+        assert_eq!(pair.dones(1).await[0].0, ReadOutcome::Abandoned);
+    }
+
+    /// Test 23, the rest. A heap read whose arena is full before the read
+    /// offers nothing. One whose arena fills after the owner answered with
+    /// an arena place cannot cut its landing buffer. Both complete by chunks
+    /// under one attach, with no GET.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_with_the_arena_full_completes_by_chunks_under_one_attach() {
+        let (pair, registry) = ucx_pair().await;
+        let len = 256 << 10;
+        let data = pattern(len);
+        let handle = pair.stage_pinned(&data);
+        let nic = FakeNic::install(&pair.reader, 1, []);
+        let taken = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let fill = {
+            let reader = registry_of(&pair.reader);
+            let taken = Arc::clone(&taken);
+            move || {
+                let mut taken = taken.lock();
+                while let Ok(buf) = reader.alloc_pinned(len) {
+                    taken.push(buf);
+                }
+            }
+        };
+
+        fill();
+        assert!(pair.read_heap(handle).await == data, "full before the read");
+        assert_eq!(arena_answers(&registry), 0.0);
+        assert_eq!(pair.store().attach_requests(), 1);
+        taken.lock().clear();
+
+        pair.store().on_attach_request(move |_| fill());
+        assert!(
+            pair.read_heap(handle).await == data,
+            "full after the answer"
+        );
+        assert_eq!(
+            arena_answers(&registry),
+            1.0,
+            "the owner gave no arena place"
+        );
+        assert_eq!(pair.store().attach_requests(), 2);
+        assert!(nic.posted().is_empty(), "{:?}", nic.posted());
+        assert_eq!(
+            pair.dones(2).await,
+            [(ReadOutcome::Chunks, Verdict::Alive); 2]
+        );
+    }
+
+    /// Test 42. A read of two segments, with distinct bytes in each half,
+    /// whose second GET completes first, gets the anchor's bytes. Both GETs
+    /// name the one endpoint the read asked for before it posted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_segments_that_complete_in_reverse_order_give_the_anchor() {
+        let (pair, _registry) = ucx_pair().await;
+        let data = pattern(300_001);
+        let handle = pair.stage_pinned(&data);
+        let gate = Gate::new();
+        let nic = FakeNic::install(
+            &pair.reader,
+            2,
+            [
+                Step::ForwardAfter(gate.clone()),
+                Step::ForwardThenOpen(gate),
+            ],
+        );
+
+        assert!(pair.read_heap(handle).await == data);
+        let order: Vec<usize> = nic.answers().iter().map(|(index, _)| *index).collect();
+        assert_eq!(order, [1, 0]);
+        assert_eq!(nic.endpoint_calls(), 1);
+        let posted = nic.posted();
+        assert!(
+            posted[0].endpoint.is_some()
+                && posted.iter().all(|get| get.endpoint == posted[0].endpoint),
+            "{posted:?}"
+        );
+        assert_eq!(pair.store().dones(), [(ReadOutcome::Read, Verdict::Alive)]);
+    }
+
+    /// The connection a read of two segments asked for changed before its
+    /// GETs posted. The worker refuses each GET, and the read gets every
+    /// byte by chunks under the same attach.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn segments_refused_for_a_changed_endpoint_are_read_by_chunks() {
+        let (pair, _registry) = ucx_pair().await;
+        let data = pattern(300_001);
+        let handle = pair.stage_pinned(&data);
+        let nic = FakeNic::install_stale(&pair.reader, 2);
+
+        assert!(pair.read_heap(handle).await == data);
+        assert_eq!(nic.endpoint_calls(), 1);
+        let answers = nic.answers();
+        assert_eq!(answers.len(), 2, "{answers:?}");
+        assert!(
+            answers.iter().all(
+                |(_, answer)| matches!(answer, Err(RdmaError::Backend(m)) if m.contains("changed"))
+            ),
+            "{answers:?}"
+        );
+        assert_eq!(pair.store().attach_requests(), 1);
+        assert_eq!(pair.store().dones(), [(ReadOutcome::Read, Verdict::Alive)]);
+    }
+
+    /// Test 43. One GET writes half its segment and fails. Its sibling
+    /// answers at once but writes its segment late, then lets go. No chunk
+    /// is copied until the sibling lets go. Then the chunks, with
+    /// boundaries inside both segments, overwrite every byte. The writer's
+    /// tail survives, and the done still waits for the owner's verdict.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_get_is_read_again_by_chunks_after_its_sibling_lets_go() {
+        let (pair, _registry) = ucx_pair().await;
+        // Segments of 768 KiB, and chunks of 512 KiB: the chunk boundaries
+        // at 512 KiB and 1 MiB fall inside the two segments.
+        let len = 3 * DEFAULT_CHUNK_SIZE as usize;
+        let data = pattern(len);
+        let (handle, addr, _) = pair.stage_pinned_at(&data);
+        let (_, garbage, _) = pair.stage_pinned_at(&vec![0xC3; len]);
+        let redirect = Redirect {
+            from: addr,
+            to: garbage,
+        };
+        let gate = Gate::new();
+        let nic = FakeNic::install(
+            &pair.reader,
+            2,
+            [
+                Step::ReadHalfOtherAndFail(redirect),
+                Step::AnswerThenReadOtherAfter(gate.clone(), redirect),
+            ],
+        );
+        let dest = PinnedWriter::new(writer(&pair.reader, len + 4096, 0x5A));
+
+        let mut read = pair.spawn_read(handle, Destination::Writer(dest)).await;
+        assert!(wait_until(T, || nic.answers().len() == 2).await);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut read)
+                .await
+                .is_err(),
+            "the read ended while a GET held the writer"
+        );
+        gate.open();
+
+        let output = read.await.expect("the read task").expect("the read");
+        let ReadOutput::Writer(written) = output else {
+            panic!("expected the writer back, got {output:?}");
+        };
+        assert!(
+            written[..len] == data[..],
+            "a GET's byte outlived the chunks"
+        );
+        assert!(
+            written[len..].iter().all(|&b| b == 0x5A),
+            "the read wrote past the handle's length"
+        );
+        assert_eq!(pair.store().dones(), [(ReadOutcome::Read, Verdict::Alive)]);
+    }
+
+    /// Test 48. The reader's cache holds another incarnation of the owner.
+    /// The owner sends its own arena, and the read uses it, never the cached
+    /// key or base. Then the entry an answer relies on is replaced between
+    /// the owner's check and the reader's lookup: the read goes by chunks,
+    /// with no GET.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cached_arena_of_another_incarnation_is_never_read() {
+        let (pair, _registry) = ucx_pair().await;
+        let data = pattern(256 << 10);
+        let (handle, _, meta) = pair.stage_pinned_at(&data);
+        let nic = FakeNic::install(&pair.reader, 1, []);
+        let owner = handle.owner();
+        let incarnation = pair.owner_incarnation();
+        let stale = ArenaMeta {
+            base: 0x1000,
+            len: 1 << 40,
+            packed_key: Bytes::from_static(b"another incarnation's key"),
+            ..meta.clone()
+        };
+        let cache = Arc::clone(pair.cache());
+
+        cache.put(owner, incarnation + 1, stale.clone());
+        assert!(pair.read_heap(handle).await == data);
+        let posted = nic.posted();
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        assert_eq!(posted[0].packed_key, meta.packed_key);
+        assert!((meta.base..meta.base + meta.len).contains(&posted[0].remote_addr));
+        assert_eq!(cache.incarnation(owner), Some(incarnation));
+
+        let replace = Arc::clone(&cache);
+        pair.store()
+            .on_attach_request(move |_| replace.put(owner, incarnation + 1, stale.clone()));
+        assert!(pair.read_heap(handle).await == data);
+        assert_eq!(nic.posted().len(), 1, "{:?}", nic.posted());
+        assert_eq!(pair.store().attach_requests(), 2);
+        assert_eq!(
+            pair.dones(2).await,
+            [
+                (ReadOutcome::Read, Verdict::Alive),
+                (ReadOutcome::Chunks, Verdict::Alive)
+            ]
+        );
+    }
+
+    /// `build` passes the peer table's notices to the reader's arena cache.
+    /// An unregister of the owner drops its entry, and so does a register,
+    /// which may be a restarted process under the same id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_register_or_unregister_of_the_owner_drops_its_cached_arena() {
+        let (pair, _registry) = ucx_pair().await;
+        let data = pattern(256 << 10);
+        let handle = pair.stage_pinned(&data);
+        let owner = handle.owner();
+        let incarnation = Some(pair.owner_incarnation());
+
+        assert!(pair.read_heap(handle).await == data);
+        assert_eq!(pair.cache().incarnation(owner), incarnation);
+        pair.reader.unregister_peer(owner);
+        assert_eq!(pair.cache().incarnation(owner), None, "after an unregister");
+
+        pair.reader
+            .register_peer(pair.owner.peer_info())
+            .expect("register the owner again");
+        assert!(pair.read_heap(handle).await == data);
+        assert_eq!(pair.cache().incarnation(owner), incarnation);
+        pair.reader
+            .register_peer(pair.owner.peer_info())
+            .expect("register the owner again");
+        assert_eq!(pair.cache().incarnation(owner), None, "after a register");
     }
 }

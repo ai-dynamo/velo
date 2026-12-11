@@ -724,9 +724,23 @@ impl VeloBuilder {
             messenger.peer_info(),
             stream_transport.as_ref(),
         ))?;
-        backend.set_peer_observer(Arc::new(
+        // Built here so its reader's arena cache can follow the peer table
+        // from the start. Its handlers are registered below.
+        let rendezvous_manager = Arc::new(crate::rendezvous::RendezvousManager::build(
+            messenger.instance_id(),
+            self.metrics.clone(),
+            self.chunked_lease_timeout,
+        ));
+        #[cfg_attr(
+            not(all(target_os = "linux", feature = "ucx")),
+            expect(unused_mut, reason = "only the RDMA reader adds an observer")
+        )]
+        let mut observers: Vec<Arc<dyn crate::transports::PeerTableObserver>> = vec![Arc::new(
             crate::streaming::peer_table::StreamPeerTable::new(Arc::downgrade(&stream_transport)),
-        ))?;
+        )];
+        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        observers.push(Arc::clone(rendezvous_manager.arena_cache()) as _);
+        backend.set_peer_observer(Arc::new(crate::transports::PeerObservers(observers)))?;
         let mut registry = std::collections::HashMap::new();
         registry.insert(
             stream_transport.key().as_str().to_string(),
@@ -761,12 +775,6 @@ impl VeloBuilder {
         // Register streaming control-plane handlers
         anchor_manager.register_handlers(Arc::clone(&messenger))?;
 
-        // Create RendezvousManager and register handlers
-        let rendezvous_manager = Arc::new(crate::rendezvous::RendezvousManager::build(
-            messenger.instance_id(),
-            self.metrics.clone(),
-            self.chunked_lease_timeout,
-        ));
         rendezvous_manager.register_handlers(Arc::clone(&messenger))?;
 
         // Enable transparent large payload support

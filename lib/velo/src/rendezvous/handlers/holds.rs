@@ -258,7 +258,10 @@ fn serve_done(store: &DataStore, request: &RvDoneRequest) -> Answer<Verdict> {
         drop_ref: request.drop_ref,
         source_quiet: request.source_quiet,
     };
-    Ok(store.done(&request.handle, request.attach_id, done)?)
+    let verdict = store.done(&request.handle, request.attach_id, done)?;
+    #[cfg(test)]
+    store.note_done((request.outcome, verdict));
+    Ok(verdict)
 }
 
 /// Build the `_rv_chunk` handler.

@@ -692,7 +692,7 @@ async fn acquire(
 /// A build without the RDMA path never offers. The function exists so the call
 /// sites read the same either way.
 #[cfg(not(all(target_os = "linux", feature = "ucx")))]
-fn rdma_offer(
+pub(crate) fn rdma_offer(
     _manager: &RendezvousManager,
     _target: WorkerId,
     _route: &TransferRoute,
@@ -737,7 +737,7 @@ fn local_destination<'a>(
 /// would send the owner down a path this side can no longer walk. See the
 /// module docs for the conditions.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
-fn rdma_offer(
+pub(crate) fn rdma_offer(
     manager: &RendezvousManager,
     target: WorkerId,
     route: &TransferRoute,
