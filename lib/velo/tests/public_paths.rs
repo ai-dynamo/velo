@@ -111,6 +111,36 @@ fn arena_staging(builder: velo::VeloBuilder, bytes: u64) -> (velo::VeloBuilder, 
 }
 
 #[test]
+#[ignore = "review: the public-paths table recommends removed root exports"]
+fn review_the_public_paths_table_only_keeps_surviving_rendezvous_types() {
+    let book = include_str!("../../../docs/src/guides/migrate-public-paths.md");
+    let table = book
+        .split("### Rendezvous, transports and metrics")
+        .nth(1)
+        .unwrap();
+    let table = table.split("## ").next().unwrap();
+    assert!(table.contains("DataHandle") && table.contains("PinnedWriter"));
+    let removed = [
+        "DataMetadata",
+        "RegisterOptions",
+        "RendezvousWrite",
+        "RdmaDestination",
+    ];
+    let mut advertised = Vec::new();
+    for row in table.lines() {
+        let mut cells = row.split('|').skip(1);
+        let items = cells.next().unwrap_or("");
+        if cells.next().map(str::trim) == Some("`velo::X`") {
+            advertised.extend(removed.iter().copied().filter(|name| items.contains(name)));
+        }
+    }
+    assert!(
+        advertised.is_empty(),
+        "removed exports listed as current: {advertised:?}"
+    );
+}
+
+#[test]
 fn consumer_paths_resolve() {
     let _ = ticket_fields as fn(&StreamOpenTicket) -> _;
     let _ = velo_methods as fn(&velo::Velo) -> _;
