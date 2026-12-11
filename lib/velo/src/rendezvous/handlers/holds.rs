@@ -257,6 +257,8 @@ pub(crate) fn create_rv_done_handler(store: Arc<DataStore>) -> crate::Handler {
 
 /// What the `_rv_done` handler answers.
 fn serve_done(store: &DataStore, request: &RvDoneRequest) -> Answer<Verdict> {
+    #[cfg(test)]
+    store.note_done_request();
     let done = DoneRequest {
         outcome: request.outcome,
         drop_ref: request.drop_ref,

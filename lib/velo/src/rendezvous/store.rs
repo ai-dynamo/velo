@@ -97,6 +97,22 @@ pub(crate) const DEFAULT_RECEIPT_WINDOW: Duration = Duration::from_secs(30);
 /// builder sets another timeout.
 pub(crate) const DEFAULT_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long an attach lives, and how long its receipt is kept.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HoldTimeouts {
+    pub(crate) attach: Duration,
+    pub(crate) receipt_window: Duration,
+}
+
+impl Default for HoldTimeouts {
+    fn default() -> Self {
+        Self {
+            attach: DEFAULT_ATTACH_TIMEOUT,
+            receipt_window: DEFAULT_RECEIPT_WINDOW,
+        }
+    }
+}
+
 /// The longest time to live a handed-off reference gets. A longer one is
 /// cut to this, so a caller that asks for "forever" gets a year, not a
 /// refusal from a clock that cannot add the time.
@@ -502,6 +518,10 @@ pub struct DataStore {
     /// The attaches of each `_rv_renew` request the handler took, in order.
     #[cfg(test)]
     renew_batches: parking_lot::Mutex<Vec<Vec<holds::HoldId>>>,
+    /// Runs when the `_rv_done` handler takes a request, before its
+    /// verdict, so a test can move the clock under it.
+    #[cfg(test)]
+    done_requested: std::sync::OnceLock<StoreHook>,
     /// Runs when the `_rv_renew` handler takes a request, before it renews,
     /// so a test can hold the renewal.
     #[cfg(test)]
@@ -607,6 +627,8 @@ impl DataStore {
             #[cfg(test)]
             renewed: std::sync::OnceLock::new(),
             #[cfg(test)]
+            done_requested: std::sync::OnceLock::new(),
+            #[cfg(test)]
             chunk_requests: AtomicU64::new(0),
             #[cfg(test)]
             chunk_taken: std::sync::OnceLock::new(),
@@ -630,6 +652,13 @@ impl DataStore {
     /// consumer asks for none.
     pub(crate) fn with_chunked_lease_timeout(mut self, timeout: Duration) -> Self {
         self.chunked_lease_timeout = timeout;
+        self
+    }
+
+    /// This store, with `timeouts` for its attaches and receipts.
+    pub(crate) fn with_hold_timeouts(mut self, timeouts: HoldTimeouts) -> Self {
+        self.attach_timeout = timeouts.attach;
+        self.receipt_window = timeouts.receipt_window;
         self
     }
 
@@ -1142,6 +1171,25 @@ impl DataStore {
         assert!(
             self.attach_taken.set(Box::new(hook)).is_ok(),
             "an attach hook is already set"
+        );
+    }
+
+    /// Run the hook for a done the `_rv_done` handler took, before its
+    /// verdict.
+    #[cfg(test)]
+    pub(crate) fn note_done_request(&self) {
+        if let Some(hook) = self.done_requested.get() {
+            hook(self);
+        }
+    }
+
+    /// Run `hook` each time the `_rv_done` handler takes a request, before
+    /// it decides the verdict. Set once.
+    #[cfg(test)]
+    pub(crate) fn on_done_request(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
+        assert!(
+            self.done_requested.set(Box::new(hook)).is_ok(),
+            "a done request hook is already set"
         );
     }
 

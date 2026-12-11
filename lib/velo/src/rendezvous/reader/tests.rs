@@ -26,6 +26,14 @@ use crate::rendezvous::store::{DEFAULT_CHUNK_SIZE, DataStore, SlotBody};
 /// Generous ceiling for anything that should resolve promptly.
 const T: Duration = Duration::from_secs(10);
 
+/// The time to live of a reference a test hands off: far past every move
+/// of the owner's clock.
+const REF_TTL: Duration = Duration::from_secs(3600);
+
+/// A receipt window short enough that a done's first attempt, which gets
+/// half of it, times out inside a test.
+const SHORT_WINDOW: Duration = Duration::from_secs(2);
+
 /// The deadline the renewer is told for the attaches a test registers
 /// itself. The renewer's clock also runs in real time, and this interval
 /// is 18 minutes of it, so one advance by the deadline sends exactly one
@@ -167,8 +175,42 @@ impl Pair {
         dest: Destination,
     ) -> tokio::task::JoinHandle<Result<ReadOutput, ReadFailure>> {
         let spec = self.spec(handle).await;
+        self.spawn_spec(spec, dest)
+    }
+
+    /// Start the read `spec` on its own task, so the test can act while it
+    /// runs, or leave it by aborting the task.
+    fn spawn_spec(
+        &self,
+        spec: ReadSpec,
+        dest: Destination,
+    ) -> tokio::task::JoinHandle<Result<ReadOutput, ReadFailure>> {
         let reader = self.reader.clone();
         tokio::spawn(async move { read(&reader.inner.rendezvous_manager, spec, dest).await })
+    }
+
+    /// A `take` of `ref_id`: a read of `handle`, with no time limit, that
+    /// gives up the reference once the owner confirms the read.
+    async fn take_spec(&self, handle: DataHandle, ref_id: HoldId) -> ReadSpec {
+        ReadSpec {
+            drop_ref: Some(ref_id),
+            timeout: None,
+            ..self.spec(handle).await
+        }
+    }
+
+    /// Hand off `count` references to `handle`, each for [`REF_TTL`], then
+    /// drop the owner's own reference, as a transparent send does.
+    fn hand_off(&self, handle: DataHandle, count: usize) -> Vec<HoldId> {
+        let store = self.store();
+        let refs = (0..count)
+            .map(|_| {
+                let id = crate::rendezvous::store::holds::new_hold_id();
+                store.add_ref(&handle, id, REF_TTL).expect("a reference").0
+            })
+            .collect();
+        assert!(store.release_owner_hold(handle.id()));
+        refs
     }
 
     /// Stage `count` small anchors and attach each, then register every
@@ -283,13 +325,18 @@ async fn tcp_pair() -> Pair {
 
 /// A transport that refuses a frame over its cap, and reports the cap
 /// as its limit, once the test sets one. Counts what it refused, and
-/// keeps the size of the largest frame it sent under the cap.
+/// keeps the size of the largest frame it sent under the cap. It can also
+/// lose `_rv_done` requests.
 struct Capped {
     inner: Arc<dyn velo_ext::Transport>,
     /// 0 is no cap.
     cap: AtomicUsize,
     refused: AtomicUsize,
     largest: AtomicUsize,
+    /// `_rv_done` requests still to lose.
+    lose: AtomicUsize,
+    /// `_rv_done` requests lost so far.
+    lost: AtomicUsize,
 }
 
 impl Capped {
@@ -299,7 +346,43 @@ impl Capped {
             cap: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
             largest: AtomicUsize::new(0),
+            lose: AtomicUsize::new(0),
+            lost: AtomicUsize::new(0),
         })
+    }
+
+    /// Lose the next `count` `_rv_done` requests sent through this
+    /// transport. No frame goes out and no error comes back, as when a
+    /// network drops them, so each call waits out its deadline.
+    fn lose_dones(&self, count: usize) {
+        self.lose.store(count, Ordering::SeqCst);
+    }
+
+    /// `_rv_done` requests lost so far.
+    fn lost(&self) -> usize {
+        self.lost.load(Ordering::SeqCst)
+    }
+
+    /// Whether to lose this frame: a request to `_rv_done` while there are
+    /// dones left to lose. A response is never lost.
+    fn loses(&self, header: &Bytes, message_type: velo_ext::MessageType) -> bool {
+        if message_type != velo_ext::MessageType::Message {
+            return false;
+        }
+        let names_done =
+            crate::messenger::common::messages::decode_active_message(header.clone(), Bytes::new())
+                .is_ok_and(|message| message.metadata.handler_name == DONE);
+        let lose = names_done
+            && self
+                .lose
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+        if lose {
+            self.lost.fetch_add(1, Ordering::SeqCst);
+        }
+        lose
     }
 
     fn set_cap(&self, bytes: usize) {
@@ -365,7 +448,7 @@ impl velo_ext::Transport for Capped {
         message_type: velo_ext::MessageType,
         on_error: Arc<dyn velo_ext::TransportErrorHandler>,
     ) -> velo_ext::SendOutcome {
-        if self.refuse(&header, &payload, &on_error) {
+        if self.loses(&header, message_type) || self.refuse(&header, &payload, &on_error) {
             return velo_ext::SendOutcome::Admitted;
         }
         self.inner
@@ -385,7 +468,7 @@ impl velo_ext::Transport for Capped {
         message_type: velo_ext::MessageType,
         on_error: Arc<dyn velo_ext::TransportErrorHandler>,
     ) -> velo_ext::SendOutcome {
-        if self.refuse(&header, &payload, &on_error) {
+        if self.loses(&header, message_type) || self.refuse(&header, &payload, &on_error) {
             return velo_ext::SendOutcome::Admitted;
         }
         self.inner
@@ -1077,6 +1160,202 @@ async fn a_renewal_reply_held_at_the_owner_cannot_revive_its_attach() {
     admitted.open();
 }
 
+/// An owner that keeps receipts for [`SHORT_WINDOW`], and a reader on TCP
+/// behind a [`Capped`], so a test can lose its dones.
+async fn lossy_pair() -> (Pair, Arc<Capped>) {
+    let owner = crate::Velo::builder()
+        .add_transport(tcp_transport())
+        .hold_timeouts(
+            crate::rendezvous::store::DEFAULT_ATTACH_TIMEOUT,
+            SHORT_WINDOW,
+        )
+        .build()
+        .await
+        .unwrap();
+    let reader_tcp = Capped::new(tcp_transport());
+    let reader = crate::Velo::builder()
+        .add_transport(reader_tcp.clone())
+        .build()
+        .await
+        .unwrap();
+    (Pair::connect(owner, reader), reader_tcp)
+}
+
+/// Test 25, a done that arrives after the attach deadline. A take by
+/// chunks got every chunk, each under a live attach, so its done drops the
+/// reference even though the attach ended before the done arrived. With
+/// no other reference, the anchor goes long before that reference's own
+/// deadline. The verdict is `Ended`, or `Unknown` when the sweep removed
+/// the attach first: a chunked attach keeps no receipt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_done_for_a_complete_chunk_take_still_drops_its_reference() {
+    let pair = tcp_pair().await;
+    let data = pattern(2 * DEFAULT_CHUNK_SIZE as usize);
+    let handle = pair.stage(data.clone());
+    let refs = pair.hand_off(handle, 1);
+    let store = pair.store();
+    store.on_done_request(|store| {
+        store
+            .clock()
+            .advance(store.attach_timeout() + Duration::from_secs(1));
+    });
+
+    let spec = pair.take_spec(handle, refs[0]).await;
+    let output = pair
+        .read_spec(spec, Destination::Heap)
+        .await
+        .expect("the take");
+    assert!(output.into_heap().expect("heap bytes") == data);
+    assert!(
+        wait_until(T, || !store.dones().is_empty()).await,
+        "no done reached the owner"
+    );
+    let dones = store.dones();
+    assert!(
+        matches!(
+            dones[..],
+            [(ReadOutcome::Chunks, Verdict::Ended | Verdict::Unknown)]
+        ),
+        "{dones:?}"
+    );
+    assert!(
+        wait_until(T, || !store.holds_anchor(handle.id())).await,
+        "the anchor outlived the take"
+    );
+    assert!(store.attach_timeout() * 2 < REF_TTL);
+}
+
+/// Test 25, a pull refused in the middle of a take. The owner's clock
+/// passes the attach deadline once the first chunk is taken, so the second
+/// pull is refused. The take fails `AttachLapsed` and keeps its reference,
+/// so a retry can succeed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_take_whose_pull_is_refused_keeps_its_reference() {
+    let pair = tcp_pair().await;
+    let handle = pair.stage(pattern(3 * DEFAULT_CHUNK_SIZE as usize));
+    let refs = pair.hand_off(handle, 1);
+    let store = pair.store();
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    store.on_chunk({
+        let first = Arc::clone(&first);
+        move |store| {
+            if first.swap(false, Ordering::SeqCst) {
+                store
+                    .clock()
+                    .advance(store.attach_timeout() + Duration::from_secs(1));
+            }
+        }
+    });
+
+    let spec = pair.take_spec(handle, refs[0]).await;
+    let failure = pair
+        .read_spec(spec, Destination::Heap)
+        .await
+        .expect_err("a lapse");
+    assert!(
+        matches!(failure.error, ReadError::AttachLapsed(h) if h == handle),
+        "{:?}",
+        failure.error
+    );
+    assert_eq!(store.chunk_requests(), 2);
+    let dones = store.dones();
+    assert!(
+        matches!(
+            dones[..],
+            [(ReadOutcome::Abandoned, Verdict::Ended | Verdict::Unknown)]
+        ),
+        "{dones:?}"
+    );
+    assert!(
+        store.holds_ref(handle.id(), refs[0]),
+        "the take gave up its reference"
+    );
+}
+
+/// Test 46, a lost release. A take by chunks has its bytes before its done
+/// is answered. Its first done is lost on the way, and the attach expires
+/// at the owner while the reference lives. The retry, sent once the first
+/// got no answer, drops exactly the take's reference, because the owner
+/// drops the reference of a done that says every chunk arrived even after
+/// its attach ended. The anchor's other reference stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_release_is_sent_again_and_drops_only_its_reference() {
+    let (pair, reader_tcp) = lossy_pair().await;
+    let data = pattern(2 * DEFAULT_CHUNK_SIZE as usize);
+    let handle = pair.stage(data.clone());
+    let refs = pair.hand_off(handle, 2);
+    reader_tcp.lose_dones(1);
+
+    let spec = pair.take_spec(handle, refs[0]).await;
+    let output = pair
+        .read_spec(spec, Destination::Heap)
+        .await
+        .expect("the take");
+    assert!(output.into_heap().expect("heap bytes") == data);
+    assert!(
+        wait_until(T, || reader_tcp.lost() == 1).await,
+        "the first done was not lost"
+    );
+    let store = pair.store();
+    store
+        .clock()
+        .advance(store.attach_timeout() + Duration::from_secs(1));
+    let _ = store.sweep_holds(store.clock().now());
+
+    assert!(
+        wait_until(T, || !store.dones().is_empty()).await,
+        "the retry never reached the owner"
+    );
+    let dones = store.dones();
+    assert!(
+        matches!(
+            dones[..],
+            [(ReadOutcome::Chunks, Verdict::Ended | Verdict::Unknown)]
+        ),
+        "{dones:?}"
+    );
+    assert!(
+        !store.holds_ref(handle.id(), refs[0]),
+        "the take's reference stayed"
+    );
+    assert!(
+        store.holds_ref(handle.id(), refs[1]),
+        "the other reference went"
+    );
+}
+
+/// Test 46, both attempts lost. The take still has its bytes, and its
+/// reference ends at its own deadline, which frees the anchor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_lost_twice_leaves_the_reference_to_its_deadline() {
+    let (pair, reader_tcp) = lossy_pair().await;
+    let data = pattern(2 * DEFAULT_CHUNK_SIZE as usize);
+    let handle = pair.stage(data.clone());
+    let refs = pair.hand_off(handle, 1);
+    reader_tcp.lose_dones(2);
+
+    let spec = pair.take_spec(handle, refs[0]).await;
+    let output = pair
+        .read_spec(spec, Destination::Heap)
+        .await
+        .expect("the take");
+    assert!(output.into_heap().expect("heap bytes") == data);
+    assert!(
+        wait_until(T, || reader_tcp.lost() == 2).await,
+        "the retry was not sent"
+    );
+    let store = pair.store();
+    assert!(store.dones().is_empty(), "{:?}", store.dones());
+    assert!(store.holds_ref(handle.id(), refs[0]));
+
+    store.clock().advance(REF_TTL + Duration::from_secs(1));
+    let _ = store.sweep_holds(store.clock().now());
+    assert!(
+        wait_until(T, || !store.holds_anchor(handle.id())).await,
+        "the anchor outlived its reference"
+    );
+}
+
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 mod over_ucx {
     use super::*;
@@ -1330,6 +1609,8 @@ mod over_ucx {
         endpoint_calls: AtomicUsize,
         /// Name a connection that is not the peer's in each `endpoint` answer.
         stale_endpoint: bool,
+        /// Each `endpoint` call waits at this gate, when there is one.
+        endpoint_gate: parking_lot::Mutex<Option<Gate>>,
     }
 
     impl FakeNic {
@@ -1362,6 +1643,7 @@ mod over_ucx {
                 answers: parking_lot::Mutex::default(),
                 endpoint_calls: AtomicUsize::new(0),
                 stale_endpoint,
+                endpoint_gate: parking_lot::Mutex::default(),
             });
             reader.inner.rendezvous_manager.set_reader_seam(ReaderSeam {
                 backend: Some(Arc::clone(&nic) as Arc<dyn RdmaBackend>),
@@ -1380,6 +1662,11 @@ mod over_ucx {
 
         fn endpoint_calls(&self) -> usize {
             self.endpoint_calls.load(Ordering::SeqCst)
+        }
+
+        /// Hold every later `endpoint` call at `gate`.
+        fn hold_endpoint(&self, gate: Gate) {
+            *self.endpoint_gate.lock() = Some(gate);
         }
 
         async fn run(&self, step: Step, get: BackendGet, hold: Keepalive) -> Result<(), RdmaError> {
@@ -1469,7 +1756,11 @@ mod over_ucx {
             incarnation: u64,
         ) -> BoxFuture<'_, Result<u64, RdmaError>> {
             self.endpoint_calls.fetch_add(1, Ordering::SeqCst);
+            let gate = self.endpoint_gate.lock().clone();
             Box::pin(async move {
+                if let Some(gate) = gate {
+                    gate.wait().await;
+                }
                 let endpoint = self.real.endpoint(peer, incarnation).await?;
                 Ok(if self.stale_endpoint {
                     endpoint.wrapping_add(1)
@@ -2415,5 +2706,345 @@ mod over_ucx {
         assert!(output.into_heap().expect("heap bytes") == data);
         assert_eq!(store.dones(), [(ReadOutcome::Read, Verdict::Alive)]);
         assert_eq!(renewer.marked_ended(), 0);
+    }
+
+    /// Two UCX instances. The owner keeps receipts for `receipt_window`.
+    async fn ucx_pair_window(receipt_window: Duration) -> Pair {
+        let owner = crate::Velo::builder()
+            .add_ucx_transport(ucx_transport())
+            .rdma_arena_bytes(ARENA)
+            .hold_timeouts(
+                crate::rendezvous::store::DEFAULT_ATTACH_TIMEOUT,
+                receipt_window,
+            )
+            .build()
+            .await
+            .expect("build velo");
+        Pair::connect(owner, ucx_node(None, RdmaConfig::default()).await)
+    }
+
+    /// A hook that holds the owner's first done reply at `replies`, and
+    /// lets every later one go.
+    fn hold_first_reply(replies: &Blocker) -> impl Fn(&DataStore) + Send + Sync + 'static {
+        let replies = replies.clone();
+        let seen = AtomicUsize::new(0);
+        move |_| {
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                replies.wait();
+            }
+        }
+    }
+
+    /// Test 45, a lost verdict replayed. The owner commits the take's done
+    /// and holds its first reply until the retry is answered. The retry, the
+    /// same request inside the receipt window, gets the verdict the owner
+    /// committed, and the take returns its bytes. The owner dropped the
+    /// take's reference once, and the other reference stays. A renewal held
+    /// at the owner from before the done gets `Ended` once let go, and the
+    /// renewer ignores it. Its call deadline is set long, so it cannot time
+    /// out while it is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lost_verdict_is_replayed_to_the_retry() {
+        let pair = ucx_pair_window(SHORT_WINDOW).await;
+        let data = pattern(64 << 10);
+        let handle = pair.stage_pinned(&data);
+        let refs = pair.hand_off(handle, 2);
+        let get = Gate::new();
+        let nic = FakeNic::install(&pair.reader, 1, [Step::ForwardAfter(get.clone())]);
+        let renewer = pair.renewer();
+        renewer.set_call_deadline(T * 3);
+        let store = pair.store();
+        let (renewals, replies) = (Blocker::default(), Blocker::default());
+        store.on_renew({
+            let renewals = renewals.clone();
+            move |_| renewals.wait()
+        });
+        store.on_done(hold_first_reply(&replies));
+
+        let read = pair.spawn_spec(pair.take_spec(handle, refs[0]).await, Destination::Heap);
+        assert!(wait_until(T, || nic.posted().len() == 1).await, "no GET");
+        renewer.advance(pair.renewal_step());
+        assert!(
+            wait_until(T, || store.renewals().len() == 1).await,
+            "no renewal reached the owner"
+        );
+        get.open();
+
+        let output = read.await.expect("the read task").expect("the take");
+        assert!(output.into_heap().expect("heap bytes") == data);
+        assert_eq!(store.dones(), [(ReadOutcome::Read, Verdict::Alive); 2]);
+        assert!(
+            !store.holds_ref(handle.id(), refs[0]),
+            "the take's reference stayed"
+        );
+        assert!(
+            store.holds_ref(handle.id(), refs[1]),
+            "the other reference went"
+        );
+
+        renewals.open();
+        assert!(
+            wait_until(T, || renewer.ignored() == 1).await,
+            "the reader never took in the late Ended"
+        );
+        assert_eq!(renewer.marked_ended(), 0);
+        assert_eq!(renewer.failed(), 0);
+        replies.open();
+    }
+
+    /// Test 45, a receipt evicted before the retry. While the owner holds
+    /// the first reply, its clock passes the receipt window and the receipt
+    /// is evicted. The retry gets `Unknown`, and the take fails
+    /// `Indeterminate`: its reference may be gone, and here it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_retry_after_the_receipt_is_evicted_is_indeterminate() {
+        let pair = ucx_pair_window(SHORT_WINDOW).await;
+        let handle = pair.stage_pinned(&pattern(64 << 10));
+        let refs = pair.hand_off(handle, 2);
+        let store = pair.store();
+        let replies = Blocker::default();
+        let hold = hold_first_reply(&replies);
+        let evicted = std::sync::atomic::AtomicBool::new(false);
+        store.on_done(move |store| {
+            if !evicted.swap(true, Ordering::SeqCst) {
+                store
+                    .clock()
+                    .advance(store.receipt_window() + Duration::from_secs(1));
+                assert_eq!(store.evict_receipts(store.clock().now()), 1);
+            }
+            hold(store);
+        });
+
+        let spec = pair.take_spec(handle, refs[0]).await;
+        let failure = pair
+            .read_spec(spec, Destination::Heap)
+            .await
+            .expect_err("no verdict");
+        assert!(
+            matches!(failure.error, ReadError::Indeterminate(h) if h == handle),
+            "{:?}",
+            failure.error
+        );
+        assert_eq!(
+            store.dones(),
+            [
+                (ReadOutcome::Read, Verdict::Alive),
+                (ReadOutcome::Read, Verdict::Unknown)
+            ]
+        );
+        assert!(!store.holds_ref(handle.id(), refs[0]));
+        assert!(store.holds_ref(handle.id(), refs[1]));
+        replies.open();
+    }
+
+    /// Test 45, no answer to either attempt. The owner holds both replies.
+    /// The take fails `Indeterminate` once the one deadline of its two
+    /// attempts has passed, which is the receipt window, and not much later.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_done_with_no_answer_is_indeterminate_at_its_deadline() {
+        const WINDOW: Duration = Duration::from_secs(3);
+        let pair = ucx_pair_window(WINDOW).await;
+        let handle = pair.stage_pinned(&pattern(64 << 10));
+        let refs = pair.hand_off(handle, 1);
+        let store = pair.store();
+        let replies = Blocker::default();
+        store.on_done({
+            let replies = replies.clone();
+            move |_| replies.wait()
+        });
+
+        let spec = pair.take_spec(handle, refs[0]).await;
+        let started = std::time::Instant::now();
+        let failure = pair
+            .read_spec(spec, Destination::Heap)
+            .await
+            .expect_err("no verdict");
+        let took = started.elapsed();
+        assert!(
+            matches!(failure.error, ReadError::Indeterminate(h) if h == handle),
+            "{:?}",
+            failure.error
+        );
+        assert_eq!(
+            store.dones(),
+            [(ReadOutcome::Read, Verdict::Alive); 2],
+            "the retry was not sent"
+        );
+        assert!(took >= WINDOW, "{took:?}");
+        assert!(took < WINDOW + Duration::from_millis(1500), "{took:?}");
+        replies.open();
+    }
+
+    /// Test 45 with a time limit shorter than the receipt window. Both
+    /// attempts fit inside the read's limit, so a take whose done gets no
+    /// answer fails when its limit passes, not at the window's end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_done_with_no_answer_ends_inside_the_reads_limit() {
+        let pair = ucx_pair_window(Duration::from_secs(8)).await;
+        let handle = pair.stage_pinned(&pattern(64 << 10));
+        let refs = pair.hand_off(handle, 1);
+        let store = pair.store();
+        let replies = Blocker::default();
+        store.on_done({
+            let replies = replies.clone();
+            move |_| replies.wait()
+        });
+
+        let spec = ReadSpec {
+            timeout: Some(Duration::from_millis(1500)),
+            ..pair.take_spec(handle, refs[0]).await
+        };
+        let started = std::time::Instant::now();
+        let failure = pair
+            .read_spec(spec, Destination::Heap)
+            .await
+            .expect_err("no verdict");
+        let took = started.elapsed();
+        assert!(
+            matches!(failure.error, ReadError::Indeterminate(h) if h == handle),
+            "{:?}",
+            failure.error
+        );
+        assert_eq!(store.dones().len(), 2, "the retry was not sent");
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        replies.open();
+    }
+
+    /// Test 47, a take that the caller leaves after its grant and before
+    /// any post. A read of two segments asks for its endpoint first, and
+    /// the caller leaves while that call is held. No GET is posted, one
+    /// abandoned done goes out, the renewer lets the attach go, and the
+    /// take keeps its reference.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_take_left_before_its_gets_keeps_its_reference() {
+        let (pair, _registry) = ucx_pair().await;
+        let handle = pair.stage_pinned(&pattern(64 << 10));
+        let refs = pair.hand_off(handle, 1);
+        let endpoint = Gate::new();
+        let nic = FakeNic::install(&pair.reader, 2, []);
+        nic.hold_endpoint(endpoint.clone());
+
+        let read = pair.spawn_spec(pair.take_spec(handle, refs[0]).await, Destination::Heap);
+        assert!(
+            wait_until(T, || nic.endpoint_calls() == 1).await,
+            "no endpoint call"
+        );
+        read.abort();
+        assert!(read.await.is_err_and(|e| e.is_cancelled()));
+        endpoint.open();
+
+        assert_eq!(
+            pair.dones(1).await,
+            [(ReadOutcome::Abandoned, Verdict::Alive)]
+        );
+        assert!(
+            nic.posted().is_empty(),
+            "a GET went out after the caller left"
+        );
+        assert!(
+            wait_until(T, || pair.renewer().live() == 0).await,
+            "the renewer kept the attach"
+        );
+        assert!(pair.store().holds_ref(handle.id(), refs[0]));
+    }
+
+    /// Test 47, a take that the caller leaves with a segment in flight. The
+    /// first of two segments completes, and the second is held when the
+    /// caller leaves. The attach is still renewed while that GET can write.
+    /// Only once it lets go does one abandoned done go out, and then the
+    /// renewer holds nothing. The take keeps its reference, and a later
+    /// take that the owner confirms frees the anchor.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_take_left_with_a_get_in_flight_ends_after_the_get_lets_go() {
+        let (pair, _registry) = ucx_pair().await;
+        let data = pattern(64 << 10);
+        let handle = pair.stage_pinned(&data);
+        let refs = pair.hand_off(handle, 1);
+        let get = Gate::new();
+        let nic = FakeNic::install(
+            &pair.reader,
+            2,
+            [Step::Forward, Step::ForwardAfter(get.clone())],
+        );
+
+        let read = pair.spawn_spec(pair.take_spec(handle, refs[0]).await, Destination::Heap);
+        assert!(
+            wait_until(T, || nic.posted().len() == 2 && nic.answers().len() == 1).await,
+            "the first segment did not complete alone"
+        );
+        read.abort();
+        assert!(read.await.is_err_and(|e| e.is_cancelled()));
+
+        let store = pair.store();
+        pair.renewer().advance(pair.renewal_step());
+        assert!(
+            wait_until(T, || store.renewals().len() == 1).await,
+            "the attach was not renewed while its GET was held"
+        );
+        assert!(
+            !wait_until(Duration::from_millis(200), || !store.dones().is_empty()).await,
+            "the done left before the GET let go"
+        );
+        get.open();
+        assert_eq!(
+            pair.dones(1).await,
+            [(ReadOutcome::Abandoned, Verdict::Alive)]
+        );
+        assert!(
+            wait_until(T, || pair.renewer().live() == 0).await,
+            "the renewer kept the attach"
+        );
+        assert!(store.holds_ref(handle.id(), refs[0]));
+
+        let spec = pair.take_spec(handle, refs[0]).await;
+        let output = pair
+            .read_spec(spec, Destination::Heap)
+            .await
+            .expect("the second take");
+        assert!(output.into_heap().expect("heap bytes") == data);
+        assert!(
+            wait_until(T, || !store.holds_anchor(handle.id())).await,
+            "the anchor outlived the confirmed take"
+        );
+    }
+
+    /// Test 47, a take that the caller leaves after its done was submitted.
+    /// The owner holds the reply, the caller leaves, and the reply then
+    /// goes out. The done stands as submitted: the owner records only that
+    /// `Read` done, no abandoned one follows, and the reference is dropped.
+    /// The receipt window is the default, so the held reply is answered
+    /// inside the first attempt and no retry goes out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_take_left_after_its_done_keeps_the_submitted_outcome() {
+        let (pair, _registry) = ucx_pair().await;
+        let handle = pair.stage_pinned(&pattern(64 << 10));
+        let refs = pair.hand_off(handle, 1);
+        let store = pair.store();
+        let replies = Blocker::default();
+        store.on_done({
+            let replies = replies.clone();
+            move |_| replies.wait()
+        });
+
+        let read = pair.spawn_spec(pair.take_spec(handle, refs[0]).await, Destination::Heap);
+        assert!(
+            wait_until(T, || !store.dones().is_empty()).await,
+            "no done reached the owner"
+        );
+        read.abort();
+        assert!(read.await.is_err_and(|e| e.is_cancelled()));
+        replies.open();
+
+        assert!(
+            !wait_until(Duration::from_millis(300), || store.dones().len() > 1).await,
+            "a second done: {:?}",
+            store.dones()
+        );
+        assert_eq!(store.dones(), [(ReadOutcome::Read, Verdict::Alive)]);
+        assert!(!store.holds_ref(handle.id(), refs[0]));
+        assert!(
+            wait_until(T, || !store.holds_anchor(handle.id())).await,
+            "the anchor outlived the take"
+        );
     }
 }

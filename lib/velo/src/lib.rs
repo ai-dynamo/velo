@@ -353,6 +353,8 @@ pub struct VeloBuilder {
     /// The staging threshold in place of the default, for tests.
     #[cfg(test)]
     staging_threshold: Option<usize>,
+    /// How long an attach lives, and how long its receipt is kept.
+    hold_timeouts: crate::rendezvous::store::HoldTimeouts,
 }
 
 impl VeloBuilder {
@@ -382,6 +384,7 @@ impl VeloBuilder {
             rdma_arena_bytes: None,
             #[cfg(test)]
             staging_threshold: None,
+            hold_timeouts: crate::rendezvous::store::HoldTimeouts::default(),
         }
     }
 
@@ -390,6 +393,22 @@ impl VeloBuilder {
     #[cfg(test)]
     pub(crate) fn staging_threshold(mut self, bytes: usize) -> Self {
         self.staging_threshold = Some(bytes);
+        self
+    }
+
+    /// Give attaches `attach` to live and keep their receipts for
+    /// `receipt_window`, in place of the defaults. For tests only, until the
+    /// builder has public settings for them.
+    #[cfg(test)]
+    pub(crate) fn hold_timeouts(
+        mut self,
+        attach: std::time::Duration,
+        receipt_window: std::time::Duration,
+    ) -> Self {
+        self.hold_timeouts = crate::rendezvous::store::HoldTimeouts {
+            attach,
+            receipt_window,
+        };
         self
     }
 
@@ -743,6 +762,7 @@ impl VeloBuilder {
             messenger.instance_id(),
             self.metrics.clone(),
             self.chunked_lease_timeout,
+            self.hold_timeouts,
         ));
         #[cfg_attr(
             not(all(target_os = "linux", feature = "ucx")),

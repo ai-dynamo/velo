@@ -315,7 +315,12 @@ impl RendezvousManager {
     /// Create a new `RendezvousManager` for the given instance.
     #[cfg(test)]
     pub fn new(instance_id: InstanceId) -> Self {
-        Self::build(instance_id, None, store::DEFAULT_CHUNKED_LEASE_TIMEOUT)
+        Self::build(
+            instance_id,
+            None,
+            store::DEFAULT_CHUNKED_LEASE_TIMEOUT,
+            store::HoldTimeouts::default(),
+        )
     }
 
     /// Create a new `RendezvousManager` with metrics.
@@ -325,20 +330,24 @@ impl RendezvousManager {
             instance_id,
             Some(metrics),
             store::DEFAULT_CHUNKED_LEASE_TIMEOUT,
+            store::HoldTimeouts::default(),
         )
     }
 
     /// A manager whose store gives `chunked_lease_timeout` to a chunked lease
-    /// whose consumer asks for no deadline.
+    /// whose consumer asks for no deadline, and `holds` to its attaches and
+    /// receipts.
     pub(crate) fn build(
         instance_id: InstanceId,
         metrics: Option<Arc<VeloMetrics>>,
         chunked_lease_timeout: std::time::Duration,
+        holds: store::HoldTimeouts,
     ) -> Self {
         Self {
             store: Arc::new(
                 store::DataStore::with_metrics(instance_id, metrics.clone())
-                    .with_chunked_lease_timeout(chunked_lease_timeout),
+                    .with_chunked_lease_timeout(chunked_lease_timeout)
+                    .with_hold_timeouts(holds),
             ),
             messenger_lock: OnceLock::new(),
             metrics,

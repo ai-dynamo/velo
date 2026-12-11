@@ -877,6 +877,21 @@ impl DataStore {
         self.anchors.get(&id).map_or(0, |anchor| anchor.refs.len())
     }
 
+    /// Whether the anchor is still held, hidden or not.
+    #[cfg(test)]
+    pub(crate) fn holds_anchor(&self, id: AnchorId) -> bool {
+        self.anchors.contains_key(&id)
+    }
+
+    /// Whether the anchor holds the handed-off reference `ref_id`, live or
+    /// lapsed.
+    #[cfg(test)]
+    pub(crate) fn holds_ref(&self, id: AnchorId, ref_id: HoldId) -> bool {
+        self.anchors
+            .get(&id)
+            .is_some_and(|anchor| anchor.refs.contains_key(&ref_id))
+    }
+
     /// Attaches the anchor holds, live or lapsed.
     #[cfg(test)]
     pub(crate) fn attach_count(&self, id: AnchorId) -> usize {

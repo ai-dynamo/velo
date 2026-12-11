@@ -21,6 +21,12 @@
 //! deadline of its own, so an owner that never answered would hold the read
 //! for good.
 //!
+//! A done that gets no answer is sent once more, the same request. The
+//! owner keeps the verdict it committed for its receipt window and gives it
+//! again, so a lost reply costs a second call, not the read. Both attempts
+//! share one deadline: the receipt window, and the time left of the read's
+//! limit while the caller waits.
+//!
 //! # GETs
 //!
 //! A reader with an arena offers RDMA. An owner that answers with an arena
@@ -80,8 +86,8 @@ pub(crate) use renewer::Renewer;
 /// The deadline of a call when the read has no time limit.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The shortest wait for a done's answer. An owner that states a shorter
-/// receipt window still answers a done that reaches it in time.
+/// The shortest wait for each attempt of a done. An owner that states a
+/// shorter receipt window still answers a done that reaches it in time.
 const MIN_DONE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Why a read failed.
@@ -630,8 +636,8 @@ impl Transfer {
         }
     }
 
-    /// Send the attach's done, and return the verdict. `None` when none
-    /// came back. `caller_waits` bounds the wait by the read's limit.
+    /// Send the attach's done, and return the verdict. `None` when neither
+    /// attempt got one. `caller_waits` bounds the wait by the read's limit.
     async fn end(
         &self,
         grant: &AttachGrant,
@@ -651,18 +657,26 @@ impl Transfer {
             drop_ref,
             source_quiet: true,
         };
-        let timeout = self.done_timeout(grant, caller_waits);
-        match self.call::<Answer<Verdict>>(DONE, &request, timeout).await {
-            Ok(Ok(verdict)) => Some(verdict),
-            Ok(Err(refusal)) => {
-                tracing::debug!(%handle, ?refusal, "rendezvous: the owner refused a done");
-                None
+        let deadline = self.done_deadline(grant, caller_waits);
+        for retry in [false, true] {
+            let left = deadline.saturating_duration_since(Instant::now());
+            // The first attempt leaves half for the retry.
+            let timeout = if retry { left } else { left / 2 };
+            if timeout.is_zero() {
+                break;
             }
-            Err(e) => {
-                tracing::debug!(%handle, error = %e, "rendezvous: a done got no answer");
-                None
+            match self.call::<Answer<Verdict>>(DONE, &request, timeout).await {
+                Ok(Ok(verdict)) => return Some(verdict),
+                Ok(Err(refusal)) => {
+                    tracing::debug!(%handle, ?refusal, "rendezvous: the owner refused a done");
+                    return None;
+                }
+                Err(e) => {
+                    tracing::debug!(%handle, retry, error = %e, "rendezvous: a done got no answer");
+                }
             }
         }
+        None
     }
 
     /// One typed call to the owner, over the read's route, with its headers.
@@ -695,13 +709,17 @@ impl Transfer {
         }
     }
 
-    /// The deadline of a done: half the grant's receipt window, so a retry
-    /// fits inside it, and inside the read's limit while the caller waits.
-    fn done_timeout(&self, grant: &AttachGrant, caller_waits: bool) -> Duration {
-        let half = Duration::from_millis(grant.receipt_window_ms / 2).max(MIN_DONE_TIMEOUT);
+    /// When a done's last attempt gives up: the grant's receipt window from
+    /// now, so a retry reaches the owner while it still keeps the verdict,
+    /// and no sooner than two [`MIN_DONE_TIMEOUT`]s. While the caller waits,
+    /// no later than the read's limit.
+    fn done_deadline(&self, grant: &AttachGrant, caller_waits: bool) -> Instant {
+        let window = Duration::from_millis(grant.receipt_window_ms).max(MIN_DONE_TIMEOUT * 2);
+        let now = Instant::now();
+        let at = now.checked_add(window).unwrap_or(now);
         match self.deadline {
-            Some(at) if caller_waits => half.min(at.saturating_duration_since(Instant::now())),
-            _ => half,
+            Some(limit) if caller_waits => at.min(limit),
+            _ => at,
         }
     }
 
