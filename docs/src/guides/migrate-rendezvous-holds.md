@@ -18,7 +18,7 @@ velo 0.23.0 replaces leases and counted references with holds. The owner holds i
 | None | `velo.data_anchor_buf(len)`, then write into it and call `seal()`. The bytes go into the arena with no copy. |
 | `velo.metadata(handle).await?.total_len` | `handle.len()`. It sends nothing to the owner. |
 | `velo.get(handle).await?`, then `velo.detach(handle, lease).await?` | `velo.get(handle).bytes().await?`. Nothing is left to end when it returns. |
-| `velo.get(handle).await?`, then `velo.release(handle, lease).await?` | `velo.take(owned).bytes().await?`. It gives up the reference `owned` once the owner confirms the read. |
+| `velo.get(handle).await?`, then `velo.release(handle, lease).await?` | `velo.take(owned).bytes().await?`. It gives up the reference `owned`. After a read that may have used RDMA, the owner drops it before the read returns. A read by chunks returns first, and the owner drops it after. |
 | `velo.ref_handle(handle).await?` | `velo.ref_handle(handle, ttl).await?`, which returns an `OwnedHandle`. |
 | None | `velo.renew(&owned, ttl).await?` moves the deadline of a reference. `velo.release(owned).await?` gives it up without a read. |
 | `velo.get_pinned(handle).await?` | `velo.get(handle).pinned().await?`, or `velo.take(owned).pinned().await?`. |

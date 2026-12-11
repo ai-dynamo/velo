@@ -1202,9 +1202,11 @@ async fn lossy_pair() -> (Pair, Arc<Capped>) {
     (Pair::connect(owner, reader), reader_tcp)
 }
 
+/// A take by chunks returns before the owner drops its reference, and the
+/// migration table says so. The owner holds the done, the take returns its
+/// bytes, and the reference is still held until the done goes through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "review: the migration guide promises confirmation for a chunk-only take"]
-async fn review_the_take_migration_accounts_for_an_unacknowledged_chunk_release() {
+async fn the_take_migration_accounts_for_an_unacknowledged_chunk_release() {
     let pair = tcp_pair().await;
     let anchor = pair.owner.data_anchor(Bytes::from_static(b"chunks"));
     let handle = anchor.handle();

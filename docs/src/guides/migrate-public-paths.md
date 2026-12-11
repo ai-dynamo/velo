@@ -47,8 +47,8 @@ Where an item had several paths, the path that consumers use stays. The others a
 
 | Item | Path that stays | Paths removed |
 |---|---|---|
-| `DataHandle`, `DataMetadata`, `RegisterOptions`, `RendezvousWrite` | `velo::X` | `velo::rendezvous::X`, and `velo::rendezvous::{handle, protocol, store, write}::X` |
-| `PinnedWriter`, `RdmaDestination` | `velo::X` | `velo::rendezvous::write::X` |
+| `DataHandle` | `velo::X` | `velo::rendezvous::X`, `velo::rendezvous::handle::X` |
+| `PinnedWriter` | `velo::X` | `velo::rendezvous::write::X` |
 | `PinnedBuf`, `RdmaConfig`, `RdmaError`, `RdmaPoolConfig`, `RdmaRendezvousConfig` | `velo::rendezvous::rdma::X` | `velo::X` |
 | `VeloMetrics` | `velo::observability::VeloMetrics` | `velo::VeloMetrics` |
 | `Transport`, `ShutdownPolicy`, `AdmissionState` | `velo::X` | `velo::transports::X` |
@@ -59,6 +59,8 @@ Where an item had several paths, the path that consumers use stays. The others a
 | `Transfer` | `velo::simulation::Transfer` (new) | `velo::simulation::fabric::Transfer` |
 
 `velo::ext` is the velo-ext crate itself. A velo-ext item keeps its path under it, beside the one velo path in the map.
+
+`DataMetadata`, `RegisterOptions`, `RendezvousWrite` and `RdmaDestination` are gone, with no path. See [Move to the rendezvous holds of 0.23.0](migrate-rendezvous-holds.md).
 
 ### No longer public
 

@@ -412,9 +412,11 @@ mod over_ucx {
         shutdown(velo).await;
     }
 
+    /// The caller sets every byte of an anchor buffer. An arena buffer can
+    /// hold what an earlier buffer wrote, so no API or book passage may
+    /// promise a zeroed one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "review: the public API and book promise pre-zeroed anchor buffers"]
-    async fn review_anchor_buffer_docs_leave_initialization_to_the_caller() {
+    async fn anchor_buffer_docs_leave_initialization_to_the_caller() {
         let (velo, _registry) = node().await;
         let mut buf = velo.data_anchor_buf(CUT);
         buf.copy_from_slice(&pattern(CUT));

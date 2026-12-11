@@ -11,7 +11,7 @@ velo 0.23.0 changes `DataHandle`. A handle names its owner's `InstanceId`, a UUI
 
 | 0.22 | 0.23.0 |
 |---|---|
-| `DataHandle::pack(worker, id)` | None. Only the owner makes a handle: `velo.data_anchor(bytes).handle()`. |
+| `DataHandle::pack(worker, id)` | None. Only the owner makes a handle: `let anchor = velo.data_anchor(bytes);`, then `anchor.handle()`. Keep `anchor` while readers need the bytes. With no reference handed off, its drop frees them. |
 | `handle.worker_id()`, `handle.unpack().0` | `handle.owner()`, an `InstanceId`. `handle.owner().worker_id()` gives the `WorkerId`. |
 | `handle.unpack().1` | `handle.id()`, a `Uuid`. |
 | `handle.as_u128()`, `DataHandle::from_u128(raw)` | `handle.to_string()` and `text.parse::<DataHandle>()`, or serde. |

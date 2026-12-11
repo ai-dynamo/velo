@@ -64,6 +64,9 @@ pub struct Get {
 /// A read of a staged payload that gives up a handed-off reference once its
 /// bytes are confirmed.
 ///
+/// A read by chunks returns its bytes before the owner drops the
+/// reference, and the owner drops it after.
+///
 /// Built by [`Velo::take`](crate::Velo::take), with the options and the
 /// terminal methods of [`Get`]. When the read fails, the reference comes
 /// back in [`TakeError::owned`], so the caller can try again or

@@ -593,9 +593,11 @@ async fn the_gate_closes_public_ref_handle_on_the_owner_too() {
     );
 }
 
+/// The handle migration guide keeps its anchor. A handle taken from an
+/// anchor that is dropped at once names bytes that are already freed, and
+/// the first read gets `NotFound`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "review: the migration example drops its only anchor"]
-async fn review_the_handle_migration_keeps_staged_bytes_alive() {
+async fn the_handle_migration_keeps_staged_bytes_alive() {
     let guide = include_str!("../../../docs/src/guides/migrate-rendezvous-handle.md");
     let owner = Velo::builder()
         .add_transport(new_tcp_transport())

@@ -105,8 +105,9 @@ impl fmt::Debug for DataAnchor {
 /// Made by [`Velo::data_anchor_buf`](crate::Velo::data_anchor_buf). It is
 /// cut from this instance's arena when there is room, so a reader can fetch
 /// the anchor with RDMA and no copy is made, and is on the heap otherwise.
-/// It starts zeroed. [`seal`](Self::seal) makes it an anchor, and the bytes
-/// cannot change after that.
+/// Its bytes start unset: an arena buffer can hold what an earlier buffer
+/// wrote. Write every byte. [`seal`](Self::seal) makes it an anchor, and the
+/// bytes cannot change after that.
 ///
 /// Write the bytes, then seal:
 ///

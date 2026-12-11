@@ -1739,9 +1739,10 @@ impl Velo {
         self.inner.rendezvous_manager.data_anchor(data)
     }
 
-    /// A zeroed buffer of `len` bytes to write a new anchor into, cut from
-    /// this instance's RDMA arena when it has room and from the heap
-    /// otherwise. [`AnchorBuf::seal`] makes it an anchor with no copy.
+    /// A buffer of `len` bytes to write a new anchor into, cut from this
+    /// instance's RDMA arena when it has room and from the heap otherwise.
+    /// Its bytes start unset, so write every byte. [`AnchorBuf::seal`]
+    /// makes it an anchor with no copy.
     pub fn data_anchor_buf(&self, len: usize) -> AnchorBuf {
         self.inner.rendezvous_manager.data_anchor_buf(len)
     }

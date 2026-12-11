@@ -11,12 +11,12 @@ The RDMA path needs the `ucx` feature on Linux. See [Run rendezvous over RDMA](.
 | Call | Side | Effect |
 |---|---|---|
 | `velo.data_anchor(bytes)` | owner | Stage the bytes. They go into the RDMA arena when it has room, with one copy. Otherwise the anchor keeps the `Bytes`, with no copy. |
-| `velo.data_anchor_buf(len)`, then `buf.seal()` | owner | A zeroed buffer to write the payload into, from the arena when it has room. `seal` makes it an anchor with no copy. |
+| `velo.data_anchor_buf(len)`, then `buf.seal()` | owner | A buffer to write the payload into, from the arena when it has room. Its bytes start unset, so write every byte. `seal` makes it an anchor with no copy. |
 | `anchor.handle()` | owner | The `DataHandle` that readers read with. It is `Copy`. |
 | `anchor.hand_off(ttl)` | owner | One more reference, as an `OwnedHandle` that ends at its deadline. |
 | Drop the `DataAnchor` | owner | End the owner's reference, on any thread and with no runtime. |
 | `velo.get(handle)` | reader | A read that holds no reference. Another hold must keep the bytes until it attaches. |
-| `velo.take(owned)` | reader | A read that gives up the reference `owned` once the owner confirms the read. |
+| `velo.take(owned)` | reader | A read that gives up the reference `owned`. After a read that may have used RDMA, the owner drops it before the read returns. A read by chunks returns first, and the owner drops it after. |
 | `velo.ref_handle(handle, ttl)` | reader | A new reference, as an `OwnedHandle` that ends at its deadline. |
 | `velo.renew(&owned, ttl)` | reader | Move the deadline of a reference to `ttl` from now. It can move earlier. |
 | `velo.release(owned)` | reader | Give up a reference without a read. |
@@ -228,7 +228,7 @@ The done still reports `Read` when a GET was posted, so the reader waits for the
 - The instance has no arena: `not_configured`. An instance with no UCX transport records nothing.
 - The kill switch is on: `kill_switch`.
 
-`data_anchor_buf(len)` gives a zeroed buffer to write into: arena space when the arena has room, and heap memory otherwise. `seal` makes it an anchor with no copy. Sealing moves the buffer into the store, so no `&mut` to the bytes survives it. Zero-length data always goes to plain memory, because a GET has nothing to transfer.
+`data_anchor_buf(len)` gives a buffer to write into: arena space when the arena has room, and heap memory otherwise. Its bytes start unset, and arena space can hold what an earlier buffer wrote, so write every byte. `seal` makes it an anchor with no copy. Sealing moves the buffer into the store, so no `&mut` to the bytes survives it. Zero-length data always goes to plain memory, because a GET has nothing to transfer.
 
 Velo does not stage memory that the caller registered. The caller kept write access to it, so its bytes could change while a peer read them. Rejected: keep `register_data_in_region` and `RegionGuard` beside the arena. A caller with its own buffer copies it in with `data_anchor`, or writes it into a `data_anchor_buf`.
 

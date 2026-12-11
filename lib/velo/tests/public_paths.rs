@@ -110,9 +110,11 @@ fn arena_staging(builder: velo::VeloBuilder, bytes: u64) -> (velo::VeloBuilder, 
     (builder.rdma_arena_bytes(bytes), pool)
 }
 
+/// The public paths table lists only the rendezvous types that still
+/// exist. Four of its rows named types that 0.23.0 removed, as paths that
+/// stay.
 #[test]
-#[ignore = "review: the public-paths table recommends removed root exports"]
-fn review_the_public_paths_table_only_keeps_surviving_rendezvous_types() {
+fn the_public_paths_table_only_keeps_surviving_rendezvous_types() {
     let book = include_str!("../../../docs/src/guides/migrate-public-paths.md");
     let table = book
         .split("### Rendezvous, transports and metrics")
