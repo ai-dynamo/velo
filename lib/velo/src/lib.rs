@@ -354,6 +354,9 @@ pub struct VeloBuilder {
     /// The staging threshold in place of the default, for tests.
     #[cfg(test)]
     staging_threshold: Option<usize>,
+    /// Rewrites each token the stager makes, for tests.
+    #[cfg(test)]
+    stage_token: Option<fn(String) -> String>,
     /// How long an attach lives, and how long its receipt is kept.
     hold_timeouts: crate::rendezvous::store::HoldTimeouts,
 }
@@ -385,6 +388,8 @@ impl VeloBuilder {
             rdma_arena_bytes: None,
             #[cfg(test)]
             staging_threshold: None,
+            #[cfg(test)]
+            stage_token: None,
             hold_timeouts: crate::rendezvous::store::HoldTimeouts::default(),
         }
     }
@@ -394,6 +399,14 @@ impl VeloBuilder {
     #[cfg(test)]
     pub(crate) fn staging_threshold(mut self, bytes: usize) -> Self {
         self.staging_threshold = Some(bytes);
+        self
+    }
+
+    /// Send `rewrite` of each staged payload's token in place of the token,
+    /// so a test can send a token no current sender makes. For tests only.
+    #[cfg(test)]
+    pub(crate) fn stage_token(mut self, rewrite: fn(String) -> String) -> Self {
+        self.stage_token = Some(rewrite);
         self
     }
 
@@ -543,10 +556,11 @@ impl VeloBuilder {
     /// rendezvous. Unset, nothing bounds it but the owner's word.
     ///
     /// A payload over the eager threshold (256 KiB) is staged by its sender and
-    /// pulled by this node before its handler runs. The pull checks the size the
-    /// owner states before it allocates anything, and refuses a larger payload:
-    /// the staged copy is released on its owner, and the message is lost. A
-    /// request that expects a reply gets an error that names both sizes. A
+    /// taken by this node before its handler runs. The take checks the length
+    /// its token states before it asks the owner for anything, and refuses a
+    /// larger payload: its reference is dropped at the owner, and the message
+    /// is lost. A request that expects a reply gets an error that names both
+    /// sizes. A
     /// stream item on the messenger mux ends its own stream with a
     /// `StreamError::TransportError` that names both sizes, and the stream's
     /// producer is told to stop; other streams from the same peer go on. A
@@ -578,8 +592,8 @@ impl VeloBuilder {
     /// do not send a bound. When both are present the smaller one applies.
     ///
     /// When it runs out, the fetch is dropped, its response slot is released,
-    /// the handler does not run, and a sync or unary caller gets an error
-    /// reply.
+    /// the payload's reference is dropped at its owner, the handler does not
+    /// run, and a sync or unary caller gets an error reply.
     ///
     /// It does not apply to the items of a stream. Dropping one would lose it
     /// with no word to the stream, whose consumer would see its sender as
@@ -833,6 +847,11 @@ impl VeloBuilder {
         #[cfg(test)]
         let stager = match self.staging_threshold {
             Some(bytes) => stager.with_threshold(bytes),
+            None => stager,
+        };
+        #[cfg(test)]
+        let stager = match self.stage_token {
+            Some(rewrite) => stager.with_token_rewrite(rewrite),
             None => stager,
         };
         let stager = Arc::new(stager);
@@ -2058,16 +2077,19 @@ impl Velo {
 
     /// The length of the payload this instance holds staged under
     /// `handle`, or `None` once it is gone or when the owner would refuse
-    /// `handle`.
+    /// `handle`. An anchor counts while any hold keeps it, even one past its
+    /// deadline.
     ///
-    /// Exposed for tests only. Every way a staged payload ends (release,
-    /// detach, a reaped lease, a TTL, the owner's own release) must free its
-    /// slot, and a slot that is never freed holds its bytes for the life of
-    /// the node.
+    /// Exposed for tests only. Every way a staged payload ends (a take, a
+    /// release, a deadline, the owner's own drop) must free it, and a
+    /// payload that is never freed holds its bytes for the life of the node.
     #[cfg(feature = "test-helpers")]
     #[doc(hidden)]
     pub fn staged_payload_len(&self, handle: DataHandle) -> Option<u64> {
         let store = self.inner.rendezvous_manager.data_store();
+        if let Some(len) = store.held_anchor_len(&handle) {
+            return Some(len);
+        }
         // The whole handle, as the owner's handlers check it.
         let id = store.check_handle(&handle).ok()?;
         store.get_total_len(id)
@@ -2079,13 +2101,10 @@ impl Velo {
     #[cfg(feature = "test-helpers")]
     #[doc(hidden)]
     pub fn staged_payload_lens(&self) -> Vec<u64> {
-        self.inner
-            .rendezvous_manager
-            .data_store()
-            .slots
-            .iter()
-            .map(|slot| slot.total_len)
-            .collect()
+        let store = self.inner.rendezvous_manager.data_store();
+        let mut lens: Vec<u64> = store.slots.iter().map(|slot| slot.total_len).collect();
+        lens.extend(store.anchor_lens());
+        lens
     }
 
     /// What this instance's `_rv_acquire` handler answers to `request` and
@@ -2104,6 +2123,25 @@ impl Velo {
             self.inner.rendezvous_manager.data_store(),
             request,
             headers,
+        )
+    }
+
+    /// What this instance's `_rv_attach` handler answers to `request`, as an
+    /// owner that is not draining, with no limit on the answer's size.
+    ///
+    /// Exposed for tests only, for a test that wraps the handler, for example
+    /// to stall a fetch.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub fn serve_rv_attach(
+        &self,
+        request: &crate::test_helpers::RvAttachRequest,
+    ) -> Result<crate::test_helpers::Answer<crate::test_helpers::AttachGrant>> {
+        crate::rendezvous::handlers::holds::serve_attach(
+            self.inner.rendezvous_manager.data_store(),
+            request,
+            None,
+            false,
         )
     }
 

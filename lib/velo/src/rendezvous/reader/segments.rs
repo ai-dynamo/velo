@@ -39,6 +39,9 @@ pub(super) struct RdmaReader {
     cache: Arc<ArenaCache>,
     store: Arc<DataStore>,
     segments: u64,
+    /// Where a test arms a fault for the next GETs.
+    #[cfg(feature = "test-helpers")]
+    faults: Arc<parking_lot::Mutex<Option<crate::rendezvous::RdmaTestHook>>>,
 }
 
 impl RdmaReader {
@@ -65,6 +68,8 @@ impl RdmaReader {
             cache: Arc::clone(manager.arena_cache()),
             store: Arc::clone(manager.data_store()),
             segments,
+            #[cfg(feature = "test-helpers")]
+            faults: manager.fault_slot(),
         };
         (Some(offer), Some(reader))
     }
@@ -73,6 +78,27 @@ impl RdmaReader {
     /// instance holds.
     pub(super) fn cached(&self, handle: DataHandle) -> Option<u64> {
         self.cache.incarnation(handle.owner())
+    }
+
+    /// Apply a transfer fault a test armed: fail the GETs without posting
+    /// them, or post them only once a delay or a gate ends.
+    #[cfg(feature = "test-helpers")]
+    async fn fault(&self) -> Option<Posted> {
+        use crate::rendezvous::RdmaTestHook;
+        match crate::rendezvous::take_get_fault(&self.faults)? {
+            RdmaTestHook::FailGet => Some(Posted::Failed(RdmaError::Backend(
+                "injected transfer failure".to_string(),
+            ))),
+            RdmaTestHook::SlowGet(delay) => {
+                tokio::time::sleep(delay).await;
+                None
+            }
+            RdmaTestHook::HoldGet(gate) => {
+                gate.opened().await;
+                None
+            }
+            _ => None,
+        }
     }
 }
 
@@ -200,6 +226,12 @@ impl Transfer {
             endpoint,
             dest: &dest,
         };
+        #[cfg(feature = "test-helpers")]
+        let posted = match rdma.fault().await {
+            Some(failed) => failed,
+            None => self.post(rdma, &gets, target).await,
+        };
+        #[cfg(not(feature = "test-helpers"))]
         let posted = self.post(rdma, &gets, target).await;
         let mut buffer = rebuild(dest);
         match posted {

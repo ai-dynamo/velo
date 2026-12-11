@@ -107,7 +107,7 @@ impl Clock {
     }
 
     /// Move this clock forward by `by`.
-    #[cfg(any(test, feature = "test-helpers"))]
+    #[cfg(test)]
     pub(crate) fn advance(&self, by: Duration) {
         let nanos = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
         self.offset_nanos
@@ -852,6 +852,8 @@ impl DataStore {
     /// Set the shutdown cutoff. From here a renewal or a pull moves no
     /// deadline, and a new attach ends by the cutoff. A second call changes
     /// nothing.
+    // Only tests set the cutoff: shutdown does not yet.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_cutoff(&self, at: Instant) {
         let _ = self.cutoff.set(at);
     }
@@ -877,9 +879,28 @@ impl DataStore {
     }
 
     /// Anchors this store holds.
-    #[cfg(any(test, feature = "test-helpers"))]
+    #[cfg(test)]
     pub(crate) fn anchor_count(&self) -> usize {
         self.anchors.len()
+    }
+
+    /// The length of the anchor `handle` names, while any hold keeps its
+    /// entry: the owner's, a reference's, or an attach's, even one past its
+    /// deadline that no sweep has ended yet. `None` once it is freed, or
+    /// when the owner would refuse `handle`.
+    #[cfg(feature = "test-helpers")]
+    pub(crate) fn held_anchor_len(&self, handle: &DataHandle) -> Option<u64> {
+        self.check_owner(handle).ok()?;
+        self.anchors
+            .get(&handle.id())
+            .filter(|anchor| anchor.len == handle.len())
+            .map(|anchor| anchor.len)
+    }
+
+    /// The lengths of every anchor this store holds, in no order.
+    #[cfg(feature = "test-helpers")]
+    pub(crate) fn anchor_lens(&self) -> Vec<u64> {
+        self.anchors.iter().map(|anchor| anchor.len).collect()
     }
 
     /// Receipts this store holds.

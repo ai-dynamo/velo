@@ -23,7 +23,7 @@ use bytes::Bytes;
 use tokio_util::task::TaskTracker;
 
 use dispatcher::send_error_reply;
-pub(crate) use dispatcher::{DispatcherHub, InboundCall};
+pub(crate) use dispatcher::{DispatcherHub, InboundCall, StagedRefusal};
 
 pub(crate) struct ActiveMessageServer {
     tracker: TaskTracker,
@@ -525,32 +525,22 @@ async fn resolve_and_dispatch(job: ResolveJob) {
                 handler = %handler_name,
                 "Failed to resolve large payload: {e}"
             );
-            if let Some(too_large) = e
-                .downcast_ref::<crate::messenger::large_payload::PayloadTooLarge>()
-                .copied()
-            {
-                hub.refused(
-                    &handler_name,
-                    &crate::messenger::large_payload::RefusedPayload {
-                        sender: velo_ext::WorkerId::from_u64(message_id.worker_id()),
-                        headers: headers.as_ref(),
-                        too_large,
-                    },
-                );
-            }
+            let reply = format!("Failed to resolve large payload: {e}");
+            hub.refused(
+                &handler_name,
+                StagedRefusal {
+                    sender: velo_ext::WorkerId::from_u64(message_id.worker_id()),
+                    headers,
+                    error: e,
+                    in_flight: in_flight.clone(),
+                },
+            );
             if matches!(
                 response_type,
                 crate::messenger::common::messages::ResponseType::AckNack
                     | crate::messenger::common::messages::ResponseType::Unary
             ) {
-                send_error_reply(
-                    &backend,
-                    &handler_name,
-                    message_id,
-                    origin,
-                    format!("Failed to resolve large payload: {e}"),
-                )
-                .await;
+                send_error_reply(&backend, &handler_name, message_id, origin, reply).await;
             }
         }
     }
@@ -558,16 +548,18 @@ async fn resolve_and_dispatch(job: ResolveJob) {
 
 /// Await `resolve` until `bound` runs out.
 ///
-/// Running out drops the fetch, and with it the response slot of whichever
-/// call to the owner it was waiting on (`_rv_acquire` or `_rv_pull`), and the
-/// message is not dispatched. When the bound was the caller's own deadline
-/// this returns `None`: the caller has stopped waiting, so there is nothing
-/// to tell it. When it was the receiver's own, it returns the error the
-/// caller gets as its reply, so a sync or unary caller with a longer timeout,
-/// or none, hears that the fetch failed instead of waiting.
+/// Running out drops the fetch, and the message is not dispatched. The
+/// resolver then gives up the payload's reference at its owner. When the
+/// bound was the caller's own deadline this returns `None`: the caller has
+/// stopped waiting, so there is nothing to tell it. When it was the
+/// receiver's own, it returns the error the caller gets as its reply, so a
+/// sync or unary caller with a longer timeout, or none, hears that the fetch
+/// failed instead of waiting.
 ///
-/// The owner is not told. The resolver asked it for a lease deadline of the
-/// same bound, so the owner ends a lease nobody pulls on its own.
+/// The resolver was given the same bound, so its own timer can end the fetch
+/// first, with [`FetchTimedOut`]. That counts as the bound running out.
+///
+/// [`FetchTimedOut`]: crate::messenger::large_payload::FetchTimedOut
 async fn resolve_within(
     resolve: impl std::future::Future<Output = anyhow::Result<Bytes>>,
     bound: Option<crate::messenger::large_payload::FetchBound>,
@@ -576,13 +568,25 @@ async fn resolve_within(
         return Some(resolve.await);
     };
     match tokio::time::timeout(bound.within, resolve).await {
+        Ok(Err(e)) if e.is::<crate::messenger::large_payload::FetchTimedOut>() => {
+            out_of_time(bound)
+        }
         Ok(resolved) => Some(resolved),
-        Err(_) if bound.callers => None,
-        Err(_) => Some(Err(anyhow::anyhow!(
-            "the fetch of the staged payload did not finish within {} ms",
-            bound.within.as_millis()
-        ))),
+        Err(_) => out_of_time(bound),
     }
+}
+
+/// What [`resolve_within`] gives when `bound` runs out.
+fn out_of_time(
+    bound: crate::messenger::large_payload::FetchBound,
+) -> Option<anyhow::Result<Bytes>> {
+    if bound.callers {
+        return None;
+    }
+    Some(Err(anyhow::anyhow!(
+        "the fetch of the staged payload did not finish within {} ms",
+        bound.within.as_millis()
+    )))
 }
 
 /// Creates a task that handles responses from the response channel.
@@ -792,6 +796,94 @@ mod tests {
             .expect("a resolve waiting on its owner outlived teardown")
             .unwrap();
         assert!(resolver_alive.upgrade().is_none());
+        drop(messenger);
+    }
+
+    /// A resolver that fails at once with what its function makes.
+    struct Fails(fn() -> anyhow::Error);
+    impl crate::messenger::large_payload::LargePayloadResolver for Fails {
+        fn resolve(
+            &self,
+            _: &str,
+            _: Option<std::time::Duration>,
+            _: Option<&str>,
+        ) -> futures::future::BoxFuture<'_, anyhow::Result<Bytes>> {
+            let error = (self.0)();
+            Box::pin(async move { Err(error) })
+        }
+    }
+
+    /// A fire-and-forget message for `large` whose payload `resolver`
+    /// fetches within `fetch_bound`.
+    fn fire_job(
+        resolver: Arc<dyn crate::messenger::large_payload::LargePayloadResolver>,
+        hub: &Arc<DispatcherHub>,
+        backend: &Arc<VeloBackend>,
+        fetch_bound: Option<crate::messenger::large_payload::FetchBound>,
+    ) -> ResolveJob {
+        ResolveJob {
+            resolver,
+            hub: Arc::clone(hub),
+            handler_name: "large".to_string(),
+            message_id: crate::messenger::common::responses::ResponseId::from_u128(1),
+            response_type: crate::messenger::common::messages::ResponseType::FireAndForget,
+            headers: None,
+            handle_str: "o1.token".to_string(),
+            route: None,
+            fetch_bound,
+            in_flight: None,
+            backend: Arc::clone(backend),
+            origin: None,
+        }
+    }
+
+    /// Every terminal resolve error reaches the handler's refusal hook, not
+    /// only a refusal for size. A fire-and-forget message has no reply, and
+    /// a mux stream item lost any other way waited for its stream's
+    /// watchdog. The resolver's own limit running out counts as the fetch
+    /// bound running out: with the caller's bound nobody is told, because
+    /// the caller has stopped waiting, and with the receiver's the hook
+    /// hears what the server's own timer would say.
+    #[tokio::test]
+    async fn every_terminal_resolve_error_reaches_the_refusal_hook() {
+        use crate::messenger::large_payload::{FetchBound, FetchTimedOut, RefusedPayload};
+
+        let messenger = crate::messenger::MessengerParts::new()
+            .build()
+            .await
+            .unwrap();
+        let backend = Arc::clone(messenger.backend());
+        let hub = Arc::new(DispatcherHub::new(Arc::clone(&backend)));
+        let heard = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        hub.on_refused(
+            "large",
+            Arc::new({
+                let heard = Arc::clone(&heard);
+                move |refused: &RefusedPayload<'_>| {
+                    heard.lock().push(format!("{:#}", refused.error))
+                }
+            }),
+        );
+        let bound = |callers| {
+            Some(FetchBound {
+                within: Duration::from_millis(200),
+                callers,
+            })
+        };
+        let gone = Arc::new(Fails(|| anyhow::anyhow!("the owner is gone")));
+        let out_of_time = Arc::new(Fails(|| FetchTimedOut.into()));
+
+        resolve_and_dispatch(fire_job(gone, &hub, &backend, None)).await;
+        resolve_and_dispatch(fire_job(out_of_time.clone(), &hub, &backend, bound(true))).await;
+        resolve_and_dispatch(fire_job(out_of_time, &hub, &backend, bound(false))).await;
+
+        assert_eq!(
+            *heard.lock(),
+            [
+                "the owner is gone",
+                "the fetch of the staged payload did not finish within 200 ms",
+            ]
+        );
         drop(messenger);
     }
 

@@ -93,8 +93,6 @@ mod ttl_tests;
 // The RDMA registration layer, gated exactly as `transports::ucx` is.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 pub mod rdma;
-// Until the public API moves onto it, only its tests call the reader.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod reader;
 pub(crate) mod store;
 pub(crate) mod transparent;
@@ -135,7 +133,7 @@ pub(crate) struct RendezvousManager {
     /// One armed fault for the next RDMA transfer. See
     /// [`arm_rdma_hook`](Self::arm_rdma_hook).
     #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
-    test_hook: parking_lot::Mutex<Option<RdmaTestHook>>,
+    test_hook: Arc<parking_lot::Mutex<Option<RdmaTestHook>>>,
     /// The arena metadata of the owners this instance reads from.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     arena_cache: Arc<reader::ArenaCache>,
@@ -207,6 +205,18 @@ pub enum RdmaTestHook {
     /// Owner-side fault: answer the next `_rv_acquire` with an RDMA descriptor
     /// even when the consumer sent no offer.
     AnswerWithoutOffer,
+}
+
+/// Take the fault armed in `slot` if it is a transfer fault.
+#[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+pub(crate) fn take_get_fault(
+    slot: &parking_lot::Mutex<Option<RdmaTestHook>>,
+) -> Option<RdmaTestHook> {
+    let mut slot = slot.lock();
+    match slot.as_ref() {
+        Some(hook) if !hook.is_descriptor_fault() => slot.take(),
+        _ => None,
+    }
 }
 
 /// The gate of [`RdmaTestHook::HoldGet`]. A clone is the same gate.
@@ -355,7 +365,7 @@ impl RendezvousManager {
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             reaper_shutdown: tokio_util::sync::CancellationToken::new(),
             #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
-            test_hook: parking_lot::Mutex::new(None),
+            test_hook: Arc::default(),
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             arena_cache: Arc::default(),
             renewer: Arc::default(),
@@ -365,7 +375,6 @@ impl RendezvousManager {
     }
 
     /// Keeps this instance's attaches alive while their reads run.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn renewer(&self) -> &Arc<reader::Renewer> {
         &self.renewer
     }
@@ -505,7 +514,6 @@ impl RendezvousManager {
     }
 
     /// The messenger's runtime. A read's transfer task runs on it.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn runtime(&self) -> Result<tokio::runtime::Handle> {
         self.messenger_lock
             .get()
@@ -646,8 +654,70 @@ impl RendezvousManager {
         }
     }
 
+    /// The deadline of a staged message's reference when its send has none.
+    pub(crate) fn handoff_timeout(&self) -> std::time::Duration {
+        self.store.handoff_timeout()
+    }
+
+    /// Drop the hand-off `owned` of an anchor this instance holds. A second
+    /// drop changes nothing and is not an error.
+    pub(crate) fn drop_local_ref(
+        &self,
+        owned: &anchor::OwnedHandle,
+    ) -> Result<(), handle::HandleRefusal> {
+        self.store.drop_ref(&owned.handle(), owned.ref_id())
+    }
+
+    /// Take the hand-off `owned` of an anchor this instance holds: its
+    /// bytes, then its reference goes. No attach, because the bytes are in
+    /// this process: a heap body is the same `Bytes`, and an arena body is
+    /// copied out.
+    pub(crate) fn take_local(&self, owned: &anchor::OwnedHandle) -> Result<Bytes> {
+        let handle = owned.handle();
+        let bytes = self.store.view_anchor(&handle)?.body.to_bytes();
+        // The reference goes whether or not the bytes could be read.
+        self.store.drop_ref(&handle, owned.ref_id())?;
+        bytes.ok_or_else(|| anyhow::anyhow!("the bytes of {handle} could not be read"))
+    }
+
+    /// Drop the hand-off `ref_id` of `handle` at its remote owner, from a
+    /// task of its own, so that nothing waits for the answer. Over `route`
+    /// when there is one, and otherwise over the owner's primary. Best
+    /// effort: the reference's deadline ends it anyway.
+    pub(crate) fn drop_ref_detached(
+        &self,
+        handle: DataHandle,
+        ref_id: store::holds::HoldId,
+        route: Option<consumer::TransferRoute>,
+    ) {
+        let (Ok(client), Ok(runtime)) = (self.client(), self.runtime()) else {
+            return;
+        };
+        runtime.spawn(async move {
+            if let Err(error) = drop_ref_remote(client, handle, ref_id, route).await {
+                tracing::debug!(%handle, %error, "rendezvous: could not drop a reference a take gave up");
+            }
+        });
+    }
+
+    /// Count one read of staged data: its outcome and its time, and its
+    /// bytes when it read them.
+    pub(crate) fn record_get(&self, started: Instant, read: Option<usize>) {
+        if let Some(m) = &self.metrics {
+            let outcome = if read.is_some() {
+                HandlerOutcome::Success
+            } else {
+                HandlerOutcome::Error
+            };
+            m.record_rendezvous_operation(RendezvousOp::Get, outcome, started.elapsed());
+            if let Some(len) = read {
+                m.record_rendezvous_bytes(RendezvousOp::Get, len);
+            }
+        }
+    }
+
     /// Whether `handle` names data this instance staged.
-    fn is_local(&self, handle: &DataHandle) -> bool {
+    pub(crate) fn is_local(&self, handle: &DataHandle) -> bool {
         handle.owner() == self.store.owner()
     }
 
@@ -687,43 +757,6 @@ impl RendezvousManager {
             }
         }
         self.register_data(Bytes::copy_from_slice(data))
-    }
-
-    /// Stage data in the arena *without blocking*, for the transparent
-    /// large-payload path, and in plain memory when the arena has no room.
-    ///
-    /// The caller is the messenger's synchronous `send_message`. The arena is
-    /// mapped and registered at build, so an allocation here costs no
-    /// registration.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub(crate) fn register_data_pinned_sync(
-        &self,
-        data: Bytes,
-        opts: Option<RegisterOptions>,
-    ) -> DataHandle {
-        use crate::observability::RdmaPathReason;
-        if !data.is_empty()
-            && let Some(ctx) = self.store.rdma()
-        {
-            if !ctx.config.enabled {
-                self.store.record_path(RdmaPathReason::KillSwitch);
-            } else {
-                match ctx.registry.alloc_pinned(data.len()) {
-                    Ok(mut buf) => {
-                        buf.copy_from_slice(&data);
-                        return self.stage(
-                            store::SlotBody::Pinned(pinned::PinnedSlot::from_pool(
-                                buf,
-                                ctx.backend,
-                            )),
-                            opts,
-                        );
-                    }
-                    Err(e) => self.store.record_path(rdma::refusal_reason(&e)),
-                }
-            }
-        }
-        self.stage(store::SlotBody::InMemory(data), opts)
     }
 
     /// Bind the RDMA registry and start the lease reaper.
@@ -833,11 +866,14 @@ impl RendezvousManager {
     /// Take an armed transfer fault, if the armed one is a transfer fault.
     #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
     fn take_get_hook(&self) -> Option<RdmaTestHook> {
-        let mut slot = self.test_hook.lock();
-        match slot.as_ref() {
-            Some(hook) if !hook.is_descriptor_fault() => slot.take(),
-            _ => None,
-        }
+        take_get_fault(&self.test_hook)
+    }
+
+    /// Where an armed fault waits. The reader takes a transfer fault only
+    /// when it posts its GETs, so a read by chunks leaves it armed.
+    #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+    pub(crate) fn fault_slot(&self) -> Arc<parking_lot::Mutex<Option<RdmaTestHook>>> {
+        Arc::clone(&self.test_hook)
     }
 
     // -----------------------------------------------------------------------
@@ -1647,6 +1683,36 @@ mod lease_timeout_tests {
                 "a usable timeout must be left alone"
             );
         }
+    }
+}
+
+/// Drop the hand-off `ref_id` of `handle` at its owner, over `route` when
+/// there is one. A reference that is already gone is not an error.
+async fn drop_ref_remote(
+    client: Arc<crate::messenger::ActiveMessageClient>,
+    handle: DataHandle,
+    ref_id: store::holds::HoldId,
+    route: Option<consumer::TransferRoute>,
+) -> Result<()> {
+    let mut call = crate::TypedUnaryBuilder::<protocol::Answer<()>>::new_unchecked(
+        client,
+        handlers::holds::REF_DROP,
+    )
+    .payload(protocol::RvRefDropRequest { handle, ref_id })?
+    .worker(handle.owner().worker_id())
+    // A unary call has no deadline of its own.
+    .timeout(reader::CALL_TIMEOUT);
+    if let Some(route) = route {
+        call = call.route(route.route);
+        if let Some(headers) = protocol::transfer_headers(route.named, None) {
+            call = call.headers(headers);
+        }
+    }
+    match call.send().await? {
+        Ok(()) | Err(protocol::Refusal::NotFound) => Ok(()),
+        Err(protocol::Refusal::NotMine { this }) => Err(anyhow::anyhow!(
+            "{this} answered for {handle}, which names another instance"
+        )),
     }
 }
 

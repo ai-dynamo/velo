@@ -159,9 +159,9 @@ pub const MESSENGER_MUX_KEY: &str = "messenger-mux-v2";
 /// slot was opened with, as `<epoch>:<slot>:<session>`.
 ///
 /// The receiver resolves a staged singleton before it reads it. A receiver
-/// that refuses the payload for its size
-/// (`VeloBuilder::staged_payload_max`) never reads the record, so this is
-/// what lets it end that one stream. Without it the stream would keep a gap
+/// that cannot fetch the payload, for its size
+/// (`VeloBuilder::staged_payload_max`) or any other reason, never reads the
+/// record, so this is what lets it end that one stream. Without it the stream would keep a gap
 /// that never closes until its watchdog. The id is the sender's word, but it
 /// is looked up only in the table of the (peer, lane) the batch came from, so
 /// a sender can end only its own streams.
@@ -586,20 +586,10 @@ impl MuxCore {
         self.send_replies(&batcher, key, &replies);
     }
 
-    /// Retire a slot whose consumer has gone and tell its owner.
-    ///
-    /// Two halves, and both are needed. The local retire is what returns
-    /// `live_slots` to zero — nothing else does, because the sweep reads
-    /// only what the slot's own consumer counted drained, and a consumer that
-    /// is gone counts nothing; the next record to arrive would
-    /// close the slot by finding its receiver gone, but an idle producer
-    /// sends none. The reply is what that idle producer needs, since the
-    /// fault that carries the same news to it otherwise rides on the next
-    /// record it sends.
-    /// End the stream whose singleton this node refused for its size, with a
-    /// `TransportError` that names both sizes, and tell its producer to cancel
-    /// it. When its `OpenSlot` has not been applied yet, the refusal waits on
-    /// the stream's bind (see [`IngressRegistry::refuse_record`]).
+    /// End the stream whose staged singleton this node could not fetch, with
+    /// a `TransportError` that says why, and tell its producer to cancel it.
+    /// When its `OpenSlot` has not been applied yet, the refusal waits on the
+    /// stream's bind (see [`IngressRegistry::refuse_record`]).
     fn refuse_singleton(&self, key: PeerLane, refused: &RefusedPayload<'_>) {
         if self.tasks.is_stopped() {
             return;
@@ -611,7 +601,7 @@ impl MuxCore {
             );
             return;
         };
-        let why = format!("refused a staged stream item: {}", refused.too_large);
+        let why = format!("refused a staged stream item: {:#}", refused.error);
         let Ok(frame) = rmp_serde::to_vec(&crate::StreamFrame::<()>::TransportError(why)) else {
             return;
         };
@@ -633,6 +623,16 @@ impl MuxCore {
         self.send_replies(&batcher, key, &[reply]);
     }
 
+    /// Retire a slot whose consumer has gone and tell its owner.
+    ///
+    /// Two halves, and both are needed. The local retire is what returns
+    /// `live_slots` to zero — nothing else does, because the sweep reads
+    /// only what the slot's own consumer counted drained, and a consumer that
+    /// is gone counts nothing; the next record to arrive would
+    /// close the slot by finding its receiver gone, but an idle producer
+    /// sends none. The reply is what that idle producer needs, since the
+    /// fault that carries the same news to it otherwise rides on the next
+    /// record it sends.
     fn close_claimed_slot(&self, key: PeerLane, slot: protocol::SlotId, session_id: Option<u64>) {
         // Task submission uses the service runtime, including calls from Drop
         // on a plain thread or a different runtime.

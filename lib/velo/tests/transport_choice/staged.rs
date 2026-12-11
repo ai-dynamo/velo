@@ -283,20 +283,17 @@ async fn staged_bytes_do_not_reroute_after_the_owner_loses_the_named_route() {
     shutdown([&owner, &consumer]).await;
 }
 
-/// A lease end that fails on its pinned route is sent once more with no route.
+/// A done refused at admission on the named route is sent again, and the
+/// receiver keeps the payload it took.
 ///
-/// The receiver of a named staged send fetches the payload over the named
-/// transport, UDS, and releases its lease there. Here UDS fails the admission
-/// of that release. With no second try, the receiver dropped a payload that
-/// it had fetched in full, and the caller got an error. The sender kept the
-/// staged payload until the caller's time bound, and without a bound it kept
-/// the payload for good.
-///
-/// The second release must leave over TCP, the receiver's primary. UDS takes
-/// a second release here, so a second try on UDS also frees the payload. The
-/// two frame counts tell the routes apart.
+/// The receiver of a named staged send takes the payload over the named
+/// transport, UDS, and ends its attach there with a done. Here UDS fails the
+/// admission of the first done. The done's second attempt goes over UDS
+/// too, and the owner drops the reference when it takes it. The call has an
+/// hour to run, so a free inside the wait is the done's, not the hand-off
+/// deadline's. Nothing of the take goes over TCP, the receiver's primary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_release_refused_at_admission_on_the_named_route_is_sent_over_the_primary() {
+async fn a_done_refused_at_admission_on_the_named_route_is_sent_again() {
     let dir = tempfile::tempdir().unwrap();
     let uds = CappedUds::new(transport(Kind::Uds, &dir), 1024 * 1024);
     let receiver = node_with_transports(vec![transport(Kind::Tcp, &dir), uds.clone()]).await;
@@ -309,9 +306,7 @@ async fn a_release_refused_at_admission_on_the_named_route_is_sent_over_the_prim
         .velo
         .register_peer(sender.velo.peer_info())
         .unwrap();
-    *uds.refuse_first.lock() = Some((b"_rv_release", 0));
-    // `_rv_release` is the one `Message` frame that this receiver sends over
-    // TCP here: the acquire and the pulls go on the named route.
+    *uds.refuse_first.lock() = Some((b"_rv_done", 0));
     let tcp_messages = || {
         MetricSnapshot::from_registry(&receiver.reg).counter_sum(
             "velo_transport_frames_total",
@@ -332,32 +327,27 @@ async fn a_release_refused_at_admission_on_the_named_route_is_sent_over_the_prim
         .transport("uds")
         .raw_payload(Bytes::from(vec![0x3c; len]))
         .instance(receiver.velo.instance_id())
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(3600))
         .send()
-        .await;
-    // The receiver replies after it ended its lease, so both counts are final.
-    let on_uds = uds.refuse_first.lock().map_or(0, |(_, seen)| seen);
-    assert_ne!(
-        on_uds, 0,
-        "the release never went to UDS, so this test refused nothing"
-    );
-    let reply = reply.expect("the receiver dropped a payload that it had fetched");
+        .await
+        .expect("the receiver dropped a payload that it had taken");
     assert_eq!(&reply[..], &len.to_le_bytes());
-    // The second release frees the payload long before the caller's bound.
+    // A take by chunks replies before its done leaves, so wait for the free.
     let deadline = tokio::time::Instant::now() + DEADLINE;
     while active_slots(&sender.reg) != 0 {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the sender kept the staged payload: no release reached it"
+            "the sender kept the staged payload: no done reached it"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let on_uds = uds.refuse_first.lock().map_or(0, |(_, seen)| seen);
     let on_tcp = tcp_messages() - tcp_before;
     assert_eq!(
         (on_uds, on_tcp),
-        (1, 1.0),
-        "the second release must go once, over TCP: UDS was given {on_uds} releases, and TCP \
-         sent {on_tcp} message frames"
+        (2, 0.0),
+        "the done must go twice, over UDS: UDS was given {on_uds} dones, and TCP sent \
+         {on_tcp} message frames"
     );
     shutdown([&sender, &receiver]).await;
 }

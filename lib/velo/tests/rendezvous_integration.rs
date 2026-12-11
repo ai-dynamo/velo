@@ -588,7 +588,7 @@ async fn a_get_refuses_chunks_that_do_not_fit_the_stated_size() {
     }
 }
 
-/// A staged request whose owner states chunks that do not fit its payload
+/// A staged request whose owner sends chunks that do not fit its payload
 /// gets an error reply, and does not wait out its timeout: the receiver's
 /// fetch used to panic, and nothing answered the caller.
 #[tokio::test(flavor = "multi_thread")]
@@ -602,7 +602,12 @@ async fn a_staged_request_from_an_owner_with_bad_chunks_gets_an_error() {
         .available_handlers(pair.consumer.instance_id())
         .await
         .unwrap();
-    answer_acquires_with(&pair.owner, 1, 1, 3, b"x");
+    pair.owner
+        .messenger()
+        .register_streaming_handler(
+            Handler::unary_handler("_rv_chunk", |_ctx| Ok(Some(Bytes::from_static(b"x")))).build(),
+        )
+        .unwrap();
 
     let err = pair
         .owner

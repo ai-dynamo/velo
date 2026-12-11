@@ -5,12 +5,14 @@
 //!
 //! A payload over the staging threshold (256 KiB) does not travel in its
 //! message. The sender stages it, and the receiver fetches it with an
-//! `_rv_acquire` call to the sender, then `_rv_pull` calls. [`stall_fetches`]
-//! replaces the owner's `_rv_acquire` with one that waits for a permit, then
-//! does what the real handler does. So a gate, not a sleep, decides how long
-//! the owner looks unresponsive, and a stalled fetch that is let through
-//! completes for real, or, if its receiver gave up, leaves the lease it would
-//! leave. A test can then see what each side still holds.
+//! `_rv_attach` call to the sender, then `_rv_chunk` calls and an `_rv_done`.
+//! [`stall_fetches`] replaces the owner's `_rv_attach` with one that waits for
+//! a permit, then does what the real handler does. It does the same to
+//! `_rv_acquire`, which a read through the lease API sends first. So a gate,
+//! not a sleep, decides how long the owner looks unresponsive, and a stalled
+//! fetch that is let through completes for real, or, if its receiver gave up,
+//! leaves the hold it would leave. A test can then see what each side still
+//! holds.
 //!
 //! Included with `#[path]` by the test binaries that use it, which need the
 //! `test-helpers` feature.
@@ -20,7 +22,7 @@
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Notify, Semaphore};
-use velo::test_helpers::RvAcquireRequest;
+use velo::test_helpers::{RvAcquireRequest, RvAttachRequest};
 use velo::{DataHandle, Handler, TypedContext, Velo};
 
 /// What a stalled owner saw, and the gate that holds it.
@@ -28,7 +30,7 @@ use velo::{DataHandle, Handler, TypedContext, Velo};
 pub struct Stall {
     /// Signalled each time a fetch reaches the owner.
     pub entered: Arc<Notify>,
-    /// Each permit lets one stalled `_rv_acquire` through.
+    /// Each permit lets one stalled `_rv_attach` or `_rv_acquire` through.
     pub gate: Arc<Semaphore>,
     asked: Arc<Mutex<Vec<DataHandle>>>,
 }
@@ -54,7 +56,26 @@ pub fn stall_fetches(owner: &Velo, stall: &Stall) {
     // Weak: the handler lives on the owner's messenger, and a strong handle
     // there would keep the owner alive past its last user.
     let node = owner.downgrade();
-    let stall = stall.clone();
+    let held = stall.clone();
+    owner
+        .messenger()
+        .register_streaming_handler(
+            Handler::typed_unary_async("_rv_attach", move |ctx: TypedContext<RvAttachRequest>| {
+                let node = node.clone();
+                let stall = held.clone();
+                async move {
+                    stall.wait(ctx.input.handle()).await?;
+                    let node = node
+                        .upgrade()
+                        .ok_or_else(|| anyhow::anyhow!("owner dropped"))?;
+                    node.serve_rv_attach(&ctx.input)
+                }
+            })
+            .build(),
+        )
+        .unwrap();
+    let node = owner.downgrade();
+    let held = stall.clone();
     owner
         .messenger()
         .register_streaming_handler(
@@ -62,11 +83,9 @@ pub fn stall_fetches(owner: &Velo, stall: &Stall) {
                 "_rv_acquire",
                 move |ctx: TypedContext<RvAcquireRequest>| {
                     let node = node.clone();
-                    let stall = stall.clone();
+                    let stall = held.clone();
                     async move {
-                        stall.asked.lock().unwrap().push(ctx.input.handle);
-                        stall.entered.notify_one();
-                        stall.gate.acquire().await?.forget();
+                        stall.wait(ctx.input.handle).await?;
                         let node = node
                             .upgrade()
                             .ok_or_else(|| anyhow::anyhow!("owner dropped"))?;
@@ -77,6 +96,16 @@ pub fn stall_fetches(owner: &Velo, stall: &Stall) {
             .build(),
         )
         .unwrap();
+}
+
+impl Stall {
+    /// Note a fetch of `handle`, then wait for a permit.
+    async fn wait(&self, handle: DataHandle) -> anyhow::Result<()> {
+        self.asked.lock().unwrap().push(handle);
+        self.entered.notify_one();
+        self.gate.acquire().await?.forget();
+        Ok(())
+    }
 }
 
 /// Whether `owner` still holds the staged payload `handle`.

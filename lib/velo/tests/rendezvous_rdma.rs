@@ -176,6 +176,11 @@ impl Node {
     }
 
     async fn start_split_with(rdma_config: Option<RdmaConfig>) -> Self {
+        Self::start_split_on(Velo::builder(), rdma_config).await
+    }
+
+    /// [`Node::start_split_with`], from `builder`.
+    async fn start_split_on(builder: velo::VeloBuilder, rdma_config: Option<RdmaConfig>) -> Self {
         let tcp = Arc::new(
             velo::transports::tcp::TcpTransportBuilder::new()
                 .from_listener(std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
@@ -190,7 +195,7 @@ impl Node {
         );
         let registry = Registry::new();
         let metrics = Arc::new(VeloMetrics::register(&registry).expect("register metrics"));
-        let velo = Velo::builder()
+        let velo = builder
             .metrics(metrics)
             .add_transport(tcp)
             .add_ucx_transport(ucx)
@@ -2201,11 +2206,13 @@ async fn a_named_fetch_uses_rdma_only_on_the_transport_that_owns_it() {
     assert_eq!(gets, [0, 1], "only ucx-rma has an RDMA registry");
 }
 
-/// Even if a nonconforming owner answers an offerless acquire with an RDMA
-/// descriptor, the consumer must not run a GET; it detaches that lease and
-/// fetches chunks over the named transport instead.
+/// Even if a nonconforming owner answers an attach without an offer with an
+/// arena place, the reader must not run a GET. It reads by chunks over the
+/// named transport, under the same attach, and its done drops the
+/// reference. The call's timeout is far past the wait, so a free inside the
+/// wait is the done's, not the hand-off deadline's.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_rdma_answer_to_an_acquire_without_an_offer_is_not_fetched_by_rdma() {
+async fn an_arena_place_for_an_attach_without_an_offer_is_read_by_chunks() {
     let pair = Pair::with_split_transports().await;
     let receiver = pair.consumer.velo.instance_id();
     pair.consumer
@@ -2226,7 +2233,6 @@ async fn an_rdma_answer_to_an_acquire_without_an_offer_is_not_fetched_by_rdma() 
         .velo
         .arm_rdma_hook(RdmaTestHook::AnswerWithoutOffer);
     let before = pair.consumer.path_count("ok");
-    let detached = pair.owner.velo.rendezvous_detached_leases();
     let len = 600 * 1024;
     let reply = pair
         .owner
@@ -2236,7 +2242,7 @@ async fn an_rdma_answer_to_an_acquire_without_an_offer_is_not_fetched_by_rdma() 
         .raw_payload(Bytes::from(pattern(len)))
         .transport("tcp")
         .instance(receiver)
-        .timeout(T)
+        .timeout(Duration::from_secs(3600))
         .send()
         .await
         .unwrap();
@@ -2246,20 +2252,6 @@ async fn an_rdma_answer_to_an_acquire_without_an_offer_is_not_fetched_by_rdma() 
         0,
         "consumer ran an RDMA GET despite making no offer"
     );
-    // The owner counts the detach as it takes it. The slot count below cannot
-    // show the detach: the staged slot's time-to-live is this call's `T`, and
-    // its expiry frees the slot with the lease still on it, inside that wait.
-    wait_until(
-        "the owner took the detach of the lease it gave without an offer",
-        || async { pair.owner.velo.rendezvous_detached_leases() == detached + 1 },
-        || {
-            format!(
-                "detached={}",
-                pair.owner.velo.rendezvous_detached_leases() - detached
-            )
-        },
-    )
-    .await;
     let active_slots = || -> u64 {
         pair.owner
             .registry
@@ -2269,8 +2261,6 @@ async fn an_rdma_answer_to_an_acquire_without_an_offer_is_not_fetched_by_rdma() 
             .and_then(|f| f.get_metric().first().map(|m| m.get_gauge().value() as u64))
             .unwrap_or(0)
     };
-    // active_slots must return to 0 once the staged slot and its unsolicited
-    // RDMA lease are both released.
     wait_until(
         "owner active_slots reaches 0",
         || async { active_slots() == 0 },
@@ -2280,18 +2270,16 @@ async fn an_rdma_answer_to_an_acquire_without_an_offer_is_not_fetched_by_rdma() 
     shutdown(pair).await;
 }
 
-/// The `_rv_lease_renew` frames of a slow RDMA GET on a named UCX route stay
-/// on UCX and never go over the TCP primary.
+/// The renewals of a slow RDMA GET on a named UCX route stay on UCX and
+/// never go over the TCP primary. The owner's attaches live 2 s, so the
+/// reader renews them several times while the GET waits 5 s.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_named_fetch_renews_its_lease_on_the_named_transport() {
-    let owner_cfg = RdmaConfig {
-        rendezvous: RdmaRendezvousConfig {
-            lease_timeout: Duration::from_secs(2),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let owner = Node::start_split_with(Some(owner_cfg)).await;
+async fn a_named_fetch_renews_its_attach_on_the_named_transport() {
+    let owner = Node::start_split_on(
+        Velo::builder().rendezvous_attach_timeout(Duration::from_secs(2)),
+        None,
+    )
+    .await;
     let consumer = Node::start_split().await;
     connect(&owner, &consumer).await;
     let pair = Pair { owner, consumer };
@@ -2357,13 +2345,13 @@ async fn a_named_fetch_renews_its_lease_on_the_named_transport() {
     assert_eq!(
         outbound_messages("tcp") - before_tcp,
         0,
-        "lease renewals left the named UCX route onto TCP"
+        "renewals left the named UCX route onto TCP"
     );
     assert_eq!(pair.consumer.path_count("ok") - before_ok, 1);
     let messages = outbound_messages("ucx") - before_ucx;
     assert!(
         messages > 2,
-        "expected an acquire, release, and at least one renewal on UCX, saw {messages} messages"
+        "expected an attach, a done, and at least one renewal on UCX, saw {messages} messages"
     );
     shutdown(pair).await;
 }

@@ -437,10 +437,11 @@ impl Messenger {
         self.handlers.register_internal_handler(handler)
     }
 
-    /// Run `hook` when a payload staged for `handler_name` is refused for its
-    /// size (`VeloBuilder::staged_payload_max`). A request that expects a
-    /// reply gets the refusal as an error; a fire-and-forget message has only
-    /// this to tell its handler that it was lost.
+    /// Run `hook` when a payload staged for `handler_name` cannot be fetched,
+    /// as [`RefusalHook`](crate::messenger::large_payload::RefusalHook) says.
+    /// A request that expects a reply gets the failure as an error. A
+    /// fire-and-forget message has only this hook to tell its handler that it
+    /// was lost.
     pub(crate) fn on_payload_refused(
         &self,
         handler_name: &str,

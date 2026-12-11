@@ -77,9 +77,6 @@ use crate::observability::VeloMetrics;
 use crate::rendezvous::handle::{AnchorId, DataHandle, HandleRefusal, new_anchor_id};
 use crate::rendezvous::protocol::DataMetadata;
 
-// The hold model is wired in by the swap from leases to attaches. Until then
-// only its tests use it.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod holds;
 
 /// Default chunk size for chunked transfers (512 KiB).
@@ -518,6 +515,9 @@ pub struct DataStore {
     /// `_rv_attach` requests the handler served, granted or not.
     #[cfg(test)]
     attach_requests: AtomicU64,
+    /// `_rv_ref_drop` requests the handler served.
+    #[cfg(test)]
+    ref_drop_requests: AtomicU64,
     /// Runs when the `_rv_attach` handler takes a request, so a test can act
     /// between a reader's request and its answer.
     #[cfg(test)]
@@ -629,6 +629,8 @@ impl DataStore {
             reap_warnings: AtomicU64::new(0),
             #[cfg(test)]
             attach_requests: AtomicU64::new(0),
+            #[cfg(test)]
+            ref_drop_requests: AtomicU64::new(0),
             #[cfg(test)]
             attach_taken: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -1179,10 +1181,6 @@ impl DataStore {
     /// Run `hook` each time the `_rv_attach` handler takes a request. Set
     /// once.
     #[cfg(test)]
-    #[cfg_attr(
-        not(all(target_os = "linux", feature = "ucx")),
-        expect(dead_code, reason = "only the RDMA reader's tests use it")
-    )]
     pub(crate) fn on_attach_request(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
         assert!(
             self.attach_taken.set(Box::new(hook)).is_ok(),
@@ -1328,6 +1326,18 @@ impl DataStore {
     #[cfg(test)]
     pub(crate) fn attach_requests(&self) -> u64 {
         self.attach_requests.load(Ordering::SeqCst)
+    }
+
+    /// Count an `_rv_ref_drop` request the handler served.
+    #[cfg(test)]
+    pub(crate) fn note_ref_drop_request(&self) {
+        self.ref_drop_requests.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// `_rv_ref_drop` requests the handler served, whatever they named.
+    #[cfg(test)]
+    pub(crate) fn ref_drop_requests(&self) -> u64 {
+        self.ref_drop_requests.load(Ordering::SeqCst)
     }
 
     /// End a lease the consumer never ended itself.

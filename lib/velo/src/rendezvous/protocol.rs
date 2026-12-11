@@ -321,7 +321,7 @@ pub(crate) enum Verdict {
 /// It travels inside the answer. An error reply carries only text, and the
 /// reader acts on which refusal it got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum Refusal {
+pub enum Refusal {
     /// The handle names another instance. `this` is the instance that
     /// answered: a stale route reached a process that replaced the owner.
     NotMine { this: InstanceId },
@@ -340,7 +340,7 @@ impl From<HandleRefusal> for Refusal {
 
 /// An answer, or the owner's refusal. serde writes `{"Ok":...}` or
 /// `{"Err":...}`.
-pub(crate) type Answer<T> = Result<T, Refusal>;
+pub type Answer<T> = Result<T, Refusal>;
 
 /// Milliseconds from `now` until `deadline`, rounded down, so a reader never
 /// counts on more time than it has. 0 means the hold ends within a
@@ -351,7 +351,7 @@ pub(crate) fn millis_until(deadline: Instant, now: Instant) -> u64 {
 
 /// Request payload for the `_rv_attach` typed-unary handler.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct RvAttachRequest {
+pub struct RvAttachRequest {
     pub(crate) handle: DataHandle,
     /// RDMA backends this reader can GET with. `None` asks for chunks.
     #[serde(default)]
@@ -362,9 +362,17 @@ pub(crate) struct RvAttachRequest {
     pub(crate) cached_arena: Option<u64>,
 }
 
+#[cfg(feature = "test-helpers")]
+impl RvAttachRequest {
+    /// The handle the attach names.
+    pub fn handle(&self) -> DataHandle {
+        self.handle
+    }
+}
+
 /// A granted attach: the answer to an `_rv_attach`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct AttachGrant {
+pub struct AttachGrant {
     pub(crate) attach_id: HoldId,
     /// Milliseconds after this answer when the attach ends unless renewed,
     /// from [`millis_until`].

@@ -170,6 +170,9 @@ pub(crate) struct ReadSpec {
 }
 
 /// Where a read puts the bytes.
+// Only tests read into the arena: the public API does not use the reader
+// yet, and the messenger reads into the heap.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Destination {
     /// A new `Bytes`.
     Heap,
@@ -184,6 +187,7 @@ pub(crate) enum Destination {
 
 /// A read's bytes, in the destination it asked for.
 #[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum ReadOutput {
     Heap(Bytes),
     #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -192,9 +196,9 @@ pub(crate) enum ReadOutput {
     Writer(PinnedWriter),
 }
 
-#[cfg(test)]
 impl ReadOutput {
-    fn into_heap(self) -> Option<Bytes> {
+    /// The bytes of a read into [`Destination::Heap`].
+    pub(crate) fn into_heap(self) -> Option<Bytes> {
         match self {
             Self::Heap(bytes) => Some(bytes),
             #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -209,6 +213,7 @@ impl ReadOutput {
 pub(crate) struct ReadFailure {
     pub(crate) error: ReadError,
     #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) writer: Option<PinnedWriter>,
 }
 

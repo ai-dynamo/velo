@@ -72,7 +72,7 @@ pub(crate) fn create_rv_attach_handler(store: Arc<DataStore>) -> crate::Handler 
 /// route's limit is replaced by an error reply that names no attach, and no
 /// reader could end the attach. An arena answer that does not fit becomes a
 /// chunked one. A chunked answer that does not fit is refused.
-fn serve_attach(
+pub(crate) fn serve_attach(
     store: &Arc<DataStore>,
     request: &RvAttachRequest,
     room: Option<usize>,
@@ -367,6 +367,8 @@ pub(crate) fn create_rv_ref_drop_handler(store: Arc<DataStore>) -> crate::Handle
 
 /// What the `_rv_ref_drop` handler answers.
 fn serve_ref_drop(store: &DataStore, request: &RvRefDropRequest) -> Answer<()> {
+    #[cfg(test)]
+    store.note_ref_drop_request();
     Ok(store.drop_ref(&request.handle, request.ref_id)?)
 }
 

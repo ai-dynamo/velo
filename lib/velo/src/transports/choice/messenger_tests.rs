@@ -1539,8 +1539,8 @@ async fn a_named_hello_is_not_staged_for_a_peer_that_fetches_on_its_route() {
     assert_eq!(hello_node.narrow.sent_count(), 0);
 }
 
-/// An unnamed `_hello` over the threshold is staged with a time-to-live equal
-/// to the handshake timeout, so it expires when nobody fetches it.
+/// An unnamed `_hello` over the threshold is handed off with a deadline of
+/// the handshake timeout, so it frees when nobody takes it.
 #[tokio::test]
 async fn a_staged_unnamed_hello_expires_with_the_handshake_timeout() {
     use crate::messenger::client::DEFAULT_HANDSHAKE_TIMEOUT;
@@ -1581,22 +1581,20 @@ async fn a_staged_unnamed_hello_expires_with_the_handshake_timeout() {
     reaches(|| hello_node.wide.sent_count(), 1).await;
     pending.abort();
 
+    let store = hello_manager.data_store();
+    assert_eq!(store.anchor_count(), 1);
+    store
+        .clock()
+        .advance(DEFAULT_HANDSHAKE_TIMEOUT - Duration::from_secs(1));
+    let _ = store.sweep_holds(store.clock().now());
     assert_eq!(
-        hello_manager
-            .data_store()
-            .sweep_expired(std::time::Instant::now())
-            .1,
-        0
+        store.anchor_count(),
+        1,
+        "freed before the handshake timeout"
     );
-    assert_eq!(
-        hello_manager
-            .data_store()
-            .sweep_expired(
-                std::time::Instant::now() + DEFAULT_HANDSHAKE_TIMEOUT + Duration::from_secs(1)
-            )
-            .1,
-        1
-    );
+    store.clock().advance(Duration::from_secs(2));
+    let _ = store.sweep_holds(store.clock().now());
+    assert_eq!(store.anchor_count(), 0, "held past the handshake timeout");
 }
 
 /// A named send over the threshold to a peer that discovery finds without

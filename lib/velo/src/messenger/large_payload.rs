@@ -7,20 +7,28 @@
 //! messenger send/receive path, so the messenger does not depend on it.
 //!
 //! **Sender side** ([`LargePayloadStager`]): When a payload exceeds a threshold,
-//! the stager stores it locally and returns a handle string to embed in the message
+//! the stager stores it locally and returns a token to put in the message
 //! headers. The actual payload is replaced with an empty `Bytes`.
 //!
 //! **Receiver side** ([`LargePayloadResolver`]): When a message arrives with the
 //! `_rv` header, the resolver fetches the full payload from the remote stager
 //! before the message is dispatched to the handler.
 //!
+//! **The token names one reference to the payload.** The receiver gives it up
+//! at the owner when the fetch ends, however it ends, and the owner ends it
+//! at a deadline when no receiver takes it. A token that does not parse names
+//! no reference, so the receiver sends nothing, and the deadline frees the
+//! payload.
+//!
 //! **The fetch has a deadline when either side gives it one.** The sender
 //! carries what is left of a call's `.timeout` in the [`RV_BUDGET_HEADER_KEY`]
 //! header, and the receiver may set a bound of its own
 //! ([`LargePayloadResolver::fetch_timeout`]). The fetch ends at the smaller of
-//! the two. Without a deadline, a sender that stops answering keeps the
-//! receiver's response slot and the request's drain guard until it answers
-//! again, or until the receiver tears down.
+//! the two. Without a deadline, the fetch still ends when the sender stops
+//! answering, because each call to the sender has a deadline of its own. A
+//! sender that keeps answering, however slowly, keeps the receiver's response
+//! slot and the request's drain guard until the fetch ends, or until the
+//! receiver tears down.
 //!
 //! **The two staging headers belong to the send that staged.** The sender
 //! writes both ([`write_staging`]), and the receiver takes both out of the
@@ -42,7 +50,7 @@ use futures::future::BoxFuture;
 /// Called synchronously in the `send_message()` hot path when the payload
 /// exceeds [`threshold()`](LargePayloadStager::threshold).
 pub trait LargePayloadStager: Send + Sync {
-    /// Stage the payload and return a handle string to embed in the `_rv` header.
+    /// Stage the payload and return a token to put in the `_rv` header.
     ///
     /// `ttl` is what is left of the call's timeout, if it has one. Past it the
     /// caller has given up, so the payload may be dropped whether or not a
@@ -54,21 +62,23 @@ pub trait LargePayloadStager: Send + Sync {
     fn threshold(&self) -> usize;
 
     /// Discard a payload staged for a send that was refused before reaching a
-    /// transport. Best effort; a slot that is already gone is not an error.
+    /// transport. Best effort. A payload that is already gone is not an
+    /// error.
     fn discard(&self, handle: &str);
 }
 
-/// Receiver-side: resolves a handle string back to the full payload.
+/// Receiver-side: resolves a token back to the full payload.
 ///
 /// Called asynchronously when a received message contains the `_rv` header.
-/// The implementation should fetch the data and release the remote handle
-/// (since transparent mode uses single-use staging).
 pub trait LargePayloadResolver: Send + Sync {
-    /// Fetch the full payload from the handle string and release the remote slot.
+    /// Fetch the payload the token names, and give up its reference at the
+    /// owner however the fetch ends.
     ///
     /// `within` is the fetch's bound, if it has one. The caller drops the
-    /// future when it runs out and tells the owner nothing, so the owner
-    /// should be asked to end, by then, whatever the fetch leaves behind.
+    /// future when the bound runs out, so a dropped future must give up the
+    /// reference too. An error that says the resolver's own timer ran out is
+    /// a [`FetchTimedOut`], and the caller treats it as the bound running
+    /// out.
     ///
     /// `route` is the transport key parsed from [`RV_HEADER_KEY`], when the
     /// send named a transport. `None` fetches over the receiver's primary.
@@ -88,7 +98,8 @@ pub trait LargePayloadResolver: Send + Sync {
 
 /// Header key used to signal that the payload was staged via rendezvous.
 ///
-/// Encoded as `<u128>` for an unnamed send, or `<u128>@<transport key>` when
+/// The value is the token of the payload's reference,
+/// `o1.<owner>.<anchor>.<len>.<ref>`, with `@<transport key>` after it when
 /// the send named a transport. Only a sender that sees the receiver's
 /// routed-fetch marker writes the second form.
 pub const RV_HEADER_KEY: &str = "_rv";
@@ -103,18 +114,30 @@ pub(crate) struct PayloadTooLarge {
     pub(crate) limit: u64,
 }
 
-/// What a handler's refusal hook is told about a payload refused for its size.
+/// The resolver's own limit on a fetch ran out. The server treats it as the
+/// fetch bound running out, as when its own timer fires first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the fetch of the staged payload ran out of time")]
+pub(crate) struct FetchTimedOut;
+
+/// What a handler's refusal hook is told about a staged payload that could
+/// not be fetched.
 pub(crate) struct RefusedPayload<'a> {
     /// The worker that sent the message.
     pub(crate) sender: velo_ext::WorkerId,
     /// The headers the message carried, which name what the payload was for.
     pub(crate) headers: Option<&'a std::collections::HashMap<String, String>>,
-    pub(crate) too_large: PayloadTooLarge,
+    /// Why the fetch failed. A payload over this node's limit is a
+    /// [`PayloadTooLarge`].
+    pub(crate) error: &'a anyhow::Error,
 }
 
-/// Run when a payload staged for a handler is refused for its size. A
-/// fire-and-forget message has no reply to carry the refusal, so without a
-/// hook its handler would never learn that a message was lost.
+/// Run when a payload staged for a handler cannot be fetched: it is over
+/// this node's limit, the receiver's own bound ran out, or the fetch failed.
+/// A fire-and-forget message has no reply to carry the failure, so without a
+/// hook its handler would never learn that a message was lost. Not run when
+/// the caller's own deadline ran out, because the caller has stopped
+/// waiting.
 pub(crate) type RefusalHook = std::sync::Arc<dyn Fn(&RefusedPayload<'_>) + Send + Sync>;
 
 /// Header key for the time the receiver has to fetch a staged payload, in
@@ -131,10 +154,9 @@ pub(crate) type RefusalHook = std::sync::Arc<dyn Fn(&RefusedPayload<'_>) + Send 
 /// writes it ([`write_staging`]) and the receiver takes it out before the
 /// handler runs ([`take_staging`]).
 ///
-/// A separate header, because a receiver that does not know it parses the
-/// `_rv` value as a bare number and must keep doing so. Such a receiver
-/// ignores this header, and a receiver that gets no header (from a sender
-/// that does not set it) uses only its own bound.
+/// A separate header, so the `_rv` value stays one token. A receiver that
+/// gets no budget (from a sender that does not set it) uses only its own
+/// bound.
 pub const RV_BUDGET_HEADER_KEY: &str = "_rv_budget_ms";
 
 /// The budget to send for a call that gives up `left` from now: whole

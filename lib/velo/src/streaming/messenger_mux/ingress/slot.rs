@@ -349,8 +349,8 @@ impl IngressSlot {
     }
 
     /// Inject a `TransportError` frame as this slot's terminal: the record
-    /// this node refused, unread, for its size. The caller retires the slot
-    /// next.
+    /// this node refused, unread, because it could not fetch its payload.
+    /// The caller retires the slot next.
     ///
     /// Always sent, even when the terminal reserve is spent. A terminal that
     /// overtook the refused record waits in the hold and has spent the reserve

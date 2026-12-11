@@ -5,20 +5,34 @@
 //! [`LargePayloadStager`] and [`LargePayloadResolver`] traits.
 //!
 //! A payload over [`DEFAULT_THRESHOLD`] is staged by the sender, replaced in
-//! the frame by a handle, and resolved by the receiver before the handler is
-//! called — so handler code never sees the difference. Where both ends have the
-//! RDMA path and the sender's arena has room, that resolution is a single GET;
-//! otherwise it is the chunked pull it has always been.
+//! the frame by a token, and taken by the receiver before the handler is
+//! called, so handler code never sees the difference.
+//!
+//! The sender stages the payload as an anchor, hands off one reference, and
+//! drops the anchor, so the hand-off is the only hold. The token is that
+//! reference's text form. Its deadline is what is left of the call's timeout,
+//! or the hand-off timeout when the call has none, so a payload nobody takes
+//! frees then. The receiver takes the reference: it reads the bytes, by one
+//! GET where both ends have the RDMA path and by chunks otherwise, and the
+//! reference goes once the owner confirms the read.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::messenger::large_payload::{LargePayloadResolver, LargePayloadStager};
 use anyhow::Result;
 use bytes::Bytes;
 use futures::future::BoxFuture;
+use tokio::time::Instant;
 
+use crate::messenger::large_payload::{
+    FetchTimedOut, LargePayloadResolver, LargePayloadStager, PayloadTooLarge,
+};
 use crate::rendezvous::RendezvousManager;
+use crate::rendezvous::anchor::OwnedHandle;
+use crate::rendezvous::consumer::TransferRoute;
+use crate::rendezvous::handle::DataHandle;
+use crate::rendezvous::reader::{self, Destination, ReadError, ReadSpec};
+use crate::rendezvous::store::holds::HoldId;
 
 /// Default threshold for auto-staging large payloads (256 KiB).
 ///
@@ -36,6 +50,9 @@ pub(crate) const DEFAULT_THRESHOLD: usize = 256 * 1024;
 pub(crate) struct RendezvousStager {
     manager: Arc<RendezvousManager>,
     threshold: usize,
+    /// Rewrites each token before it is sent. Tests only.
+    #[cfg(test)]
+    rewrite: Option<fn(String) -> String>,
 }
 
 impl RendezvousStager {
@@ -43,6 +60,8 @@ impl RendezvousStager {
         Self {
             manager,
             threshold: DEFAULT_THRESHOLD,
+            #[cfg(test)]
+            rewrite: None,
         }
     }
 
@@ -51,10 +70,17 @@ impl RendezvousStager {
         self.threshold = threshold;
         self
     }
+
+    /// Send `rewrite` of each token in place of the token.
+    #[cfg(test)]
+    pub fn with_token_rewrite(mut self, rewrite: fn(String) -> String) -> Self {
+        self.rewrite = Some(rewrite);
+        self
+    }
 }
 
 impl LargePayloadStager for RendezvousStager {
-    /// Stage the payload and return its handle.
+    /// Stage the payload and return the token of its one reference.
     ///
     /// # Synchronous, and so it maps nothing
     ///
@@ -67,45 +93,45 @@ impl LargePayloadStager for RendezvousStager {
     ///
     /// # Ordering caveat (unchanged)
     ///
-    /// Staging is still synchronous with respect to the send, so the handle is
-    /// in the headers before the frame leaves. The receiver resolves it with a
-    /// `get` + `release` before the handler sees the payload, which is what
-    /// keeps transparent mode invisible to handler code — and it is why a
-    /// transparently staged slot has refcount 1 and a single reader.
+    /// Staging is still synchronous with respect to the send, so the token is
+    /// in the headers before the frame leaves. The receiver takes it before
+    /// the handler sees the payload, which is what keeps transparent mode
+    /// invisible to handler code, and it is why a transparent payload has
+    /// one reference and a single reader.
     fn stage(&self, payload: Bytes, ttl: Option<Duration>) -> String {
-        let opts = ttl.map(|ttl| crate::rendezvous::RegisterOptions::new().ttl(ttl));
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
-        let handle = self.manager.register_data_pinned_sync(payload, opts);
-        #[cfg(not(all(target_os = "linux", feature = "ucx")))]
-        let handle = match opts {
-            Some(opts) => self.manager.register_data_with(payload, opts),
-            None => self.manager.register_data(payload),
+        let anchor = self.manager.data_anchor(payload);
+        let ttl = ttl.unwrap_or_else(|| self.manager.handoff_timeout());
+        let token = anchor.hand_off(ttl).into_wire();
+        // The anchor's own reference goes, so the hand-off is the only hold.
+        drop(anchor);
+        #[cfg(test)]
+        let token = match self.rewrite {
+            Some(rewrite) => rewrite(token),
+            None => token,
         };
-        // The text form: a velo 0.22 receiver cannot read it as a handle.
-        handle.to_string()
+        token
     }
 
     fn threshold(&self) -> usize {
         self.threshold
     }
 
-    fn discard(&self, handle: &str) {
-        if let Ok(parsed) = handle.parse::<crate::DataHandle>() {
-            let removed = self.manager.unregister_data(parsed);
-            if !removed {
-                tracing::trace!(
-                    handle,
-                    "staged handle was already gone before discard (reaped or expired)"
-                );
+    fn discard(&self, token: &str) {
+        match OwnedHandle::from_wire(token) {
+            Ok(owned) => {
+                if let Err(refusal) = self.manager.drop_local_ref(&owned) {
+                    tracing::trace!(token, %refusal, "a discarded token names no anchor here");
+                }
             }
+            Err(error) => tracing::trace!(token, %error, "a discarded token does not parse"),
         }
     }
 }
 
-/// Receiver-side: resolves staged payloads via the [`RendezvousManager`].
+/// Receiver-side: takes staged payloads via the [`RendezvousManager`].
 ///
-/// Performs a full get() + release() cycle since transparent staging
-/// uses single-use handles (refcount = 1).
+/// A transparent payload has one reference, and a take gives it up once the
+/// owner confirms the read.
 pub(crate) struct RendezvousResolver {
     manager: Arc<RendezvousManager>,
     limit: u64,
@@ -122,7 +148,7 @@ impl RendezvousResolver {
     }
 
     /// Refuse a payload over `limit` bytes before anything of its size is
-    /// allocated. The refusal releases the staged payload on its owner.
+    /// allocated. The refusal drops the payload's reference at its owner.
     pub fn with_limit(mut self, limit: usize) -> Self {
         self.limit = u64::try_from(limit).unwrap_or(u64::MAX);
         self
@@ -138,28 +164,24 @@ impl RendezvousResolver {
 }
 
 impl LargePayloadResolver for RendezvousResolver {
-    /// With a bound, the owner is asked to end the lease once no pull renews
-    /// it within that bound: the fetch is dropped at the bound with no word
-    /// to the owner, which would otherwise keep the payload staged.
+    /// Take the hand-off the token names, within `within`. A legacy or
+    /// unreadable token names no reference, so nothing goes to its owner,
+    /// and the sender's deadline ends the reference.
     fn resolve(
         &self,
-        handle_str: &str,
+        token: &str,
         within: Option<Duration>,
         route: Option<&str>,
     ) -> BoxFuture<'_, Result<Bytes>> {
-        let handle_str = handle_str.to_string();
+        let parsed = OwnedHandle::from_wire(token);
         let route = route.map(str::to_string);
         Box::pin(async move {
-            let handle: crate::DataHandle = handle_str.parse()?;
-            let (data, lease_id, transfer_route) = self
-                .manager
-                .get_within(handle, self.limit, within, route.as_deref())
-                .await?;
-            // Auto-release: transparent staging uses refcount=1
+            let owned = parsed?;
+            let started = std::time::Instant::now();
+            let taken = take(&self.manager, &owned, self.limit, within, route.as_deref()).await;
             self.manager
-                .release_on(handle, lease_id, transfer_route)
-                .await?;
-            Ok(data)
+                .record_get(started, taken.as_ref().ok().map(Bytes::len));
+            taken
         })
     }
 
@@ -167,3 +189,94 @@ impl LargePayloadResolver for RendezvousResolver {
         self.fetch_timeout
     }
 }
+
+/// Take `owned`: read its bytes, and give its reference up once the owner
+/// confirms the read. One deadline, `within`, covers both attempts: a take
+/// whose attach lapsed kept its reference, so it reads once more.
+async fn take(
+    manager: &Arc<RendezvousManager>,
+    owned: &OwnedHandle,
+    limit: u64,
+    within: Option<Duration>,
+    named: Option<&str>,
+) -> Result<Bytes> {
+    let handle = owned.handle();
+    if manager.is_local(&handle) {
+        return manager.take_local(owned);
+    }
+    let deadline = within.and_then(|within| Instant::now().checked_add(within));
+    let mut give_up = GiveUp {
+        manager: Arc::clone(manager),
+        handle,
+        ref_id: owned.ref_id(),
+        route: None,
+        armed: true,
+    };
+    let route = manager
+        .transfer_route(handle.owner().worker_id(), named)
+        .await?;
+    give_up.route = Some(route);
+    let mut lapsed = false;
+    loop {
+        let timeout = match deadline {
+            Some(at) => match at.checked_duration_since(Instant::now()) {
+                Some(left) if !left.is_zero() => Some(left),
+                _ => return Err(FetchTimedOut.into()),
+            },
+            None => None,
+        };
+        let spec = ReadSpec {
+            handle,
+            drop_ref: Some(owned.ref_id()),
+            route,
+            timeout,
+            max_len: limit,
+        };
+        let failure = match reader::read(manager, spec, Destination::Heap).await {
+            Ok(output) => {
+                give_up.armed = false;
+                return output.into_heap().ok_or_else(|| {
+                    anyhow::anyhow!("a read of {handle} into the heap returned another destination")
+                });
+            }
+            Err(failure) => failure,
+        };
+        match failure.error {
+            ReadError::AttachLapsed(_) if !lapsed => lapsed = true,
+            ReadError::TooLarge { len, limit, .. } => {
+                return Err(PayloadTooLarge { len, limit }.into());
+            }
+            ReadError::TimedOut(_) => return Err(FetchTimedOut.into()),
+            error @ (ReadError::NotFound(_) | ReadError::NotMine { .. }) => {
+                // The owner holds no such reference.
+                give_up.armed = false;
+                return Err(error.into());
+            }
+            error => return Err(error.into()),
+        }
+    }
+}
+
+/// Drops the hand-off's reference when the take ends without the bytes,
+/// however it ends: an error, or its caller dropping it at the fetch bound
+/// or at teardown. Code after the read may never run, because the server's
+/// timer can drop the take before the read's own timer ends it.
+struct GiveUp {
+    manager: Arc<RendezvousManager>,
+    handle: DataHandle,
+    ref_id: HoldId,
+    route: Option<TransferRoute>,
+    armed: bool,
+}
+
+impl Drop for GiveUp {
+    fn drop(&mut self) {
+        if self.armed {
+            self.manager
+                .drop_ref_detached(self.handle, self.ref_id, self.route);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
