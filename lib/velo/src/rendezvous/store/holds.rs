@@ -391,29 +391,41 @@ impl DataStore {
         Ok(())
     }
 
-    /// Move a live reference's deadline to `now + ttl`, never earlier than
-    /// it was, with `ttl` cut to [`MAX_REF_TTL`]. `None` when the reference
-    /// has ended, even if the sweep has not run yet.
+    /// Move a live reference's deadline to `now + ttl`, with `ttl` cut to
+    /// [`MAX_REF_TTL`]. The deadline can move earlier: a renewal resets it.
+    /// `None` when the reference has ended, even if the sweep has not run
+    /// yet.
     pub(crate) fn renew_ref(
-        &self,
+        self: &Arc<Self>,
         handle: &DataHandle,
         ref_id: HoldId,
         ttl: Duration,
     ) -> Result<Option<Instant>, HandleRefusal> {
-        let Some(mut anchor) = self.anchor_mut(handle)? else {
-            return Ok(None);
+        let (renewed, earlier) = {
+            let Some(mut anchor) = self.anchor_mut(handle)? else {
+                return Ok(None);
+            };
+            let now = self.clock.now();
+            let Some(deadline) = anchor.refs.get_mut(&ref_id) else {
+                return Ok(None);
+            };
+            if *deadline <= now {
+                return Ok(None);
+            }
+            let Some(target) = now.checked_add(ttl.min(MAX_REF_TTL)) else {
+                return Ok(Some(*deadline));
+            };
+            let earlier = target < *deadline;
+            *deadline = target;
+            (target, earlier)
         };
-        let now = self.clock.now();
-        let Some(deadline) = anchor.refs.get_mut(&ref_id) else {
-            return Ok(None);
-        };
-        if *deadline <= now {
-            return Ok(None);
+        // The wheel holds this reference at its old deadline. The sweep
+        // looks at a hold no earlier than its key, so an earlier deadline
+        // needs a key of its own.
+        if earlier {
+            self.file_hold(handle.id(), ref_id, renewed);
         }
-        if let Some(target) = now.checked_add(ttl.min(MAX_REF_TTL)) {
-            *deadline = (*deadline).max(target);
-        }
-        Ok(Some(*deadline))
+        Ok(Some(renewed))
     }
 
     /// The anchor `handle` names, for a new attach. `NotFound` when it is

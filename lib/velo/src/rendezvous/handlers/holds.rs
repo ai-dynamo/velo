@@ -332,7 +332,7 @@ pub(crate) fn create_rv_ref_renew_handler(store: Arc<DataStore>) -> crate::Handl
 }
 
 /// What the `_rv_ref_renew` handler answers.
-fn serve_ref_renew(store: &DataStore, request: &RvRefRenewRequest) -> Answer<RefRenewal> {
+fn serve_ref_renew(store: &Arc<DataStore>, request: &RvRefRenewRequest) -> Answer<RefRenewal> {
     let ttl = Duration::from_millis(request.ttl_ms);
     Ok(
         match store.renew_ref(&request.handle, request.ref_id, ttl)? {

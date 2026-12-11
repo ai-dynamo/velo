@@ -562,9 +562,13 @@ fn a_complete_chunk_read_drops_its_reference_after_its_attach_expired() {
     );
 }
 
+/// A renewal resets a reference's deadline, earlier too, and the sweep frees
+/// the anchor at the new deadline. A renewal took the later of the two
+/// deadlines, so a holder could not shorten its reference. A deadline moved
+/// earlier also needs a key of its own in the wheel: the sweep found only
+/// the old key, and kept the bytes until the old deadline.
 #[test]
-#[ignore = "renew_ref keeps the old deadline when the requested TTL is shorter"]
-fn review_renewing_a_reference_resets_its_ttl() {
+fn renewing_a_reference_resets_its_ttl() {
     let store = store();
     let handle = stage(&store, 1);
     let (reference, _) = store.add_ref(&handle, ATTACH * 6).unwrap();
@@ -580,6 +584,8 @@ fn review_renewing_a_reference_resets_its_ttl() {
         store.view_anchor(&handle),
         Err(HandleRefusal::NotFound { .. })
     ));
+    sweep(&store);
+    assert_eq!(store.anchor_count(), 0, "freed at the new deadline");
 }
 
 /// An abandoned read never drops a reference.
