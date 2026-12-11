@@ -450,6 +450,33 @@ fn an_abandoned_read_keeps_its_reference() {
     assert_eq!(store.ref_count(handle.id()), 1);
 }
 
+#[test]
+#[ignore = "a swept attach keeps its old eviction time after the first done"]
+fn review_a_late_done_gets_a_full_receipt_window() {
+    let store = store();
+    let handle = stage(&store, 1);
+    let attach = terms(true);
+    store.attach(&handle, attach).unwrap();
+    store.release_owner_hold(handle.id());
+    store.clock().advance(ATTACH + MS);
+    sweep(&store);
+    assert_eq!(store.anchor_count(), 0);
+
+    let window = store.receipt_window();
+    let request = done(ReadOutcome::Read, None);
+    store.clock().advance(window * 3 / 4);
+    assert_eq!(
+        store.done(&handle, attach.id, request).unwrap(),
+        Verdict::Ended
+    );
+    store.clock().advance(window / 2);
+    store.evict_receipts(store.clock().now());
+    assert_eq!(
+        store.done(&handle, attach.id, request).unwrap(),
+        Verdict::Ended
+    );
+}
+
 /// Only an attach granted an arena place leaves a receipt: no other attach
 /// can carry a GET.
 #[test]
