@@ -44,8 +44,10 @@
 //!
 //! Only an attach granted an arena place can carry a GET, so only those
 //! leave a receipt. A done records its request and its verdict, and a retry
-//! of the same request gets the same verdict. An attach that expired records
-//! that, so a done after it gets `Ended`. A receipt is evicted after the
+//! of the same request gets the same verdict. Another request for the same
+//! attach gets `Unknown` and changes nothing. An attach that expired records
+//! that, so the first done after it gets `Ended`. That done commits, and its
+//! receipt is kept a full window from it. A receipt is evicted after the
 //! receipt window, and a done after that gets `Unknown`.
 
 use std::collections::{HashMap, VecDeque};
@@ -181,15 +183,34 @@ pub(crate) struct DoneRequest {
 
 /// The record of an ended attach that may have carried a GET.
 #[derive(Clone, Copy, Debug)]
-enum Receipt {
-    Done {
-        anchor: AnchorId,
-        request: DoneRequest,
-        verdict: Verdict,
-    },
-    Expired {
-        anchor: AnchorId,
-    },
+struct Receipt {
+    /// The anchor and length of the handle the attach was for. A done that
+    /// names another handle gets nothing from this record.
+    anchor: AnchorId,
+    len: u64,
+    /// The committed done and its verdict. `None` while the record says only
+    /// that the attach expired.
+    done: Option<(DoneRequest, Verdict)>,
+    /// When the record goes. A done after an expiry moves it.
+    evict_at: Instant,
+}
+
+impl Receipt {
+    fn names(&self, handle: &DataHandle) -> bool {
+        self.anchor == handle.id() && self.len == handle.len()
+    }
+}
+
+/// What a done found for an attach its anchor no longer holds.
+enum Replay {
+    /// A retry of the committed done. It changes nothing.
+    Retry(Verdict),
+    /// Another request for a committed attach. It changes nothing.
+    Conflict,
+    /// The first done after the attach expired. It commits now.
+    Expired,
+    /// No record: not an arena attach, or its receipt was evicted.
+    Absent,
 }
 
 /// The terms of a new attach, chosen by the owner's handler.
@@ -522,7 +543,8 @@ impl DataStore {
     /// A missing reference counts as dropped.
     ///
     /// A retry of a recorded request gets the recorded verdict and changes
-    /// nothing. Another request for a recorded attach gets `Unknown`.
+    /// nothing. Another request for a recorded attach gets `Unknown`, and
+    /// changes nothing either.
     pub(crate) fn done(
         &self,
         handle: &DataHandle,
@@ -534,7 +556,7 @@ impl DataStore {
         let verdict = match self.anchor_mut(handle)? {
             Some(mut anchor) => {
                 let now = self.clock.now();
-                let verdict = match anchor.attaches.remove(&attach_id) {
+                let (verdict, commits) = match anchor.attaches.remove(&attach_id) {
                     Some(attach) => {
                         let verdict = if attach.deadline > now {
                             Verdict::Alive
@@ -542,32 +564,26 @@ impl DataStore {
                             Verdict::Ended
                         };
                         if attach.rdma {
-                            self.record_receipt(
-                                attach_id,
-                                Receipt::Done {
-                                    anchor: anchor_id,
-                                    request,
-                                    verdict,
-                                },
-                                now,
-                            );
+                            self.record_receipt(attach_id, handle, Some((request, verdict)), now);
                         }
-                        verdict
+                        (verdict, true)
                     }
-                    None => self.replay(anchor_id, attach_id, request),
+                    None => self.replay(handle, attach_id, request, now),
                 };
-                let drop = match request.outcome {
-                    ReadOutcome::Read => verdict == Verdict::Alive,
-                    ReadOutcome::Chunks => true,
-                    ReadOutcome::Abandoned => false,
-                };
+                let drop = commits
+                    && match request.outcome {
+                        ReadOutcome::Read => verdict == Verdict::Alive,
+                        ReadOutcome::Chunks => true,
+                        ReadOutcome::Abandoned => false,
+                    };
                 if drop && let Some(ref_id) = request.drop_ref {
                     anchor.refs.remove(&ref_id);
                 }
                 held = true;
                 verdict
             }
-            None => self.replay(anchor_id, attach_id, request),
+            // The anchor is gone, and its references with it.
+            None => self.replay(handle, attach_id, request, self.clock.now()).0,
         };
         if held {
             self.free_if_dead(anchor_id);
@@ -575,24 +591,74 @@ impl DataStore {
         Ok(verdict)
     }
 
-    /// The verdict for a done whose attach this anchor no longer holds.
-    fn replay(&self, anchor_id: AnchorId, attach_id: HoldId, request: DoneRequest) -> Verdict {
-        match self.receipts.map.get(&attach_id).map(|r| *r) {
-            Some(Receipt::Done {
-                anchor,
-                request: recorded,
-                verdict,
-            }) if anchor == anchor_id && recorded == request => verdict,
-            Some(Receipt::Expired { anchor }) if anchor == anchor_id => Verdict::Ended,
-            _ => Verdict::Unknown,
+    /// The verdict for a done whose attach this anchor no longer holds, and
+    /// whether the done commits: only a done that commits may drop its
+    /// reference. A retry or a conflicting request changes nothing. The
+    /// first done after an expiry commits, and its receipt is kept for a full
+    /// window from now. A done with no record commits, so a complete chunk
+    /// read drops its reference after its receipt is gone.
+    fn replay(
+        &self,
+        handle: &DataHandle,
+        attach_id: HoldId,
+        request: DoneRequest,
+        now: Instant,
+    ) -> (Verdict, bool) {
+        let found = match self.receipts.map.get_mut(&attach_id) {
+            None => Replay::Absent,
+            Some(receipt) if !receipt.names(handle) => Replay::Conflict,
+            Some(mut receipt) => match receipt.done {
+                Some((recorded, verdict)) if recorded == request => Replay::Retry(verdict),
+                Some(_) => Replay::Conflict,
+                // In the same step that read it, so two dones that race
+                // cannot both commit.
+                None => {
+                    receipt.done = Some((request, Verdict::Ended));
+                    receipt.evict_at = self.evict_at(now);
+                    Replay::Expired
+                }
+            },
+        };
+        match found {
+            Replay::Retry(verdict) => (verdict, false),
+            Replay::Conflict => (Verdict::Unknown, false),
+            Replay::Expired => {
+                self.receipts
+                    .queue
+                    .lock()
+                    .push_back((self.evict_at(now), attach_id));
+                (Verdict::Ended, true)
+            }
+            Replay::Absent => (Verdict::Unknown, true),
         }
     }
 
-    /// Write a receipt. Called with the anchor's entry held, or inside the
-    /// free that removes it, which is the lock order the module docs give.
-    fn record_receipt(&self, attach_id: HoldId, receipt: Receipt, now: Instant) {
-        self.receipts.map.insert(attach_id, receipt);
-        let evict_at = now.checked_add(self.receipt_window).unwrap_or(now);
+    /// When a receipt written at `now` goes.
+    fn evict_at(&self, now: Instant) -> Instant {
+        now.checked_add(self.receipt_window).unwrap_or(now)
+    }
+
+    /// Write a receipt for the attach on `handle`: its committed done, or
+    /// `None` for an expiry. Called with the anchor's entry held, or inside
+    /// the free that removes it, which is the lock order the module docs
+    /// give.
+    fn record_receipt(
+        &self,
+        attach_id: HoldId,
+        handle: &DataHandle,
+        done: Option<(DoneRequest, Verdict)>,
+        now: Instant,
+    ) {
+        let evict_at = self.evict_at(now);
+        self.receipts.map.insert(
+            attach_id,
+            Receipt {
+                anchor: handle.id(),
+                len: handle.len(),
+                done,
+                evict_at,
+            },
+        );
         self.receipts.queue.lock().push_back((evict_at, attach_id));
     }
 
@@ -615,9 +681,10 @@ impl DataStore {
                 if !anchor.is_dead(now) {
                     return false;
                 }
+                let handle = DataHandle::new(self.owner(), id, anchor.len);
                 for (&attach_id, attach) in &anchor.attaches {
                     if attach.rdma {
-                        self.record_receipt(attach_id, Receipt::Expired { anchor: id }, now);
+                        self.record_receipt(attach_id, &handle, None, now);
                     }
                 }
                 true
@@ -647,8 +714,9 @@ impl DataStore {
                 let Some(mut anchor) = self.anchors.get_mut(&key.anchor) else {
                     continue;
                 };
+                let handle = DataHandle::new(self.owner(), key.anchor, anchor.len);
                 for attach_id in anchor.prune(now) {
-                    self.record_receipt(attach_id, Receipt::Expired { anchor: key.anchor }, now);
+                    self.record_receipt(attach_id, &handle, None, now);
                 }
                 if let Some(deadline) = anchor.deadline_of(key.hold) {
                     later.push((key, deadline));
@@ -676,10 +744,15 @@ impl DataStore {
             }
             due
         };
-        for id in &due {
-            self.receipts.map.remove(id);
-        }
-        due.len()
+        // A receipt a later done moved has a later entry of its own.
+        due.iter()
+            .filter(|id| {
+                self.receipts
+                    .map
+                    .remove_if(id, |_, receipt| receipt.evict_at <= now)
+                    .is_some()
+            })
+            .count()
     }
 
     /// Whether a hold deadline or a receipt is waiting for a sweep.

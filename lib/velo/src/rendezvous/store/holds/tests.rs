@@ -236,9 +236,11 @@ fn a_retried_done_gets_the_recorded_verdict() {
     );
 }
 
+/// A done that conflicts with the committed one changes nothing. A read
+/// that was abandoned kept its reference. A later `Chunks` done for the same
+/// attach got `Unknown`, and it still dropped the reference it named.
 #[test]
-#[ignore = "a conflicting chunk completion still releases its reference"]
-fn review_a_conflicting_done_preserves_the_reference() {
+fn a_conflicting_done_changes_nothing() {
     let store = store();
     let handle = stage(&store, 1);
     let (reference, _) = store.add_ref(&handle, ATTACH * 6).unwrap();
@@ -588,9 +590,13 @@ fn an_abandoned_read_keeps_its_reference() {
     assert_eq!(store.ref_count(handle.id()), 1);
 }
 
+/// The first done after an expiry commits, and its answer is kept for a
+/// full receipt window from that done. The answer came from the expiry's
+/// record, which went one window after the sweep. A retry inside the window
+/// the grant stated then got `Unknown`. The expiry's own queue entry must not
+/// evict the receipt the done moved.
 #[test]
-#[ignore = "a swept attach keeps its old eviction time after the first done"]
-fn review_a_late_done_gets_a_full_receipt_window() {
+fn a_late_done_keeps_its_answer_for_a_full_window() {
     let store = store();
     let handle = stage(&store, 1);
     let attach = terms(true);
@@ -684,9 +690,11 @@ fn every_hold_call_refuses_another_instances_handle() {
     ));
 }
 
+/// A receipt answers only for the handle its attach was for, length too. A
+/// done with the anchor's id and another length replayed the committed
+/// verdict.
 #[test]
-#[ignore = "receipt replay ignores the length in the original handle"]
-fn review_receipt_replay_checks_the_original_handle_length() {
+fn a_receipt_does_not_answer_for_another_length() {
     let store = store();
     let handle = stage(&store, 1);
     let attach = terms(true);
