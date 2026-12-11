@@ -486,8 +486,7 @@ impl DataStore {
                     if attach.deadline <= now {
                         return None;
                     }
-                    let target = now.checked_add(attach.timeout)?;
-                    attach.deadline = attach.deadline.max(self.bound(target));
+                    self.extend(attach, now);
                     Some(())
                 })
                 .is_some();
@@ -498,8 +497,9 @@ impl DataStore {
         ended
     }
 
-    /// Serve chunk `index` of a live attach: check the attach, move its
-    /// deadline out, and hold the body for the copy.
+    /// Serve chunk `index` of a live attach: check the attach and the range,
+    /// move the deadline out, and hold the body for the copy. A refused pull
+    /// moves no deadline.
     pub(crate) fn chunk(
         &self,
         handle: &DataHandle,
@@ -515,9 +515,6 @@ impl DataStore {
         if attach.deadline <= now {
             return Err(ended);
         }
-        if let Some(target) = now.checked_add(attach.timeout) {
-            attach.deadline = attach.deadline.max(self.bound(target));
-        }
         let size = u64::from(attach.chunk_size);
         let offset = u64::from(index)
             .checked_mul(size)
@@ -526,6 +523,7 @@ impl DataStore {
                 handle: *handle,
                 index,
             })?;
+        self.extend(attach, now);
         let chunk = size.min(len - offset);
         Ok(ChunkHold {
             body,
@@ -696,6 +694,20 @@ impl DataStore {
         freed
     }
 
+    /// Move a live attach's deadline to `now` plus its timeout, never
+    /// earlier. Once the shutdown cutoff is set, a renewal or a pull moves no
+    /// deadline, so the bounded drain only waits for reads that were already
+    /// due to end.
+    fn extend(&self, attach: &mut Attach, now: Instant) {
+        if self.cutoff.get().is_some() {
+            return;
+        }
+        if let Some(target) = now.checked_add(attach.timeout) {
+            // A cutoff set since the check above still caps it.
+            attach.deadline = attach.deadline.max(self.bound(target));
+        }
+    }
+
     /// A deadline, no later than the shutdown cutoff once one is set.
     fn bound(&self, at: Instant) -> Instant {
         match self.cutoff.get() {
@@ -760,8 +772,9 @@ impl DataStore {
         !self.hold_wheel.is_empty() || !self.receipts.queue.lock().is_empty()
     }
 
-    /// Set the shutdown cutoff. From here no deadline moves past it. A
-    /// second call changes nothing.
+    /// Set the shutdown cutoff. From here a renewal or a pull moves no
+    /// deadline, and a new attach ends by the cutoff. A second call changes
+    /// nothing.
     pub(crate) fn set_cutoff(&self, at: Instant) {
         let _ = self.cutoff.set(at);
     }

@@ -449,9 +449,11 @@ fn a_chunk_pull_renews_its_attach_and_stops_at_the_deadline() {
     ));
 }
 
+/// A pull past the end is refused and moves no deadline. It renewed the
+/// attach before it checked the range, so a reader that asked for a chunk
+/// that does not exist kept its attach alive.
 #[test]
-#[ignore = "a refused chunk currently moves the attach deadline"]
-fn review_a_refused_chunk_does_not_renew_the_attach() {
+fn a_refused_chunk_does_not_renew_the_attach() {
     let store = store();
     let handle = stage(&store, 1);
     let attach = terms(false);
@@ -761,9 +763,12 @@ fn no_deadline_moves_past_the_shutdown_cutoff() {
     ));
 }
 
+/// Once the bounded drain has begun, a renewal and a pull keep an attach
+/// live until its own deadline, and move that deadline no further. Both
+/// still extended the attach up to the cutoff, which made the drain wait for
+/// reads that would have ended sooner.
 #[test]
-#[ignore = "pulls and renewals still extend deadlines during the bounded drain"]
-fn review_the_bounded_drain_freezes_existing_attach_deadlines() {
+fn the_bounded_drain_freezes_existing_attach_deadlines() {
     let store = store();
     let handle = stage(&store, 1);
     let pulled = terms(false);

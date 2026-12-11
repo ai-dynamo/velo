@@ -453,8 +453,8 @@ pub struct DataStore {
     hold_wheel: DeadlineWheel<holds::HoldKey>,
     /// The owner's clock for holds.
     clock: holds::Clock,
-    /// Set when shutdown starts its bounded drain. No hold deadline moves
-    /// past it.
+    /// Set when shutdown starts its bounded drain. From then on no renewal
+    /// or pull moves a deadline, and a new attach ends by it.
     cutoff: std::sync::OnceLock<Instant>,
     /// Runs inside `register_body`, between its two inserts, so a test can
     /// put a sweep in that window.
