@@ -472,6 +472,9 @@ pub struct DataStore {
     /// Lease ids the sweeps took from the wheel.
     #[cfg(test)]
     wheel_reads: AtomicU64,
+    /// Anchor entries the hold sweeps took.
+    #[cfg(test)]
+    hold_sweep_entries: AtomicU64,
     /// Warnings the sweeps logged about reaps.
     #[cfg(test)]
     reap_warnings: AtomicU64,
@@ -549,6 +552,8 @@ impl DataStore {
             between_take_and_reap: std::sync::OnceLock::new(),
             #[cfg(test)]
             wheel_reads: AtomicU64::new(0),
+            #[cfg(test)]
+            hold_sweep_entries: AtomicU64::new(0),
             #[cfg(test)]
             reap_warnings: AtomicU64::new(0),
             #[cfg(test)]
@@ -1051,6 +1056,12 @@ impl DataStore {
     #[cfg(test)]
     pub(crate) fn wheel_reads(&self) -> u64 {
         self.wheel_reads.load(Ordering::Relaxed)
+    }
+
+    /// Anchor entries the hold sweeps took.
+    #[cfg(test)]
+    pub(crate) fn hold_sweep_entries(&self) -> u64 {
+        self.hold_sweep_entries.load(Ordering::Relaxed)
     }
 
     /// Warnings the sweeps have logged about reaps so far.

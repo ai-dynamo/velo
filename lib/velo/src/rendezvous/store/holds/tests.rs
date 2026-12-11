@@ -405,6 +405,37 @@ fn review_an_idle_store_forgets_released_reference_deadlines() {
     );
 }
 
+/// A sweep takes each anchor's entry once, however many of its keys are
+/// due, and looks up only the hold each key names. Every key took the entry
+/// and scanned all of the anchor's holds, so 128 due attaches next to 128
+/// live references took 3.41 times the instructions of 64 and 64. An anchor
+/// read by many readers has a key for each attach that ended, so a busy
+/// anchor paid that under its shard lock.
+#[test]
+fn a_sweep_takes_each_anchor_once() {
+    let store = store();
+    let busy = stage(&store, 1);
+    for _ in 0..64 {
+        store.add_ref(&busy, ATTACH * 100).unwrap();
+        store.attach(&busy, terms(true)).unwrap();
+    }
+    let quiet = stage(&store, 1);
+    for _ in 0..3 {
+        store.attach(&quiet, terms(false)).unwrap();
+    }
+    store.clock().advance(ATTACH + MS);
+    sweep(&store);
+    assert_eq!(store.hold_sweep_entries(), 2, "one entry per anchor");
+    assert_eq!(store.attach_count(busy.id()), 0);
+    assert_eq!(store.ref_count(busy.id()), 64);
+    assert_eq!(store.attach_count(quiet.id()), 0);
+    assert_eq!(
+        store.receipt_count(),
+        64,
+        "each arena attach left a receipt"
+    );
+}
+
 /// The owner's own reference has no deadline.
 #[test]
 fn the_owner_reference_has_no_deadline() {

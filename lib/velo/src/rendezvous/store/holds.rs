@@ -146,29 +146,36 @@ impl Anchor {
         !self.has_live_ref(now) && self.attaches.values().all(|a| a.deadline <= now)
     }
 
-    fn deadline_of(&self, hold: HoldId) -> Option<Instant> {
-        self.attaches
-            .get(&hold)
-            .map(|a| a.deadline)
-            .or_else(|| self.refs.get(&hold).copied())
-    }
-
-    /// Remove every hold whose deadline has passed. Returns the lapsed
-    /// attaches that carry a receipt.
-    fn prune(&mut self, now: Instant) -> Vec<HoldId> {
-        self.refs.retain(|_, deadline| *deadline > now);
-        let mut lapsed = Vec::new();
-        self.attaches.retain(|id, attach| {
+    /// End `hold` if its deadline has passed at `now`. Looks at that hold
+    /// only.
+    fn end_if_due(&mut self, hold: HoldId, now: Instant) -> Due {
+        if let Some(attach) = self.attaches.get(&hold) {
             if attach.deadline > now {
-                return true;
+                return Due::Later(attach.deadline);
             }
-            if attach.rdma {
-                lapsed.push(*id);
+            let receipt = attach.rdma;
+            self.attaches.remove(&hold);
+            return Due::Ended { receipt };
+        }
+        match self.refs.get(&hold) {
+            Some(&deadline) if deadline > now => Due::Later(deadline),
+            Some(_) => {
+                self.refs.remove(&hold);
+                Due::Ended { receipt: false }
             }
-            false
-        });
-        lapsed
+            None => Due::Gone,
+        }
     }
+}
+
+/// What the sweep found for one due key.
+enum Due {
+    /// The hold lives on: renewed since its key was filed.
+    Later(Instant),
+    /// The hold ended now. An arena attach leaves a receipt.
+    Ended { receipt: bool },
+    /// A done, a release or an earlier key already ended it.
+    Gone,
 }
 
 /// What a reader's done asked for. A retry must ask for the same thing.
@@ -730,23 +737,47 @@ impl DataStore {
 
     /// End every hold whose deadline has passed at `now`, and free the
     /// anchors left with no hold.
+    ///
+    /// Every hold has a key of its own, due no later than its deadline, so
+    /// each lapsed hold is ended by its own key. A key costs one lookup, and
+    /// the sweep takes each anchor's entry once. It never scans an anchor's
+    /// other holds: a busy anchor has a key for each attach that ended, and a
+    /// scan per key made the sweep quadratic in them.
     pub(crate) fn sweep_holds(&self, now: Instant) -> HoldSweep {
         let mut sweep = HoldSweep::default();
-        let mut later = Vec::new();
+        let mut due: HashMap<AnchorId, Vec<HoldId>> = HashMap::new();
         for key in self.hold_wheel.take_due(now).into_values().flatten() {
+            due.entry(key.anchor).or_default().push(key.hold);
+        }
+        let mut later = Vec::new();
+        for (anchor_id, holds) in due {
             {
-                let Some(mut anchor) = self.anchors.get_mut(&key.anchor) else {
+                let Some(mut anchor) = self.anchors.get_mut(&anchor_id) else {
                     continue;
                 };
-                let handle = DataHandle::new(self.owner(), key.anchor, anchor.len);
-                for attach_id in anchor.prune(now) {
-                    self.record_receipt(attach_id, &handle, None, now);
-                }
-                if let Some(deadline) = anchor.deadline_of(key.hold) {
-                    later.push((key, deadline));
+                #[cfg(test)]
+                self.hold_sweep_entries
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let handle = DataHandle::new(self.owner(), anchor_id, anchor.len);
+                for hold in holds {
+                    match anchor.end_if_due(hold, now) {
+                        Due::Later(deadline) => {
+                            later.push((
+                                HoldKey {
+                                    anchor: anchor_id,
+                                    hold,
+                                },
+                                deadline,
+                            ));
+                        }
+                        Due::Ended { receipt: true } => {
+                            self.record_receipt(hold, &handle, None, now);
+                        }
+                        Due::Ended { receipt: false } | Due::Gone => {}
+                    }
                 }
             }
-            if self.free_if_dead(key.anchor) {
+            if self.free_if_dead(anchor_id) {
                 sweep.freed += 1;
             }
         }
