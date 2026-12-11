@@ -405,6 +405,40 @@ async fn review_a_retried_shutdown_respects_the_shorter_drain_budget() {
     assert!(completed, "the zero-budget retry waited for the handoff");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "review: refusing new attaches loses a still-live handoff from TakeError"]
+async fn review_a_take_refused_by_shutdown_gives_its_live_reference_back() {
+    let (owner, reader) = pair(None).await;
+    let anchor = owner.data_anchor(Bytes::from_static(b"held"));
+    let handle = anchor.handle();
+    let owned = anchor.hand_off(Duration::from_secs(600));
+    let id = owned.ref_id();
+    drop(anchor);
+
+    let gate = Gate::default();
+    store(&owner).on_drain_quiet({
+        let gate = gate.clone();
+        move |store| {
+            if store.attaches_closed() {
+                gate.wait();
+            }
+        }
+    });
+    let shutdown = shut_down(&owner, ShutdownPolicy::WaitForever);
+    assert!(wait_until(T, || gate.reached()).await);
+    let failure = reader.take(owned).timeout(T).bytes().await.unwrap_err();
+    let still_held = store(&owner).holds_ref(handle.id(), id);
+    gate.open();
+    tokio::time::timeout(T, shutdown).await.unwrap().unwrap();
+
+    assert!(still_held, "refusing admission must preserve the handoff");
+    assert!(
+        failure.owned.is_some(),
+        "the owner still holds this reference but the reader lost it on {:?}",
+        failure.error
+    );
+}
+
 /// A handler in flight does not hold a bounded drain past its cutoff.
 ///
 /// The drain finds no live hold and waits for the handlers in flight, and
