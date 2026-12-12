@@ -589,8 +589,10 @@ the clock, wait for work in flight that reads it.
   lets go (`lib/velo/src/rendezvous/store.rs`).
 - The shutdown cutoff reads the same clock. A test that held each pull
   400 ms against a 1 s budget failed when the next pull came after the
-  cutoff. `a_bounded_shutdown_serves_a_read_until_its_cutoff` now holds the
-  pulls at gates and moves the clock past the cutoff
+  cutoff. Another slept 600 ms of a 1 s budget, which left the rest of the
+  test 400 ms. `a_bounded_shutdown_serves_a_read_until_its_cutoff` and
+  `an_attach_near_the_cutoff_does_not_hold_the_drain_past_it` now hold the
+  pulls at gates and move the clock past the cutoff
   (`lib/velo/src/rendezvous/shutdown_tests.rs`).
 
 **Failure.** On the real clock a stall ends a timer inside the check. UCX

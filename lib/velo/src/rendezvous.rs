@@ -852,8 +852,9 @@ impl RendezvousManager {
                 .await?),
             Err(miss) => Err(miss),
         };
-        // A named transfer to an owner nobody can find still goes: its
-        // attach reports the miss, as it always has.
+        // With no discovery, a named transfer to an owner this node does not
+        // hold still goes, and its attach reports the miss. With discovery,
+        // a failed lookup has already returned its error.
         if let Some(key) = named {
             return self.named_route(key);
         }
