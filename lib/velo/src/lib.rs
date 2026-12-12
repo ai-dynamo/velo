@@ -16,7 +16,7 @@ use std::sync::Arc;
 use crate::discovery::PeerDiscovery;
 use crate::messenger::MessengerParts;
 use crate::observability::VeloMetrics;
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 use crate::rendezvous::rdma::RdmaError;
 use anyhow::Result;
 
@@ -107,9 +107,9 @@ pub use crate::rendezvous::handle::{DataHandle, ParseHandleError};
 pub use crate::rendezvous::read::{Get, Take, TakeError};
 pub use crate::rendezvous::reader::ReadError;
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 pub use crate::rendezvous::read::WriteIntoError;
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 pub use crate::rendezvous::write::PinnedWriter;
 
 /// Configuration for TCP streaming transport.
@@ -181,7 +181,7 @@ impl Default for GrpcConfig {
 ///   Pass `None` to bind on `0.0.0.0:0`, or provide a [`TcpConfig`] for an
 ///   explicit single-interface bind.
 ///
-/// - [`StreamConfig::Grpc`]: gRPC-based streaming, under the `grpc-stream`
+/// - `StreamConfig::Grpc` provides gRPC-based streaming, under the `grpc-stream`
 ///   key. Only available when the `grpc` feature is enabled. Same
 ///   advertise-and-select semantics as `Tcp`.
 #[derive(Debug, Clone)]
@@ -254,9 +254,8 @@ struct VeloInner {
     anchor_manager: Arc<crate::streaming::AnchorManager>,
     rendezvous_manager: Arc<crate::rendezvous::RendezvousManager>,
     stream_owner: StreamOwner,
-    /// RDMA registration layer, present only when a UCX transport was added
-    /// through [`VeloBuilder::add_ucx_transport`].
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    /// The selected provider and its one registered arena.
+    #[cfg(velo_rdma)]
     rdma: Option<Arc<crate::rendezvous::rdma::RdmaRegistry>>,
     /// Serialises the messenger half of [`shutdown`](Velo::shutdown).
     ///
@@ -340,11 +339,13 @@ pub struct VeloBuilder {
     /// (D10) — so the builder simply remembers what it was handed.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     ucx_transport: Option<Arc<crate::transports::ucx::UcxTransport>>,
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(all(target_os = "linux", feature = "nixl"))]
+    nixl_rdma: bool,
+    #[cfg(velo_rdma)]
     rdma_config: Option<crate::rendezvous::rdma::RdmaConfig>,
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     rdma_arena_bytes: Option<u64>,
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     rdma_bounce: crate::rendezvous::rdma::BounceSettings,
     /// The staging threshold in place of the default, for tests.
     #[cfg(test)]
@@ -376,11 +377,13 @@ impl VeloBuilder {
             staged_fetch_timeout: None,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             ucx_transport: None,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(all(target_os = "linux", feature = "nixl"))]
+            nixl_rdma: false,
+            #[cfg(velo_rdma)]
             rdma_config: None,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             rdma_arena_bytes: None,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             rdma_bounce: Default::default(),
             #[cfg(test)]
             staging_threshold: None,
@@ -417,7 +420,7 @@ impl VeloBuilder {
     /// Registers the transport exactly as [`add_transport`](Self::add_transport)
     /// would, and additionally keeps the concrete handle so
     /// [`build`](Self::build) can construct an
-    /// [`RdmaRegistry`](crate::rendezvous::rdma::RdmaRegistry) over its RMA
+    /// RDMA registry over its RMA
     /// endpoint. Adding the same transport through `add_transport` instead
     /// leaves messaging fully working and the RDMA registration APIs
     /// unavailable, which is a legitimate configuration.
@@ -432,10 +435,26 @@ impl VeloBuilder {
         self.add_transport(transport)
     }
 
+    /// Use NIXL's UCX plugin for host-memory rendezvous reads.
+    ///
+    /// Add a messenger transport separately with [`add_transport`](Self::add_transport).
+    /// A named send stays on its named transport. Only unnamed reads can use NIXL.
+    /// Build without the `ucx` feature. Otherwise `build` fails before starting
+    /// any transport, since the UCX transport already links its own UCX.
+    ///
+    /// The first arena registration loads `libnixl_capi.so` from `NIXL_PREFIX`,
+    /// an active Python wheel or the system loader. A failed registration
+    /// logs a warning and leaves the instance on the chunked path. Check
+    /// [`Velo::rdma_registered_bytes`] if an arena is required.
+    #[cfg(all(target_os = "linux", feature = "nixl"))]
+    pub fn nixl_rdma(mut self) -> Self {
+        self.nixl_rdma = true;
+        self
+    }
+
     /// Tune the RDMA registration layer: the arena size, the
-    /// registered-bytes budget, and the rendezvous policy. Ignored without a
-    /// UCX transport.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    /// registered-bytes budget, and the rendezvous policy. Ignored without an RDMA provider.
+    #[cfg(velo_rdma)]
     pub fn rdma_config(mut self, config: crate::rendezvous::rdma::RdmaConfig) -> Self {
         self.rdma_config = Some(config);
         self
@@ -447,8 +466,8 @@ impl VeloBuilder {
     /// Takes precedence over
     /// [`RdmaPoolConfig::arena_bytes`](crate::rendezvous::rdma::RdmaPoolConfig::arena_bytes)
     /// in [`rdma_config`](Self::rdma_config), whichever is called first.
-    /// Ignored without a UCX transport.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    /// Ignored without an RDMA provider.
+    #[cfg(velo_rdma)]
     pub fn rdma_arena_bytes(mut self, bytes: u64) -> Self {
         self.rdma_arena_bytes = Some(bytes);
         self
@@ -459,8 +478,8 @@ impl VeloBuilder {
     ///
     /// A payload that does not fit the arena of its owner or of its reader
     /// moves by RDMA through bounce buffers, one chunk of this size at a
-    /// time. `build` fails on another size. Ignored without a UCX transport.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    /// time. `build` fails on another size. Ignored without an RDMA provider.
+    #[cfg(velo_rdma)]
     pub fn rdma_bounce_buffer_bytes(mut self, bytes: u64) -> Self {
         self.rdma_bounce.buffer_bytes = Some(bytes);
         self
@@ -471,8 +490,8 @@ impl VeloBuilder {
     ///
     /// Zero turns bounce buffers off, and keeps no reserve: a payload that
     /// does not fit an arena then moves by chunks over the messenger.
-    /// `build` fails above 3. Ignored without a UCX transport.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    /// `build` fails above 3. Ignored without an RDMA provider.
+    #[cfg(velo_rdma)]
     pub fn rdma_bounce_buffers(mut self, count: usize) -> Self {
         self.rdma_bounce.buffers = Some(count);
         self
@@ -485,8 +504,8 @@ impl VeloBuilder {
     /// arena's one registration, counts against the registered-bytes
     /// budget, and counts in the arena's gauges. The reserve is cut when the
     /// arena is mapped and kept for bounce buffers alone. An arena of zero
-    /// keeps no reserve. Ignored without a UCX transport.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    /// keeps no reserve. Ignored without an RDMA provider.
+    #[cfg(velo_rdma)]
     pub fn rdma_bounce_reserve_bytes(mut self, bytes: u64) -> Self {
         self.rdma_bounce.reserve_bytes = Some(bytes);
         self
@@ -497,8 +516,8 @@ impl VeloBuilder {
     ///
     /// While every reserve buffer is held, a bounce buffer is cut from the
     /// arena's free space, and given back to it after the transfer. Zero
-    /// keeps bounce buffers to the reserve. Ignored without a UCX transport.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    /// keeps bounce buffers to the reserve. Ignored without an RDMA provider.
+    #[cfg(velo_rdma)]
     pub fn rdma_bounce_temporary_bytes(mut self, bytes: u64) -> Self {
         self.rdma_bounce.temporary_bytes = Some(bytes);
         self
@@ -732,10 +751,15 @@ impl VeloBuilder {
             !self.mux_only || self.stream_config.is_none(),
             "mux_only cannot be combined with stream_config or stream_bind_addr"
         );
+        #[cfg(all(target_os = "linux", feature = "ucx", feature = "nixl"))]
+        anyhow::ensure!(
+            !self.nixl_rdma,
+            "nixl_rdma requires a build without the ucx feature to avoid loading UCX twice"
+        );
         self.reservation_config.validate()?;
         // Checked before any transport starts, so a bad setting leaves
         // nothing running.
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         let bounce = crate::rendezvous::rdma::BounceConfig::from_settings(self.rdma_bounce)?;
         let mode = if self.mux_only {
             StreamMode::MuxOnly
@@ -806,10 +830,10 @@ impl VeloBuilder {
         // transport through this observer, and `_hello` carries the stream
         // endpoint, so a peer that learns this node by `_hello` can attach.
         let backend = messenger.backend();
-        backend.set_advertised_peer_info(crate::streaming::peer_table::complete_peer_info(
+        let advertised = crate::streaming::peer_table::complete_peer_info(
             messenger.peer_info(),
             stream_transport.as_ref(),
-        ))?;
+        );
         // Built here so its reader's arena cache can follow the peer table
         // from the start. Its handlers are registered below.
         let rendezvous_manager = Arc::new(crate::rendezvous::RendezvousManager::build(
@@ -818,14 +842,65 @@ impl VeloBuilder {
             self.hold_timeouts,
         ));
         #[cfg_attr(
-            not(all(target_os = "linux", feature = "ucx")),
+            not(velo_rdma),
             expect(unused_mut, reason = "only the RDMA reader adds an observer")
         )]
         let mut observers: Vec<Arc<dyn crate::transports::PeerTableObserver>> = vec![Arc::new(
             crate::streaming::peer_table::StreamPeerTable::new(Arc::downgrade(&stream_transport)),
         )];
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         observers.push(Arc::clone(rendezvous_manager.arena_cache()) as _);
+        // The transports are live now. An independent provider advertises
+        // its incarnation only after its arena has registered.
+        #[cfg(all(velo_rdma, not(feature = "ucx")))]
+        let nixl = self
+            .nixl_rdma
+            .then(|| crate::rendezvous::rdma::nixl::NixlBackend::new(messenger.instance_id()));
+        #[cfg(velo_rdma)]
+        let rdma = {
+            use crate::rendezvous::rdma::{RdmaBackend, RdmaRegistry};
+
+            #[cfg(feature = "ucx")]
+            let provider = self.ucx_transport.as_ref().map(|transport| {
+                let backend = crate::rendezvous::rdma::UcxBackend::new(transport.rdma_endpoint());
+                (backend as Arc<dyn RdmaBackend>, Some(transport.key()))
+            });
+            #[cfg(not(feature = "ucx"))]
+            let provider = nixl
+                .as_ref()
+                .map(|backend| (backend.clone() as Arc<dyn RdmaBackend>, None));
+            if let Some((backend, transport)) = provider {
+                let mut config = self.rdma_config.unwrap_or_default();
+                if let Some(bytes) = self.rdma_arena_bytes {
+                    config.pool.arena_bytes = bytes;
+                }
+                if rdma_rendezvous_disabled_by_env() {
+                    tracing::info!("VELO_RDMA_RENDEZVOUS_DISABLE is set: reads use chunks");
+                    config.rendezvous.enabled = false;
+                }
+                let registry = Arc::new(
+                    RdmaRegistry::new(backend, &config.pool, bounce, self.metrics.clone()).await,
+                );
+                rendezvous_manager.set_rdma_context(
+                    Arc::clone(&registry),
+                    config.rendezvous,
+                    transport,
+                )?;
+                Some(registry)
+            } else {
+                None
+            }
+        };
+        #[cfg(all(velo_rdma, not(feature = "ucx")))]
+        let advertised =
+            if let Some(nixl) = nixl.filter(|_| rdma.as_ref().is_some_and(|r| r.has_arena())) {
+                let peer = nixl.advertise(advertised)?;
+                observers.push(nixl);
+                peer
+            } else {
+                advertised
+            };
+        backend.set_advertised_peer_info(advertised)?;
         backend.set_peer_observer(Arc::new(crate::transports::PeerObservers(observers)))?;
         let mut registry = std::collections::HashMap::new();
         registry.insert(
@@ -884,59 +959,6 @@ impl VeloBuilder {
         });
         messenger.set_large_payload_support(stager, resolver);
 
-        // Build the RDMA registration layer, if a UCX transport was
-        // added through `add_ucx_transport`.
-        //
-        // Ordering: `MessengerParts::build` above has already called
-        // `Transport::start` on every transport (`transports.rs`), so the RMA
-        // endpoint this wraps is live. Constructing it earlier would not be
-        // unsound — `RdmaEndpoint` is two `Arc`s and answers `NotStarted` until
-        // the transport marks itself started — but it would let a registration
-        // fail for a reason that reads like a bug.
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
-        let rdma = match self.ucx_transport.as_ref() {
-            Some(transport) => {
-                let mut config = self.rdma_config.clone().unwrap_or_default();
-                if let Some(bytes) = self.rdma_arena_bytes {
-                    config.pool.arena_bytes = bytes;
-                }
-                // The kill switch (D6), read once at build. An environment
-                // variable rather than only a config field so a rollback is a
-                // restart rather than a rebuild, and applied here rather than
-                // at each decision point so one process cannot answer half its
-                // acquires one way and half the other.
-                if rdma_rendezvous_disabled_by_env() {
-                    tracing::info!(
-                        "VELO_RDMA_RENDEZVOUS_DISABLE is set: the rendezvous RDMA path is off. \
-                         Staged data is still readable — every slot answers the chunked path."
-                    );
-                    config.rendezvous.enabled = false;
-                }
-                let rendezvous_config = config.rendezvous.clone();
-                // Maps and registers the arena. A failure warns and leaves the
-                // instance without one: it stages on the heap and reads chunked.
-                let registry = Arc::new(
-                    crate::rendezvous::rdma::RdmaRegistry::new(
-                        crate::rendezvous::rdma::UcxBackend::new(transport.rdma_endpoint()),
-                        &config.pool,
-                        bounce,
-                        self.metrics.clone(),
-                    )
-                    .await,
-                );
-                // Hand the rendezvous manager the registry it was built too
-                // early to be given: the registry wraps an RMA endpoint on a
-                // transport that has to have started first.
-                rendezvous_manager.set_rdma_context(
-                    Arc::clone(&registry),
-                    rendezvous_config,
-                    transport.key(),
-                )?;
-                Some(registry)
-            }
-            None => None,
-        };
-
         // Assemble Velo
         Ok(Velo {
             inner: Arc::new(VeloInner {
@@ -947,7 +969,7 @@ impl VeloBuilder {
                 },
                 anchor_manager,
                 rendezvous_manager,
-                #[cfg(all(target_os = "linux", feature = "ucx"))]
+                #[cfg(velo_rdma)]
                 rdma,
                 shutdown: ShutdownOnce {
                     lock: tokio::sync::Mutex::new(()),
@@ -966,7 +988,7 @@ impl Default for VeloBuilder {
 
 /// Whether `VELO_RDMA_RENDEZVOUS_DISABLE` asks for the rendezvous RDMA path to
 /// be switched off (D6). Parsed by [`kill_switch_set`].
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 fn rdma_rendezvous_disabled_by_env() -> bool {
     kill_switch_set(
         std::env::var("VELO_RDMA_RENDEZVOUS_DISABLE")
@@ -1124,17 +1146,16 @@ impl Velo {
         // A read between two pulls has no handler in flight, and a large
         // message sent just before this call has no reader yet. Wait for
         // both, then stop the hold sweep. The arena stays registered until
-        // transport teardown destroys the UCX worker.
+        // the provider stops its worker at teardown.
         rendezvous.drain(backend.shutdown_state()).await;
         rendezvous.shutdown();
         backend.finish_shutdown().await;
 
-        // Teardown has returned: the progress thread destroyed the worker and
-        // then deregistered the arena. The charge goes back if the backend
-        // confirms it holds no registration.
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        // A provider with no messenger transport owns its own worker.
+        // Give back the charge only after it confirms deregistration.
+        #[cfg(velo_rdma)]
         if let Some(rdma) = &self.inner.rdma {
-            rdma.note_teardown();
+            rdma.shutdown().await;
         }
 
         self.inner
@@ -1231,6 +1252,16 @@ impl Velo {
     /// destroyed worker serves no GET. This order was checked over
     /// `UCX_TLS=tcp`.
     ///
+    /// NIXL keeps the same drain. After the messenger stops, its worker
+    /// waits for each READ it posted to end, because NIXL 1.6.0 cannot
+    /// abort one. Then it closes its connections, deregisters the arena,
+    /// destroys the agent and gives back the destination holds. Shutdown
+    /// waits up to 5 s for this. After that the arena closes, its budget
+    /// charge stays until the worker finishes, and shutdown goes on. NIXL
+    /// itself deregisters the arena before it stops its UCX worker. See
+    /// the book's Limitations appendix for what that means for a peer's
+    /// late GET.
+    ///
     /// A draining owner answers new attaches with chunks. The pages stay
     /// mapped until the last [`PinnedBuf`](crate::rendezvous::rdma::PinnedBuf)
     /// cut from them is dropped, so a buffer held across shutdown stays
@@ -1259,7 +1290,8 @@ impl Velo {
     /// by each transport's own [`Transport::closed`] (QUIC: 2.5 s; TCP and
     /// UDS: their teardown grace, 1 s unless the builder set it, plus 1.5 s),
     /// not by the policy, because cutting it short would discard frames
-    /// already written.
+    /// already written. With NIXL, the wait for its worker comes on top
+    /// too, at most 5 s.
     ///
     /// # Panics
     ///
@@ -1864,7 +1896,7 @@ impl Velo {
     /// # Errors
     ///
     /// When this instance has no arena, or the arena has no room.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub async fn alloc_pinned_writer(&self, len: usize) -> Result<PinnedWriter, RdmaError> {
         self.inner.rendezvous_manager.alloc_pinned_writer(len).await
     }
@@ -2033,19 +2065,19 @@ impl Velo {
     /// [`RdmaTestHook`](crate::rendezvous::RdmaTestHook).
     ///
     /// Exposed for tests only.
-    #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+    #[cfg(all(velo_rdma, feature = "test-helpers"))]
     #[doc(hidden)]
     pub fn arm_rdma_hook(&self, hook: crate::rendezvous::RdmaTestHook) {
         self.inner.rendezvous_manager.arm_rdma_hook(hook);
     }
 
     // -----------------------------------------------------------------------
-    // RDMA registration (ucx only)
+    // RDMA registration
     // -----------------------------------------------------------------------
 
     /// Bytes registered for RDMA: the arena, from build until teardown has
     /// deregistered it.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub fn rdma_registered_bytes(&self) -> u64 {
         self.inner
             .rdma
@@ -2062,11 +2094,7 @@ impl Velo {
     /// looks identical whether the transfer began or never did. The UCX unit
     /// tests read it too, so it is also there in a test build of the library
     /// without `test-helpers`.
-    #[cfg(all(
-        target_os = "linux",
-        feature = "ucx",
-        any(test, feature = "test-helpers")
-    ))]
+    #[cfg(all(velo_rdma, any(test, feature = "test-helpers")))]
     #[doc(hidden)]
     pub fn rdma_in_flight_transfers(&self) -> usize {
         self.inner
@@ -2077,7 +2105,7 @@ impl Velo {
     }
 
     /// The registration layer, for tests that need to observe it directly.
-    #[cfg(all(target_os = "linux", feature = "ucx", test))]
+    #[cfg(all(velo_rdma, test))]
     pub(crate) fn rdma(&self) -> Option<&Arc<crate::rendezvous::rdma::RdmaRegistry>> {
         self.inner.rdma.as_ref()
     }

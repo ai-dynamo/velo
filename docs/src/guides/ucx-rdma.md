@@ -2,6 +2,8 @@
 
 This guide builds velo with the `ucx` feature and wires the UCX transport for the rendezvous RDMA path. It then verifies that the path runs on the NIC you expect. For how the path works, see [Rendezvous and RDMA](../concepts/rendezvous.md).
 
+If your process already uses NIXL, see [Run rendezvous with NIXL](nixl-rdma.md). Enabling the direct `ucx` feature excludes Velo's NIXL loader so Velo uses one UCX implementation per process.
+
 ## What you need
 
 - Linux on x86_64 or aarch64. On other platforms the `ucx` feature builds but adds no transport.

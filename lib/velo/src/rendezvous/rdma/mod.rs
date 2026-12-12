@@ -1,28 +1,29 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 //! RDMA memory registration for `velo::rendezvous`.
 //!
-//! Each instance with a UCX transport maps one [`arena`] when it is built,
-//! registers it once, and cuts [`PinnedBuf`]s out of it. Pinned staging and
-//! RDMA destinations both come from it. A full arena refuses, and the caller
-//! stages on the heap, where reads go chunked.
+//! A provider registers one host arena per instance. Pinned staging,
+//! destinations and bounce buffers share it. Without space for a bounce
+//! buffer a transfer can still use chunks over the messenger.
 //!
-//! Everything is programmed against [`RdmaBackend`] (D12), so a later NIXL or
-//! libfabric provider is another impl. The module is `pub(crate)` except the
-//! configuration, [`PinnedBuf`] and [`RdmaError`], and nothing here touches
-//! `velo-ext` (D10).
+//! The internal `RdmaBackend` trait gives both providers the same
+//! contract. A UCX transport owns its worker. NIXL owns a separate agent
+//! and relies on an ordinary messenger transport for control messages.
+//! A build with direct UCX excludes the NIXL implementation.
 //!
 //! # Teardown owns the deregistration
 //!
-//! The registry never deregisters the arena. The backend holds a reference to
-//! its pages and deregisters them at teardown, after it has destroyed the UCX
-//! worker and before it cleans up the UCX context. A peer's NIC issues the
-//! RDMA GET, so no counter on this side can see it end. A destroyed worker
-//! serves no GET. The same teardown runs for an instance dropped without
-//! `shutdown`. The pages are unmapped when the last local user and the
-//! backend have let go.
+//! Each provider holds the arena's pages through deregistration, even
+//! when the instance drops without `shutdown`. The pages stay mapped until
+//! the provider and the last local [`PinnedBuf`] have let go.
 
 pub(crate) mod arena;
 pub(crate) mod backend;
 pub(crate) mod memory;
+// A build that links UCX directly must never load a second copy via NIXL.
+#[cfg(not(feature = "ucx"))]
+pub(crate) mod nixl;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,7 +34,16 @@ pub use arena::{PinnedBuf, RdmaPoolConfig};
 pub use backend::RdmaError;
 
 pub(crate) use arena::{Arena, Budget, GRANULE, ReserveSpec, TransferHold};
-pub(crate) use backend::{BackendGet, Keepalive, RdmaBackend, UcxBackend};
+#[cfg(feature = "ucx")]
+pub(crate) use backend::UcxBackend;
+pub(crate) use backend::{BackendGet, Keepalive, RdmaBackend};
+
+/// How long `Velo::shutdown` waits for the backend to confirm teardown.
+/// A NIXL teardown waits for each READ in flight, and a READ to a peer
+/// that stopped answering ends only when UCX detects the failure. Over
+/// loopback, a NIXL teardown took under 1 ms, or 17 ms with a 16 MiB READ
+/// to wait for.
+pub(crate) const TEARDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Tuning for the whole registration layer.
 #[derive(Debug, Clone, Default)]
@@ -442,10 +452,36 @@ impl RdmaRegistry {
         Arc::clone(&self.backend)
     }
 
+    pub(crate) fn has_peer(&self, peer: velo_ext::InstanceId) -> bool {
+        self.backend.has_peer(peer)
+    }
+
     /// Whether the backend knows a GET to `peer` is refused. See
     /// [`RdmaBackend::refuses_get`].
     pub(crate) fn refuses_get(&self, peer: velo_ext::InstanceId) -> bool {
         self.backend.refuses_get(peer)
+    }
+
+    /// Stop the backend, then close the arena with
+    /// [`note_teardown`](Self::note_teardown). After [`TEARDOWN_WAIT`] the
+    /// arena closes anyway and keeps its charge. The task that waits for
+    /// the backend gives the charge back when the backend finishes.
+    pub(crate) async fn shutdown(self: &Arc<Self>) {
+        let registry = Arc::clone(self);
+        let mut stopped = tokio::spawn(async move {
+            registry.backend.shutdown().await;
+            registry.note_teardown();
+        });
+        match tokio::time::timeout(TEARDOWN_WAIT, &mut stopped).await {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Ok(Err(_)) => {}
+            Err(_) => tracing::warn!(
+                wait = ?TEARDOWN_WAIT,
+                "rdma: the backend has not confirmed its teardown, so the arena keeps its charge"
+            ),
+        }
+        self.note_teardown();
     }
 
     /// Close the arena after transport teardown, and give its budget charge

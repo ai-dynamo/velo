@@ -13,12 +13,9 @@
 //!
 //! # The arena does not grow, and it is never unmapped early
 //!
-//! A full arena refuses, and the caller stages on the heap, where reads go
-//! chunked. A range is reused as soon as its last holder lets go. The arena
-//! stays registered until the UCX worker is destroyed at teardown, so a GET
-//! that arrives late reads mapped memory. The worker owns the deregistration,
-//! after it has destroyed the worker and before it cleans up the context,
-//! which also covers an instance dropped without `shutdown`.
+//! A full arena refuses, and the caller stages on the heap. A range is
+//! reused as soon as its last holder lets go. The backend deregisters the
+//! arena at teardown, even for an instance dropped without `shutdown`.
 //!
 //! # Bounce buffers
 //!
@@ -509,8 +506,8 @@ impl Drop for Suballoc {
 /// It has no accessors, so it cannot read or write the range, which keeps
 /// [`PinnedBuf`]'s `Deref` pair sound while a hold is outstanding.
 ///
-/// The transfer hands it to the backend with the GET. The UCX worker keeps it
-/// until UCX completes the GET, or until the worker is destroyed, and a
+/// The transfer hands it to the backend with the GET. The worker keeps it
+/// until the GET completes or the worker is destroyed, and a
 /// `ShuttingDown` answer can come before either. So it survives the caller
 /// cancelling and an early answer. Before the GET reaches the worker, it is
 /// in the transfer's task, and a task dropped there has posted nothing.

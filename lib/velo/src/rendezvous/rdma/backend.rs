@@ -3,12 +3,9 @@
 
 //! The backend seam: what the registration layer needs from an RDMA provider.
 //!
-//! [`RdmaBackend`] is the whole of D12. The arena and the registry are written
-//! against this trait, so a later NIXL or libfabric implementation is another
-//! impl, not a reshaping of the layer. Nothing backend-specific (a
-//! `ucp_mem_h`, a `ucs_memory_type_t`, a NIXL `MemType`) crosses it: what
-//! [`RdmaBackend::map`] returns is an opaque id, a byte range, and a *packed*
-//! key as plain [`Bytes`], which is what an owner's arena metadata carries.
+//! [`RdmaBackend`] keeps the UCX and NIXL handles inside the provider.
+//! [`RdmaBackend::map`] returns an opaque id, a byte range and a packed
+//! key as [`Bytes`]. The key carries a UCX rkey or NIXL agent metadata.
 //!
 //! The trait is `pub(crate)` and lives in `velo`, not `velo-ext` (D10). It
 //! returns [`BoxFuture`] rather than using RPITIT, because the registry holds
@@ -41,16 +38,8 @@ pub(crate) type Keepalive = Arc<dyn std::any::Any + Send + Sync>;
 
 /// Why a registration-layer operation could not be performed.
 ///
-/// Backend-agnostic by construction: the UCX-specific
-/// [`RmaError`](crate::transports::ucx::rma::RmaError) is projected onto these
-/// variants by [`UcxBackend`], with the original diagnosis preserved in
-/// [`RdmaError::Backend`]'s string. Callers switch on the variant; humans read
-/// the string.
-///
-/// `#[non_exhaustive]`: this enum is explicitly evolutionary. A later NIXL or
-/// libfabric backend can add failures. Matching it exhaustively from outside
-/// the crate would make each of those a breaking change, so callers must
-/// carry a `_` arm.
+/// Both providers preserve their native diagnoses in [`RdmaError::Backend`].
+/// Allow for new errors when matching outside this crate.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RdmaError {
@@ -97,12 +86,9 @@ pub enum RdmaError {
     #[error("rdma backend: {0}")]
     Backend(String),
 
-    /// This instance has no RDMA arena: the UCX transport was never installed
-    /// through `VeloBuilder::add_ucx_transport`, the arena size is zero, the
-    /// arena failed to map at build, or the instance has shut down.
-    ///
-    /// A deployment fact, not a failure. Retrying cannot change it, and a
-    /// caller with a chunked fallback should take it permanently.
+    /// This instance has no RDMA arena. It has no provider, the arena size
+    /// is zero, the registration failed at build, or the instance has shut
+    /// down. A caller with a chunked fallback should take it.
     #[error("no rdma arena configured for this instance")]
     NotConfigured,
 
@@ -167,7 +153,7 @@ pub(crate) struct BackendGet {
 /// An RDMA provider the registration layer can register memory with and pull
 /// remote memory through. See the module docs for the contract.
 pub(crate) trait RdmaBackend: Send + Sync {
-    /// Wire-level discriminator for this backend (`"ucx"`). It goes in the
+    /// Wire name of this backend (`"ucx"` or `"nixl"`). It goes in the
     /// reader's offer.
     fn key(&self) -> &str;
 
@@ -185,10 +171,10 @@ pub(crate) trait RdmaBackend: Send + Sync {
     /// until the transfer can no longer write the destination.
     fn get(&self, req: BackendGet, hold: Keepalive) -> BoxFuture<'_, Result<(), RdmaError>>;
 
-    /// The connection to `peer`, made now if there is none. A read of more
-    /// than one segment asks for it before it posts any, and names it in
-    /// each [`BackendGet::endpoint`]. Refused when `peer` is registered
-    /// under another incarnation.
+    /// Reserve one connection to this incarnation of `peer` before
+    /// posting a multi-segment read. Each segment names the token in
+    /// [`BackendGet::endpoint`]. NIXL loads the metadata on the first GET.
+    /// Replacing the peer invalidates the token even before that GET.
     fn endpoint(&self, peer: InstanceId, incarnation: u64)
     -> BoxFuture<'_, Result<u64, RdmaError>>;
 
@@ -196,6 +182,12 @@ pub(crate) trait RdmaBackend: Send + Sync {
     /// endpoint to the incarnation an attach names, and caches the arena's
     /// key under it.
     fn incarnation(&self) -> u64;
+
+    /// Stop a provider that has its own worker. A transport-backed worker
+    /// has already stopped when the messenger finishes shutdown.
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 
     /// How many registrations this backend still holds, if it can say.
     ///
@@ -205,6 +197,12 @@ pub(crate) trait RdmaBackend: Send + Sync {
     /// `Some(0)`. `None`, the default, keeps both.
     fn live_registrations(&self) -> Option<usize> {
         None
+    }
+
+    /// Can this provider reach the peer independently of a messenger
+    /// route? Transport-backed providers use the messenger's route check.
+    fn has_peer(&self, _peer: InstanceId) -> bool {
+        false
     }
 
     /// Whether a GET to `peer` is known to be refused, so a reader should
@@ -218,6 +216,7 @@ pub(crate) trait RdmaBackend: Send + Sync {
     }
 }
 
+#[cfg(feature = "ucx")]
 /// [`RdmaBackend`] over the UCX transport's Phase-1 RMA plumbing.
 ///
 /// Holds an [`RdmaEndpoint`], which is two `Arc`s and no UCX state — every
@@ -229,6 +228,7 @@ pub(crate) struct UcxBackend {
     endpoint: crate::transports::ucx::rma::RdmaEndpoint,
 }
 
+#[cfg(feature = "ucx")]
 impl UcxBackend {
     /// Wrap a transport's RMA endpoint.
     pub(crate) fn new(endpoint: crate::transports::ucx::rma::RdmaEndpoint) -> Arc<Self> {
@@ -236,6 +236,7 @@ impl UcxBackend {
     }
 }
 
+#[cfg(feature = "ucx")]
 impl RdmaBackend for UcxBackend {
     fn key(&self) -> &str {
         "ucx"
@@ -317,6 +318,7 @@ impl RdmaBackend for UcxBackend {
 /// thread, a `ucp_*` call failing — all collapse into
 /// [`RdmaError::Backend`], because nothing above this trait can act on the
 /// difference. The message keeps the distinction so a human can.
+#[cfg(feature = "ucx")]
 fn rma_error(e: crate::transports::ucx::rma::RmaError) -> RdmaError {
     use crate::transports::ucx::rma::RmaError as E;
     match e {

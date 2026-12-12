@@ -470,7 +470,7 @@ fn a_reference_is_added_renewed_and_dropped() {
     assert!(longest.deadline_ms > ms(MAX_REF_TTL) - 1_000, "{longest:?}");
 }
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 mod arena {
     use super::*;
 
@@ -489,7 +489,7 @@ mod arena {
             registry: Arc::new(registry),
             config: RdmaRendezvousConfig::default(),
             backend: DescriptorBackend::Ucx,
-            transport: velo_ext::TransportKey::from("ucx"),
+            transport: Some(velo_ext::TransportKey::from("ucx")),
         };
         assert!(store.set_rdma(ctx).is_ok());
         (store, backend)

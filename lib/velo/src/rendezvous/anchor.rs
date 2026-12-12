@@ -148,7 +148,7 @@ pub struct AnchorBuf {
 
 enum BufBody {
     Heap(BytesMut),
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     Arena {
         buf: super::rdma::PinnedBuf,
         backend: super::descriptor::DescriptorBackend,
@@ -163,7 +163,7 @@ impl AnchorBuf {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn arena(
         buf: super::rdma::PinnedBuf,
         backend: super::descriptor::DescriptorBackend,
@@ -181,7 +181,7 @@ impl AnchorBuf {
         let Self { body, store } = self;
         let body = match body {
             BufBody::Heap(buf) => SlotBody::InMemory(buf.freeze()),
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             BufBody::Arena { buf, backend } => {
                 SlotBody::Pinned(super::pinned::PinnedSlot::from_pool(buf, backend))
             }
@@ -197,7 +197,7 @@ impl Deref for AnchorBuf {
     fn deref(&self) -> &[u8] {
         match &self.body {
             BufBody::Heap(buf) => buf,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             BufBody::Arena { buf, .. } => buf,
         }
     }
@@ -207,7 +207,7 @@ impl DerefMut for AnchorBuf {
     fn deref_mut(&mut self) -> &mut [u8] {
         match &mut self.body {
             BufBody::Heap(buf) => buf,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             BufBody::Arena { buf, .. } => buf,
         }
     }

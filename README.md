@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Velo
 
-Velo is a distributed messaging library for Rust. It gives active messages, typed streams, distributed events, large-payload transfer (with RDMA over UCX), and work queues over pluggable transports. It has peer discovery and Prometheus metrics built in.
+Velo is a distributed messaging library for Rust. It gives active messages, typed streams, distributed events, large-payload transfer (with RDMA through direct UCX or NIXL), and work queues over pluggable transports. It has peer discovery and Prometheus metrics built in.
 
 NOTE: Velo is experimental. Its design, development, and tests are still in progress, and the APIs are not stable. Do not use Velo in production.
 
@@ -31,7 +31,7 @@ Velo 0.23.0 makes seven breaking changes:
 - `velo-ext` 0.6.0 adds `PeerInfo.capabilities` and marks `PeerInfo` `#[non_exhaustive]`. A `PeerInfo` with capabilities, sent in compact MessagePack (as the queue and stream senders do), cannot be read by an app built on an older `velo-ext`. Upgrade both ends together.
 - Rendezvous moves from leases and counted references to holds. The owner stages a payload with `data_anchor` and keeps it while it holds the `DataAnchor`. A reader reads with `get` or `take`, and a handed-off reference is an `OwnedHandle` that ends at its deadline. A reader that stops can no longer hold the owner's data, or free it. An RDMA read waits for the owner to confirm it before it returns. `register_data` and its variants, `unregister_data`, `metadata`, `detach`, `get_pinned`, `get_into` and `RdmaRendezvousConfig::lease_timeout` are removed. `Velo::shutdown` waits for the reads of this node's payloads, and for large messages that no receiver has read yet. See [Move to the rendezvous holds of 0.23.0](docs/src/guides/migrate-rendezvous-holds.md).
 - A `DataHandle` names its owner's `InstanceId`, a UUID anchor id, and the length of the payload. An owner refuses a handle that names another instance. `pack`, `unpack`, `worker_id`, `as_u128` and `from_u128` are removed: use `owner`, `id` and `len`, and `to_string` and `parse` for text. A 0.22 peer and a 0.23 peer refuse each other's handles, so upgrade both ends together. See [Move to the rendezvous handle of 0.23.0](docs/src/guides/migrate-rendezvous-handle.md).
-- With UCX, each instance maps one RDMA arena at build, 64 MiB by default, with huge pages where the kernel gives them, and registers it once. The arena does not grow, and teardown deregisters it after it destroys the UCX worker. A payload that the arena has no room for moves by GETs through bounce buffers: 4 MiB buffers in the arena's mapping, which keeps an 8 MiB reserve of them. When no bounce buffer is free, or a peer has them off, it is read chunked. Caller regions (`register_external_memory`, `register_owned`, `register_data_in_region`, `RegionGuard`) and the pool's growth and reclaim settings are removed. Size the arena with `VeloBuilder::rdma_arena_bytes`. [Move to the fixed RDMA arena of 0.23.0](docs/src/guides/migrate-rdma-arena.md) lists every removed name and its replacement.
+- With direct UCX or NIXL, each instance maps one RDMA arena at build, 64 MiB by default, with huge pages where the kernel gives them, and registers it once. The arena stays registered until provider teardown. A payload that the arena has no room for moves by GETs through bounce buffers: 4 MiB buffers in the arena's mapping, which keeps an 8 MiB reserve of them. When no bounce buffer is free, or a peer has them off, it is read chunked. Caller regions (`register_external_memory`, `register_owned`, `register_data_in_region`, `RegionGuard`) and the pool's growth and reclaim settings are removed. Size the arena with `VeloBuilder::rdma_arena_bytes`. [Move to the fixed RDMA arena of 0.23.0](docs/src/guides/migrate-rdma-arena.md) lists every removed name and its replacement.
 
 velo-hub 0.23.0 changes how a hub extension and its client are written: the name and the payload move to a protocol type, `commit` returns a reply, and `Extensions` is a struct. See [Move a hub extension to 0.23.0](docs/src/guides/migrate-hub-extensions.md).
 
@@ -138,11 +138,13 @@ bash scripts/check-semver.sh
 bash scripts/build-book.sh                # needs mdbook, mdbook-mermaid, mdbook-linkcheck
 ```
 
+On Linux, choose one RDMA provider per process. Use [direct UCX](docs/src/guides/ucx-rdma.md) with `add_ucx_transport` or [NIXL](docs/src/guides/nixl-rdma.md) with `nixl_rdma()` and a separate messenger transport. The `nixl` feature uses a NIXL installation or Python wheel at runtime. The optional `scripts/build-nixl.sh` builds a host-only runtime with the UCX plugin. Enabling `ucx` excludes the NIXL loader, including in all-features builds.
+
 The `zmq` feature needs `cmake`. The `ucx` feature needs the `libibverbs-dev` and `librdmacm-dev` headers. See [Testing](docs/src/development/testing.md).
 
 A change on a hot path also needs a test that counts its cost. See [Review for performance](docs/src/development/performance-review.md).
 
-On macOS the whole workspace builds with `--all-features`, but the `ucx` transport is Linux only. See [Platforms](docs/src/guides/getting-started.md#platforms).
+On macOS the whole workspace builds with `--all-features`, but both RDMA providers are Linux only. See [Platforms](docs/src/guides/getting-started.md#platforms).
 
 ## Contributing
 

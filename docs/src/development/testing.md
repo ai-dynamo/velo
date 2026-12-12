@@ -14,13 +14,15 @@ bash scripts/check-semver.sh
 
 Always use `--all-features`. Without it, the code behind `zmq`, `grpc`, `quic`, `nats-*`, `etcd`, `ucx`, and `simulation` does not compile, and its tests do not run.
 
-Also test the core configuration. An all-features build can hide a missing
-dependency feature in a smaller build:
+Also test the core configurations. The all-features build selects direct UCX and tests the rejection of NIXL. Only a separate build with `nixl` and without `ucx` compiles the NIXL worker.
 
 ```bash
 timeout 900 cargo test --locked -p velo --no-default-features --features test-helpers --all-targets
 UCX_TLS=tcp timeout 900 cargo test --locked -p velo --no-default-features --features ucx,test-helpers --all-targets
+timeout 900 cargo test --locked -p velo --no-default-features --features nixl,test-helpers --all-targets
 ```
+
+The [native NIXL tests](../guides/nixl-rdma.md#verify-a-transfer) need a NIXL runtime. CI extracts a checksum-pinned wheel and runs them separately with software GET enabled on loopback.
 
 The `bytes` serde feature is enabled explicitly for tests. Tests must not rely on
 an unrelated transport to enable it.
@@ -59,7 +61,7 @@ CI links with `mold` (`RUSTFLAGS="-C linker=clang -C link-arg=-fuse-ld=mold"`). 
 | Clippy | clippy with `-D warnings`, then `cargo machete` |
 | Cargo Deny | license and ban checks |
 | Tests | `cargo test --locked --all-features --all-targets`, with NATS and etcd services, then the doctests of every crate but `ucx-rs`, whose generated bindings carry C code in doc comments |
-| Core configuration | TCP and UCX tests with default features disabled |
+| Core configuration | TCP, UCX and NIXL tests with default features disabled |
 | Coverage | `cargo llvm-cov` over the same set |
 | Examples | builds all examples and runs the short ones, including `rendezvous_rdma_two_proc` with `UCX_TLS=tcp` |
 | Soak smoke | `scripts/soak-smoke.sh` |

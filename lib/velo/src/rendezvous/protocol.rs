@@ -179,7 +179,7 @@ pub(crate) enum Place {
     /// GET `[base + offset, base + offset + len)` of the owner's arena.
     Arena {
         offset: u64,
-        /// The owner's UCX worker incarnation. A GET goes only over an
+        /// The owner's RDMA worker incarnation. A GET goes only over an
         /// endpoint to this incarnation.
         incarnation: u64,
         /// The arena's metadata, when the reader holds none for this
@@ -196,7 +196,7 @@ pub(crate) enum Place {
         buffers: Vec<u64>,
         /// The size of each chunk but the last.
         buffer_bytes: u64,
-        /// The owner's UCX worker incarnation, as for an arena place.
+        /// The owner's RDMA worker incarnation, as for an arena place.
         incarnation: u64,
         /// The arena's metadata, when the reader holds none for this
         /// incarnation.
@@ -205,7 +205,7 @@ pub(crate) enum Place {
 }
 
 /// Where the owner's arena is and the key that reads it. It stays valid for
-/// the life of the owner's UCX worker incarnation.
+/// the life of the owner's RDMA worker incarnation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ArenaMeta {
     pub(crate) base: u64,

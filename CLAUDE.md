@@ -122,6 +122,7 @@ The acceptance test for the boundary: `cargo tree -p velo-ext | grep -c promethe
 `velo`'s top-level features (after the workspace collapse):
 
 - Messenger transports: `http`, `nats-transport`, `grpc`, `zmq`, `ucx` (Linux only; UCX Active Messages over RDMA/tcp/shm via the in-workspace `ucx-rs` crate), `quic` (quinn; TLS 1.3 with a pinned self-signed certificate)
+- RDMA provider: `nixl` (Linux only; rendezvous reads through a NIXL installation loaded at runtime, with a messenger transport for control). Enabling `ucx` compiles it out, so test it with `--no-default-features --features nixl,test-helpers`, not `--all-features`
 - Services: `services` (default; distributed events, named work queues, and filesystem discovery)
 - Discovery backends: `nats-discovery`, `etcd` (both enable `services`)
 - Queue backends: `nats-queue`, `queue-messenger` (both enable `services`)

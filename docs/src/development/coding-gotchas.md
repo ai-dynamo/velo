@@ -60,6 +60,13 @@ again after the call that can change it.
   take every slot, start the send, register the peer again, then free the
   slots
   (`transports::choice::messenger_tests::a_queued_named_send_uses_the_current_routed_fetch_capability`).
+- A flag set after the change it reports is stale until it is set. The
+  NIXL observer puts a new registration in the peer table, then sets
+  `changed` and wakes the worker. A GET for the new registration could
+  reach the worker first and meet the old connection, and the read moved
+  by chunks. The GET now retires the old connection itself when no READ
+  uses it. To test it, change the table and leave the flag unset
+  (`rendezvous::rdma::nixl::worker::tests::a_get_for_a_new_registration_retires_the_old_connection`).
 - Two timers due at the same instant fire in either order. A read and its
   pull ran out at the read's limit together. When the pull's task ran first,
   it skipped the done because the limit left no time, and answered
@@ -296,6 +303,13 @@ and end work that cannot finish while what it needs exists.
   it let go of its destination, not once it answered:
   `a_fill_waits_until_the_get_before_it_lets_go_of_its_buffer`
   (`lib/velo/src/rendezvous/reader/tests/over_ucx/owner_bounce.rs`).
+- A release that returns success may not have stopped the work. NIXL
+  1.6.0's `release_xfer_req` cancels the UCX request of a READ in flight
+  and returns success while the NIC can still write the destination. A
+  teardown that released, then deregistered, could meet that write. The
+  NIXL worker waits for each READ to end, closes its connections, then
+  deregisters. A test-only seam records the steps
+  (`rendezvous::rdma::nixl::worker::tests::shutdown_drains_a_posted_read_before_disconnect_and_deregistration`).
 - Wait for work in flight with the count's own wake, not with samples of the
   count. A sample misses the short zeros between the calls of a busy
   handler. The rendezvous drain sampled the in-flight count every 100 ms, and
@@ -574,6 +588,12 @@ the clock, wait for work in flight that reads it.
 - Tokio timers: `tokio::time::pause()` on a current-thread runtime, where the
   clock moves only when every task is idle. On the real clock, a lane fed every
   5 ms under a 100 ms idle TTL was reaped during stalls.
+  During native I/O all Tokio tasks can be idle while the UCX thread still
+  works. A paused clock can then jump to the retry. In
+  `a_zero_receipt_window_still_sends_the_done` (`lib/velo/src/rendezvous/reader/tests.rs`),
+  a stall past the 100 ms first attempt allowed a second done. Keep a bounded
+  blocking task alive through the read to prevent automatic advances. Delay
+  the first reply past 100 ms and check that exactly one done reaches the owner.
 - The UCX idle reaper: `ReaperClock` (`transports/ucx/clock.rs`).
 - The mux `FlushGate`: a `GateClock`, with no fields outside test builds,
   which tests from `harness_with_clock` move with `ManualClock::advance`.
@@ -594,6 +614,12 @@ the clock, wait for work in flight that reads it.
   `an_attach_near_the_cutoff_does_not_hold_the_drain_past_it` now hold the
   pulls at gates and move the clock past the cutoff
   (`lib/velo/src/rendezvous/shutdown_tests.rs`).
+  For an unbounded drain, hold the first pull and advance the renewer.
+  Wait until the owner applies the renewal before moving its clock past
+  the original deadline. A stall could otherwise expire the one-second
+  attach before the renewal ran. In the same file,
+  `wait_forever_waits_for_a_read_that_outlives_its_attach_timeout` checks
+  that the renewed attach stays live and the next pull completes.
 
 **Failure.** On the real clock a stall ends a timer inside the check. UCX
 tests that count a peer's frames as use failed under load, though each reap was

@@ -180,6 +180,8 @@ jobs:
           production-features: ""
         - features: "ucx,test-helpers"
           production-features: ucx
+        - features: "nixl,test-helpers"
+          production-features: nixl
     env:
       UCX_TLS: tcp
       CARGO_INCREMENTAL: "0"
@@ -199,6 +201,40 @@ jobs:
       run: timeout 900 cargo test --locked -p velo --no-default-features --features '${{ matrix.features }}' --all-targets
     - name: Clippy without default features
       run: cargo clippy --locked -p velo --no-default-features --features '${{ matrix.features }}' --all-targets --no-deps -- -D warnings
+    # With all features, Velo links UCX directly and excludes the NIXL
+    # loader. Exercise the other provider in a separate executable. The
+    # wheel supplies the C API and plugin. No Python imports or GPU needed.
+    - name: Run NIXL reads over loopback
+      if: matrix.production-features == 'nixl'
+      shell: bash
+      env:
+        CUDA_VISIBLE_DEVICES: ""
+        UCX_TLS: ^sm,self
+        UCX_NET_DEVICES: lo
+        UCX_PROTO_EMULATION_ENABLE: "y"
+      run: |
+        set -euo pipefail
+        tree=$(cargo tree --locked -p velo --no-default-features --features nixl -e normal --prefix none)
+        if grep -q '^ucx-rs v' <<<"$tree"; then
+          echo "::error::The NIXL provider must leave UCX to the plugin"
+          exit 1
+        fi
+        wheel=$(mktemp -d)
+        trap 'rm -rf "$wheel"' EXIT
+        case "$(uname -m)" in
+          x86_64)  digest=f9c96683b6facda8c8b26aa5b82997fd53c2adc25d667605a166ff3b4ffa2b7e ;;
+          aarch64) digest=6f79e3063fb4501f75e1dd2e9fdadf3d7903d39007f63748a4255fae64f9d9b9 ;;
+          *) exit 1 ;;
+        esac
+        url=$(curl -fsSL --retry 3 https://pypi.org/pypi/nixl-cu13/1.6.0/json |
+          python3 -c 'import json, sys; print(next(f["url"] for f in json.load(sys.stdin)["urls"] if f["digests"]["sha256"] == sys.argv[1]))' "$digest")
+        curl -fsSL --retry 3 "$url" -o "$wheel/nixl.whl"
+        echo "$digest  $wheel/nixl.whl" | sha256sum --check
+        python3 -m zipfile -e "$wheel/nixl.whl" "$wheel"
+        unset NIXL_PREFIX NIXL_PLUGIN_DIR
+        export PYTHONPATH="$wheel"
+        timeout 120 cargo test --locked -p velo --no-default-features --features nixl,test-helpers --lib rendezvous::rdma:: -- --ignored
+        timeout 120 cargo test --locked -p velo --no-default-features --features nixl,test-helpers --test rendezvous_nixl -- --ignored
     - name: Check individual service backends
       if: matrix.features == 'test-helpers'
       run: |

@@ -126,16 +126,16 @@ fn direction_index(d: Direction) -> usize {
 
 /// Which registration path produced an RDMA registration.
 ///
-/// Gated with the `ucx` feature because it is the only backend that can emit
-/// one today; the series simply does not exist in a build without it.
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+/// Both RDMA providers register one arena. A build without an RDMA
+/// provider omits this series.
+#[cfg(velo_rdma)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RdmaRegistrationKind {
     /// The arena velo maps and registers at build, in `rendezvous::rdma`.
     Arena,
 }
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 impl RdmaRegistrationKind {
     fn as_str(self) -> &'static str {
         match self {
@@ -178,13 +178,13 @@ impl RdmaRegistrationKind {
 ///
 /// Gated with the RDMA path itself: on a build without it there is no decision
 /// to record, and a series that is always zero is worse than absent.
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RdmaPathReason {
     /// The RDMA path was taken. The only reason with `path="rdma"`.
     Ok,
     /// The reader offered no backend this owner serves: it has no RDMA
-    /// context, no UCX endpoint to this owner, or its kill switch is on.
+    /// context, no matching provider or route, or its kill switch is on.
     NoOffer,
     /// The owner staged the payload as plain heap bytes.
     NotPinned,
@@ -209,8 +209,7 @@ pub(crate) enum RdmaPathReason {
     /// The registered-bytes budget refused a registration. The arena is
     /// charged at build, so a staging or a read does not meet this today.
     Budget,
-    /// This instance has no RDMA arena: no UCX transport was installed
-    /// through `VeloBuilder::add_ucx_transport`, the arena size is zero, or
+    /// This instance has no RDMA arena. It has no provider, the size is zero, or
     /// the arena could not be mapped.
     ///
     /// A deployment fact rather than a decision, and the one decline that used
@@ -219,7 +218,7 @@ pub(crate) enum RdmaPathReason {
     /// indistinguishable from an instance that was never asked. Naming it means
     /// "why is nothing using RDMA" has an answer on every node.
     NotConfigured,
-    /// The owner is draining. Teardown destroys its UCX worker, and a GET
+    /// The owner is draining. Teardown destroys its RDMA worker, and a GET
     /// still running then fails, so the read is served by chunks instead.
     Draining,
     /// The route the owner's answer takes cannot carry the arena's place
@@ -237,7 +236,7 @@ pub(crate) enum RdmaPathReason {
     BounceBoth,
 }
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 impl RdmaPathReason {
     /// Which path this reason ended on.
     pub(crate) fn path(self) -> &'static str {
@@ -1215,19 +1214,19 @@ pub struct VeloMetrics {
     rendezvous_attaches_expired_total: Counter,
     // RDMA registration metrics. Gated with the backend that can emit them, so
     // a build without `ucx` carries neither the fields nor the series.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     rdma_registered_bytes: Gauge,
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     rdma_registrations_total: CounterVec,
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     rdma_live_regions: Gauge,
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     rdma_arena_bytes: GaugeVec,
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     rdma_arena_huge_page_bytes: Gauge,
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     rendezvous_rdma_path_total: CounterVec,
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     rendezvous_rdma_get_duration_seconds: Histogram,
 }
 
@@ -2011,7 +2010,7 @@ impl VeloMetrics {
             )?,
         )?;
 
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         let rdma_registered_bytes = register_collector(
             registry,
             Gauge::new(
@@ -2019,7 +2018,7 @@ impl VeloMetrics {
                 "Bytes currently registered for RDMA.",
             )?,
         )?;
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         let rdma_registrations_total = register_collector(
             registry,
             CounterVec::new(
@@ -2030,7 +2029,7 @@ impl VeloMetrics {
                 &["kind"],
             )?,
         )?;
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         let rdma_live_regions = register_collector(
             registry,
             Gauge::new(
@@ -2038,7 +2037,7 @@ impl VeloMetrics {
                 "Memory regions the RDMA backend currently holds registered.",
             )?,
         )?;
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         let rdma_arena_bytes = register_collector(
             registry,
             GaugeVec::new(
@@ -2049,7 +2048,7 @@ impl VeloMetrics {
                 &["tier"],
             )?,
         )?;
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         let rdma_arena_huge_page_bytes = register_collector(
             registry,
             Gauge::new(
@@ -2057,7 +2056,7 @@ impl VeloMetrics {
                 "Bytes of the RDMA arena that huge pages back, read from smaps at build.",
             )?,
         )?;
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         let rendezvous_rdma_path_total = register_collector(
             registry,
             CounterVec::new(
@@ -2068,7 +2067,7 @@ impl VeloMetrics {
                 &["path", "reason"],
             )?,
         )?;
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         let rendezvous_rdma_get_duration_seconds = register_collector(
             registry,
             Histogram::with_opts(
@@ -2144,19 +2143,19 @@ impl VeloMetrics {
             rendezvous_bytes_total,
             rendezvous_active_slots,
             rendezvous_attaches_expired_total,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             rdma_registered_bytes,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             rdma_registrations_total,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             rdma_live_regions,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             rdma_arena_bytes,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             rdma_arena_huge_page_bytes,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             rendezvous_rdma_path_total,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             rendezvous_rdma_get_duration_seconds,
         })
     }
@@ -2559,13 +2558,13 @@ impl VeloMetrics {
     /// A gauge rather than a counter pair: registration is not monotonic, and
     /// the number that matters operationally is how much is pinned right now
     /// against the configured budget and against `RLIMIT_MEMLOCK`.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn set_rdma_registered_bytes(&self, bytes: u64) {
         self.rdma_registered_bytes.set(bytes as f64);
     }
 
     /// Count one registration, labelled by which path produced it.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn record_rdma_registration(&self, kind: RdmaRegistrationKind) {
         self.rdma_registrations_total
             .with_label_values(&[kind.as_str()])
@@ -2605,17 +2604,16 @@ impl VeloMetrics {
     /// left or the registry is dropped, so instances that share this
     /// `VeloMetrics` sum their regions.
     ///
-    /// Not published beside it: the count of unpacked remote keys. That is
-    /// a UCX idea behind the backend seam (D12), and a NIXL or libfabric
-    /// provider would have to implement it too.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    /// The count covers local registrations. Direct UCX unpacks a key per
+    /// GET and NIXL loads metadata per peer, so neither counts here.
+    #[cfg(velo_rdma)]
     pub(crate) fn add_rdma_live_region(&self) {
         self.rdma_live_regions.inc();
     }
 
     /// Count out a region [`add_rdma_live_region`](Self::add_rdma_live_region)
     /// counted in.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn remove_rdma_live_region(&self) {
         self.rdma_live_regions.dec();
     }
@@ -2624,7 +2622,7 @@ impl VeloMetrics {
     /// bytes huge pages back. Added when the arena is mapped and taken out
     /// when it closes, so instances that share this `VeloMetrics` sum their
     /// arenas.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn add_rdma_arena(
         &self,
         tier: crate::rendezvous::rdma::memory::PageTier,
@@ -2640,7 +2638,7 @@ impl VeloMetrics {
     /// Count a closed arena out, with the values
     /// [`add_rdma_arena`](Self::add_rdma_arena) counted in. Setting the
     /// gauges to zero instead hid the arenas of the instances still running.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn remove_rdma_arena(
         &self,
         tier: crate::rendezvous::rdma::memory::PageTier,
@@ -2654,7 +2652,7 @@ impl VeloMetrics {
     }
 
     /// Count one rendezvous transfer by the path it took and what decided it.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn record_rendezvous_rdma_path(&self, reason: RdmaPathReason) {
         self.rendezvous_rdma_path_total
             .with_label_values(&[reason.path(), reason.as_str()])
@@ -2667,7 +2665,7 @@ impl VeloMetrics {
     /// that one covers the whole `get`, and the question this phase has to be
     /// able to answer is what the *transfer* costs once the control plane is
     /// out of the way.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn record_rendezvous_rdma_get(&self, duration: std::time::Duration) {
         self.rendezvous_rdma_get_duration_seconds
             .observe(duration.as_secs_f64());

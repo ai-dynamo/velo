@@ -215,8 +215,10 @@ An `_rv_attach` whose answer is refused this way has made its attach. The attach
 TCP moves over the chunked path, not by RDMA GET. The first read from the
 peer tries a GET. UCX refuses it and logs `No zero-copy protocol found for
 get into host from host` at ERROR level, and the reader reads every byte by
-chunks under the same attach (`get_failed`). Later reads from the same peer
-do not offer RDMA (`no_native_get`).
+chunks under the same attach (`get_failed`). With direct UCX, later reads
+from the same peer do not offer RDMA (`no_native_get`). The NIXL provider
+does not remember the refusal, so every read from the peer tries a GET
+first and then reads by chunks.
 
 **When.** UCX has no native GET to the peer: `UCX_TLS=tcp`, or two processes
 on one host with no RC lane, because shared-memory lanes are not eligible
@@ -239,7 +241,8 @@ emulation off. See
 | User-space copies of each payload byte, `.bytes()` | 3: the owner packs each reply, UCX unpacks it into the reader's arena buffer, and velo copies it out | 4 or 5: the owner copies the chunk out of its anchor, UCX packs it if it uses bcopy, UCX joins the fragments of the 512 KiB message (`ucp_am_copy_data_fragment`), the receiving transport copies it into a `Bytes`, and the reader copies it into the result |
 
 The first read from a peer also gets an arena place that it cannot use, and
-its done waits for the owner's answer, because it posted a GET.
+its done waits for the owner's answer, because it posted a GET. With NIXL,
+every read pays this.
 
 **Workaround.** Use a lane with GET in hardware, such as InfiniBand or RoCE.
 A TCP-only deployment that accepts the abort risk can set
@@ -257,6 +260,30 @@ start that names the UCX version it found.
 emulation can be turned back on. The test
 `software_get_aborts_an_owner_whose_puller_vanishes` in
 `lib/velo/src/transports/ucx/tests.rs` fails when that happens.
+
+## NIXL deregisters an owner's arena before its UCX worker stops
+
+**What happens.** A NIXL owner deregisters its arena while its UCX worker
+still runs. A peer's GET that reaches the owner in that window reads a
+deregistered range. Over InfiniBand that can abort the peer's process (see
+[A stale rkey aborts the process on InfiniBand](../development/rdma-design.md#a-stale-rkey-aborts-the-process-on-infiniband)).
+
+**When.** The owner shuts down or drops while a reader still has a GET in
+flight. Shutdown waits for the reads of the owner's data first, so this
+needs a read that the drain no longer waits for: one cut short by
+`ShutdownPolicy::Timeout`, or one whose reader gave up on it.
+
+**Why.** NIXL 1.6.0 removes the local registration before it destroys its
+backends (`nixlAgentData` member order), and its C API cannot stop the UCX
+worker first. Direct UCX destroys its worker before it deregisters (see
+[Regions outlive the worker](../development/rdma-design.md#regions-outlive-the-worker)).
+
+**Workaround.** Use direct UCX where a reader's process must not abort.
+`ShutdownPolicy::WaitForever` narrows the window: the owner then waits for
+each read until its done arrives or its attach times out.
+
+**Lifted by.** A NIXL release that stops its UCX worker before it
+deregisters memory, or a C API call that does.
 
 ## A payload larger than the arena's free room moves through bounce buffers
 

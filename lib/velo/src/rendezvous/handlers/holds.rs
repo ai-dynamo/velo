@@ -111,7 +111,7 @@ pub(crate) fn serve_attach(
         })
     };
 
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     let (reason, bounce) = match rdma_place(store, &view, request, draining) {
         Ok(placed) => {
             let rdma = AttachGrant {
@@ -128,7 +128,7 @@ pub(crate) fn serve_attach(
         }
         Err(reason) => (reason, None),
     };
-    #[cfg(not(all(target_os = "linux", feature = "ucx")))]
+    #[cfg(not(velo_rdma))]
     let bounce = {
         let _ = draining;
         None
@@ -153,14 +153,14 @@ pub(crate) fn serve_attach(
         Err(refusal) => return Ok(Err(refusal.into())),
     };
     grant.deadline_ms = millis_until(deadline, store.clock().now());
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     store.record_path(reason);
     Ok(Ok(grant))
 }
 
 /// An RDMA place for an attach, the owner's bounce buffers it holds, and
 /// the reason the owner records for it.
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 struct Placed {
     place: Place,
     bounce: Option<crate::rendezvous::store::holds::OwnerBounce>,
@@ -173,7 +173,7 @@ struct Placed {
 /// place when the reader offers bounce buffers and the owner can cut at
 /// least one of its own. It passes the same checks as an arena place,
 /// the drain among them.
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 fn rdma_place(
     store: &DataStore,
     view: &crate::rendezvous::store::holds::AnchorView,
@@ -241,11 +241,7 @@ fn rdma_place(
 
 /// The offer an armed `AnswerWithoutOffer` puts on an attach that made none,
 /// so the owner answers as if the reader had offered its backend.
-#[cfg(all(
-    target_os = "linux",
-    feature = "ucx",
-    any(test, feature = "test-helpers")
-))]
+#[cfg(all(velo_rdma, any(test, feature = "test-helpers")))]
 fn forced_offer(
     store: &DataStore,
     request: &RvAttachRequest,
@@ -262,11 +258,7 @@ fn forced_offer(
 }
 
 /// Nothing can arm the fault in this build.
-#[cfg(all(
-    target_os = "linux",
-    feature = "ucx",
-    not(any(test, feature = "test-helpers"))
-))]
+#[cfg(all(velo_rdma, not(any(test, feature = "test-helpers"))))]
 fn forced_offer(
     _store: &DataStore,
     _request: &RvAttachRequest,
@@ -372,7 +364,7 @@ pub(crate) fn create_rv_fill_handler(store: Arc<DataStore>) -> crate::Handler {
 async fn serve_fill(store: &DataStore, request: &RvFillRequest) -> anyhow::Result<Answer<Fill>> {
     #[cfg(test)]
     store.note_fill_request(request.buffer, request.chunk_index);
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     {
         use crate::rendezvous::store::holds::FillRefusal;
         let hold = match store.fill(
@@ -390,7 +382,7 @@ async fn serve_fill(store: &DataStore, request: &RvFillRequest) -> anyhow::Resul
         Ok(Ok(Fill::Filled { len }))
     }
     // No owner without the RDMA path grants a bounce place.
-    #[cfg(not(all(target_os = "linux", feature = "ucx")))]
+    #[cfg(not(velo_rdma))]
     {
         let _ = store;
         anyhow::bail!(
