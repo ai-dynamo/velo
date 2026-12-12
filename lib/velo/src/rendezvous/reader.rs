@@ -351,6 +351,25 @@ impl Decision {
         self.buffer.lock().take()
     }
 
+    /// The transfer fails the read before it took the destination: its
+    /// attach failed. It ends the read as a done would, so the caller waits
+    /// for this failure, which holds the destination, and does not leave
+    /// without it. `None` when the caller left first and takes it back.
+    fn answer_failure(&self, error: ReadError) -> Option<ReadFailure> {
+        self.submit().then(|| self.fail(error))
+    }
+
+    /// The transfer takes the destination after the grant. `None` once the
+    /// caller left: it takes the destination back. The state is read under
+    /// the destination's lock, so a caller that left first always finds it.
+    fn take_for_transfer(&self) -> Option<Buffer> {
+        let mut buffer = self.buffer.lock();
+        if self.left() {
+            return None;
+        }
+        buffer.take()
+    }
+
     /// A failure with the destination, if it is still here.
     fn fail(&self, error: ReadError) -> ReadFailure {
         match self.take_buffer() {
@@ -671,12 +690,14 @@ impl Transfer {
         let grant = match self.attach().await {
             Ok(grant) => grant,
             Err(error) => {
-                let _ = reply.send(Err(self.decision.fail(error)));
+                if let Some(failure) = self.decision.answer_failure(error) {
+                    let _ = reply.send(Err(failure));
+                }
                 return;
             }
         };
         // A caller that left before the grant took its destination back.
-        let Some(buffer) = self.decision.take_buffer() else {
+        let Some(buffer) = self.decision.take_for_transfer() else {
             self.end(&grant, ReadOutcome::Abandoned, None, false).await;
             return;
         };

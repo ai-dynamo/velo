@@ -3380,4 +3380,55 @@ mod over_ucx {
              after_reregister={after_reregister:?} (expected Some({new_inc}))"
         );
     }
+
+    /// A writer that no GET touched comes back to the caller, whichever
+    /// side ends the read first. Two orders lost it. The attach failed and
+    /// the transfer sent its failure, with the writer, while the caller's
+    /// timer fired: the caller left and answered without it. Or the caller
+    /// left, and the grant came before the caller took the writer back: the
+    /// transfer took it and dropped it. Each step here is the one that
+    /// `reader::read` or `Transfer::run` takes, in the order that lost it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn decision_keeps_the_unused_writer_when_attach_races_leave() {
+        let node = ucx_node(None, RdmaConfig::default()).await;
+        let handle = DataHandle::new(
+            node.instance_id(),
+            crate::rendezvous::handle::new_anchor_id(),
+            4096,
+        );
+        async fn decision(node: &crate::Velo, handle: DataHandle) -> Decision {
+            let writer = node.alloc_pinned_writer(4096).await.unwrap();
+            let buffer = prepare(
+                &node.inner.rendezvous_manager,
+                handle,
+                Destination::Writer(writer),
+            )
+            .unwrap();
+            Decision::holding(buffer)
+        }
+
+        // The attach fails, then the caller's timer fires. The caller
+        // answers from the transfer's failure when it cannot leave.
+        let first = decision(&node, handle).await;
+        let sent = first.answer_failure(ReadError::TimedOut(handle));
+        let caller_got = if first.leave() {
+            first.fail(ReadError::TimedOut(handle))
+        } else {
+            sent.expect("the transfer answered")
+        };
+
+        // The caller leaves, then the grant comes.
+        let second = decision(&node, handle).await;
+        assert!(second.leave());
+        let taken = second.take_for_transfer();
+        let caller_got_back = second.fail(ReadError::TimedOut(handle));
+
+        assert!(
+            caller_got.writer.is_some() && taken.is_none() && caller_got_back.writer.is_some(),
+            "first: writer back {}; second: transfer took it {}, writer back {}",
+            caller_got.writer.is_some(),
+            taken.is_some(),
+            caller_got_back.writer.is_some(),
+        );
+    }
 }

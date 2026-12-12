@@ -156,6 +156,14 @@ section, and take each later step from what it recorded.
   reserved row hides a real removal, and a replacement's row written before its
   member commit lets an old removal through, and an update then sees no
   members.
+- A rendezvous read's `Decision` keeps who ended the read in an atomic and
+  the destination under a lock. The transfer took the destination after the
+  caller had left, and sent an attach failure, with the destination, while
+  the caller left without it. Either way an unused writer was lost. Read the
+  state under the destination's lock before the transfer takes it, and end
+  the read in the state before the transfer answers, so the caller waits for
+  that answer
+  (`rendezvous::reader::tests::over_ucx::decision_keeps_the_unused_writer_when_attach_races_leave`).
 
 **Failure.** A `Members` ran `joined` and added the member in two critical
 sections. An update between them skipped the new member, whose reply held the
