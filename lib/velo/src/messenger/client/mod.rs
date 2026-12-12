@@ -180,16 +180,28 @@ impl ActiveMessageClient {
         let mut staged_guard = None;
         let staged = match self.stager_for(len) {
             Some(stager) => {
-                if let Route::Named(origin) = route
-                    && message.metadata.handler_name
+                if let Route::Named(origin) = route {
+                    let threshold = stager.threshold();
+                    if message.metadata.handler_name
                         == crate::messenger::server::system_handlers::HELLO_HANDLER
-                {
-                    return Err(TransportChoiceError::WouldStage {
-                        transport: self.backend.transport_key(origin),
-                        len,
-                        threshold: stager.threshold(),
+                    {
+                        return Err(TransportChoiceError::WouldStage {
+                            transport: self.backend.transport_key(origin),
+                            len,
+                            threshold,
+                        }
+                        .into());
                     }
-                    .into());
+                    // The builder checked this before it waited for a slot or
+                    // a handshake. A peer that was forgotten and registered
+                    // again since then has a new record, maybe with no routed
+                    // fetch. A missing route or transport fails in the send.
+                    if let Err(refusal @ TransportChoiceError::WouldStage { .. }) = self
+                        .backend
+                        .check_named_stage(target, origin, len, threshold)
+                    {
+                        return Err(refusal.into());
+                    }
                 }
                 let payload = std::mem::take(&mut message.payload);
                 let budget =

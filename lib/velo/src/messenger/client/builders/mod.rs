@@ -524,8 +524,8 @@ fn stage_from_send(send_result: Result<SendOutcome>, awaiter: ResponseAwaiter) -
     match send_result {
         Ok(outcome) => Dispatched::issued(outcome, awaiter),
         Err(e) => {
-            // A peer re-registered without the named transport between the
-            // check in `make_stage` and the send.
+            // A peer re-registered between the check in `make_stage` and the
+            // send, without the named transport or a routed fetch.
             if let Some(choice) = choice_error(&e) {
                 return Dispatched::refused(choice);
             }

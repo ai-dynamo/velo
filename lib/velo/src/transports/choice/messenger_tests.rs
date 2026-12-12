@@ -1868,3 +1868,125 @@ async fn send_message_refuses_a_named_hello_before_staging() {
     );
     assert_eq!(n.narrow.sent_count(), 0);
 }
+
+/// A named send that waits for a response slot checks the peer's routed
+/// fetch again when the slot comes. An address refresh keeps the support.
+/// Forgetting the peer and registering its address again starts a new record
+/// without it. The queued send then refuses with `WouldStage`, as a fresh send
+/// does, and stages nothing.
+#[cfg(feature = "queue-messenger")]
+#[tokio::test]
+async fn a_queued_named_send_uses_the_current_routed_fetch_capability() {
+    use crate::rendezvous::{RendezvousManager, RendezvousResolver, RendezvousStager};
+
+    for forget in [false, true] {
+        let n = node_routed(&["narrow"]).await;
+        let manager = Arc::new(RendezvousManager::new(InstanceId::new_v4()));
+        n.messenger.set_large_payload_support(
+            Arc::new(RendezvousStager::new(manager.clone()).with_threshold(1024)),
+            Arc::new(RendezvousResolver::new(manager.clone())),
+        );
+        let client = n.messenger.client();
+        let warm = || client.record_peer_handlers(n.peer, vec!["sized".to_owned()]);
+        warm();
+        let send = || {
+            n.messenger
+                .am_send("sized")
+                .unwrap()
+                .transport("narrow")
+                .instance(n.peer)
+                .raw_payload(Bytes::from(vec![1; 1025]))
+                .await_capacity()
+                .send()
+        };
+        let mut slots = Vec::new();
+        while let Ok(slot) = client.register_outcome() {
+            slots.push(slot);
+        }
+        assert!(!slots.is_empty());
+        let mut queued = send();
+        assert!(futures::poll!(&mut queued).is_pending());
+        assert_eq!(n.narrow.sent_count(), 0);
+        assert_eq!(manager.data_store().anchor_count(), 0);
+
+        if forget {
+            n.messenger.unregister_peer(n.peer);
+        }
+        n.messenger
+            .register_peer(PeerInfo::new(n.peer, address(&["narrow"])))
+            .unwrap();
+        warm();
+        assert!(client.can_send_directly(n.peer, "sized"));
+        drop(slots);
+        let result = queued.await;
+        if forget {
+            let expected = TransportChoiceError::WouldStage {
+                transport: "narrow".into(),
+                len: 1025,
+                threshold: 1024,
+            };
+            let fresh = send().await.unwrap_err();
+            assert_eq!(
+                fresh.downcast_ref::<TransportChoiceError>(),
+                Some(&expected)
+            );
+            assert_eq!(
+                result.as_ref().err().and_then(|e| e.downcast_ref()),
+                Some(&expected),
+                "queued result {result:?}, frames {}, anchors {}",
+                n.narrow.sent_count(),
+                manager.data_store().anchor_count(),
+            );
+            assert_eq!(n.narrow.sent_count(), 0);
+            assert_eq!(manager.data_store().anchor_count(), 0);
+        } else {
+            result.unwrap();
+            assert_eq!(n.narrow.sent_count(), 1);
+        }
+    }
+}
+
+/// `send_message` checks the routed fetch where the payload stages. So a
+/// send the builder checked before a wait, such as the slow path's handshake,
+/// still refuses when the record changed. This one skips the builder.
+#[tokio::test]
+async fn send_message_refuses_to_stage_for_a_record_without_routed_fetch() {
+    let n = node_routed(&["narrow"]).await;
+    refuse_to_stage(&n.messenger);
+    n.messenger.unregister_peer(n.peer);
+    n.messenger
+        .register_peer(PeerInfo::new(n.peer, address(&["narrow"])))
+        .unwrap();
+    let origin = n
+        .messenger
+        .backend()
+        .transport_route(&"narrow".into())
+        .unwrap()
+        .origin;
+    let outcome = n.messenger.client().register_outcome().unwrap();
+    let msg = crate::messenger::common::ActiveMessage {
+        metadata: crate::messenger::common::messages::MessageMetadata::new_unary(
+            outcome.response_id(),
+            "sized".to_string(),
+            None,
+        ),
+        payload: Bytes::from(vec![1u8; 17]),
+    };
+    let err = n
+        .messenger
+        .client()
+        .send_message(n.peer, msg, 0, Route::Named(origin), None)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<TransportChoiceError>(),
+            Some(TransportChoiceError::WouldStage {
+                transport,
+                len: 17,
+                threshold: 16,
+            }) if transport.as_str() == "narrow"
+        ),
+        "expected WouldStage on narrow, got {err:#}"
+    );
+    assert_eq!(n.narrow.sent_count(), 0);
+}
