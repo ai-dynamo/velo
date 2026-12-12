@@ -65,11 +65,11 @@ async fn a_packed_primary_batch_stays_within_its_allocation_budget() {
         sent.expect("synchronously admitted").unwrap();
         let (_, payload) = wire.try_recv().unwrap();
         assert_eq!(OwnedBatch::decode(&payload).records.len(), 32);
-        // Five allocations once warm. The FIFO response arena can still
+        // Four allocations once warm. The FIFO response arena can still
         // visit a new DashSet shard and allocate once on first use.
         if n >= 2 {
             assert!(
-                allocations <= 6,
+                allocations <= 5,
                 "packed batch used {allocations} allocations"
             );
         }

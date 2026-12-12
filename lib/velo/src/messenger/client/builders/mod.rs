@@ -838,15 +838,6 @@ impl MessageBuilder {
         }
     }
 
-    fn create_metadata(&self, response_id: ResponseId, message_type: MsgType) -> MessageMetadata {
-        build_metadata(
-            response_id,
-            self.handler.clone(),
-            self.headers.clone(),
-            message_type,
-        )
-    }
-
     /// Acquire a response slot per the builder's capacity policy.
     ///
     /// Every send registers one, fire-and-forget included: the slot supplies the
@@ -930,7 +921,7 @@ impl MessageBuilder {
                 if let Some(metrics) = self.client.observability.as_ref() {
                     metrics.record_client_resolution(ClientResolution::DirectSuccess);
                 }
-                let metadata = self.create_metadata(response_id, message_type);
+                let metadata = build_metadata(response_id, self.handler, self.headers, message_type);
                 let message = ActiveMessage {
                     metadata,
                     payload: self.payload.unwrap_or_default(),

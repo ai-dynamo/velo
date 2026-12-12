@@ -748,19 +748,16 @@ pub(crate) fn handle_batch(
         return outcome;
     }
 
-    if !registry.peers.contains_key(&key) {
+    // One lookup for a warm lane. The table mutex serialises writers, so
+    // keep only a read guard on the shard, even on the first batch.
+    let entry = registry.peers.get(&key).unwrap_or_else(|| {
         let peer_bytes = registry.peer_budget(key.peer, config.peer_byte_budget);
         registry
             .peers
             .entry(key)
-            .or_insert_with(|| Mutex::new(PeerIngress::new(peer_bytes)));
-    }
-    // A read guard, not `entry`'s write guard: the `Mutex` inside already
-    // serialises writers, and holding the shard for writing would block the
-    // credit sweep on an unrelated peer in the same shard.
-    let Some(entry) = registry.peers.get(&key) else {
-        return outcome;
-    };
+            .or_insert_with(|| Mutex::new(PeerIngress::new(peer_bytes)))
+            .downgrade()
+    });
     let mut state = lock(entry.value());
 
     if !accept_epoch(&mut state, &header, metrics, &mut outcome) {
