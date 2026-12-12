@@ -3232,4 +3232,80 @@ mod over_ucx {
             "the anchor outlived the take"
         );
     }
+
+    /// A pull or a GET that ends at or after the read's limit leaves no time
+    /// for the done's verdict. The read still ends its attach at the owner,
+    /// reports `TimedOut`, and a take keeps its reference. The caller's
+    /// task is not polled until the transfer has finished, which is the
+    /// order where the transfer answers first. Before, the done was skipped:
+    /// the owner kept the attach for its full timeout, a chunked read
+    /// reported `Transport`, and a take reported `Indeterminate`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_whose_transfer_ends_at_its_deadline_times_out_and_ends_its_attach() {
+        const BUDGET: Duration = Duration::from_secs(1);
+        let (pair, _registry) = ucx_pair().await;
+        let store = pair.store();
+
+        // Chunked: the owner holds the pull, so the pull's call runs out at
+        // the read's limit.
+        let held_chunk = Blocker::default();
+        store.on_chunk({
+            let held = held_chunk.clone();
+            move |_| held.wait()
+        });
+        let chunked = pair.stage(pattern(4096));
+        let chunk_err = {
+            let read = pair.reader.get(chunked).timeout(BUDGET).bytes();
+            tokio::pin!(read);
+            tokio::select! {
+                res = &mut read => panic!("completed while the pull was held: {res:?}"),
+                ok = wait_until(T, || store.chunk_requests() == 1) => assert!(ok, "no pull"),
+            }
+            // The renewal ends when the transfer ends its attach.
+            assert!(
+                wait_until(T, || pair.renewer().live() == 0).await,
+                "the pull never ran out"
+            );
+            held_chunk.open();
+            read.await.expect_err("the read timed out")
+        };
+        let chunk_attach_ended = wait_until(T, || store.attach_count(chunked.id()) == 0).await;
+
+        // RDMA: the GET ends after the read's limit.
+        let pinned = pair.stage_pinned(&pattern(64 << 10));
+        let ref_id = pair.hand_off(pinned, 1)[0];
+        let owned = crate::OwnedHandle::new(pinned, ref_id);
+        let get = Gate::new();
+        let nic = FakeNic::install(&pair.reader, 1, [Step::ForwardAfter(get.clone())]);
+        let rdma_failure = {
+            let take = pair.reader.take(owned).timeout(BUDGET).bytes();
+            tokio::pin!(take);
+            tokio::select! {
+                res = &mut take => panic!("completed while the GET was held: {res:?}"),
+                ok = wait_until(T, || nic.posted().len() == 1) => assert!(ok, "no GET"),
+            }
+            // Past the read's limit: the take started before the GET.
+            tokio::time::sleep(BUDGET + Duration::from_millis(100)).await;
+            get.open();
+            assert!(
+                wait_until(T, || pair.renewer().live() == 0).await,
+                "the transfer never ended its attach"
+            );
+            take.await.expect_err("the take timed out")
+        };
+        let rdma_attach_ended = wait_until(T, || store.attach_count(pinned.id()) == 0).await;
+
+        assert!(
+            matches!(chunk_err, ReadError::TimedOut(h) if h == chunked)
+                && chunk_attach_ended
+                && matches!(rdma_failure.error, ReadError::TimedOut(h) if h == pinned)
+                && rdma_attach_ended
+                && store.holds_ref(pinned.id(), ref_id),
+            "chunk_err={chunk_err:?}, chunk_attach_ended={chunk_attach_ended}, \
+             rdma_err={:?}, rdma_attach_ended={rdma_attach_ended}, ref held={}, dones={:?}",
+            rdma_failure.error,
+            store.holds_ref(pinned.id(), ref_id),
+            store.dones()
+        );
+    }
 }

@@ -60,6 +60,14 @@ again after the call that can change it.
   take every slot, start the send, register the peer again, then free the
   slots
   (`transports::choice::messenger_tests::a_queued_named_send_uses_the_current_routed_fetch_capability`).
+- Two timers due at the same instant fire in either order. A read and its
+  pull ran out at the read's limit together. When the pull's task ran first,
+  it skipped the done because the limit left no time, and answered
+  `Transport`. The caller got that answer, and the owner kept the attach for
+  its full timeout. Both sides must give the same answer, `TimedOut`, and the
+  cleanup must not depend on the time left. To test it, poll the caller only
+  after the transfer has ended
+  (`rendezvous::reader::tests::over_ucx::a_read_whose_transfer_ends_at_its_deadline_times_out_and_ends_its_attach`).
 - A list of due items is stale when each item is acted on. A sweep listed
   the expired leases, then reaped each. A renewal between the two moved the
   deadline and returned true, and the lease was reaped anyway. The hold

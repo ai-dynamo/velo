@@ -396,6 +396,15 @@ impl Transfer {
             self.end(grant, ReadOutcome::Abandoned, None, false).await;
             return;
         }
+        // The GETs ended at or after the read's limit, so no time is left
+        // for the done's verdict. The caller hears `TimedOut` and keeps a
+        // take's reference: the done abandons the attach on the owner's time.
+        if self.out_of_time() {
+            let error = ReadError::TimedOut(handle);
+            let _ = reply.send(Err(buffer.fail_written(error, handle.len()).await));
+            self.end(grant, ReadOutcome::Abandoned, None, false).await;
+            return;
+        }
         let verdict = self
             .end(grant, ReadOutcome::Read, self.spec.drop_ref, true)
             .await;
