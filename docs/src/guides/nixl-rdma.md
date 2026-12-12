@@ -43,6 +43,13 @@ Keep the C API, core and UCX plugin from one installation. Unset a stale `NIXL_P
 
 If a library or a symbol is missing, the C API is a stub, or the plugin cannot register the arena, Velo warns and serves chunks. Check `rdma_registered_bytes()` after startup. An arena size of zero skips native loading altogether.
 
+## Set `UCX_TLS` on a GPU host
+
+NIXL 1.6.0 checks `UCX_TLS` when it creates its UCX backend. On a host with an NVIDIA GPU, it refuses a list that names neither `cuda_copy`, `cuda` nor `all`. It looks for the GPU on the PCI bus, so an empty `CUDA_VISIBLE_DEVICES` does not help. Velo then warns and serves chunks.
+
+- Add `cuda_copy` to a list from the [UCX guide](ucx-rdma.md#set-the-runtime-environment), for example `rc_mlx5,ud_mlx5,self,cuda_copy`.
+- Or exclude transports with a list that starts with `^`, such as `^sm,self`. NIXL accepts it unless it excludes CUDA.
+
 ## Build a host-only runtime when needed
 
 From the Velo checkout, use the following command on a host without a suitable runtime. It needs a C++20 compiler, Python 3, Meson, Ninja, curl and the [UCX build prerequisites](ucx-rdma.md#what-you-need).
@@ -65,7 +72,7 @@ Run the two-process example from the checkout. It checks the data and exits with
 cargo run --locked --manifest-path examples/Cargo.toml --features nixl --example rendezvous_rdma_two_proc
 ```
 
-Look for `rdma/ok=1` on both sides. The counters show which provider path ran. To check that the NIC carried it, inspect the UCX protocol selection as in [the UCX guide](ucx-rdma.md).
+Look for `rdma/ok=1` on both sides. The counters show which provider path ran. To check that the NIC carried it, inspect the UCX protocol selection as in [the UCX guide](ucx-rdma.md), with `UCX_TLS` [set for NIXL](#set-ucx_tls-on-a-gpu-host). A peer that UCX reaches only over TCP gets no RDMA, and with NIXL every read from it tries a GET first. See [Limitations](../appendix/limitations.md#no-rdma-rendezvous-over-a-tcp-only-lane).
 
 For a local test without a NIC, run the following commands in a subshell. They select loopback and exclude shared memory and self transfers. Software GET emulation is for tests only. [A disappearing reader can abort the owner](../development/rdma-design.md#a-puller-that-goes-away-can-abort-the-owner-over-tcp).
 

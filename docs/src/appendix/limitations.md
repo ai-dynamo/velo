@@ -215,8 +215,10 @@ An `_rv_attach` whose answer is refused this way has made its attach. The attach
 TCP moves over the chunked path, not by RDMA GET. The first read from the
 peer tries a GET. UCX refuses it and logs `No zero-copy protocol found for
 get into host from host` at ERROR level, and the reader reads every byte by
-chunks under the same attach (`get_failed`). Later reads from the same peer
-do not offer RDMA (`no_native_get`).
+chunks under the same attach (`get_failed`). With direct UCX, later reads
+from the same peer do not offer RDMA (`no_native_get`). The NIXL provider
+does not remember the refusal, so every read from the peer tries a GET
+first and then reads by chunks.
 
 **When.** UCX has no native GET to the peer: `UCX_TLS=tcp`, or two processes
 on one host with no RC lane, because shared-memory lanes are not eligible
@@ -239,7 +241,8 @@ emulation off. See
 | User-space copies of each payload byte, `.bytes()` | 3: the owner packs each reply, UCX unpacks it into the reader's arena buffer, and velo copies it out | 4 or 5: the owner copies the chunk out of its anchor, UCX packs it if it uses bcopy, UCX joins the fragments of the 512 KiB message (`ucp_am_copy_data_fragment`), the receiving transport copies it into a `Bytes`, and the reader copies it into the result |
 
 The first read from a peer also gets an arena place that it cannot use, and
-its done waits for the owner's answer, because it posted a GET.
+its done waits for the owner's answer, because it posted a GET. With NIXL,
+every read pays this.
 
 **Workaround.** Use a lane with GET in hardware, such as InfiniBand or RoCE.
 A TCP-only deployment that accepts the abort risk can set
