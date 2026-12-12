@@ -431,9 +431,12 @@ async fn a_staged_record_without_routed_fetch_is_refused_before_queueing() {
         sender.send(large.clone()).await,
         sender.send_err("x".repeat(large.len())).await,
     ] {
-        assert!(matches!(result, Err(SendError::TransportChoice(
-            TransportChoiceError::WouldStage { transport, .. }
-        )) if transport.as_str() == "uds"));
+        let Err(SendError::TransportChoice(error)) = result else {
+            panic!("expected a transport refusal, got {result:?}");
+        };
+        assert!(matches!(*error, TransportChoiceError::WouldStage {
+            transport, ..
+        } if transport.as_str() == "uds"));
     }
     sender.send_bytes(b"small").await.unwrap();
     sender.finalize().unwrap();
