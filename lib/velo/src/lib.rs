@@ -17,7 +17,7 @@ use crate::discovery::PeerDiscovery;
 use crate::messenger::MessengerParts;
 use crate::observability::VeloMetrics;
 #[cfg(all(target_os = "linux", feature = "ucx"))]
-use crate::rendezvous::rdma::{PinnedBuf, RdmaError, RegionGuard};
+use crate::rendezvous::rdma::RdmaError;
 use anyhow::Result;
 
 // ── Subsystem modules (each was previously a sibling crate) ────────────────
@@ -57,8 +57,8 @@ mod velo_methods_tests;
 // Identity / address types live in velo-ext but are re-exported here so the
 // vast majority of consumers depend only on `velo`.
 pub use velo_ext::{
-    AdmissionState, InstanceId, PeerInfo, ShutdownPolicy, Transport, TransportKey, WorkerAddress,
-    WorkerId,
+    AdmissionState, InstanceId, PeerCapabilities, PeerInfo, ShutdownPolicy, Transport,
+    TransportKey, WorkerAddress, WorkerId,
 };
 
 // Choosing the transport for one send.
@@ -102,19 +102,15 @@ pub use crate::streaming::handle::StreamAnchorHandle;
 pub use crate::streaming::sender::StreamSender;
 
 // Rendezvous
-pub use crate::rendezvous::handle::DataHandle;
-pub use crate::rendezvous::protocol::DataMetadata;
-pub use crate::rendezvous::store::RegisterOptions;
-pub use crate::rendezvous::write::RendezvousWrite;
+pub use crate::rendezvous::anchor::{AnchorBuf, DataAnchor, OwnedHandle};
+pub use crate::rendezvous::handle::{DataHandle, ParseHandleError};
+pub use crate::rendezvous::read::{Get, Take, TakeError};
+pub use crate::rendezvous::reader::ReadError;
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
+pub use crate::rendezvous::read::WriteIntoError;
+#[cfg(all(target_os = "linux", feature = "ucx"))]
 pub use crate::rendezvous::write::PinnedWriter;
-/// The registered `get_into` destination, and the capability that describes it.
-///
-/// `RdmaDestination` is unconditional so the [`RendezvousWrite`] trait has one
-/// shape in every build; only velo can construct one, so a build without the
-/// RDMA path simply never does.
-pub use crate::rendezvous::write::RdmaDestination;
 
 /// Configuration for TCP streaming transport.
 ///
@@ -346,6 +342,16 @@ pub struct VeloBuilder {
     ucx_transport: Option<Arc<crate::transports::ucx::UcxTransport>>,
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     rdma_config: Option<crate::rendezvous::rdma::RdmaConfig>,
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    rdma_arena_bytes: Option<u64>,
+    /// The staging threshold in place of the default, for tests.
+    #[cfg(test)]
+    staging_threshold: Option<usize>,
+    /// Rewrites each token the stager makes, for tests.
+    #[cfg(test)]
+    stage_token: Option<fn(String) -> String>,
+    /// How long an attach lives, and how long its receipt is kept.
+    hold_timeouts: crate::rendezvous::store::HoldTimeouts,
 }
 
 impl VeloBuilder {
@@ -370,7 +376,30 @@ impl VeloBuilder {
             ucx_transport: None,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             rdma_config: None,
+            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            rdma_arena_bytes: None,
+            #[cfg(test)]
+            staging_threshold: None,
+            #[cfg(test)]
+            stage_token: None,
+            hold_timeouts: crate::rendezvous::store::HoldTimeouts::default(),
         }
+    }
+
+    /// Stage a payload over `bytes` in place of the default threshold. For
+    /// tests only: the public builder has no setting for it.
+    #[cfg(test)]
+    pub(crate) fn staging_threshold(mut self, bytes: usize) -> Self {
+        self.staging_threshold = Some(bytes);
+        self
+    }
+
+    /// Send `rewrite` of each staged payload's token in place of the token,
+    /// so a test can send a token no current sender makes. For tests only.
+    #[cfg(test)]
+    pub(crate) fn stage_token(mut self, rewrite: fn(String) -> String) -> Self {
+        self.stage_token = Some(rewrite);
+        self
     }
 
     /// Add a transport to the system.
@@ -399,11 +428,25 @@ impl VeloBuilder {
         self.add_transport(transport)
     }
 
-    /// Tune the RDMA registration layer: arena sizing, the registered-bytes
-    /// budget, and the shutdown budgets. Ignored without a UCX transport.
+    /// Tune the RDMA registration layer: the arena size, the
+    /// registered-bytes budget, and the rendezvous policy. Ignored without a
+    /// UCX transport.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub fn rdma_config(mut self, config: crate::rendezvous::rdma::RdmaConfig) -> Self {
         self.rdma_config = Some(config);
+        self
+    }
+
+    /// Set the size of the RDMA arena, mapped and registered at build. 64 MiB
+    /// by default. Zero maps none, and staging and reads then go chunked.
+    ///
+    /// Takes precedence over
+    /// [`RdmaPoolConfig::arena_bytes`](crate::rendezvous::rdma::RdmaPoolConfig::arena_bytes)
+    /// in [`rdma_config`](Self::rdma_config), whichever is called first.
+    /// Ignored without a UCX transport.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub fn rdma_arena_bytes(mut self, bytes: u64) -> Self {
+        self.rdma_arena_bytes = Some(bytes);
         self
     }
 
@@ -505,10 +548,11 @@ impl VeloBuilder {
     /// rendezvous. Unset, nothing bounds it but the owner's word.
     ///
     /// A payload over the eager threshold (256 KiB) is staged by its sender and
-    /// pulled by this node before its handler runs. The pull checks the size the
-    /// owner states before it allocates anything, and refuses a larger payload:
-    /// the staged copy is released on its owner, and the message is lost. A
-    /// request that expects a reply gets an error that names both sizes. A
+    /// taken by this node before its handler runs. The take checks the length
+    /// its token states before it asks the owner for anything, and refuses a
+    /// larger payload: its reference is dropped at the owner, and the message
+    /// is lost. A request that expects a reply gets an error that names both
+    /// sizes. A
     /// stream item on the messenger mux ends its own stream with a
     /// `StreamError::TransportError` that names both sizes, and the stream's
     /// producer is told to stop; other streams from the same peer go on. A
@@ -540,8 +584,8 @@ impl VeloBuilder {
     /// do not send a bound. When both are present the smaller one applies.
     ///
     /// When it runs out, the fetch is dropped, its response slot is released,
-    /// the handler does not run, and a sync or unary caller gets an error
-    /// reply.
+    /// the payload's reference is dropped at its owner, the handler does not
+    /// run, and a sync or unary caller gets an error reply.
     ///
     /// It does not apply to the items of a stream. Dropping one would lose it
     /// with no word to the stream, whose consumer would see its sender as
@@ -550,6 +594,39 @@ impl VeloBuilder {
     /// Unset by default: the fetch then has only the sender's bound, if any.
     pub fn staged_fetch_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.staged_fetch_timeout = Some(timeout);
+        self
+    }
+
+    /// How long a read's attach lives at this instance without a renewal
+    /// or a chunk pull.
+    ///
+    /// A reader renews its attaches while its reads run, at 30% of this
+    /// timeout. An attach that nothing renews ends, and the read under it
+    /// fails, so a reader that stopped does not hold the bytes it was
+    /// reading. Default 30 s. A timeout under 1 s is raised to 1 s.
+    pub fn rendezvous_attach_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.hold_timeouts.attach = timeout;
+        self
+    }
+
+    /// How long this instance keeps the verdict of a read that may have
+    /// used RDMA, so a reader that lost the answer can ask again.
+    ///
+    /// A reader that asks after the window gets no verdict, and its read
+    /// fails as indeterminate. Default 30 s.
+    pub fn rendezvous_receipt_window(mut self, window: std::time::Duration) -> Self {
+        self.hold_timeouts.receipt_window = window;
+        self
+    }
+
+    /// The deadline of the reference that a large message staged by this
+    /// instance hands to its receiver, when the send has no timeout.
+    ///
+    /// A send with a timeout gives the reference what is left of it. A
+    /// payload that no receiver reads is freed at this deadline. Default
+    /// 60 s.
+    pub fn rendezvous_handoff_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.hold_timeouts.handoff = timeout;
         self
     }
 
@@ -675,9 +752,23 @@ impl VeloBuilder {
             messenger.peer_info(),
             stream_transport.as_ref(),
         ))?;
-        backend.set_peer_observer(Arc::new(
+        // Built here so its reader's arena cache can follow the peer table
+        // from the start. Its handlers are registered below.
+        let rendezvous_manager = Arc::new(crate::rendezvous::RendezvousManager::build(
+            messenger.instance_id(),
+            self.metrics.clone(),
+            self.hold_timeouts,
+        ));
+        #[cfg_attr(
+            not(all(target_os = "linux", feature = "ucx")),
+            expect(unused_mut, reason = "only the RDMA reader adds an observer")
+        )]
+        let mut observers: Vec<Arc<dyn crate::transports::PeerTableObserver>> = vec![Arc::new(
             crate::streaming::peer_table::StreamPeerTable::new(Arc::downgrade(&stream_transport)),
-        ))?;
+        )];
+        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        observers.push(Arc::clone(rendezvous_manager.arena_cache()) as _);
+        backend.set_peer_observer(Arc::new(crate::transports::PeerObservers(observers)))?;
         let mut registry = std::collections::HashMap::new();
         registry.insert(
             stream_transport.key().as_str().to_string(),
@@ -712,17 +803,21 @@ impl VeloBuilder {
         // Register streaming control-plane handlers
         anchor_manager.register_handlers(Arc::clone(&messenger))?;
 
-        // Create RendezvousManager and register handlers
-        let rendezvous_manager = Arc::new(match self.metrics.as_ref() {
-            Some(m) => crate::rendezvous::RendezvousManager::with_metrics(worker_id, Arc::clone(m)),
-            None => crate::rendezvous::RendezvousManager::new(worker_id),
-        });
         rendezvous_manager.register_handlers(Arc::clone(&messenger))?;
 
         // Enable transparent large payload support
-        let stager = Arc::new(crate::rendezvous::RendezvousStager::new(Arc::clone(
-            &rendezvous_manager,
-        )));
+        let stager = crate::rendezvous::RendezvousStager::new(Arc::clone(&rendezvous_manager));
+        #[cfg(test)]
+        let stager = match self.staging_threshold {
+            Some(bytes) => stager.with_threshold(bytes),
+            None => stager,
+        };
+        #[cfg(test)]
+        let stager = match self.stage_token {
+            Some(rewrite) => stager.with_token_rewrite(rewrite),
+            None => stager,
+        };
+        let stager = Arc::new(stager);
         let resolver = crate::rendezvous::RendezvousResolver::new(Arc::clone(&rendezvous_manager))
             .with_fetch_timeout(self.staged_fetch_timeout);
         let resolver = Arc::new(match self.staged_payload_max {
@@ -744,6 +839,9 @@ impl VeloBuilder {
         let rdma = match self.ucx_transport.as_ref() {
             Some(transport) => {
                 let mut config = self.rdma_config.clone().unwrap_or_default();
+                if let Some(bytes) = self.rdma_arena_bytes {
+                    config.pool.arena_bytes = bytes;
+                }
                 // The kill switch (D6), read once at build. An environment
                 // variable rather than only a config field so a rollback is a
                 // restart rather than a rebuild, and applied here rather than
@@ -757,20 +855,23 @@ impl VeloBuilder {
                     config.rendezvous.enabled = false;
                 }
                 let rendezvous_config = config.rendezvous.clone();
-                let registry = Arc::new(crate::rendezvous::rdma::RdmaRegistry::new(
-                    crate::rendezvous::rdma::UcxBackend::new(transport.rdma_endpoint()),
-                    config,
-                    messenger.runtime().clone(),
-                    self.metrics.clone(),
-                ));
+                // Maps and registers the arena. A failure warns and leaves the
+                // instance without one: it stages on the heap and reads chunked.
+                let registry = Arc::new(
+                    crate::rendezvous::rdma::RdmaRegistry::new(
+                        crate::rendezvous::rdma::UcxBackend::new(transport.rdma_endpoint()),
+                        &config.pool,
+                        self.metrics.clone(),
+                    )
+                    .await,
+                );
                 // Hand the rendezvous manager the registry it was built too
                 // early to be given: the registry wraps an RMA endpoint on a
-                // transport that has to have started first. This also starts
-                // the lease reaper.
+                // transport that has to have started first.
                 rendezvous_manager.set_rdma_context(
                     Arc::clone(&registry),
                     rendezvous_config,
-                    messenger.runtime(),
+                    transport.key(),
                 )?;
                 Some(registry)
             }
@@ -927,15 +1028,15 @@ impl Velo {
         self.inner.messenger.begin_drain();
     }
 
-    /// The messenger half of [`shutdown`](Self::shutdown): the RDMA sweep,
-    /// then gate, drain, mux-send join, teardown and close. It runs once per
-    /// instance, under the lock every clone shares.
+    /// The messenger half of [`shutdown`](Self::shutdown): gate, drain,
+    /// mux-send join, teardown and close. It runs once per instance, under the
+    /// lock every clone shares.
     async fn shutdown_messenger(&self, policy: ShutdownPolicy) {
         // Serialised, and run once. `Velo` is `Clone`, so two clones can arrive
-        // here together; the sequence below takes a transport join handle and
-        // then declares memory released on the strength of that join having
-        // finished, which is only true for whoever took it. A second caller
-        // waits here and returns as soon as the first is done.
+        // here together. The sequence below takes a transport join handle and
+        // then gives the arena's budget charge back on the strength of that
+        // join having finished, which is only true for whoever took it. A
+        // second caller waits here and returns as soon as the first is done.
         let _running = self.inner.shutdown.lock.lock().await;
         if self
             .inner
@@ -945,67 +1046,36 @@ impl Velo {
         {
             return;
         }
-        // A failed teardown is final. Running the RDMA sweep again would spend
-        // its budget against torn-down transports, then panic anyway. (The
-        // backend refuses to drain again on its own.)
+        // A failed teardown is final: the backend refuses to drain again.
         if let Some(error) = self.inner.messenger.backend().teardown_failure() {
             panic!("transport teardown failed: {error}");
         }
 
-        // Shadowed with what is left of the caller budget after the sweep, so
-        // the two phases share one deadline instead of taking one each.
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
-        let policy = {
-            let started = std::time::Instant::now();
-            if let Some(rdma) = &self.inner.rdma {
-                self.begin_drain();
-                // Before the sweep, and load-bearing for it. This stops the
-                // lease reaper — so it is not taking the same memory apart
-                // from the other end while the sweep walks it — and moves
-                // every pinned slot to the heap, which is what releases the
-                // pool suballocations and region in-flight guards the sweep's
-                // drains are about to wait on. A single long-lived anchor left
-                // in place would consume the entire budget below on a drain
-                // that cannot finish.
-                //
-                // The demotion copies everything currently staged in
-                // registered memory onto the heap, once. That is the cost of
-                // letting a chunked pull admitted before the gate finish
-                // rather than fail mid-transfer, and it is bounded by what was
-                // staged.
-                //
-                // Cancelling the reaper is not a join: a tick already running
-                // may still complete. That overlap is benign — both paths end
-                // a lease through the same atomic store operations, and the
-                // sweep is trying to make slots disappear anyway.
-                self.inner.rendezvous_manager.shutdown();
-                let budget = match &policy {
-                    ShutdownPolicy::Timeout(deadline) => *deadline,
-                    ShutdownPolicy::WaitForever => rdma.shutdown_timeout(),
-                };
-                rdma.shutdown(budget).await;
-            }
-            match &policy {
-                ShutdownPolicy::Timeout(deadline) => {
-                    ShutdownPolicy::Timeout(deadline.saturating_sub(started.elapsed()))
-                }
-                ShutdownPolicy::WaitForever => ShutdownPolicy::WaitForever,
-            }
-        };
-
+        // The cutoff goes first, so no renewal during the messenger drain
+        // moves a hold past it.
+        let rendezvous = &self.inner.rendezvous_manager;
+        rendezvous.begin_shutdown(&policy);
         let backend = self.inner.messenger.backend();
         backend.drain(policy).await;
         // A cancelled task can still be in a poll that sends a batch. Join it
         // before transport teardown, but leave ingress for reader detachment.
+        // Joined before the waits for reads, so a stream stages nothing they
+        // do not see, and a busy stream does not keep them going.
         self.inner.anchor_manager.stop_mux_sending().await;
+        // A read between two pulls has no handler in flight, and a large
+        // message sent just before this call has no reader yet. Wait for
+        // both, then stop the hold sweep. The arena stays registered until
+        // transport teardown destroys the UCX worker.
+        rendezvous.drain(backend.shutdown_state()).await;
+        rendezvous.shutdown();
         backend.finish_shutdown().await;
 
-        // Teardown has returned, so the progress thread has force-unmapped
-        // everything it still held: nothing is pinned any more, and every latch
-        // the sweep could not resolve honestly can be resolved now.
+        // Teardown has returned: the progress thread destroyed the worker and
+        // then deregistered the arena. The charge goes back if the backend
+        // confirms it holds no registration.
         #[cfg(all(target_os = "linux", feature = "ucx"))]
         if let Some(rdma) = &self.inner.rdma {
-            rdma.latch_all_deregistered();
+            rdma.note_teardown();
         }
 
         self.inner
@@ -1024,7 +1094,8 @@ impl Velo {
     /// 2. **Drain** — wait, per `policy`, for accepted work to finish: both
     ///    handlers that are running and requests still on the inbound queue,
     ///    which are counted from the moment a transport admits them. Their
-    ///    responses still flow out through the gate.
+    ///    responses still flow out through the gate. Then wait for the reads
+    ///    of this instance's data (see below).
     /// 3. **Teardown** — cancel listeners, connections, and transports.
     /// 4. **Close** — wait for each transport's [`Transport::closed`], so what
     ///    it wrote is on the wire (bounded by the transport, not by `policy`).
@@ -1052,6 +1123,24 @@ impl Velo {
     /// messenger mux. To let streams finish, call
     /// [`begin_drain`](Self::begin_drain), wait for them, then call this.
     ///
+    /// # Reads of this instance's data
+    ///
+    /// The messenger drain counts a read only while one of its pulls runs.
+    /// So shutdown then waits for two more things: each read of this
+    /// instance's data that is in progress, and each large message this
+    /// instance sent that its receiver has not read yet. Then it refuses new
+    /// reads, and waits for the reads it let in. A read stays live between
+    /// two pulls only while its reader renews it, so a reader that died
+    /// holds shutdown for its attach timeout at most (30 s by default). A
+    /// large message that nobody reads holds shutdown until its hand-off
+    /// ends: the send's own timeout, or 60 s by default.
+    ///
+    /// Under [`ShutdownPolicy::Timeout`] these waits end at the cutoff, the
+    /// start of the drain plus the timeout. No renewal or pull extends a read
+    /// past the cutoff. A read cut short fails at its reader, with no bytes.
+    /// A pull in flight at teardown gets no answer, so its read fails at its
+    /// own deadline, or after 30 s when it has none.
+    ///
     /// # What a timeout leaves behind
     ///
     /// Under [`ShutdownPolicy::WaitForever`] the drain costs nothing: it
@@ -1074,72 +1163,44 @@ impl Velo {
     /// the background after this call has returned. Sequence anything a
     /// handler touches accordingly. Both are the price of bounding shutdown.
     ///
-    /// # RDMA registrations go first, and are declared released last
+    /// # The RDMA arena is deregistered by teardown
     ///
-    /// When an RDMA registration layer is installed, shutdown has four
-    /// steps:
+    /// With a UCX transport, the arena stays registered through the drain and
+    /// the waits for reads. Teardown destroys the UCX worker, then
+    /// deregisters the arena, then cleans up the UCX context. A peer's NIC
+    /// issues an RDMA GET, so no count on this side can see it end, and a
+    /// destroyed worker serves no GET. This order was checked over
+    /// `UCX_TLS=tcp`.
     ///
-    /// 1. [`begin_drain`](Self::begin_drain) — idempotent, and repeated by the
-    ///    messenger shutdown below. Closing the inbound gate first means no new
-    ///    request can start while registrations are being torn down. The pull
-    ///    of a payload staged before the drain still passes the gate, but a
-    ///    draining owner answers it chunked, never with an RDMA descriptor.
-    /// 2. The registry sweep: registrations refused,
-    ///    in-flight transfers drained, every region and arena unmapped.
-    /// 3. Messenger gate, drain, teardown and close, unchanged.
-    /// 4. Every registration that survived step 2 is declared released.
-    ///
-    /// Step 1 to 2 is load-bearing, not tidiness. An RDMA GET is issued by the
-    /// *peer's* NIC, so it never appears in this instance's in-flight counts;
-    /// tearing the transport down first and unmapping afterwards would
-    /// deregister memory a peer is still reading.
-    ///
-    /// Step 4 is what makes [`RegionGuard::deregistered`] a signal worth
-    /// waiting on. A region whose unmap could not be confirmed in step 2 — a
-    /// wedged backend, a transport already going down — is nonetheless
-    /// genuinely unmapped once step 3 returns, because transport teardown
-    /// force-unmaps everything the progress thread still holds. Without step 4
-    /// those latches would stay pending forever and a caller waiting on one
-    /// would hold its memory for the life of the process.
-    ///
-    /// Step 2 begins by moving anything staged in registered memory onto the
-    /// heap. That releases what the sweep's own drains wait on, and it costs
-    /// one transient copy of everything staged — the price of letting a
-    /// chunked transfer that was already admitted finish rather than fail
-    /// halfway through.
-    ///
-    /// Step 4 is itself conditional: it checks with the backend that nothing is
-    /// still registered, and declines to declare anything released if the
-    /// answer is not "none". After an abnormal teardown — a panicking progress
-    /// thread — the latches therefore stay pending and that memory is leaked on
-    /// purpose. Velo will not tell a caller to free pages it cannot establish
-    /// were released.
+    /// A draining owner answers new attaches with chunks. The pages stay
+    /// mapped until the last [`PinnedBuf`](crate::rendezvous::rdma::PinnedBuf)
+    /// cut from them is dropped, so a buffer held across shutdown stays
+    /// readable. An instance dropped without `shutdown` runs the same
+    /// teardown on its progress thread.
     ///
     /// # Called once, even from clones
     ///
     /// [`Velo`] is `Clone`, so concurrent callers are possible. They are
-    /// serialised: the first runs the four steps above, and the rest wait for
-    /// it and skip them. Every caller then runs the streaming step and waits
-    /// for the transports to close, so each returns once both are done.
+    /// serialised: the first runs the messenger phases above, and the rest
+    /// wait for it and skip them. Every caller then runs the streaming step
+    /// and waits for the transports to close, so each returns once both are
+    /// done.
     ///
-    /// Only one caller can take the transport's join handle, and step 4's
-    /// claim rests on that join having completed — a second caller running
-    /// the tail concurrently would be declaring memory released while the
-    /// progress thread was still alive.
+    /// Only one caller can take the transport's join handle. The arena's
+    /// budget charge is given back after that join, and a second caller
+    /// running the tail at the same time would give it back while the progress
+    /// thread was still alive.
     ///
-    /// # One deadline, not one per phase
+    /// # What the timeout bounds
     ///
-    /// [`ShutdownPolicy::Timeout`] bounds the sweep and messenger drain
-    /// together, rather than giving each phase the full duration. Joining mux
-    /// tasks comes after the drain and needs the owning runtime to make
-    /// progress. The transports' close step also comes on top: it is bounded by each
-    /// transport's own [`Transport::closed`] (QUIC: 2.5 s; TCP and UDS: their
-    /// teardown grace, 1 s unless the builder set it, plus 1.5 s), not by the policy,
-    /// because cutting it short would discard frames already written.
-    /// Under [`ShutdownPolicy::WaitForever`] the sweep still takes
-    /// [`RdmaConfig::shutdown_timeout`](crate::rendezvous::rdma::RdmaConfig::shutdown_timeout), because a peer that crashed
-    /// mid-transfer must not wedge shutdown forever even when the caller is
-    /// willing to wait on local work.
+    /// [`ShutdownPolicy::Timeout`] bounds the messenger drain and the waits
+    /// for reads together: both end at the cutoff. Joining mux tasks comes
+    /// after the drain and needs the owning runtime to make
+    /// progress. The transports' close step also comes on top: it is bounded
+    /// by each transport's own [`Transport::closed`] (QUIC: 2.5 s; TCP and
+    /// UDS: their teardown grace, 1 s unless the builder set it, plus 1.5 s),
+    /// not by the policy, because cutting it short would discard frames
+    /// already written.
     ///
     /// # Panics
     ///
@@ -1666,239 +1727,87 @@ impl Velo {
     // Rendezvous API
     // -----------------------------------------------------------------------
 
-    /// Stage data at this worker and return a [`DataHandle`].
+    /// Stage `data` on this instance for other instances to read.
     ///
-    /// The handle encodes this worker's ID and a local slot ID. Pass it to
-    /// consumers via any channel (AM, event, typed message field).
-    /// Default refcount is 1.
-    pub fn register_data(&self, data: bytes::Bytes) -> DataHandle {
-        self.inner.rendezvous_manager.register_data(data)
+    /// The bytes go into this instance's RDMA arena when it has one with
+    /// room, so a reader can fetch them with one GET. Otherwise the `Bytes`
+    /// is kept as it is, with no copy, and readers pull it in chunks. The
+    /// returned [`DataAnchor`] holds the owner's reference: drop it to give
+    /// the bytes up. Pass [`DataAnchor::handle`] to readers, or hand off a
+    /// reference of their own with [`DataAnchor::hand_off`].
+    pub fn data_anchor(&self, data: bytes::Bytes) -> DataAnchor {
+        self.inner.rendezvous_manager.data_anchor(data)
     }
 
-    /// Stage data with options (TTL, etc.) and return a [`DataHandle`].
-    pub fn register_data_with(&self, data: bytes::Bytes, opts: RegisterOptions) -> DataHandle {
-        self.inner.rendezvous_manager.register_data_with(data, opts)
+    /// A buffer of `len` bytes to write a new anchor into, cut from this
+    /// instance's RDMA arena when it has room and from the heap otherwise.
+    /// Its bytes start unset, so write every byte. [`AnchorBuf::seal`]
+    /// makes it an anchor with no copy.
+    pub fn data_anchor_buf(&self, len: usize) -> AnchorBuf {
+        self.inner.rendezvous_manager.data_anchor_buf(len)
     }
 
-    /// Stage data in RDMA-registered pool memory, so consumers that can issue
-    /// an RDMA GET read it without a chunk round trip.
-    ///
-    /// # This never fails
-    ///
-    /// It returns a [`DataHandle`], not a `Result`, and that is the contract.
-    /// Pool exhaustion, a registered-bytes budget that is already spent, a
-    /// switched-off kill switch, an instance with no UCX transport at all —
-    /// every one of them stages the data in plain memory instead and records
-    /// the reason on `velo_rendezvous_rdma_path_total`. Pinning is a transfer
-    /// optimisation, and a *staging* call that failed because the pool was busy
-    /// would push a fallback onto every caller that most of them would get
-    /// wrong.
-    ///
-    /// The slot is readable either way: a pinned slot still answers the chunked
-    /// path, so falling back changes how fast the data moves and never whether
-    /// it can be reached.
-    ///
-    /// # Cost
-    ///
-    /// One copy, always: the bytes are copied into registered memory here so a
-    /// peer's NIC can read them later, and the fallback copies them into a
-    /// `Bytes`. Zero-length data is staged in plain memory — there is nothing
-    /// for a GET to transfer.
-    ///
-    /// To stage without a copy, register the memory yourself and use
-    /// `register_data_in_region` (UCX builds).
-    pub async fn register_data_pinned(&self, data: &[u8]) -> DataHandle {
-        self.inner
-            .rendezvous_manager
-            .register_data_pinned(data)
-            .await
-    }
-
-    /// Stage a range of memory the caller registered, without copying it.
-    ///
-    /// The zero-copy counterpart to
-    /// [`register_data_pinned`](Self::register_data_pinned): the bytes stay
-    /// where the caller put them and the slot merely describes them. `range` is
-    /// measured from the pointer that was registered, not from
-    /// [`RegionGuard::effective_range`](crate::rendezvous::rdma::RegionGuard::effective_range), so
-    /// a caller can never name a byte inside the registration but outside its
-    /// own allocation.
-    ///
-    /// # The staged slot holds the region open
-    ///
-    /// The slot takes an in-flight guard on `guard`'s own accounting, so
-    /// [`RegionGuard::unregister`](crate::rendezvous::rdma::RegionGuard::unregister) drains the
-    /// anchors staged inside the region before it unmaps. Freeing the slot —
-    /// the last `release` — is what lets the deregistration through. A caller
-    /// that stages anchors and then unregisters without releasing them sees
-    /// `unregister` wait and, if it runs out of budget, unmap anyway with a
-    /// warning.
-    ///
-    /// Reads of that slot refuse from the moment the region's
-    /// [`deregistered`](crate::rendezvous::rdma::RegionGuard::deregistered) latch closes — which
-    /// is the moment the caller is told it may free the memory, and is what the
-    /// refusal protects. Between the unmap and the latch a read may still run:
-    /// unmapping deregisters rather than frees, so the pages are still there.
-    /// The read and the latch are ordered against each other by the region's
-    /// copy gate, so neither can catch the other half-done.
+    /// Move the deadline of a handed-off reference to `ttl` from now. A
+    /// `ttl` over a year is cut to a year. The deadline can move earlier.
     ///
     /// # Errors
     ///
-    /// [`NotConfigured`](crate::rendezvous::rdma::RdmaError::NotConfigured) without a UCX
-    /// transport, [`OutOfRange`](crate::rendezvous::rdma::RdmaError::OutOfRange) for an empty,
-    /// inverted, or out-of-bounds range, and
-    /// [`ShuttingDown`](crate::rendezvous::rdma::RdmaError::ShuttingDown) once the region or the
-    /// registry has begun to go away.
+    /// When the reference has ended, when its owner cannot be reached, or
+    /// when the handle names an owner that no longer runs.
+    pub async fn renew(&self, owned: &OwnedHandle, ttl: std::time::Duration) -> Result<()> {
+        self.inner.rendezvous_manager.renew(owned, ttl).await
+    }
+
+    /// A read of the payload `handle` names, which holds no reference of
+    /// its own. Set its options, then run it: see [`Get`].
+    pub fn get(&self, handle: DataHandle) -> Get {
+        Get::new(Arc::clone(&self.inner.rendezvous_manager), handle)
+    }
+
+    /// A read of the payload `owned` names, which gives up the reference
+    /// once the bytes are confirmed. See [`Take`].
+    pub fn take(&self, owned: OwnedHandle) -> Take {
+        Take::new(Arc::clone(&self.inner.rendezvous_manager), owned)
+    }
+
+    /// A new handed-off reference to the payload `handle` names. It ends
+    /// `ttl` from now unless [`renew`](Self::renew) moves it, and a `ttl`
+    /// over a year is cut to a year. The payload stays staged while the
+    /// reference lives, also after its owner drops its [`DataAnchor`].
     ///
-    /// Unlike `register_data_pinned` this *does* return a `Result`, because no
-    /// fallback could honour what was asked: staging in plain memory would
-    /// silently copy bytes the caller asked not to be copied.
+    /// # Errors
     ///
-    /// The kill switch does not affect it. The memory is registered either way,
-    /// so anchoring in it costs nothing extra; the switch decides whether
-    /// `_rv_acquire` answers with a descriptor, and a switched-off owner serves
-    /// the same slot chunked.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub fn register_data_in_region(
+    /// When the payload is no longer staged, when its owner is shutting
+    /// down or cannot be reached, or when the handle names an owner that no
+    /// longer runs.
+    pub async fn ref_handle(
         &self,
-        guard: &RegionGuard,
-        range: std::ops::Range<u64>,
-    ) -> Result<DataHandle, RdmaError> {
-        self.inner
-            .rendezvous_manager
-            .register_data_in_region(guard, range)
+        handle: DataHandle,
+        ttl: std::time::Duration,
+    ) -> Result<OwnedHandle> {
+        self.inner.rendezvous_manager.add_ref(handle, ttl).await
     }
 
-    /// Query metadata about the data behind a handle (no lock acquired).
-    pub async fn metadata(&self, handle: DataHandle) -> Result<DataMetadata> {
-        self.inner.rendezvous_manager.metadata(handle).await
-    }
-
-    /// Pull data from a handle. Acquires a read lock on the owner side.
-    ///
-    /// Returns `(data, lease_id)`. The `lease_id` must be passed to
-    /// [`detach()`](Self::detach) or [`release()`](Self::release) when done.
-    pub async fn get(&self, handle: DataHandle) -> Result<(bytes::Bytes, u64)> {
-        self.inner.rendezvous_manager.get(handle).await
-    }
-
-    /// Pull data from a handle into registered memory, with no copy out.
-    ///
-    /// The zero-copy counterpart to [`get`](Self::get): where the owner answers
-    /// with an RDMA descriptor, the bytes land in the returned buffer written
-    /// by this instance's NIC and are never copied. Where it answers chunked —
-    /// a heap-staged slot, a payload under the threshold, a kill switch, an
-    /// owner without the RDMA path — the chunks are pulled and copied into a
-    /// pooled buffer, so the return type does not depend on what the owner
-    /// decided.
-    ///
-    /// # Holding the buffer
-    ///
-    /// Dropping the [`PinnedBuf`] returns its space to the
-    /// pool; nothing else is required and nothing is unregistered. Until then
-    /// the space is a live reservation against the registered-bytes budget, so
-    /// hold it for as long as the bytes are being used and no longer.
-    ///
-    /// The lease is a separate matter, and this does **not** hold it open for
-    /// you: the renewal ticker is scoped to the transfer, so a caller that
-    /// keeps the buffer past the lease deadline will find the owner has
-    /// force-released the lease. Release it as soon as the transfer is done —
-    /// the returned buffer stays valid, because it is this instance's memory.
+    /// Give up the reference `owned` without a read. A reference that has
+    /// ended already is not an error.
     ///
     /// # Errors
     ///
-    /// Everything [`get`](Self::get) can fail with, plus
-    /// [`RdmaError::NotConfigured`] when this
-    /// instance has no RDMA registry to allocate a destination from — including
-    /// for a purely local handle, which still needs somewhere pinned to copy
-    /// into.
-    ///
-    /// # Cancellation
-    ///
-    /// Dropping this future does not stop the transfer. UCX has no way to
-    /// recall a submitted RMA operation, so the NIC keeps writing into the
-    /// destination until it is done; what the drop abandons is the
-    /// notification, not the work.
-    ///
-    /// Velo makes that safe rather than pretending otherwise: the destination's
-    /// pool space is reserved by the *transfer*, not by this future, so it is
-    /// returned when the backend finishes and never while a write is still
-    /// landing in it. Without that a cancelled transfer would silently
-    /// overwrite whatever the pool handed the space to next.
-    ///
-    /// The visible cost is that the space stays spoken for a little after the
-    /// cancellation. A caller that drops one of these and immediately retries
-    /// at the same size can see the retry answer
-    /// [`BudgetExceeded`](crate::rendezvous::rdma::RdmaError::BudgetExceeded) under a tight pool,
-    /// until the abandoned transfer completes. That is the reservation working,
-    /// not a leak.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub async fn get_pinned(&self, handle: DataHandle) -> Result<(PinnedBuf, u64)> {
-        self.inner.rendezvous_manager.get_pinned(handle).await
+    /// When the owner cannot be reached, or when the handle names an owner
+    /// that no longer runs. The reference then ends at its deadline.
+    pub async fn release(&self, owned: OwnedHandle) -> Result<()> {
+        self.inner.rendezvous_manager.release_ref(owned).await
     }
 
-    /// Allocate a registered [`get_into`](Self::get_into) destination, so an
-    /// RDMA transfer into it costs no copy at all.
+    /// A buffer of `len` bytes cut from this instance's RDMA arena, for
+    /// [`Get::write_into`] and [`Take::write_into`].
+    ///
+    /// # Errors
+    ///
+    /// When this instance has no arena, or the arena has no room.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub async fn alloc_pinned_writer(&self, len: usize) -> Result<PinnedWriter, RdmaError> {
         self.inner.rendezvous_manager.alloc_pinned_writer(len).await
-    }
-
-    /// Pull data from a handle into an explicit destination buffer.
-    ///
-    /// Returns `lease_id`.
-    pub async fn get_into(
-        &self,
-        handle: DataHandle,
-        dest: &mut impl RendezvousWrite,
-    ) -> Result<u64> {
-        self.inner.rendezvous_manager.get_into(handle, dest).await
-    }
-
-    /// Increment the refcount on a handle (for additional consumers).
-    pub async fn ref_handle(&self, handle: DataHandle) -> Result<()> {
-        self.inner.rendezvous_manager.ref_handle(handle).await
-    }
-
-    /// Release the read lock WITHOUT decrementing refcount.
-    /// The handle remains alive and can be `get()`-ed again.
-    pub async fn detach(&self, handle: DataHandle, lease_id: u64) -> Result<()> {
-        self.inner.rendezvous_manager.detach(handle, lease_id).await
-    }
-
-    /// Release the read lock AND decrement refcount.
-    /// Data is freed when both refcount and read_lock_count reach zero.
-    ///
-    /// This is the reader's call: it ends the lease that [`get`](Self::get)
-    /// returned. The owner drops its own reference with
-    /// [`unregister_data`](Self::unregister_data).
-    pub async fn release(&self, handle: DataHandle, lease_id: u64) -> Result<()> {
-        self.inner
-            .rendezvous_manager
-            .release(handle, lease_id)
-            .await
-    }
-
-    /// Drop the owner's reference to data this node staged.
-    ///
-    /// This is the owner's call. [`register_data`](Self::register_data) and
-    /// the other `register_data_*` calls give the owner one reference; this
-    /// gives it back. A reader ends its own lease with
-    /// [`release`](Self::release) or [`detach`](Self::detach) instead.
-    ///
-    /// If no reader holds a lease, the slot is freed now. Otherwise it is freed
-    /// when the last reader detaches or releases, or when its lease expires
-    /// and is reaped. For a slot staged with
-    /// [`register_data_in_region`](Self::register_data_in_region), freeing it
-    /// gives back its hold on the region, so `RegionGuard::unregister` does
-    /// not wait for it.
-    ///
-    /// Synchronous: it does not `await` and needs no tokio runtime, so an
-    /// owner can call it from `Drop`. Returns true if this call dropped the
-    /// owner's reference. A second call, or a handle this node did not stage
-    /// or no longer holds, does nothing and returns false.
-    pub fn unregister_data(&self, handle: DataHandle) -> bool {
-        self.inner.rendezvous_manager.unregister_data(handle)
     }
 
     /// The payload size above which this node stages a message through
@@ -2002,37 +1911,62 @@ impl Velo {
     }
 
     /// The length of the payload this instance holds staged under
-    /// `local_id`, or `None` once it is gone.
+    /// `handle`, or `None` once it is gone or when the owner would refuse
+    /// `handle`. An anchor counts while any hold keeps it, even one past its
+    /// deadline.
     ///
-    /// Exposed for tests only. Every way a staged payload ends (release,
-    /// detach, a reaped lease, a TTL, the owner's own release) must free its
-    /// slot, and a slot that is never freed holds its bytes for the life of
-    /// the node.
+    /// Exposed for tests only. Every way a staged payload ends (a take, a
+    /// release, a deadline, the owner's own drop) must free it, and a
+    /// payload that is never freed holds its bytes for the life of the node.
     #[cfg(feature = "test-helpers")]
     #[doc(hidden)]
-    pub fn staged_payload_len(&self, local_id: u64) -> Option<u64> {
+    pub fn staged_payload_len(&self, handle: DataHandle) -> Option<u64> {
         self.inner
             .rendezvous_manager
             .data_store()
-            .get_total_len(local_id)
+            .held_anchor_len(&handle)
     }
 
-    /// What this instance's `_rv_acquire` handler answers to `request` and
-    /// `headers`, as an owner that is not draining.
+    /// What holds the payload this instance staged under `handle`, or
+    /// `None` once it is gone or when the owner would refuse `handle`.
+    ///
+    /// Exposed for tests only, for a test that checks which hold keeps a
+    /// payload: the owner's anchor, a handed-off reference, or a read's
+    /// attach.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub fn staged_holds(&self, handle: DataHandle) -> Option<test_helpers::StagedHolds> {
+        self.inner
+            .rendezvous_manager
+            .data_store()
+            .staged_holds(&handle)
+    }
+
+    /// The lengths of every payload this instance holds staged, in no order.
+    ///
+    /// Exposed for tests only, for a test that cannot name the handles.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub fn staged_payload_lens(&self) -> Vec<u64> {
+        self.inner.rendezvous_manager.data_store().anchor_lens()
+    }
+
+    /// What this instance's `_rv_attach` handler answers to `request`, as an
+    /// owner that is not draining, with no limit on the answer's size.
     ///
     /// Exposed for tests only, for a test that wraps the handler, for example
     /// to stall a fetch.
     #[cfg(feature = "test-helpers")]
     #[doc(hidden)]
-    pub fn serve_rv_acquire(
+    pub fn serve_rv_attach(
         &self,
-        request: &crate::test_helpers::RvAcquireRequest,
-        headers: Option<&std::collections::HashMap<String, String>>,
-    ) -> Result<crate::test_helpers::AcquireResponse> {
-        crate::rendezvous::handlers::acquire_lease(
+        request: &crate::test_helpers::RvAttachRequest,
+    ) -> Result<crate::test_helpers::Answer<crate::test_helpers::AttachGrant>> {
+        crate::rendezvous::handlers::holds::serve_attach(
             self.inner.rendezvous_manager.data_store(),
             request,
-            headers,
+            None,
+            false,
         )
     }
 
@@ -2047,95 +1981,11 @@ impl Velo {
     }
 
     // -----------------------------------------------------------------------
-    // RDMA registration API (ucx only)
+    // RDMA registration (ucx only)
     // -----------------------------------------------------------------------
 
-    /// Register memory this instance does not own for RDMA access.
-    ///
-    /// Returns a [`RegionGuard`] the caller must keep. See its documentation
-    /// for the lifecycle; the short version is that the guard, not the call, is
-    /// what holds the registration open.
-    ///
-    /// # Errors
-    ///
-    /// [`RdmaError::NotConfigured`] if no UCX transport was installed through
-    /// [`VeloBuilder::add_ucx_transport`], [`RdmaError::ShuttingDown`] once
-    /// shutdown has begun, [`RdmaError::BudgetExceeded`] over the configured
-    /// registered-bytes ceiling, [`RdmaError::OutOfRange`] for a null pointer,
-    /// a zero length, or a range that wraps.
-    ///
-    /// # Safety
-    ///
-    /// The registration lasts until [`RegionGuard::deregistered`] resolves —
-    /// which happens on a confirmed unmap, or at the end of
-    /// [`shutdown`](Self::shutdown), whichever comes first.
-    /// It does **not** end when the guard is dropped, and it does not end when
-    /// an `unregister` returns `Err`. For that whole time, all of the following
-    /// must hold.
-    ///
-    /// * `ptr` is valid for **both reads and writes** of `len` bytes. Read
-    ///   validity is not enough: registering a range for RMA makes it remotely
-    ///   writable by any holder of its key, because UCP carries no enforceable
-    ///   protection field and the GET-only shape of the rendezvous protocol is
-    ///   a convention rather than an enforcement. Registering a read-only
-    ///   mapping is undefined behaviour even though velo never writes to it.
-    /// * `ptr + len` does not wrap the address space.
-    /// * The allocation is not freed, moved, remapped, or reallocated —
-    ///   `realloc` included, whether or not it grows in place.
-    /// * **No Rust reference into the range exists**: not `&[u8]`, not
-    ///   `&mut [u8]`, not a reference to anything stored inside it. A peer may
-    ///   write at any moment, which contradicts what a shared reference
-    ///   promises and what a mutable one claims exclusively. Use raw pointers.
-    ///
-    /// Registration pins whole pages, so bytes adjacent to the allocation share
-    /// its pinning *and its remote writability*;
-    /// [`RegionGuard::effective_range`] reports what was actually pinned.
-    ///
-    /// Registering is therefore a trust decision about the peers this instance
-    /// talks to, not merely a performance one.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub async unsafe fn register_external_memory(
-        &self,
-        ptr: std::ptr::NonNull<u8>,
-        len: usize,
-    ) -> Result<RegionGuard, RdmaError> {
-        let rdma = self.rdma_registry()?;
-        // SAFETY: forwarded verbatim. This method's contract is the registry's
-        // contract, and nothing in between touches the memory.
-        unsafe { rdma.register_external(ptr, len) }.await
-    }
-
-    /// Register a buffer, handing ownership of it to velo.
-    ///
-    /// The safe counterpart to
-    /// [`register_external_memory`](Self::register_external_memory): velo holds
-    /// the allocation until a deregistration is confirmed, so the caller cannot
-    /// free it early. Recover it with [`RegionGuard::unregister_owned`], or let
-    /// it drop with the region.
-    ///
-    /// On failure the buffer comes back inside the error.
-    /// [`RdmaError::BudgetExceeded`] is a routine refusal that a caller answers
-    /// by staging chunked, and an error that consumed the allocation would make
-    /// that fallback cost more than the path it falls back from.
-    ///
-    /// Note that a `Box<[u8]>` is byte-aligned while registration pins whole
-    /// pages, so neighbouring heap shares the pinning — and with it the remote
-    /// writability. [`RegionGuard::effective_range`] is how to see it.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub async fn register_owned(
-        &self,
-        buf: Box<[u8]>,
-    ) -> Result<RegionGuard, crate::rendezvous::rdma::RegisterOwnedError> {
-        let Some(rdma) = self.inner.rdma.as_ref() else {
-            return Err(crate::rendezvous::rdma::RegisterOwnedError {
-                buffer: Some(buf),
-                cause: RdmaError::NotConfigured,
-            });
-        };
-        rdma.register_owned(buf).await
-    }
-
-    /// Bytes currently registered for RDMA, pool and external together.
+    /// Bytes registered for RDMA: the arena, from build until teardown has
+    /// deregistered it.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub fn rdma_registered_bytes(&self) -> u64 {
         self.inner
@@ -2145,13 +1995,19 @@ impl Velo {
             .unwrap_or(0)
     }
 
-    /// Transfers the NIC is still writing into this instance's arenas.
+    /// Transfers the NIC is still writing into this instance's arena.
     ///
     /// Exposed for tests only. A test that wants to act *while* a transfer is
     /// in flight has to be able to see that it started; timing the caller's
-    /// future instead races the acquire round trip, and a cancelled future
-    /// looks identical whether the transfer began or never did.
-    #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+    /// future instead races the attach round trip, and a cancelled future
+    /// looks identical whether the transfer began or never did. The UCX unit
+    /// tests read it too, so it is also there in a test build of the library
+    /// without `test-helpers`.
+    #[cfg(all(
+        target_os = "linux",
+        feature = "ucx",
+        any(test, feature = "test-helpers")
+    ))]
     #[doc(hidden)]
     pub fn rdma_in_flight_transfers(&self) -> usize {
         self.inner
@@ -2165,14 +2021,6 @@ impl Velo {
     #[cfg(all(target_os = "linux", feature = "ucx", test))]
     pub(crate) fn rdma(&self) -> Option<&Arc<crate::rendezvous::rdma::RdmaRegistry>> {
         self.inner.rdma.as_ref()
-    }
-
-    /// The registration layer, for staging and transfers.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub(crate) fn rdma_registry(
-        &self,
-    ) -> Result<&Arc<crate::rendezvous::rdma::RdmaRegistry>, RdmaError> {
-        self.inner.rdma.as_ref().ok_or(RdmaError::NotConfigured)
     }
 }
 
@@ -2341,7 +2189,7 @@ mod tests {
             Arc::clone(&stream) as Arc<dyn crate::streaming::FrameTransport>,
         ));
         anchors.register_handlers(Arc::clone(&messenger)).unwrap();
-        let rendezvous = Arc::new(RendezvousManager::new(worker_id));
+        let rendezvous = Arc::new(RendezvousManager::new(messenger.instance_id()));
         rendezvous
             .register_handlers(Arc::clone(&messenger))
             .unwrap();
@@ -2455,8 +2303,9 @@ mod tests {
     ///
     /// `transports::tests::concurrent_shutdowns_through_two_clones_drain_once`
     /// counts the runs, and
-    /// `rendezvous::rdma::tests::concurrent_shutdowns_are_serialised` counts
-    /// one RDMA sweep across eight clones.
+    /// `rendezvous::rdma::tests::concurrent_shutdowns_are_serialised` checks
+    /// that eight clones end with the arena deregistered and its charge given
+    /// back once.
     #[tokio::test]
     async fn shutdown_through_one_clone_is_seen_by_the_other() {
         let velo = tcp_stream_node(None).await;
@@ -3526,23 +3375,31 @@ mod tests {
         (messenger, peer_instance, sends)
     }
 
-    /// The detach a dropped lease guard sends must not hold the Messenger
-    /// either. A guard drops armed when a get fails or is cancelled, which is
-    /// most likely when the payload's owner has stopped answering.
+    /// The reference drop that a reader sends from a task of its own, when
+    /// it gives up a take, must not hold the Messenger either. A reader gives
+    /// up most often when the payload's owner has stopped answering.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_stalled_lease_detach_does_not_hold_the_messenger() {
+    async fn a_stalled_reference_drop_does_not_hold_the_messenger() {
         let (messenger, peer_instance) = stalled_messenger().await;
-        let rendezvous = Arc::new(RendezvousManager::new(messenger.instance_id().worker_id()));
+        let rendezvous = Arc::new(RendezvousManager::new(messenger.instance_id()));
         rendezvous
             .register_handlers(Arc::clone(&messenger))
             .unwrap();
         let weak = Arc::downgrade(&messenger);
         let backend = Arc::clone(messenger.backend());
-        // The gate holds one frame: the first detach is admitted at once, the
+        // The gate holds one frame: the first drop is admitted at once, the
         // second waits on admission for as long as the peer stays stalled.
-        for lease in 1..=2 {
-            let handle = crate::DataHandle::pack(peer_instance.worker_id(), lease);
-            drop(rendezvous.lease_guard(handle, lease, Some(messenger.client())));
+        for _ in 0..2 {
+            let handle = crate::DataHandle::new(
+                peer_instance,
+                crate::rendezvous::handle::new_anchor_id(),
+                64,
+            );
+            rendezvous.drop_ref_detached(
+                handle,
+                crate::rendezvous::store::holds::new_hold_id(),
+                None,
+            );
         }
         drop(messenger);
         let gone = tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -3556,18 +3413,18 @@ mod tests {
         let _ = backend.request_teardown().await;
         assert!(
             gone.is_ok() && !still_alive,
-            "a detach parked in admission kept the Messenger alive after its final drop"
+            "a reference drop parked in admission kept the Messenger alive after its final drop"
         );
     }
 
     /// No remote rendezvous call may hold the Messenger while it waits on the
-    /// owner. The large-payload resolver is an internal task that runs `get`
-    /// and then `release`, so an owner that stops answering would otherwise
-    /// keep the Messenger, and so its transport teardown, alive forever.
+    /// owner. The large-payload resolver is an internal task that runs a
+    /// take, so an owner that stops answering would otherwise keep the
+    /// Messenger, and so its transport teardown, alive forever.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stalled_rendezvous_call_does_not_hold_the_messenger() {
         let (messenger, peer_instance, sends) = counted_stalled_messenger().await;
-        let rendezvous = Arc::new(RendezvousManager::new(messenger.instance_id().worker_id()));
+        let rendezvous = Arc::new(RendezvousManager::new(messenger.instance_id()));
         rendezvous
             .register_handlers(Arc::clone(&messenger))
             .unwrap();
@@ -3582,27 +3439,34 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let handle = crate::DataHandle::pack(peer_instance.worker_id(), 1);
+        let handle = crate::DataHandle::new(
+            peer_instance,
+            crate::rendezvous::handle::new_anchor_id(),
+            64,
+        );
+        let owned =
+            || crate::OwnedHandle::new(handle, crate::rendezvous::store::holds::new_hold_id());
+        let ttl = std::time::Duration::from_secs(60);
         let calls: Vec<tokio::task::JoinHandle<()>> = vec![
             tokio::spawn({
-                let rendezvous = Arc::clone(&rendezvous);
-                async move { drop(rendezvous.get(handle).await) }
+                let get = crate::rendezvous::read::Get::new(Arc::clone(&rendezvous), handle);
+                async move { drop(get.bytes().await) }
+            }),
+            tokio::spawn({
+                let take = crate::rendezvous::read::Take::new(Arc::clone(&rendezvous), owned());
+                async move { drop(take.bytes().await) }
             }),
             tokio::spawn({
                 let rendezvous = Arc::clone(&rendezvous);
-                async move { drop(rendezvous.metadata(handle).await) }
+                async move { drop(rendezvous.add_ref(handle, ttl).await) }
             }),
             tokio::spawn({
-                let rendezvous = Arc::clone(&rendezvous);
-                async move { drop(rendezvous.ref_handle(handle).await) }
+                let (rendezvous, owned) = (Arc::clone(&rendezvous), owned());
+                async move { drop(rendezvous.renew(&owned, ttl).await) }
             }),
             tokio::spawn({
-                let rendezvous = Arc::clone(&rendezvous);
-                async move { drop(rendezvous.detach(handle, 1).await) }
-            }),
-            tokio::spawn({
-                let rendezvous = Arc::clone(&rendezvous);
-                async move { drop(rendezvous.release(handle, 1).await) }
+                let (rendezvous, owned) = (Arc::clone(&rendezvous), owned());
+                async move { drop(rendezvous.release_ref(owned).await) }
             }),
         ];
         // Every call has reached its wait once the fill and all five sends
@@ -3754,12 +3618,14 @@ mod tests {
         fn threshold(&self) -> usize {
             usize::MAX
         }
+        fn discard(&self, _: &str) {}
     }
     impl crate::messenger::large_payload::LargePayloadResolver for NeverResolves {
         fn resolve(
             &self,
             _: &str,
             _: Option<std::time::Duration>,
+            _: Option<&str>,
         ) -> futures::future::BoxFuture<'_, anyhow::Result<bytes::Bytes>> {
             self.called.store(true, std::sync::atomic::Ordering::SeqCst);
             Box::pin(std::future::pending())

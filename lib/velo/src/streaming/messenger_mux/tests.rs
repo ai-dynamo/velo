@@ -187,11 +187,19 @@ async fn bind_slot(mux: &MessengerMuxTransport, anchor_id: u64, session_id: u64)
     }
 }
 
+/// The error of a staged item over this node's limit.
+fn too_large() -> anyhow::Error {
+    crate::messenger::large_payload::PayloadTooLarge {
+        len: 64 << 20,
+        limit: 1 << 20,
+    }
+    .into()
+}
+
 /// A staged item can finish resolving after its batcher's epoch ends.
 /// Its refusal must not end a stream that reuses the id in the next epoch.
 #[tokio::test]
 async fn a_stale_payload_refusal_spares_a_stream_in_a_new_epoch() {
-    use crate::messenger::large_payload::PayloadTooLarge;
     use protocol::{BatchEncoder, SlotId};
 
     let messenger = crate::messenger::MessengerParts::new()
@@ -219,10 +227,7 @@ async fn a_stale_payload_refusal_spares_a_stream_in_a_new_epoch() {
     let refused = RefusedPayload {
         sender: key.peer,
         headers: Some(&headers),
-        too_large: PayloadTooLarge {
-            len: 64 << 20,
-            limit: 1 << 20,
-        },
+        error: &too_large(),
     };
     let replacement = bind_slot(&mux, 7, 12).await;
     let mut open = BatchEncoder::new(2, 0, key.lane);
@@ -246,7 +251,6 @@ async fn a_stale_payload_refusal_spares_a_stream_in_a_new_epoch() {
 /// generation can wrap before that resolve's refusal arrives.
 #[tokio::test]
 async fn a_refusal_after_cancel_spares_a_reused_id_in_the_same_epoch() {
-    use crate::messenger::large_payload::PayloadTooLarge;
     use protocol::{BatchEncoder, CloseReason, SlotId};
 
     let node = prebinding_node(test_config(), None).await;
@@ -261,10 +265,7 @@ async fn a_refusal_after_cancel_spares_a_reused_id_in_the_same_epoch() {
     let refused = RefusedPayload {
         sender: key.peer,
         headers: Some(&headers),
-        too_large: PayloadTooLarge {
-            len: 64 << 20,
-            limit: 1 << 20,
-        },
+        error: &too_large(),
     };
     assert!(
         mux.core
@@ -311,7 +312,6 @@ async fn a_refusal_after_cancel_spares_a_reused_id_in_the_same_epoch() {
 /// A terminal held behind a refused item must not leave the anchor waiting.
 #[tokio::test]
 async fn a_payload_refusal_ends_an_anchor_with_a_terminal_in_the_hold() {
-    use crate::messenger::large_payload::PayloadTooLarge;
     use protocol::{BatchEncoder, CloseReason, SlotId};
 
     let node = prebinding_node(test_config(), None).await;
@@ -346,10 +346,7 @@ async fn a_payload_refusal_ends_an_anchor_with_a_terminal_in_the_hold() {
         &RefusedPayload {
             sender: key.peer,
             headers: Some(&headers),
-            too_large: PayloadTooLarge {
-                len: 64 << 20,
-                limit: 1 << 20,
-            },
+            error: &too_large(),
         },
     );
     assert_eq!(node.mux.core.ingress.live_slots(key), 0);
@@ -370,7 +367,6 @@ async fn a_payload_refusal_ends_an_anchor_with_a_terminal_in_the_hold() {
 async fn a_payload_refusal_ends_a_stream_whose_open_is_queued() {
     use crate::messenger::common::messages::ResponseType;
     use crate::messenger::common::responses::ResponseId;
-    use crate::messenger::large_payload::PayloadTooLarge;
     use crate::messenger::server::{DispatcherHub, InboundCall};
     use protocol::{BatchEncoder, SlotId};
 
@@ -425,13 +421,11 @@ async fn a_payload_refusal_ends_a_stream_whose_open_is_queued() {
     let headers = singleton_headers(1, id, ticket.routing_session_id);
     hub.refused(
         key.lane.handler_name(),
-        &RefusedPayload {
+        crate::messenger::server::StagedRefusal {
             sender: key.peer,
-            headers: Some(&headers),
-            too_large: PayloadTooLarge {
-                len: 64 << 20,
-                limit: 1 << 20,
-            },
+            headers: Some(headers),
+            error: too_large(),
+            in_flight: None,
         },
     );
 

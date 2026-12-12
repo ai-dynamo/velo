@@ -41,6 +41,7 @@ use super::rma::{RdmaEndpoint, RmaState};
 use super::worker::{
     Cmd, Doorbell, SendTask, StartupOut, StartupSlot, WorkerArgs, WorkerShared, worker_main,
 };
+use crate::transports::peer_state;
 
 /// Hard ceiling on `eager_max`, matching the TCP codec's frame cap.
 const MAX_EAGER: u32 = 16 * 1024 * 1024;
@@ -208,6 +209,8 @@ impl UcxTransport {
             #[cfg(test)]
             pre_progress_held: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            post_progress_stall_ms: AtomicU64::new(0),
+            #[cfg(test)]
             passes: AtomicU64::new(0),
             #[cfg(test)]
             ep_setup_bound_ms: AtomicU64::new(super::worker::EP_SETUP_BOUND.as_millis() as u64),
@@ -221,6 +224,12 @@ impl UcxTransport {
             map_replies_delivered: AtomicU64::new(0),
             #[cfg(test)]
             progress_passes: AtomicU64::new(0),
+            #[cfg(test)]
+            teardown_log: parking_lot::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            fail_unmaps: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            rkey_counts: Arc::new(Default::default()),
         });
         Self {
             key,
@@ -266,6 +275,78 @@ impl UcxTransport {
         self.shared.live_regions.load(Ordering::SeqCst)
     }
 
+    /// The end-of-teardown steps the progress thread has logged, in order.
+    /// For `rendezvous::rdma`'s tests, which cannot reach `shared`.
+    #[cfg(test)]
+    pub(crate) fn teardown_log(&self) -> Vec<super::worker::TeardownStep> {
+        self.shared.teardown_log.lock().clone()
+    }
+
+    /// Endpoints open now. For tests outside this module, which cannot
+    /// reach `shared`.
+    #[cfg(test)]
+    pub(crate) fn eps_open(&self) -> usize {
+        self.shared.eps_open.load(Ordering::SeqCst)
+    }
+
+    /// Endpoints the idle reaper has closed.
+    #[cfg(test)]
+    pub(crate) fn eps_closed_idle(&self) -> u64 {
+        self.shared.eps_closed_idle.load(Ordering::SeqCst)
+    }
+
+    /// Remote keys the progress thread has unpacked and destroyed, in all.
+    #[cfg(test)]
+    pub(crate) fn rkey_counts(&self) -> (u64, u64) {
+        let counts = &self.shared.rkey_counts;
+        (
+            counts.unpacked.load(Ordering::SeqCst),
+            counts.destroyed.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Age endpoints only when the test moves the reaper clock, and count a
+    /// new endpoint as set up at once. A test whose peer never sends to this
+    /// node would otherwise wait out the setup bound first.
+    #[cfg(test)]
+    pub(crate) fn freeze_reaper_clock(&self) {
+        self.shared.ep_setup_bound_ms.store(0, Ordering::Relaxed);
+        self.shared.reaper_clock.manual().freeze();
+    }
+
+    /// Wait for two passes of the progress thread, move the reaper clock
+    /// forward by `by`, then wait for two more passes: one may have read the
+    /// clock before it moved.
+    ///
+    /// The first wait is for the pass under way. A GET answers its caller
+    /// inside `ucp_worker_progress`, and the pass stamps its endpoint later,
+    /// with the clock it reads after that call. A clock moved in between
+    /// stamps the GET at the moved time, and the endpoint never looks idle
+    /// (`a_get_is_stamped_before_the_test_moves_the_reaper_clock`).
+    #[cfg(test)]
+    pub(crate) async fn advance_reaper_clock(&self, by: Duration) {
+        self.two_more_passes().await;
+        self.shared.reaper_clock.manual().advance(by);
+        self.two_more_passes().await;
+    }
+
+    /// Wait until the progress thread has ended two passes after this call.
+    #[cfg(test)]
+    async fn two_more_passes(&self) {
+        let passes = self.shared.passes.load(Ordering::Acquire);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            // Read before the check, so the last check comes at or after
+            // the deadline.
+            let now = tokio::time::Instant::now();
+            if self.shared.passes.load(Ordering::Acquire) >= passes + 2 {
+                return;
+            }
+            assert!(now < deadline, "the progress thread ran no more passes");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// Unpacked remote keys the progress thread has not destroyed yet. Same
     /// discipline as [`live_regions`](Self::live_regions); signed, because a
     /// negative value would mean a double destroy and is worth seeing.
@@ -288,13 +369,13 @@ impl UcxTransport {
             return Ok(handle.clone());
         }
         let rt = self.runtime.get().ok_or(TransportError::NotStarted)?;
-        if !self.shared.peers.contains_key(&peer) {
-            return Err(TransportError::PeerNotRegistered(peer));
-        }
-        let handle = self
-            .connections
-            .entry(peer)
-            .or_insert_with(|| {
+        // The check runs under the entry, so a send that arrives after
+        // `unregister` leaves no connection and no forwarder task.
+        let handle = peer_state::for_registered(
+            &self.connections,
+            peer,
+            || self.shared.peers.contains_key(&peer),
+            || {
                 let (tx, rx) = flume::bounded::<SendTask>(self.config.channel_capacity);
                 let gate = AdmissionGate::new(tx, rt.clone());
                 // Identifies this epoch in cleanup; cheaper per send than a
@@ -370,8 +451,9 @@ impl UcxTransport {
                     }
                 });
                 ConnHandle { admission, gate, _lifetime: lifetime }
-            })
-            .clone();
+            },
+        )
+        .ok_or(TransportError::PeerNotRegistered(peer))?;
         if let Some(m) = self.shared.metrics.get() {
             m.set_active_connections(self.connections.len());
         }
@@ -473,6 +555,32 @@ impl UcxTransport {
     }
 }
 
+impl Drop for UcxTransport {
+    /// Stop the progress thread of a transport dropped without `shutdown`.
+    ///
+    /// The ring never closes on its own: `WorkerShared` holds a sender, and the
+    /// progress thread holds `WorkerShared`. Without this, the thread would run
+    /// for the life of the process and keep every region it maps registered.
+    /// The flag ends the loop at its next pass, and the doorbell wakes a parked
+    /// thread. The thread is detached, not joined, so a drop never waits for
+    /// teardown. A transport that never started, or that `shutdown` already
+    /// joined, has no thread to stop.
+    fn drop(&mut self) {
+        let thread = self
+            .join
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if thread.is_none() {
+            return;
+        }
+        self.shared
+            .shutdown_requested
+            .store(true, Ordering::Release);
+        self.shared.doorbell.ring_force();
+    }
+}
+
 impl Transport for UcxTransport {
     fn key(&self) -> TransportKey {
         self.key.clone()
@@ -528,7 +636,8 @@ impl Transport for UcxTransport {
     /// The endpoint lives on the progress thread, which may close it only at
     /// a safe point in its loop (see `revalidate_eps`). So this drops the
     /// peer's blob and gate here, and bumps `reg_epoch`: the next pass finds
-    /// the endpoint's peer gone and closes it.
+    /// the endpoint's peer gone and closes it. The blob goes first and the
+    /// connection second, which `get_or_create_connection` relies on.
     fn unregister(&self, instance_id: InstanceId) {
         let known = self.shared.peers.remove(&instance_id).is_some();
         self.shared.failed_peers.remove(&instance_id);

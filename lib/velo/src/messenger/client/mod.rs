@@ -23,7 +23,7 @@ use crate::transports::{OutboundFrame, SendOutcome, TransportErrorHandler, VeloB
 use peer_registry::PeerRegistry;
 use velo_ext::InstanceId;
 
-const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Combine what is known about a target into the largest payload the messenger
 /// will carry to it *eagerly* — inline, in one message, without a round trip.
@@ -93,8 +93,13 @@ pub(crate) fn finalize_outbound_headers(headers: &mut Option<HashMap<String, Str
     let _ = headers;
 }
 
-/// A staged payload's handle, and the budget its call has left, if any.
-pub(crate) type Staged = (String, Option<Duration>);
+/// A staged payload's handle, the budget its call has left, and the named
+/// transport key when the send named one.
+pub(crate) struct Staged {
+    pub(crate) handle: String,
+    pub(crate) budget: Option<Duration>,
+    pub(crate) route: Option<velo_ext::TransportKey>,
+}
 
 /// Turn an outbound message into wire bytes: finalize its headers, write its
 /// staging headers if its payload was staged, then encode.
@@ -108,11 +113,12 @@ pub(crate) fn encode_outbound(
     staged: Option<Staged>,
 ) -> Result<(bytes::Bytes, bytes::Bytes, crate::transports::MessageType), EncodeError> {
     finalize_outbound_headers(&mut message.metadata.headers);
-    if let Some((handle, budget)) = staged {
+    if let Some(staged) = staged {
         crate::messenger::large_payload::write_staging(
             &mut message.metadata.headers,
-            handle,
-            budget,
+            staged.handle,
+            staged.budget,
+            staged.route.as_ref().map(velo_ext::TransportKey::as_str),
         );
     }
     message.encode()
@@ -168,24 +174,67 @@ impl ActiveMessageClient {
         route: Route,
         fetch_by: Option<tokio::time::Instant>,
     ) -> Result<SendOutcome> {
+        let len = message.payload.len();
         // Transparent large payload staging: a payload over the threshold is
         // staged, and the message carries its handle instead.
-        let staged = match self.stager_for(message.payload.len()) {
+        let mut staged_guard = None;
+        let staged = match self.stager_for(len) {
             Some(stager) => {
+                if let Route::Named(origin) = route {
+                    let threshold = stager.threshold();
+                    if message.metadata.handler_name
+                        == crate::messenger::server::system_handlers::HELLO_HANDLER
+                    {
+                        return Err(TransportChoiceError::WouldStage {
+                            transport: self.backend.transport_key(origin),
+                            len,
+                            threshold,
+                        }
+                        .into());
+                    }
+                    // The builder checked this before it waited for a slot or
+                    // a handshake. A peer that was forgotten and registered
+                    // again since then has a new record, maybe with no routed
+                    // fetch. A missing route or transport fails in the send.
+                    if let Err(refusal @ TransportChoiceError::WouldStage { .. }) = self
+                        .backend
+                        .check_named_stage(target, origin, len, threshold)
+                    {
+                        return Err(refusal.into());
+                    }
+                }
                 let payload = std::mem::take(&mut message.payload);
                 let budget =
                     fetch_by.map(|at| at.saturating_duration_since(tokio::time::Instant::now()));
+                let route_key = match route {
+                    Route::Named(origin) => Some(self.backend.transport_key(origin)),
+                    _ => None,
+                };
                 // The budget is also the payload's time-to-live here: once
                 // the caller has given up, nobody waits for it.
-                Some((stager.stage(payload, budget), budget))
+                let handle = stager.stage(payload, budget);
+                staged_guard = Some((stager, handle.clone()));
+                Some(Staged {
+                    handle,
+                    budget,
+                    route: route_key,
+                })
             }
             None => None,
         };
 
-        let (header, payload, message_type) = encode_outbound(message, staged)?;
+        let (header, payload, message_type) = match encode_outbound(message, staged) {
+            Ok(encoded) => encoded,
+            Err(e) => {
+                if let Some((stager, handle)) = staged_guard {
+                    stager.discard(&handle);
+                }
+                return Err(e.into());
+            }
+        };
 
         #[cfg(feature = "distributed-tracing")]
-        {
+        let result = {
             let span = tracing::info_span!(
                 "velo.messenger.client_send",
                 target = %target,
@@ -204,10 +253,10 @@ impl ActiveMessageClient {
                 },
                 self.error_handler.clone(),
             )
-        }
+        };
 
         #[cfg(not(feature = "distributed-tracing"))]
-        self.backend.send_routed(
+        let result = self.backend.send_routed(
             target,
             route,
             lane,
@@ -217,7 +266,15 @@ impl ActiveMessageClient {
                 message_type,
             },
             self.error_handler.clone(),
-        )
+        );
+
+        // A send that failed leaves nobody to fetch what it staged.
+        if result.is_err()
+            && let Some((stager, handle)) = staged_guard
+        {
+            stager.discard(&handle);
+        }
+        result
     }
 
     /// Largest payload this client will carry to `target` in one eager send
@@ -401,9 +458,10 @@ impl ActiveMessageClient {
         let payload = self.hello_payload()?;
 
         // A call that keeps to one transport does not stage its `_hello`
-        // either: the peer would fetch the address apart from the route.
-        // `named_hello_refusal` refuses the call before its own slot; this
-        // check covers every other way here, before the `_hello`'s slot.
+        // either: the peer would fetch the address apart from the route, and
+        // on first contact has no address to fetch from. `named_hello_refusal`
+        // refuses the call before its own slot; this check covers every other
+        // way here, before the `_hello`'s slot.
         if let Route::Named(origin) = route
             && let Some(stager) = self.stager_for(payload.len())
         {
@@ -423,13 +481,14 @@ impl ActiveMessageClient {
         let message = crate::messenger::common::ActiveMessage {
             metadata: crate::messenger::common::messages::MessageMetadata::new_unary(
                 response_id,
-                "_hello".to_string(),
+                crate::messenger::server::system_handlers::HELLO_HANDLER.to_string(),
                 None,
             ),
             payload: bytes::Bytes::from(payload),
         };
 
-        let send_outcome = self.send_message(target, message, 0, route, None)?;
+        let fetch_by = Some(tokio::time::Instant::now() + self.handshake_timeout);
+        let send_outcome = self.send_message(target, message, 0, route, fetch_by)?;
 
         // Share a single handshake_timeout budget across both the admission
         // wait (if the frame was queued) and the response receive. A failed

@@ -131,11 +131,8 @@ fn direction_index(d: Direction) -> usize {
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RdmaRegistrationKind {
-    /// A pool arena velo allocated and registered itself. Emitted by the arena
-    /// allocator in `rendezvous::rdma`.
+    /// The arena velo maps and registers at build, in `rendezvous::rdma`.
     Arena,
-    /// Memory a caller supplied and holds a `RegionGuard` for.
-    External,
 }
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -143,41 +140,41 @@ impl RdmaRegistrationKind {
     fn as_str(self) -> &'static str {
         match self {
             RdmaRegistrationKind::Arena => "arena",
-            RdmaRegistrationKind::External => "external",
         }
     }
 }
 
-/// Which path a rendezvous `get` took, and what decided it.
+/// Which path a rendezvous read took, and what decided it.
 ///
 /// This is the series that proves the RDMA path is actually being chosen, which
 /// is the one operational question a fast path nobody can see cannot answer.
 /// Every fallback is deliberate and every one of them has a *name*, so
 /// "rendezvous is slow" resolves to a reason rather than to a guess: whether the
-/// consumer never offered, whether the owner had nothing pinned, whether the
+/// reader never offered, whether the owner had nothing pinned, whether the
 /// payload was under the threshold, whether the kill switch is on, or whether
 /// something actually went wrong.
 ///
 /// It counts decisions, not transfers. Both sides record, at different points:
 ///
 /// - The owner records at staging ([`KillSwitch`](Self::KillSwitch),
-///   [`Budget`](Self::Budget), [`PoolExhausted`](Self::PoolExhausted)) and when
-///   it answers an acquire ([`NotPinned`](Self::NotPinned),
-///   [`BelowMin`](Self::BelowMin), [`Ok`](Self::Ok) as it sends the
-///   descriptor, before the GET runs).
-/// - The consumer records when it decides whether to offer
+///   [`NotConfigured`](Self::NotConfigured),
+///   [`PoolExhausted`](Self::PoolExhausted)) and when it answers an attach
+///   ([`NoOffer`](Self::NoOffer), [`NotPinned`](Self::NotPinned),
+///   [`BelowMin`](Self::BelowMin), [`Draining`](Self::Draining),
+///   [`RouteTooSmall`](Self::RouteTooSmall), and [`Ok`](Self::Ok) as it
+///   sends the arena place, before the GET runs).
+/// - The reader records when it decides whether to offer
 ///   ([`NotConfigured`](Self::NotConfigured), [`KillSwitch`](Self::KillSwitch),
-///   [`NoOffer`](Self::NoOffer), [`NoNativeGet`](Self::NoNativeGet)) and when
-///   it pulls
-///   ([`DecodeError`](Self::DecodeError), [`Budget`](Self::Budget),
-///   [`PoolExhausted`](Self::PoolExhausted), [`GetFailed`](Self::GetFailed),
-///   and [`Ok`](Self::Ok) after the GET completes).
+///   [`PoolExhausted`](Self::PoolExhausted), [`NoOffer`](Self::NoOffer),
+///   [`NoNativeGet`](Self::NoNativeGet)) and when it reads
+///   ([`DecodeError`](Self::DecodeError), [`PoolExhausted`](Self::PoolExhausted),
+///   [`GetFailed`](Self::GetFailed), and [`Ok`](Self::Ok) after the GET
+///   completes).
 ///
 /// So one transfer can count more than once. With the kill switch on, a
-/// nonempty slot staged through the pinned path counts `kill_switch` at staging
-/// and again at each acquire. The owner's
-/// `no_offer` also counts the chunked re-acquire after a failed GET. Read one
-/// instance's series as what *that* instance decided.
+/// nonempty payload staged through the pinned path counts `kill_switch` at
+/// staging and again at each attach. Read one instance's series as what
+/// *that* instance decided.
 ///
 /// Gated with the RDMA path itself: on a build without it there is no decision
 /// to record, and a series that is always zero is worse than absent.
@@ -186,31 +183,35 @@ impl RdmaRegistrationKind {
 pub(crate) enum RdmaPathReason {
     /// The RDMA path was taken. The only reason with `path="rdma"`.
     Ok,
-    /// The consumer advertised no backend it could pull with — it has no RDMA
+    /// The reader offered no backend this owner serves: it has no RDMA
     /// context, no UCX endpoint to this owner, or its kill switch is on.
     NoOffer,
-    /// The owner's slot is plain heap bytes.
+    /// The owner staged the payload as plain heap bytes.
     NotPinned,
     /// The payload is below `rdma_min_bytes`, where a round trip plus a GET
     /// costs more than the chunks it saves.
     BelowMin,
     /// The owner's rendezvous RDMA path is switched off.
     KillSwitch,
-    /// The consumer could not decode the owner's descriptor.
+    /// The reader had no usable arena metadata for the owner's incarnation,
+    /// or could not read the arena place the owner sent.
     DecodeError,
-    /// The consumer could not get a registered destination to GET into.
+    /// The arena had no room: the owner staged on the heap, or the reader
+    /// had no registered destination to GET into.
     PoolExhausted,
-    /// The GET itself failed and the consumer re-acquired chunked.
+    /// A GET failed, or no endpoint reached the owner, and the reader read
+    /// by chunks under the same attach.
     GetFailed,
     /// A GET to this owner was refused before, because no native GET reaches
     /// it: a tcp-only lane, where velo does not use UCX's software GET. The
-    /// consumer offered nothing.
+    /// reader offered nothing.
     NoNativeGet,
-    /// The owner's pinned staging was refused by the registered-bytes budget
-    /// and the slot was staged in plain memory instead.
+    /// The registered-bytes budget refused a registration. The arena is
+    /// charged at build, so a staging or a read does not meet this today.
     Budget,
-    /// This instance has no RDMA registry at all — no UCX transport was
-    /// installed through `VeloBuilder::add_ucx_transport`.
+    /// This instance has no RDMA arena: no UCX transport was installed
+    /// through `VeloBuilder::add_ucx_transport`, the arena size is zero, or
+    /// the arena could not be mapped.
     ///
     /// A deployment fact rather than a decision, and the one decline that used
     /// to be silent: an instance configured without the RDMA path emitted
@@ -218,11 +219,12 @@ pub(crate) enum RdmaPathReason {
     /// indistinguishable from an instance that was never asked. Naming it means
     /// "why is nothing using RDMA" has an answer on every node.
     NotConfigured,
-    /// The owner is draining. The shutdown sweep that follows frees pinned
-    /// memory, so a descriptor handed out now could name memory that a peer's
-    /// NIC is still reading when the sweep frees it. The pull is served
-    /// chunked instead.
+    /// The owner is draining. Teardown destroys its UCX worker, and a GET
+    /// still running then fails, so the read is served by chunks instead.
     Draining,
+    /// The route the owner's answer takes cannot carry the arena's place
+    /// and metadata after its header, so the owner offered chunks.
+    RouteTooSmall,
 }
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -250,6 +252,7 @@ impl RdmaPathReason {
             Self::Budget => "budget",
             Self::NotConfigured => "not_configured",
             Self::Draining => "draining",
+            Self::RouteTooSmall => "route_too_small",
         }
     }
 }
@@ -438,17 +441,13 @@ impl StreamingOp {
 /// Rendezvous operation type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RendezvousOp {
-    /// Data registered (staged).
+    /// A payload staged.
     Register,
-    /// Data retrieved (get/get_into).
+    /// A read of staged data.
     Get,
-    /// Read lock released without decrementing refcount.
-    Detach,
-    /// Read lock released and refcount decremented.
+    /// A handed-off reference given up without a read.
     Release,
-    /// Metadata queried.
-    Metadata,
-    /// Refcount incremented.
+    /// A handed-off reference added.
     Ref,
 }
 
@@ -458,9 +457,7 @@ impl RendezvousOp {
         match self {
             Self::Register => "register",
             Self::Get => "get",
-            Self::Detach => "detach",
             Self::Release => "release",
-            Self::Metadata => "metadata",
             Self::Ref => "ref",
         }
     }
@@ -1201,6 +1198,7 @@ pub struct VeloMetrics {
     rendezvous_operation_duration_seconds: HistogramVec,
     rendezvous_bytes_total: CounterVec,
     rendezvous_active_slots: Gauge,
+    rendezvous_attaches_expired_total: Counter,
     // RDMA registration metrics. Gated with the backend that can emit them, so
     // a build without `ucx` carries neither the fields nor the series.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -1210,11 +1208,13 @@ pub struct VeloMetrics {
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     rdma_live_regions: Gauge,
     #[cfg(all(target_os = "linux", feature = "ucx"))]
+    rdma_arena_bytes: GaugeVec,
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    rdma_arena_huge_page_bytes: Gauge,
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
     rendezvous_rdma_path_total: CounterVec,
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     rendezvous_rdma_get_duration_seconds: Histogram,
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
-    rendezvous_rdma_leases_reaped_total: Counter,
 }
 
 impl VeloMetrics {
@@ -1989,13 +1989,20 @@ impl VeloMetrics {
                 "Number of data slots currently staged in the rendezvous registry.",
             )?,
         )?;
+        let rendezvous_attaches_expired_total = register_collector(
+            registry,
+            Counter::new(
+                "velo_rendezvous_attaches_expired_total",
+                "Attaches the owner's sweep ended at their deadline.",
+            )?,
+        )?;
 
         #[cfg(all(target_os = "linux", feature = "ucx"))]
         let rdma_registered_bytes = register_collector(
             registry,
             Gauge::new(
                 "velo_rdma_registered_bytes",
-                "Bytes currently registered for RDMA (arena pool plus external regions).",
+                "Bytes currently registered for RDMA.",
             )?,
         )?;
         #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -2018,6 +2025,25 @@ impl VeloMetrics {
             )?,
         )?;
         #[cfg(all(target_os = "linux", feature = "ucx"))]
+        let rdma_arena_bytes = register_collector(
+            registry,
+            GaugeVec::new(
+                Opts::new(
+                    "velo_rdma_arena_bytes",
+                    "Size of the RDMA arena, by the pages asked for: thp or base.",
+                ),
+                &["tier"],
+            )?,
+        )?;
+        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        let rdma_arena_huge_page_bytes = register_collector(
+            registry,
+            Gauge::new(
+                "velo_rdma_arena_huge_page_bytes",
+                "Bytes of the RDMA arena that huge pages back, read from smaps at build.",
+            )?,
+        )?;
+        #[cfg(all(target_os = "linux", feature = "ucx"))]
         let rendezvous_rdma_path_total = register_collector(
             registry,
             CounterVec::new(
@@ -2034,18 +2060,10 @@ impl VeloMetrics {
             Histogram::with_opts(
                 HistogramOpts::new(
                     "velo_rendezvous_rdma_get_duration_seconds",
-                    "Duration of the RDMA GET inside a rendezvous get, excluding the acquire \
+                    "Duration of the RDMA GET inside a rendezvous get, excluding the attach \
                      round trip.",
                 )
                 .buckets(exponential_buckets(0.00005, 2.0, 20)?),
-            )?,
-        )?;
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
-        let rendezvous_rdma_leases_reaped_total = register_collector(
-            registry,
-            Counter::new(
-                "velo_rendezvous_rdma_leases_reaped_total",
-                "RDMA leases force-released by the owner-side reaper after their deadline passed.",
             )?,
         )?;
 
@@ -2111,6 +2129,7 @@ impl VeloMetrics {
             rendezvous_operation_duration_seconds,
             rendezvous_bytes_total,
             rendezvous_active_slots,
+            rendezvous_attaches_expired_total,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             rdma_registered_bytes,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -2118,11 +2137,13 @@ impl VeloMetrics {
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             rdma_live_regions,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
+            rdma_arena_bytes,
+            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            rdma_arena_huge_page_bytes,
+            #[cfg(all(target_os = "linux", feature = "ucx"))]
             rendezvous_rdma_path_total,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             rendezvous_rdma_get_duration_seconds,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
-            rendezvous_rdma_leases_reaped_total,
         })
     }
 
@@ -2554,21 +2575,68 @@ impl VeloMetrics {
         self.rendezvous_active_slots.sub(slots as f64);
     }
 
-    /// Publish how many regions the backend currently holds registered.
+    /// Count the attaches the owner's sweep ended at their deadline.
     ///
-    /// The backend's own count, not this side's bookkeeping — the same number
-    /// the shutdown latch treats as evidence. Sampled by the lease reaper's
-    /// tick rather than pushed from the registration paths, because what an
-    /// operator wants from a gauge is the current value at scrape time and not
-    /// a value that stopped moving when registrations did.
+    /// Non-zero means readers neither renewed nor ended their attaches: a
+    /// reader stopped, or its done never reached the owner. Only the sweep
+    /// counts. An attach found lapsed when its anchor is freed is not
+    /// counted, and neither is a reference that reaches its deadline.
+    pub(crate) fn record_rendezvous_attaches_expired(&self, attaches: usize) {
+        self.rendezvous_attaches_expired_total
+            .inc_by(attaches as f64);
+    }
+
+    /// Count an arena in as one live region, when it is mapped and
+    /// registered. Taken out once, when the backend reports no registration
+    /// left or the registry is dropped, so instances that share this
+    /// `VeloMetrics` sum their regions.
     ///
-    /// Note what is *not* published beside it: the count of unpacked remote
-    /// keys. That is a UCX-level concept living behind the backend seam (D12),
-    /// and widening the trait to reach it would put a backend-specific idea
-    /// into the interface a NIXL or libfabric provider has to implement.
+    /// Not published beside it: the count of unpacked remote keys. That is
+    /// a UCX idea behind the backend seam (D12), and a NIXL or libfabric
+    /// provider would have to implement it too.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub(crate) fn set_rdma_live_regions(&self, regions: usize) {
-        self.rdma_live_regions.set(regions as f64);
+    pub(crate) fn add_rdma_live_region(&self) {
+        self.rdma_live_regions.inc();
+    }
+
+    /// Count out a region [`add_rdma_live_region`](Self::add_rdma_live_region)
+    /// counted in.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub(crate) fn remove_rdma_live_region(&self) {
+        self.rdma_live_regions.dec();
+    }
+
+    /// Count an arena in: its size under the pages it asked for, and the
+    /// bytes huge pages back. Added when the arena is mapped and taken out
+    /// when it closes, so instances that share this `VeloMetrics` sum their
+    /// arenas.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub(crate) fn add_rdma_arena(
+        &self,
+        tier: crate::rendezvous::rdma::memory::PageTier,
+        bytes: u64,
+        huge_page_bytes: u64,
+    ) {
+        self.rdma_arena_bytes
+            .with_label_values(&[tier.as_str()])
+            .add(bytes as f64);
+        self.rdma_arena_huge_page_bytes.add(huge_page_bytes as f64);
+    }
+
+    /// Count a closed arena out, with the values
+    /// [`add_rdma_arena`](Self::add_rdma_arena) counted in. Setting the
+    /// gauges to zero instead hid the arenas of the instances still running.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub(crate) fn remove_rdma_arena(
+        &self,
+        tier: crate::rendezvous::rdma::memory::PageTier,
+        bytes: u64,
+        huge_page_bytes: u64,
+    ) {
+        self.rdma_arena_bytes
+            .with_label_values(&[tier.as_str()])
+            .sub(bytes as f64);
+        self.rdma_arena_huge_page_bytes.sub(huge_page_bytes as f64);
     }
 
     /// Count one rendezvous transfer by the path it took and what decided it.
@@ -2579,7 +2647,7 @@ impl VeloMetrics {
             .inc();
     }
 
-    /// Record how long an RDMA GET took, excluding the acquire round trip.
+    /// Record how long an RDMA GET took, excluding the attach round trip.
     ///
     /// Deliberately narrower than `velo_rendezvous_operation_duration_seconds`:
     /// that one covers the whole `get`, and the question this phase has to be
@@ -2589,18 +2657,6 @@ impl VeloMetrics {
     pub(crate) fn record_rendezvous_rdma_get(&self, duration: std::time::Duration) {
         self.rendezvous_rdma_get_duration_seconds
             .observe(duration.as_secs_f64());
-    }
-
-    /// Count leases the reaper had to force-release.
-    ///
-    /// Non-zero means consumers are holding RDMA leases past their deadline —
-    /// crashed mid-transfer, or too slow and not renewing. Either way the owner
-    /// is reclaiming slots somebody else believes they still hold, which is a
-    /// fact worth alerting on rather than one to find in a log.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub(crate) fn record_rendezvous_leases_reaped(&self, leases: usize) {
-        self.rendezvous_rdma_leases_reaped_total
-            .inc_by(leases as f64);
     }
 }
 

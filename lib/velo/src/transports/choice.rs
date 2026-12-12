@@ -8,13 +8,15 @@
 //! that transport or fails with [`TransportChoiceError`]. A reply goes back
 //! over the transport its request came in on.
 
-use std::sync::Arc;
-
-use velo_ext::{InstanceId, Transport, TransportKey, TransportOrigin};
+use velo_ext::{InstanceId, TransportKey, TransportOrigin};
 
 /// The most transports one node can have: a peer's route keeps one bit per
 /// transport in a `u32`.
 pub(crate) const MAX_TRANSPORTS: usize = 32;
+
+/// Capability name in `PeerInfo.capabilities` advertising that this node
+/// fetches staged payloads over the transport named in `_rv`.
+pub(crate) const ROUTED_FETCH: &str = "velo.routed-fetch/1";
 
 /// A transport of this node, resolved once with
 /// [`Velo::transport_route`](crate::Velo::transport_route), to name on many
@@ -52,28 +54,32 @@ pub enum TransportChoiceError {
         /// The transport the send named.
         transport: TransportKey,
     },
-    /// The payload is over the staging threshold. A send that names its
-    /// transport is never staged: the staged payload would be fetched apart
-    /// from the call's route, maybe by RDMA. The `_hello` that goes before
-    /// a named call is held to the same rule, and `len` is then its length.
+    /// The payload is over the staging threshold, and either the receiver
+    /// cannot fetch on the named route or it is any named `_hello` over the
+    /// threshold, from the handshake or from a caller.
     #[error(
-        "a payload of {len} bytes is over the staging threshold of {threshold} bytes; \
-         a send named on transport {transport} is not staged"
+        "a payload of {len} bytes is over the staging threshold of {threshold} bytes, and the \
+         send named on transport {transport} cannot stage it: the receiver's record does not \
+         list `velo.routed-fetch/1`, or the payload is a `_hello`, which a named send never \
+         stages"
     )]
     WouldStage {
         /// The transport the send named.
         transport: TransportKey,
-        /// The payload's length.
+        /// The length of the refused payload: the send's own, or the
+        /// `_hello`'s when the handshake before the send was refused.
         len: usize,
         /// The staging threshold.
         threshold: usize,
     },
-    /// The send's headers carry staging metadata (`_rv`), which asks the
-    /// receiver to fetch a staged payload. A send that names its transport
-    /// is never staged, whatever the size of its payload.
+    /// The send's headers carry staging metadata (`_rv`), which only velo
+    /// writes. A named send refuses a caller's `_rv` header whatever the size
+    /// of its payload, because it would skip the route check. A payload over
+    /// the threshold on a named send is still staged by velo, when the
+    /// receiver supports it.
     #[error(
-        "the headers carry staging metadata (`_rv`); \
-         a send named on transport {transport} is not staged"
+        "the headers carry staging metadata (`_rv`), \
+         which a send named on transport {transport} does not accept from the caller"
     )]
     StagingHeader {
         /// The transport the send named.
@@ -130,6 +136,10 @@ pub(crate) enum Route {
     /// registered on it, and the primary otherwise. The fallback is counted
     /// in `velo_transport_reply_reroutes_total`.
     Reply(Option<TransportOrigin>),
+    /// A strict reply: the transport the request came in on, or fail with
+    /// [`TransportChoiceError::NotServedByPeer`] without falling back to the
+    /// primary.
+    StrictReply(TransportOrigin),
 }
 
 tokio::task_local! {
@@ -152,15 +162,20 @@ pub(crate) fn request_origin() -> Option<TransportOrigin> {
     REQUEST_ORIGIN.try_with(|origin| *origin).ok().flatten()
 }
 
-/// How a node reaches one registered peer.
+/// How a node reaches one registered peer. A reader copies it out of the
+/// peer table, so it calls a transport with no lock on the table held.
+#[derive(Clone, Copy)]
 pub(crate) struct PeerRoute {
-    /// The first transport, in this node's priority order, that accepted the
-    /// peer. Every send that names no transport uses it.
-    pub(crate) primary: Arc<dyn Transport>,
-    /// `primary`'s index.
+    /// The index of the first transport, in this node's priority order, that
+    /// accepted the peer. Every send that names no transport uses it.
     pub(crate) primary_origin: TransportOrigin,
     /// One bit per transport index that accepted the peer.
     pub(crate) served: u32,
+    /// A record of the peer listed [`ROUTED_FETCH`] in
+    /// `PeerInfo.capabilities`: the peer can fetch staged payloads on the
+    /// transport named in `_rv`. A later record without it does not clear
+    /// this.
+    pub(crate) fetches_on_route: bool,
 }
 
 impl PeerRoute {
@@ -185,6 +200,25 @@ mod messenger_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `WouldStage` has two causes: a receiver without routed fetch, and a
+    /// named `_hello` over the threshold, which is refused whatever the
+    /// receiver supports. Its text names both. It named the receiver only,
+    /// so a caller refused for a `_hello` looked at the receiver's
+    /// capabilities for a fault that was not there.
+    #[test]
+    fn would_stage_names_both_causes() {
+        let text = TransportChoiceError::WouldStage {
+            transport: TransportKey::from("uds"),
+            len: 2,
+            threshold: 1,
+        }
+        .to_string();
+        assert!(
+            text.contains(ROUTED_FETCH) && text.contains("`_hello`"),
+            "{text}"
+        );
+    }
 
     /// Every index in range reads its own bit, and an index past the mask is
     /// not served rather than a panic on the shift.

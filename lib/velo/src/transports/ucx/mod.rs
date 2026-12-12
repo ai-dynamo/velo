@@ -39,3 +39,5 @@ mod transport;
 mod worker;
 
 pub use transport::{UcxConfig, UcxTransport, UcxTransportBuilder};
+#[cfg(test)]
+pub(crate) use worker::TeardownStep;

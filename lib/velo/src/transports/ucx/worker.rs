@@ -98,7 +98,8 @@
 //! not exist. That drain runs on every pass, ungated by the ring being empty —
 //! an awaited GET followed immediately by an unmap parks the unmap by
 //! construction, and gating the drain would hold it there for as long as the
-//! ring stayed busy.
+//! ring stayed busy. Teardown is the exception: there a parked unmap waits
+//! until the worker is destroyed (see "Regions outlive the worker" below).
 //!
 //! **Every RMA reply resolves, including at teardown.** Unlike a frame send,
 //! whose failure path is a fire-and-forget `on_error` callback, an RMA operation
@@ -138,8 +139,8 @@
 //! visible to the peer, and the ~14 ms of lazy wireup the next use pays back is
 //! a real cost to trade against idle NIC resources. D9 also draws the line this
 //! reaper sits on — memory registrations are evicted by *byte budget*, never by
-//! a timer, because timer-evicting a registration a peer still holds a
-//! descriptor for is the stale-rkey hazard; endpoints are where an inactivity
+//! a timer, because timer-evicting a registration whose key a peer still
+//! holds is the stale-rkey hazard; endpoints are where an inactivity
 //! timer is legitimate, because an endpoint is not something a peer holds a
 //! reference to.
 //!
@@ -316,10 +317,23 @@
 //! behind a gate belong to a connection that is still perfectly good. They reach
 //! the ring later and wire an endpoint up again on the way.
 //!
+//! ## Regions outlive the worker
+//!
+//! Teardown unmaps no region before `ucp_worker_destroy`. A peer's GET reads
+//! a region through the owner's NIC, so the owner's counters never see it,
+//! and an unmap while the worker runs can pull memory out from under that
+//! GET. Once the worker is destroyed, no GET can be served. So teardown
+//! destroys the worker, then unmaps every region through the context, which
+//! is still alive, then calls `ucp_cleanup`. Each region's
+//! [`RegionKeepalive`] is dropped only after its unmap succeeds, so the memory
+//! under it lives at least that long. Over tcp,
+//! `a_region_unmaps_after_its_worker_is_destroyed` shows that UCX accepts the
+//! late unmap, and `teardown_unmaps_a_region_after_the_worker_and_lets_its_memory_go`
+//! checks the order. On InfiniBand the order is not checked yet.
+//!
 //! ## What teardown does with an RMA operation in flight
 //!
-//! D8 asks for regions to be unmapped before endpoints are closed. Teardown
-//! first gives RMA operations a bounded time ([`RMA_DRAIN`]) to finish while
+//! Teardown first gives RMA operations a bounded time ([`RMA_DRAIN`]) to finish while
 //! every endpoint is still open, so a GET that is only slow still answers
 //! `Ok`. An endpoint whose peer still has an operation after that is
 //! FORCE-closed, not flush-closed. A flush close would wait for the operation,
@@ -334,9 +348,10 @@
 //! in-flight drain below gives it that. Over tcp the discard completes at once
 //! (`shutdown_cancels_a_get_its_peer_stopped_answering`). A discard that does
 //! not complete within that drain is completed inside `ucp_worker_destroy`,
-//! *after* `force_unmap_regions` has deregistered the destination; on IB such
-//! a straggler could complete with an access error. That is a hardware
-//! checkpoint item. The caller is answered either way, by `abandon_rma_ops`.
+//! while the destination is still registered. The caller is answered either
+//! way, by `abandon_rma_ops`. The caller's hold on the destination outlives
+//! that answer: the callback lets it go, or teardown does once
+//! `ucp_worker_destroy` has returned.
 //!
 //! The owner of the memory is the other half, and velo cannot protect it. Over
 //! tcp a GET is emulated in software: the owner serves the request by sending
@@ -413,6 +428,9 @@ pub(crate) enum Cmd {
         ptr: usize,
         len: usize,
         region_id: u64,
+        /// Held by the progress thread until the region is unmapped. See
+        /// [`RegionKeepalive`].
+        keepalive: RegionKeepalive,
         reply: tokio::sync::oneshot::Sender<Result<MappedRegion, RmaError>>,
     },
     /// Deregister a region once it has no local RMA operation left.
@@ -420,10 +438,16 @@ pub(crate) enum Cmd {
         region_id: u64,
         reply: tokio::sync::oneshot::Sender<Result<(), RmaError>>,
     },
-    /// Pull remote memory into a previously mapped local region.
-    RmaGet {
-        req: RmaGetRequest,
-        reply: tokio::sync::oneshot::Sender<Result<(), RmaError>>,
+    /// Pull remote memory into a previously mapped local region. Boxed:
+    /// the ring's slot is as big as its largest command, and every frame
+    /// send pays for the slot.
+    RmaGet(Box<RmaGetCmd>),
+    /// Answer the generation of the endpoint to `peer`, made now if there is
+    /// none. See [`RdmaEndpoint::endpoint`](super::rma::RdmaEndpoint::endpoint).
+    RmaEndpoint {
+        peer: InstanceId,
+        incarnation: u64,
+        reply: tokio::sync::oneshot::Sender<Result<u64, RmaError>>,
     },
     /// Wire an endpoint up now rather than at first use
     /// ([`UcxConfig::eager_endpoints`](super::transport::UcxConfig::eager_endpoints)).
@@ -452,7 +476,13 @@ impl Cmd {
             Cmd::UnmapRegion { reply, .. } => {
                 let _ = reply.send(Err(RmaError::ShuttingDown));
             }
-            Cmd::RmaGet { reply, .. } => {
+            Cmd::RmaGet(cmd) => {
+                // Nothing was posted, so the hold goes before the answer.
+                let RmaGetCmd { hold, reply, .. } = *cmd;
+                drop(hold);
+                let _ = reply.send(Err(RmaError::ShuttingDown));
+            }
+            Cmd::RmaEndpoint { reply, .. } => {
                 let _ = reply.send(Err(RmaError::ShuttingDown));
             }
             Cmd::Ping { .. }
@@ -462,6 +492,15 @@ impl Cmd {
             | Cmd::Shutdown => {}
         }
     }
+}
+
+/// A GET on its way to the progress thread.
+pub(crate) struct RmaGetCmd {
+    pub req: RmaGetRequest,
+    /// The caller's hold on the destination. See
+    /// [`RdmaEndpoint::get`](super::rma::RdmaEndpoint::get).
+    pub hold: RegionKeepalive,
+    pub reply: tokio::sync::oneshot::Sender<Result<(), RmaError>>,
 }
 
 /// Wakes the parked progress thread. See the module docs for the protocol.
@@ -601,7 +640,7 @@ pub(crate) struct WorkerShared {
     /// transport one, and the seams that could carry it (`velo-ext`, or the
     /// `RdmaBackend` trait D12 keeps backend-agnostic) are both places a
     /// UCX-specific endpoint count has no business appearing. That is the same
-    /// argument `VeloMetrics::set_rdma_live_regions` already makes for the
+    /// argument `VeloMetrics::add_rdma_live_region` already makes for the
     /// unpacked-rkey count. So: a counter, a `debug!` per close, and no series.
     pub eps_closed_idle: Arc<AtomicU64>,
     /// Sender incarnations observed by the AM recv trampoline, awaiting the
@@ -658,6 +697,12 @@ pub(crate) struct WorkerShared {
     /// Test seam: `true` while the progress loop waits on `pre_progress_hold`.
     #[cfg(test)]
     pub pre_progress_held: AtomicBool,
+    /// Test seam: while not zero, each pass sleeps this many milliseconds
+    /// after `ucp_worker_progress` and before it reads the pass clock again.
+    /// A GET answered in that progress call waits that long for its endpoint
+    /// stamp.
+    #[cfg(test)]
+    pub post_progress_stall_ms: AtomicU64,
     /// Test seam: the setup bound the reaper uses, in milliseconds; starts at
     /// [`EP_SETUP_BOUND`]. A reaper test whose subject is not setup sets it to
     /// zero, so an endpoint counts as set up as soon as it is created.
@@ -692,6 +737,36 @@ pub(crate) struct WorkerShared {
     /// by two.
     #[cfg(test)]
     pub progress_passes: AtomicU64,
+    /// Test seam: the order of the last teardown steps.
+    #[cfg(test)]
+    pub teardown_log: parking_lot::Mutex<Vec<TeardownStep>>,
+    /// Test seam: while set, each region unmap runs and then reports a UCX
+    /// error, as a failed `ucp_mem_unmap` would.
+    #[cfg(test)]
+    pub fail_unmaps: AtomicBool,
+    /// Test seam: cumulative `ucp_ep_rkey_unpack` and `ucp_rkey_destroy`
+    /// calls. `live_rkeys` is their difference, which cannot tell two
+    /// unpacks and two destroys from none.
+    #[cfg(test)]
+    pub rkey_counts: Arc<RkeyCounts>,
+}
+
+/// Test seam: see [`WorkerShared::rkey_counts`].
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct RkeyCounts {
+    pub unpacked: AtomicU64,
+    pub destroyed: AtomicU64,
+}
+
+/// Test seam: one step of the end of teardown, in [`WorkerShared::teardown_log`].
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TeardownStep {
+    WorkerDestroyed,
+    RegionUnmapped,
+    RegionUnmapFailed,
+    ContextCleaned,
 }
 
 /// What the progress thread reports back once UCX is initialised.
@@ -912,6 +987,11 @@ struct RmaOpState {
     /// The incarnation of the peer the endpoint was created for. Recorded in
     /// [`WorkerShared::no_native_get`] if UCX refuses the GET.
     incarnation: u64,
+    /// The caller's hold on the destination, kept until UCX can no longer
+    /// write it: taken in [`complete`](Self::complete), or by
+    /// [`release_holds`] once the worker is destroyed. An abandoned operation
+    /// is answered before then, so the answer alone must never let it go.
+    hold: parking_lot::Mutex<Option<RegionKeepalive>>,
     /// Set when velo retires the endpoint this operation was posted on. A GET
     /// that velo's own FORCE close cancelled is not a refusal.
     ep_retired: Arc<AtomicBool>,
@@ -933,6 +1013,9 @@ struct RmaOpState {
     inflight: Arc<AtomicUsize>,
     /// Decremented at the single `ucp_rkey_destroy` call site below.
     live_rkeys: Arc<AtomicI64>,
+    /// Test seam: cumulative unpacks and destroys.
+    #[cfg(test)]
+    rkey_counts: Arc<RkeyCounts>,
     /// Handoff to the main loop; see the module docs.
     rma_completions: Arc<Mutex<RmaCompletions>>,
 }
@@ -970,7 +1053,13 @@ impl RmaOpState {
             // which outlive this call — see the module docs for the source facts.
             unsafe { sys::ucp_rkey_destroy(rkey as sys::ucp_rkey_h) };
             self.live_rkeys.fetch_sub(1, Ordering::Relaxed);
+            #[cfg(test)]
+            self.rkey_counts.destroyed.fetch_add(1, Ordering::Relaxed);
         }
+        // UCX is done with the destination. The hold goes before the answer,
+        // so a caller that frees its buffer on the answer finds the range free.
+        // Dropping it runs no UCX call and pushes nothing onto the ring.
+        self.release_hold();
         self.resolve(if status == sys::ucs_status_t_UCS_OK {
             Ok(())
         } else if self.refused(status) {
@@ -1031,11 +1120,16 @@ impl RmaOpState {
     }
 
     /// Answer the caller, at most once. Also used by teardown for operations
-    /// whose completion callback will never run.
+    /// whose completion callback will never run. It leaves the hold alone.
     fn resolve(&self, result: Result<(), RmaError>) {
         if let Some(reply) = self.reply.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = reply.send(result);
         }
+    }
+
+    /// Let the caller's hold on the destination go, at most once.
+    fn release_hold(&self) {
+        drop(self.hold.lock().take());
     }
 }
 
@@ -1468,6 +1562,9 @@ struct EpEntry {
     /// The peer incarnation this endpoint was created from; compared against
     /// the peers map after re-registrations.
     incarnation: u64,
+    /// Names this endpoint among every endpoint the worker has made, so a
+    /// read's segment can tell that its endpoint was replaced. Never reused.
+    generation: u64,
     /// When [`WorkerState::ensure_ep`] last handed this endpoint out, or
     /// [`WorkerState::stamp_inbound_use`] last saw a frame from its peer, or
     /// an RMA operation to that peer completed, whichever is latest.
@@ -1545,6 +1642,45 @@ struct RegionEntry {
     /// to it, not be told the still-mapped, still-DMA-active region does not
     /// exist. All waiters resolve with the same outcome.
     pending_unmap: Vec<tokio::sync::oneshot::Sender<Result<(), RmaError>>>,
+    /// The memory under the region, held until `ucp_mem_unmap` succeeds.
+    keepalive: Keepalive,
+}
+
+/// Keeps the memory under a region alive while UCX may still reach it.
+///
+/// The submitter passes a reference to whatever owns the pages. The progress
+/// thread drops it only after `ucp_mem_unmap` succeeds, so memory that the
+/// keepalive owns outlives its registration: a buffer, a slot or a task that
+/// still holds the same memory keeps it after the unmap, and the last
+/// reference frees it.
+pub(crate) type RegionKeepalive = Arc<dyn std::any::Any + Send + Sync>;
+
+/// A [`RegionKeepalive`] that leaks unless [`release`](Self::release) runs.
+///
+/// A failed unmap, a panic that unwinds `WorkerState`, or an entry dropped any
+/// other way must not free memory that UCX may still have registered.
+pub(super) struct Keepalive(Option<RegionKeepalive>);
+
+impl Keepalive {
+    pub(super) fn new(keepalive: RegionKeepalive) -> Self {
+        Self(Some(keepalive))
+    }
+
+    /// Let the memory go: UCX no longer has it registered.
+    fn release(mut self) {
+        drop(self.0.take());
+    }
+}
+
+impl Drop for Keepalive {
+    fn drop(&mut self) {
+        if let Some(keepalive) = self.0.take() {
+            // Leaked before the log line: a subscriber that panics would
+            // otherwise drop the last reference as it unwinds.
+            std::mem::forget(keepalive);
+            warn!("ucx: a region left the worker without a confirmed unmap; leaking its memory");
+        }
+    }
 }
 
 /// A validated GET, one `ucp_get_nbx` away from being posted.
@@ -1579,6 +1715,8 @@ struct WorkerState {
     rma_ops: HashMap<u64, Arc<RmaOpState>>,
     /// Mints [`RmaOpState::op_id`]. Progress-thread-local.
     next_op_id: u64,
+    /// Mints [`EpEntry::generation`].
+    next_ep_generation: u64,
     /// Completions pushed by [`rma_trampoline`] and applied by
     /// [`WorkerState::drain_rma_completions`]. See the module docs: a
     /// completion callback must never touch the ring, and it cannot reach
@@ -1596,6 +1734,9 @@ struct WorkerState {
     /// Endpoints superseded mid-drain (see `ensure_ep`), closed at the next
     /// safe point by `close_parked`.
     parked_for_close: Vec<EpEntry>,
+    /// Set when teardown starts. From then on no region is unmapped until
+    /// `ucp_worker_destroy` has returned.
+    tearing_down: bool,
     /// Close requests from FORCE-mode endpoint closes that did not complete
     /// inline. They are polled (and freed) from the main loop instead of
     /// being waited on with a nested `ucp_worker_progress` — see
@@ -1631,10 +1772,10 @@ struct WorkerState {
 ///
 /// Half the timeout, capped at one second, so an endpoint is closed between one
 /// timeout and one timeout plus one scan period after its last use (plus up to
-/// one [`PARK_MS`] on an idle worker) — the same shape (and the same reasoning)
-/// as the rendezvous lease reaper. The ceiling keeps a generous production
-/// timeout from costing more than one scan a second; the floor keeps a tiny
-/// test-sized timeout from turning the scan into a spin on every loop pass.
+/// one [`PARK_MS`] on an idle worker). The ceiling keeps a generous
+/// production timeout from costing more than one scan a second; the floor
+/// keeps a tiny test-sized timeout from turning the scan into a spin on every
+/// loop pass.
 pub(super) fn ep_scan_period(timeout: Duration) -> Duration {
     (timeout / 2).clamp(Duration::from_millis(10), Duration::from_secs(1))
 }
@@ -1945,12 +2086,14 @@ unsafe fn init_ucx(
                 regions: HashMap::new(),
                 rma_ops: HashMap::new(),
                 next_op_id: 1,
+                next_ep_generation: 1,
                 rma_completions: Arc::new(Mutex::new(Vec::new())),
                 seen_reg_epoch: shared.reg_epoch.load(Ordering::Acquire),
                 shared: Arc::clone(shared),
                 config: config.clone(),
                 _recv_args: std::mem::take(&mut native.recv_args),
                 parked_for_close: Vec::new(),
+                tearing_down: false,
                 pending_closes: Vec::new(),
                 now: shared.reaper_clock.now(),
                 next_ep_scan: shared.reaper_clock.now(),
@@ -2083,6 +2226,13 @@ fn run_loop(mut state: WorkerState, mut ring_rx: CommandReceiver) {
         // SAFETY: worker owned by this thread.
         while unsafe { sys::ucp_worker_progress(state.worker) } != 0 {
             last_activity = Instant::now();
+        }
+        #[cfg(test)]
+        {
+            let ms = state.shared.post_progress_stall_ms.load(Ordering::Relaxed);
+            if ms != 0 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
         }
         // Read the clock again: one progress loop was measured at 526-573 ms
         // under load. Without this, the flush drain and `stamp_inbound_use`
@@ -2271,13 +2421,14 @@ impl WorkerState {
                 ptr,
                 len,
                 region_id,
+                keepalive,
                 reply,
             } => {
                 // `send` hands the value back when the receiver is already gone,
                 // which is the only signal that the caller's future was dropped.
                 // The region id died with it, so nobody can ever unmap this —
                 // roll it back here rather than pin the caller's memory forever.
-                let sent = reply.send(self.map_region(ptr, len, region_id));
+                let sent = reply.send(self.map_region(ptr, len, region_id, keepalive));
                 #[cfg(test)]
                 if sent.is_ok() {
                     self.shared
@@ -2295,7 +2446,14 @@ impl WorkerState {
                 }
             }
             Cmd::UnmapRegion { region_id, reply } => self.unmap_region(region_id, reply),
-            Cmd::RmaGet { req, reply } => self.rma_get(req, reply),
+            Cmd::RmaGet(cmd) => self.rma_get(*cmd),
+            Cmd::RmaEndpoint {
+                peer,
+                incarnation,
+                reply,
+            } => {
+                let _ = reply.send(self.rma_endpoint(peer, incarnation));
+            }
             Cmd::EnsureEp { peer } => {
                 // Fire-and-forget wireup. A failure is not reported anywhere:
                 // the peer may not be reachable yet, or may have been
@@ -2478,6 +2636,8 @@ impl WorkerState {
 
         self.shared.failed_peers.remove(&peer);
         self.shared.eps_open.fetch_add(1, Ordering::Relaxed);
+        let generation = self.next_ep_generation;
+        self.next_ep_generation += 1;
         let sends = self
             .config
             .ep_idle_timeout
@@ -2488,6 +2648,7 @@ impl WorkerState {
                 ep,
                 err_arg,
                 incarnation: blob.incarnation,
+                generation,
                 last_used: self.now,
                 sends: sends.clone(),
                 born: self.now,
@@ -2784,11 +2945,15 @@ impl WorkerState {
 
     /// `ucp_mem_map` caller memory in place, then query the range UCX actually
     /// pinned and pack a remote key for it.
+    ///
+    /// `keepalive` is held from the map until a confirmed unmap. Before the
+    /// map succeeds nothing is registered, so an early return drops it.
     fn map_region(
         &mut self,
         ptr: usize,
         len: usize,
         region_id: u64,
+        keepalive: RegionKeepalive,
     ) -> Result<MappedRegion, RmaError> {
         if self.shared.shutdown_requested.load(Ordering::Acquire) {
             return Err(RmaError::ShuttingDown);
@@ -2816,23 +2981,45 @@ impl WorkerState {
             }
             memh
         };
+        // Registered from here: the memory may go only after an unmap succeeds.
+        let keepalive = Keepalive::new(keepalive);
 
-        match self.describe_region(memh, ptr as u64, len as u64, region_id) {
-            Ok(region) => Ok(region),
+        let (requested_addr, requested_len) = (ptr as u64, len as u64);
+        match self.describe_region(memh, requested_addr, requested_len, region_id) {
+            Ok(region) => {
+                self.regions.insert(
+                    region_id,
+                    RegionEntry {
+                        memh,
+                        requested_addr,
+                        requested_len,
+                        effective_addr: region.effective_addr,
+                        effective_len: region.effective_len,
+                        inflight: 0,
+                        pending_unmap: Vec::new(),
+                        keepalive,
+                    },
+                );
+                self.shared.live_regions.fetch_add(1, Ordering::Relaxed);
+                Ok(region)
+            }
             Err(e) => {
                 // SAFETY: `memh` was just produced by `ucp_mem_map` on this
                 // context and is not referenced by any region entry, so nothing
                 // can be using it.
-                unsafe { sys::ucp_mem_unmap(self.context, memh) };
+                let st = unsafe { sys::ucp_mem_unmap(self.context, memh) };
+                if st == sys::ucs_status_t_UCS_OK {
+                    keepalive.release();
+                }
                 Err(e)
             }
         }
     }
 
-    /// Second half of [`Self::map_region`]: query, pack, record. Split out so
-    /// every failure between the map and the record unmaps `memh` exactly once.
+    /// Second half of [`Self::map_region`]: query and pack. Split out so every
+    /// failure between the map and the record unmaps `memh` exactly once.
     fn describe_region(
-        &mut self,
+        &self,
         memh: sys::ucp_mem_h,
         requested_addr: u64,
         requested_len: u64,
@@ -2896,19 +3083,6 @@ impl WorkerState {
         };
         validate_packed_rkey(&packed_rkey)?;
 
-        self.regions.insert(
-            region_id,
-            RegionEntry {
-                memh,
-                requested_addr,
-                requested_len,
-                effective_addr,
-                effective_len,
-                inflight: 0,
-                pending_unmap: Vec::new(),
-            },
-        );
-        self.shared.live_regions.fetch_add(1, Ordering::Relaxed);
         Ok(MappedRegion {
             region_id,
             effective_addr,
@@ -2954,36 +3128,81 @@ impl WorkerState {
     }
 
     /// `ucp_mem_unmap` one region entry that is already out of `self.regions`.
+    ///
+    /// The entry's keepalive is released, and the region stops counting as
+    /// registered, only when the unmap succeeds. A failed unmap leaks the
+    /// keepalive, with the memory under it, and keeps the region counted, so
+    /// the registry keeps the arena's budget charge.
     fn unmap_entry(&self, entry: RegionEntry) -> Result<(), RmaError> {
         // SAFETY: `memh` came from `ucp_mem_map` on this thread's context and
         // the entry has been removed from `self.regions`, so no further
         // operation can be posted against it.
         let st = unsafe { sys::ucp_mem_unmap(self.context, entry.memh) };
-        self.shared.live_regions.fetch_sub(1, Ordering::Relaxed);
-        if st == sys::ucs_status_t_UCS_OK {
-            Ok(())
+        #[cfg(test)]
+        let st = if self.shared.fail_unmaps.load(Ordering::Relaxed) {
+            sys::ucs_status_t_UCS_ERR_IO_ERROR
         } else {
-            Err(RmaError::Ucx {
+            st
+        };
+        if st != sys::ucs_status_t_UCS_OK {
+            // UCX may still have the region registered, so it stays counted
+            // and the keepalive leaks with its memory as `entry` drops.
+            return Err(RmaError::Ucx {
                 status_name: status_string(st),
-            })
+            });
         }
+        self.shared.live_regions.fetch_sub(1, Ordering::Relaxed);
+        entry.keepalive.release();
+        Ok(())
+    }
+
+    /// The generation of the endpoint to `peer`, made if there is none. See
+    /// [`RdmaEndpoint::endpoint`](super::rma::RdmaEndpoint::endpoint).
+    fn rma_endpoint(&mut self, peer: InstanceId, incarnation: u64) -> Result<u64, RmaError> {
+        if self.shared.shutdown_requested.load(Ordering::Acquire) {
+            return Err(RmaError::ShuttingDown);
+        }
+        let registered = self
+            .shared
+            .peers
+            .get(&peer)
+            .map(|blob| blob.incarnation)
+            .ok_or(RmaError::PeerNotRegistered(peer))?;
+        // Before `ensure_ep`, as in `prepare_get`.
+        if registered != incarnation {
+            return Err(RmaError::PeerChanged(peer));
+        }
+        self.ensure_ep(peer)
+            .map_err(|e| RmaError::EndpointUnavailable(e.to_string()))?;
+        let entry = self
+            .eps
+            .get(&peer)
+            .ok_or_else(|| RmaError::EndpointUnavailable("no endpoint".into()))?;
+        // Only a registration between the two reads reaches this, as in
+        // `prepare_get`.
+        if entry.incarnation != incarnation {
+            return Err(RmaError::PeerChanged(peer));
+        }
+        Ok(entry.generation)
     }
 
     /// Validate a GET, unpack its rkey and post it, or answer the caller.
-    fn rma_get(
-        &mut self,
-        req: RmaGetRequest,
-        reply: tokio::sync::oneshot::Sender<Result<(), RmaError>>,
-    ) {
+    ///
+    /// A GET that is not posted lets its hold go before the answer, so a
+    /// caller that hears the answer finds its destination free.
+    fn rma_get(&mut self, cmd: RmaGetCmd) {
+        let RmaGetCmd { req, hold, reply } = cmd;
         match self.prepare_get(&req) {
             Err(e) => {
+                drop(hold);
                 let _ = reply.send(Err(e));
             }
             // Zero-length: UCX treats it as a no-op, so answer without posting.
             Ok(None) => {
+                drop(hold);
                 let _ = reply.send(Ok(()));
             }
-            Ok(Some(prepared)) => self.post_get(prepared, reply),
+            Ok(Some(prepared)) => self.post_get(prepared, hold, reply),
         }
     }
 
@@ -3042,17 +3261,43 @@ impl WorkerState {
         if local_addr < effective_addr || local_end > effective_end {
             return Err(RmaError::OutOfRange);
         }
-        if !self.shared.peers.contains_key(&req.peer) {
-            return Err(RmaError::PeerNotRegistered(req.peer));
-        }
+        let registered = self
+            .shared
+            .peers
+            .get(&req.peer)
+            .map(|blob| blob.incarnation)
+            .ok_or(RmaError::PeerNotRegistered(req.peer))?;
         if req.len == 0 {
             return Ok(None);
         }
+        // Before `ensure_ep`, which for another incarnation would make an
+        // endpoint only for the GET to be refused.
+        if req.incarnation != registered {
+            return Err(RmaError::PeerChanged(req.peer));
+        }
         validate_packed_rkey(&req.packed_rkey)?;
 
-        let (ep, _) = self
-            .ensure_ep(req.peer)
-            .map_err(|e| RmaError::EndpointUnavailable(e.to_string()))?;
+        let ep = match req.endpoint {
+            // A read of one segment may wire an endpoint.
+            None => {
+                self.ensure_ep(req.peer)
+                    .map_err(|e| RmaError::EndpointUnavailable(e.to_string()))?
+                    .0
+            }
+            // A segment of a longer read goes over its read's endpoint or
+            // not at all. It makes no endpoint of its own.
+            Some(generation) => {
+                let now = self.now;
+                let entry = self
+                    .eps
+                    .get_mut(&req.peer)
+                    .filter(|entry| entry.generation == generation)
+                    .ok_or(RmaError::EndpointChanged(req.peer))?;
+                // The stamp `ensure_ep` gives every other use.
+                entry.last_used = now;
+                entry.ep
+            }
+        };
         let (incarnation, ep_retired) = {
             let entry = self
                 .eps
@@ -3060,6 +3305,13 @@ impl WorkerState {
                 .ok_or_else(|| RmaError::EndpointUnavailable("no endpoint".into()))?;
             (entry.incarnation, Arc::clone(&entry.retired))
         };
+        // The check above read the peers map, which `register` writes from
+        // any thread. This one reads the endpoint the GET goes over. Only a
+        // registration that lands between the two reaches it, so no test
+        // does.
+        if req.incarnation != incarnation {
+            return Err(RmaError::PeerChanged(req.peer));
+        }
 
         // Two distinct over-reads, contained two different ways.
         //
@@ -3103,6 +3355,11 @@ impl WorkerState {
             rkey
         };
         self.shared.live_rkeys.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.shared
+            .rkey_counts
+            .unpacked
+            .fetch_add(1, Ordering::Relaxed);
 
         Ok(Some(PreparedGet {
             ep,
@@ -3118,13 +3375,14 @@ impl WorkerState {
         }))
     }
 
-    /// Post one `ucp_get_nbx`. Consumes `prepared` and `reply`.
+    /// Post one `ucp_get_nbx`. Consumes `prepared`, `hold` and `reply`.
     ///
     /// The `RmaOpState` is fully built *before* the post because the completion
     /// callback may fire from inside `ucp_get_nbx` on this same thread.
     fn post_get(
         &mut self,
         prepared: PreparedGet,
+        hold: RegionKeepalive,
         reply: tokio::sync::oneshot::Sender<Result<(), RmaError>>,
     ) {
         self.shared.inflight_ops.fetch_add(1, Ordering::AcqRel);
@@ -3137,6 +3395,7 @@ impl WorkerState {
             rkey: Mutex::new(Some(prepared.rkey as usize)),
             peer: prepared.peer,
             incarnation: prepared.incarnation,
+            hold: parking_lot::Mutex::new(Some(hold)),
             ep_retired: prepared.ep_retired,
             shutdown_requested: Arc::clone(&self.shared.shutdown_requested),
             failed_peers: Arc::clone(&self.shared.failed_peers),
@@ -3147,6 +3406,8 @@ impl WorkerState {
             reply: Mutex::new(Some(reply)),
             inflight: Arc::clone(&self.shared.inflight_ops),
             live_rkeys: Arc::clone(&self.shared.live_rkeys),
+            #[cfg(test)]
+            rkey_counts: Arc::clone(&self.shared.rkey_counts),
             rma_completions: Arc::clone(&self.rma_completions),
         });
         // Registered before the post, not after: the completion callback can
@@ -3245,84 +3506,45 @@ impl WorkerState {
                 }
                 None => false,
             };
-            if released && let Some(entry) = self.regions.remove(&region_id) {
+            // During teardown the parked unmap waits for the worker to go.
+            if released
+                && !self.tearing_down
+                && let Some(entry) = self.regions.remove(&region_id)
+            {
                 self.finish_unmap(entry);
             }
         }
     }
 
-    /// Unmap every region with nothing in flight. Run before the endpoint-close
-    /// phases of teardown, per D8's "regions before endpoints" ordering.
-    fn unmap_idle_regions(&mut self) {
-        let idle: Vec<u64> = self
-            .regions
-            .iter()
-            .filter(|(_, entry)| entry.inflight == 0)
-            .map(|(id, _)| *id)
-            .collect();
-        for region_id in idle {
-            if let Some(entry) = self.regions.remove(&region_id) {
-                self.finish_unmap(entry);
-            }
-        }
-    }
-
-    /// Last resort before `ucp_worker_destroy`: unmap what is left even if
-    /// operations are still counted against it.
+    /// Unmap every region, after `ucp_worker_destroy` and before `ucp_cleanup`.
     ///
-    /// The unmap happens regardless of `inflight` — an operation whose callback
-    /// never fired (the same case the `inflight_ops` warning covers) would
-    /// otherwise leave the mapping to `ucp_cleanup` and park its unmap waiters
-    /// forever. Waiters on a region that was still busy are told
-    /// [`RmaError::ShuttingDown`], because the contract they were waiting on
-    /// ("no operation is touching this memory any more") is exactly what could
-    /// not be honoured.
-    fn force_unmap_regions(&mut self) {
-        let remaining: Vec<u64> = self.regions.keys().copied().collect();
-        for region_id in remaining {
-            let Some(mut entry) = self.regions.remove(&region_id) else {
-                continue;
-            };
-            let inflight = entry.inflight;
-            if inflight == 0 {
-                self.finish_unmap(entry);
-                continue;
-            }
-            warn!("ucx: force-unmapping region {region_id} with {inflight} rma op(s) in flight");
-            // Deliberately not `finish_unmap`: this inlines the same
-            // take-waiters / unmap / notify sequence but discards
-            // `unmap_entry`'s result, because the honest answer here is
-            // `ShuttingDown` whether or not `ucp_mem_unmap` succeeded — the
-            // contract the waiters were promised is "nothing is touching this
-            // memory any more", and that is exactly what failed. Any change to
-            // `finish_unmap` has to be considered against this site too.
+    /// With the worker gone, no local operation can touch a region and no
+    /// peer's GET can be served from one, so each waiter hears the unmap's own
+    /// result. Deregistration needs the context, which `ucp_cleanup` frees
+    /// next. A region whose unmap fails leaks its memory.
+    fn unmap_regions_after_destroy(&mut self) {
+        for (region_id, mut entry) in std::mem::take(&mut self.regions) {
             let waiters = std::mem::take(&mut entry.pending_unmap);
-            let _ = self.unmap_entry(entry);
-            for waiter in waiters {
-                let _ = waiter.send(Err(RmaError::ShuttingDown));
+            let result = self.unmap_entry(entry);
+            if let Err(e) = &result {
+                warn!(
+                    "ucx: unmapping region {region_id} at teardown failed: {e}; leaking its memory"
+                );
             }
-        }
-    }
-
-    /// Answer the caller of every operation whose completion callback will never
-    /// run, then let the registry go.
-    ///
-    /// Called once, after teardown's bounded in-flight drain has expired. An
-    /// operation still here was FORCE-closed in Phase A, but its lane discard
-    /// has not completed yet; `ucp_worker_destroy` completes it, and the caller
-    /// cannot be left awaiting a `oneshot` until then. Taking the reply out is
-    /// safe against the late callback by construction: it finds `None` and
-    /// stays silent. The `Arc`s themselves are dropped here; the one UCX still
-    /// holds keeps the state alive until that callback destroys the rkey.
-    fn abandon_rma_ops(&mut self) {
-        for (op_id, op) in std::mem::take(&mut self.rma_ops) {
-            debug!("ucx: abandoning rma op {op_id} at teardown");
-            op.resolve(Err(RmaError::ShuttingDown));
+            #[cfg(test)]
+            self.shared.teardown_log.lock().push(match result {
+                Ok(()) => TeardownStep::RegionUnmapped,
+                Err(_) => TeardownStep::RegionUnmapFailed,
+            });
+            for waiter in waiters {
+                let _ = waiter.send(result.clone());
+            }
         }
     }
 
     fn teardown(mut self, mut ring_rx: CommandReceiver) {
         debug!("ucx: progress thread tearing down");
+        self.tearing_down = true;
 
         // Close before draining. A reserved send may still complete, and
         // blocking_recv waits for it before declaring the queue finished.
@@ -3334,11 +3556,10 @@ impl WorkerState {
         }
         drop(ring_rx);
 
-        // Regions before endpoints (D8): everything already idle goes away now,
-        // including any unmap parked behind a completion that has already
-        // landed. What is still busy is handled after the in-flight drain below.
+        // No region is unmapped before `ucp_worker_destroy`: until the worker
+        // is gone, a peer's GET can still read a region, and the owner cannot
+        // see that GET. `unmap_regions_after_destroy` unmaps them all.
         self.drain_rma_completions();
-        self.unmap_idle_regions();
 
         // Give RMA operations a bounded chance to finish while every endpoint
         // is still open, so a GET that is only slow still answers `Ok`. One
@@ -3351,7 +3572,6 @@ impl WorkerState {
             unsafe { sys::ucp_worker_progress(self.worker) };
             self.drain_rma_completions();
         }
-        self.unmap_idle_regions();
 
         // Close every endpoint CONCURRENTLY under one global deadline, so
         // teardown latency is bounded by the slowest peer, not the sum. This
@@ -3407,9 +3627,7 @@ impl WorkerState {
             // SAFETY: worker owned by this thread.
             unsafe { sys::ucp_worker_progress(self.worker) };
             // This progress loop is where a flushing endpoint's outstanding RMA
-            // operations land. Draining here is what lets a region that goes
-            // idle *during* the close still be unmapped before the FORCE phase
-            // rather than waiting for the backstop.
+            // operations land, and their callers are answered here.
             self.drain_rma_completions();
             pending.retain(|(entry, req)| {
                 // SAFETY: req is a live close request until freed here.
@@ -3426,10 +3644,6 @@ impl WorkerState {
                 }
             });
         }
-        // Anything that fell idle during the flush-close goes now, still ahead
-        // of the endpoints Phase B is about to abandon.
-        self.unmap_idle_regions();
-
         // Phase B: give up on whatever did not flush in time.
         //
         // Do not read this as "and now the outstanding operations get
@@ -3454,8 +3668,7 @@ impl WorkerState {
         while self.shared.inflight_ops.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
             // SAFETY: worker owned by this thread.
             unsafe { sys::ucp_worker_progress(self.worker) };
-            // RMA completions release parked unmaps; a region that drains here
-            // is unmapped with an honest `Ok`.
+            // An RMA completion answers its caller here.
             self.drain_rma_completions();
         }
         let leaked = self.shared.inflight_ops.load(Ordering::Acquire);
@@ -3466,10 +3679,9 @@ impl WorkerState {
         // Answer the callers of any RMA operation that outlived the drain. Their
         // completion callbacks are UCX's to run or not; the `oneshot` senders
         // live inside request bookkeeping this thread is about to walk away
-        // from, so nothing else will ever resolve them.
-        self.abandon_rma_ops();
-        // Every remaining mapping must be gone before `ucp_worker_destroy`.
-        self.force_unmap_regions();
+        // from, so nothing else will ever resolve them. Their holds stay until
+        // the worker is destroyed.
+        let abandoned = abandon_rma_ops(&mut self.rma_ops);
         // Deferred FORCE-close requests: give them a bounded chance to
         // complete, then free whatever remains (the worker is going away).
         let deadline = Instant::now() + Duration::from_millis(500);
@@ -3488,16 +3700,228 @@ impl WorkerState {
         // doorbell mutex before we free it.
         self.shared.doorbell.retire();
         // SAFETY: sole owner, this thread.
-        unsafe {
-            sys::ucp_worker_destroy(self.worker);
-            sys::ucp_cleanup(self.context);
-        }
+        unsafe { sys::ucp_worker_destroy(self.worker) };
+        #[cfg(test)]
+        self.shared
+            .teardown_log
+            .lock()
+            .push(TeardownStep::WorkerDestroyed);
+        // No GET can write a destination now.
+        release_holds(abandoned);
+        // After the worker and before the context: the unmaps need the context.
+        self.unmap_regions_after_destroy();
+        // SAFETY: sole owner, this thread; the worker and every region are gone.
+        unsafe { sys::ucp_cleanup(self.context) };
+        #[cfg(test)]
+        self.shared
+            .teardown_log
+            .lock()
+            .push(TeardownStep::ContextCleaned);
         debug!("ucx: progress thread exited");
+    }
+}
+
+/// Answer the caller of every operation whose completion callback has not run
+/// yet, and return the operations.
+///
+/// Called once, after teardown's bounded in-flight drain has expired. An
+/// operation still here was FORCE-closed in Phase A, but its lane discard
+/// has not completed yet; `ucp_worker_destroy` completes it, and the caller
+/// cannot be left awaiting a `oneshot` until then. Taking the reply out is
+/// safe against the late callback by construction: it finds `None` and
+/// stays silent.
+///
+/// The answer does not let the caller's hold go: UCX may still write the
+/// destination. Pass the operations to [`release_holds`] once the worker is
+/// destroyed.
+fn abandon_rma_ops(ops: &mut HashMap<u64, Arc<RmaOpState>>) -> Vec<Arc<RmaOpState>> {
+    ops.drain()
+        .map(|(op_id, op)| {
+            debug!("ucx: abandoning rma op {op_id} at teardown");
+            op.resolve(Err(RmaError::ShuttingDown));
+            op
+        })
+        .collect()
+}
+
+/// Let go of the holds of operations teardown answered before UCX finished
+/// them.
+///
+/// Call it after `ucp_worker_destroy`, when no GET can write a destination. A
+/// callback that ran inside the destroy already let its hold go. One that
+/// never runs leaves its state, but not the hold, to UCX.
+fn release_holds(abandoned: Vec<Arc<RmaOpState>>) {
+    for op in abandoned {
+        op.release_hold();
     }
 }
 
 /// Records the `OnceLock` slot type used by the transport for startup output.
 pub(crate) type StartupSlot = OnceLock<StartupOut>;
+
+#[cfg(test)]
+mod keepalive_tests {
+    use std::sync::Arc;
+
+    use super::Keepalive;
+
+    /// A keepalive that leaves the worker without a confirmed unmap leaks the
+    /// memory under it. Freeing memory that UCX may still have registered
+    /// hands a peer's GET freed pages, so the leak is the safe failure.
+    #[test]
+    fn a_keepalive_dropped_without_release_leaks_its_memory() {
+        let memory = Arc::new([0u8; 64]);
+        let held = Arc::downgrade(&memory);
+        drop(Keepalive::new(memory));
+        assert!(
+            held.upgrade().is_some(),
+            "the memory was freed without an unmap"
+        );
+    }
+
+    /// A released keepalive lets the memory go.
+    #[test]
+    fn a_released_keepalive_frees_its_memory() {
+        let memory = Arc::new([0u8; 64]);
+        let held = Arc::downgrade(&memory);
+        Keepalive::new(memory).release();
+        assert!(held.upgrade().is_none());
+    }
+}
+
+#[cfg(test)]
+mod rma_op_tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use dashmap::DashMap;
+    use tokio::sync::oneshot;
+    use velo_ext::InstanceId;
+
+    use super::{Cmd, RegionKeepalive, RmaOpState, SendTask, abandon_rma_ops, release_holds, sys};
+    use crate::transports::ucx::rma::RmaError;
+
+    type Answer = oneshot::Receiver<Result<(), RmaError>>;
+
+    /// An operation as `post_get` builds it, with no key left to destroy.
+    fn posted_op(
+        hold: RegionKeepalive,
+        reply: oneshot::Sender<Result<(), RmaError>>,
+    ) -> Arc<RmaOpState> {
+        Arc::new(RmaOpState {
+            rkey: Mutex::new(None),
+            peer: InstanceId::new_v4(),
+            incarnation: 7,
+            hold: parking_lot::Mutex::new(Some(hold)),
+            ep_retired: Arc::new(AtomicBool::new(false)),
+            shutdown_requested: Arc::new(AtomicBool::new(true)),
+            failed_peers: Arc::new(DashMap::new()),
+            no_native_get: Arc::new(DashMap::new()),
+            peers: Arc::new(DashMap::new()),
+            region_id: 1,
+            op_id: 1,
+            reply: Mutex::new(Some(reply)),
+            inflight: Arc::new(AtomicUsize::new(0)),
+            live_rkeys: Arc::new(AtomicI64::new(0)),
+            rkey_counts: Arc::default(),
+            rma_completions: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    /// One operation in the registry, its answer, and a probe on its hold.
+    fn registry_of_one() -> (
+        HashMap<u64, Arc<RmaOpState>>,
+        Answer,
+        std::sync::Weak<dyn std::any::Any + Send + Sync>,
+    ) {
+        let (reply, answer) = oneshot::channel();
+        let hold: RegionKeepalive = Arc::new(());
+        let probe = Arc::downgrade(&hold);
+        (HashMap::from([(1, posted_op(hold, reply))]), answer, probe)
+    }
+
+    /// Teardown answers an operation UCX has not finished, and UCX can still
+    /// write the destination after that answer. So the answer leaves the
+    /// caller's hold alone. The hold goes when the late callback runs, or
+    /// after the worker is destroyed if it never runs (test 22, the abandon
+    /// path).
+    ///
+    /// Over tcp a FORCE close cancels the GET inside teardown's drain, so no
+    /// transport test reaches this path.
+    #[test]
+    fn the_abandon_answer_keeps_the_hold_until_ucx_is_done() {
+        let (mut ops, mut answer, probe) = registry_of_one();
+        let abandoned = abandon_rma_ops(&mut ops);
+        assert!(ops.is_empty());
+        assert_eq!(answer.try_recv(), Ok(Err(RmaError::ShuttingDown)));
+        assert!(
+            probe.upgrade().is_some(),
+            "the abandon answer let the hold go while UCX could still write"
+        );
+        abandoned[0].complete(sys::ucs_status_t_UCS_ERR_CANCELED);
+        assert!(probe.upgrade().is_none(), "the late callback kept the hold");
+        release_holds(abandoned);
+
+        // No callback runs: the hold goes once the worker is destroyed.
+        let (mut ops, _answer, probe) = registry_of_one();
+        let abandoned = abandon_rma_ops(&mut ops);
+        assert!(probe.upgrade().is_some());
+        release_holds(abandoned);
+        assert!(probe.upgrade().is_none());
+    }
+
+    /// A hold that records, as it is let go, whether the caller had its
+    /// answer already.
+    struct AnswerProbe {
+        answer: Mutex<Answer>,
+        answered_first: Arc<AtomicBool>,
+    }
+
+    impl Drop for AnswerProbe {
+        fn drop(&mut self) {
+            let answered = self
+                .answer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .try_recv()
+                .is_ok();
+            self.answered_first.store(answered, Ordering::SeqCst);
+        }
+    }
+
+    /// A completed GET lets its hold go before it answers, so a caller that
+    /// frees its buffer on the answer finds the range free.
+    #[test]
+    fn completion_lets_the_hold_go_before_it_answers() {
+        let (reply, answer) = oneshot::channel();
+        let answered_first = Arc::new(AtomicBool::new(true));
+        let op = posted_op(
+            Arc::new(AnswerProbe {
+                answer: Mutex::new(answer),
+                answered_first: Arc::clone(&answered_first),
+            }),
+            reply,
+        );
+        op.complete(sys::ucs_status_t_UCS_OK);
+        assert!(
+            !answered_first.load(Ordering::SeqCst),
+            "the caller had its answer before the hold went"
+        );
+    }
+
+    /// The command ring's slot is as big as its largest command, and every
+    /// frame send moves a whole slot. A frame send's own task sets that size:
+    /// a GET's command is boxed, and no other command is larger.
+    #[test]
+    fn no_command_widens_the_ring_slot_past_a_frame_send() {
+        let (cmd, send) = (size_of::<Cmd>(), size_of::<SendTask>());
+        assert!(
+            cmd <= send,
+            "a command slot is {cmd} bytes and a frame send needs only {send}"
+        );
+    }
+}
 
 #[cfg(test)]
 mod initialization_tests {

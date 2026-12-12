@@ -35,6 +35,14 @@ pub struct NatsPeerDiscovery {
     cluster_id: String,
 }
 
+/// Encode `PeerInfo` as MessagePack map form (`to_vec_named`) so older readers
+/// ignore the `capabilities` field instead of failing on an extra array element.
+fn encode_peer_info(peer_info: &PeerInfo) -> anyhow::Result<Bytes> {
+    Ok(Bytes::from(rmp_serde::to_vec_named(peer_info).context(
+        "Failed to serialize PeerInfo for registration",
+    )?))
+}
+
 impl NatsPeerDiscovery {
     /// Register a peer by subscribing to discovery subjects and spawning a responder task.
     ///
@@ -43,10 +51,7 @@ impl NatsPeerDiscovery {
     /// [`NatsRegistrationGuard`] cancels the responder task when dropped or when
     /// [`PeerRegistrationGuard::unregister`] is called.
     pub async fn register(&self, peer_info: &PeerInfo) -> anyhow::Result<NatsRegistrationGuard> {
-        let peer_info_bytes = Bytes::from(
-            rmp_serde::to_vec(peer_info)
-                .context("Failed to serialize PeerInfo for registration")?,
-        );
+        let peer_info_bytes = encode_peer_info(peer_info)?;
 
         let instance_sub = self
             .client
@@ -253,6 +258,28 @@ mod tests {
             peer_info.worker_address(),
             "Round-trip must preserve worker_address"
         );
+    }
+
+    #[test]
+    fn encode_peer_info_keeps_capabilities_and_stays_readable_by_older_peers() {
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        struct OldPeerInfo {
+            instance_id: InstanceId,
+            worker_address: velo_ext::WorkerAddress,
+        }
+
+        let id = InstanceId::new_v4();
+        let addr = make_test_address(b"nats://localhost:4222/test");
+        let caps: velo_ext::PeerCapabilities = ["velo.routed-fetch/1"].into_iter().collect();
+        let peer = PeerInfo::new(id, addr.clone()).with_capabilities(caps.clone());
+
+        let bytes = encode_peer_info(&peer).unwrap();
+        let old: OldPeerInfo = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(old.instance_id, id);
+        assert_eq!(old.worker_address, addr);
+
+        let decoded: PeerInfo = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.capabilities(), &caps);
     }
 
     #[test]

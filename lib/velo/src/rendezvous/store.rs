@@ -3,82 +3,118 @@
 
 //! Data store: the owner-side registry of staged rendezvous data.
 //!
-//! [`DataStore`] holds a [`DashMap`] of [`DataSlot`] entries keyed by local ID,
-//! a [`DashMap`] of [`TransferState`] entries for active chunked transfers, and
-//! the deadlines of the leases that carry one.
+//! [`DataStore`] holds the anchors this instance staged, keyed by anchor id,
+//! the holds that keep each one, and the receipts of ended reads. The rules
+//! the holds follow are in [`holds`].
 //!
 //! # One fact, one field
 //!
-//! A slot's body is a [`SlotBody`], not a `Bytes` plus a mode flag plus an
-//! optional descriptor. The three-field shape makes states representable that
-//! cannot be true — pinned with no registration, in-memory with a descriptor —
-//! and every reader then has to decide which field to believe. The enum makes
-//! the mode a *consequence* of the body: [`StageMode`] is derived, never
-//! stored, so it cannot disagree with what is actually staged.
+//! An anchor's body is a [`SlotBody`], not a `Bytes` plus a mode flag plus
+//! an optional registration. The three-field shape makes states
+//! representable that cannot be true, pinned with no registration for one,
+//! and every reader then has to decide which field to believe. The enum
+//! makes the mode a *consequence* of the body.
 //!
-//! # Pinned slots still answer the chunked path
+//! # Pinned anchors still answer the chunked path
 //!
-//! Every read path here serves both bodies. A pinned slot is host memory that a
-//! peer *may* read with an RDMA GET, not memory that only an RDMA consumer can
-//! reach: an old consumer, a consumer without the UCX transport, one whose GET
-//! failed, and one below the RDMA size threshold all pull it chunk by chunk.
-//! Bifurcating the two — a pinned slot that refuses non-RDMA readers — was an
+//! Every read path here serves both bodies. A pinned anchor is host memory
+//! that a peer *may* read with an RDMA GET, not memory that only an RDMA
+//! reader can reach: a reader without the UCX transport, one whose GET
+//! failed, and one below the RDMA size threshold all read it by chunks.
+//! Bifurcating the two, a pinned body that refuses other readers, was an
 //! earlier version's worst property, and this store never reintroduces it.
 //!
-//! # Which leases have a deadline
+//! # How a sweep finds the holds that are due
 //!
-//! An RDMA GET is issued by the *consumer's* NIC and the owner sees nothing at
-//! all, so an RDMA lease carries a deadline and a reaper force-releases it
-//! (D8). A chunked lease has one only when its consumer asks for one in its
-//! acquire, and each pull renews it. The messenger's resolver asks when its
-//! fetch has a bound: it gives up at that bound, sends nothing to say so, and
-//! the lease would otherwise hold the slot until the owner tears down. A
-//! consumer that does not ask, such as one of the public `get` calls, keeps
-//! the no-deadline lease it always had, so a lease it holds after its last
-//! pull is never reaped.
-//!
-//! # Time-to-live
-//!
-//! A slot registered with [`RegisterOptions::ttl`] is freed when its time is
-//! up, with every lease on it ended, whether or not a consumer is still
-//! reading. A staged message whose call has a timeout uses it: once the caller
-//! has given up, the payload has no reader worth waiting for.
-//!
-//! Both are enforced by `ensure_reaper`, which runs only while a deadline or
-//! a time-to-live is pending.
+//! A hold's deadline lives in its anchor, and its key is also filed in a
+//! wheel of 10 ms time buckets, at the bucket of its deadline. A sweep takes
+//! every bucket at or before now, whole, and reads only the holds in them.
+//! A renewal writes the new deadline into the anchor and leaves the wheel
+//! alone. A sweep that meets a renewed hold files it again at its new
+//! deadline, and drops the key of a hold that has ended. The sweep runs only
+//! while a deadline or a receipt is pending: see [`ensure_reaper`].
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dashmap::DashMap;
 
+use velo_ext::InstanceId;
+
 use crate::observability::VeloMetrics;
-use crate::rendezvous::protocol::DataMetadata;
+use crate::rendezvous::handle::AnchorId;
+
+pub(crate) mod holds;
 
 /// Default chunk size for chunked transfers (512 KiB).
 pub const DEFAULT_CHUNK_SIZE: u32 = 512 * 1024;
 
-/// How data is staged in memory.
+/// How long the owner keeps the receipt of an ended attach, unless the
+/// builder sets another window.
+pub(crate) const DEFAULT_RECEIPT_WINDOW: Duration = Duration::from_secs(30);
+
+/// How long an attach lives without a renewal or a chunk pull, unless the
+/// builder sets another timeout.
+pub(crate) const DEFAULT_ATTACH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The deadline of a staged message's reference when its send has none,
+/// unless the builder sets another.
+pub(crate) const DEFAULT_HANDOFF_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The shortest attach timeout. The reader renews at 30% of it, so a shorter
+/// one would renew faster than a round trip on a loaded host.
+pub(crate) const MIN_ATTACH_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long an attach lives, how long its receipt is kept, and the deadline
+/// of a staged message's reference when its send has none.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HoldTimeouts {
+    pub(crate) attach: Duration,
+    pub(crate) receipt_window: Duration,
+    pub(crate) handoff: Duration,
+}
+
+impl Default for HoldTimeouts {
+    fn default() -> Self {
+        Self {
+            attach: DEFAULT_ATTACH_TIMEOUT,
+            receipt_window: DEFAULT_RECEIPT_WINDOW,
+            handoff: DEFAULT_HANDOFF_TIMEOUT,
+        }
+    }
+}
+
+/// The longest time to live a handed-off reference gets. A longer one is
+/// cut to this, so a caller that asks for "forever" gets a year, not a
+/// refusal from a clock that cannot add the time.
+pub(crate) const MAX_REF_TTL: Duration = Duration::from_secs(365 * 24 * 3600);
+
+/// How data is staged in memory, for a test.
 ///
-/// Reporting only. Derived from [`SlotBody`] on every query rather than stored
-/// beside it, so the two cannot drift.
+/// Derived from [`SlotBody`] on every query rather than stored beside it, so
+/// the two cannot drift.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StageMode {
-    /// Plain heap bytes, served via chunked pull.
+    /// Plain heap bytes, served by chunks.
     InMemory,
-    /// RDMA-registered memory: served by an RDMA GET to a consumer that can do
-    /// one, and by chunked pull to everybody else.
+    /// RDMA-registered memory: served by an RDMA GET to a reader that can do
+    /// one, and by chunks to everybody else.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
     Pinned,
 }
 
-/// The staged payload of a [`DataSlot`].
+/// The staged payload of an anchor.
 ///
 /// # Why the pinned variant is feature-gated rather than always present
 ///
-/// `PinnedSlot` owns a pool allocation or an external-region guard, both of
-/// which only exist when there is an RDMA backend to have registered them. A
+/// `PinnedSlot` owns an arena allocation, which exists only when there is an
+/// RDMA backend to have registered the arena. A
 /// variant that could never be constructed would still force every match here
 /// to carry an arm for it, and every one of those arms would be dead code
 /// asserting something impossible. Gating the variant instead means the
@@ -94,7 +130,8 @@ pub(crate) enum SlotBody {
 }
 
 impl SlotBody {
-    /// Reporting mode for this body.
+    /// Where this body is staged, for a test.
+    #[cfg(test)]
     pub(crate) fn stage_mode(&self) -> StageMode {
         match self {
             Self::InMemory(_) => StageMode::InMemory,
@@ -132,168 +169,216 @@ impl SlotBody {
         }
     }
 
-    /// Copy the whole body out.
-    fn to_bytes(&self) -> Option<Bytes> {
+    /// The whole body: the same `Bytes` for heap bytes, a copy of arena
+    /// bytes.
+    pub(crate) fn to_bytes(&self) -> Option<Bytes> {
         match self {
             Self::InMemory(data) => Some(data.clone()),
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             Self::Pinned(slot) => slot.to_bytes(),
         }
     }
+
+    /// Copy the whole body into the front of `dest`. False, and nothing
+    /// copied, when `dest` is shorter than the body.
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    pub(crate) fn copy_into(&self, dest: &mut [u8]) -> bool {
+        match self {
+            Self::InMemory(data) => match dest.get_mut(..data.len()) {
+                Some(dest) => {
+                    dest.copy_from_slice(data);
+                    true
+                }
+                None => false,
+            },
+            Self::Pinned(slot) => slot.copy_into(dest),
+        }
+    }
 }
 
-/// A single slot in the data store registry.
-pub(crate) struct DataSlot {
-    /// The staged payload, and with it how it is staged.
-    pub body: SlotBody,
-    /// Reference count. Defaults to 1. Decremented by release, freed at 0.
-    pub refcount: AtomicU32,
-    /// Active read lock count. Prevents cleanup while transfers are in flight.
-    pub read_lock_count: AtomicU32,
-    /// Set once the owner has dropped the reference `register` gave it, so a
-    /// second owner call cannot take a reader's reference instead.
-    pub owner_released: AtomicBool,
-    /// Cached total length for metadata queries.
-    pub total_len: u64,
-    /// When this slot was created.
-    #[allow(dead_code)]
-    pub created_at: Instant,
-    /// Optional time-to-live. Enforced through [`DataStore::expiring`].
-    #[allow(dead_code)]
-    pub ttl: Option<Duration>,
-}
+/// How much time one bucket of the deadline wheel covers.
+const BUCKET_WIDTH: Duration = Duration::from_millis(10);
 
-/// State for an active chunked transfer.
-#[allow(dead_code)]
-pub(crate) struct TransferState {
-    /// Which DataSlot this transfer reads from.
-    pub slot_local_id: u64,
-    /// The lease ID associated with the read lock.
-    pub lease_id: u64,
-    /// Size of each chunk in bytes.
-    pub chunk_size: u32,
-    /// Total number of chunks.
-    pub chunk_count: u32,
-    /// When this transfer was created.
-    pub created_at: Instant,
-}
-
-/// A lease that must be renewed or it will be reaped.
-#[derive(Clone, Copy, Debug)]
-struct LeaseDeadline {
-    /// The slot the lease holds a read lock on.
-    local_id: u64,
-    /// When the owner stops waiting.
-    expires_at: Instant,
-    /// How far a renewal pushes the deadline out.
-    ///
-    /// Carried on the entry rather than read from config at renewal time, so
-    /// the `_rv_lease_renew` handler needs nothing but the store: the lease was
-    /// granted under a timeout the consumer was told about in the acquire
-    /// response, and renewing it under a *different* one — a config reloaded
-    /// between grant and renewal — would silently change the contract the
-    /// consumer is pacing its keepalives against.
-    timeout: Duration,
-}
-
-/// What [`DataStore::consume_lease`] found.
+/// Hold keys, filed by the bucket of their deadline.
 ///
-/// Distinguished so a caller can log the difference, and so the two failing
-/// cases cannot be collapsed into one by accident: a lease held by another slot
-/// is still live and still has a deadline, while an unknown one has neither.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeaseOutcome {
-    /// The lease named the expected slot, and has been consumed. The caller
-    /// owns the release that follows.
-    Consumed,
-    /// The lease exists but holds a different slot. **Nothing was consumed**:
-    /// the lease and its deadline are untouched, so the reaper still backstops
-    /// it.
-    Mismatch {
-        /// The slot the lease actually holds.
-        actual: u64,
-    },
-    /// No such lease — never issued, or already ended.
-    Unknown,
+/// An index, not a record: the sweep reads each deadline from the anchor's
+/// holds, so a key filed at an old deadline, or filed twice, or left by a
+/// hold that ended, costs one lookup and never ends a hold early. A
+/// reference keeps the bucket of its live key, and the sweep drops a key
+/// from any other bucket, so a stale key is not filed again.
+struct DeadlineWheel<K> {
+    /// Bucket 0 starts here.
+    epoch: Instant,
+    buckets: parking_lot::Mutex<BTreeMap<u64, Vec<K>>>,
 }
 
-/// How a reader ends its lease, for [`DataStore::end_lease`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LeaseEnd {
-    /// Drop the read lock only. The reader's reference, if it has one, stays.
-    Detach,
-    /// Drop the read lock and one reference.
-    Release,
+impl<K: Copy> DeadlineWheel<K> {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            buckets: parking_lot::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The bucket `at` falls in. An instant before the epoch is bucket 0.
+    fn bucket_of(&self, at: Instant) -> u64 {
+        let ticks = at.saturating_duration_since(self.epoch).as_nanos() / BUCKET_WIDTH.as_nanos();
+        u64::try_from(ticks).unwrap_or(u64::MAX)
+    }
+
+    fn file(&self, key: K, at: Instant) {
+        let bucket = self.bucket_of(at);
+        self.buckets.lock().entry(bucket).or_default().push(key);
+    }
+
+    fn file_all(&self, keys: &[(K, Instant)]) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut buckets = self.buckets.lock();
+        for &(key, at) in keys {
+            buckets.entry(self.bucket_of(at)).or_default().push(key);
+        }
+    }
+
+    /// Take every bucket at or before the one `now` falls in, in one step.
+    /// A key that is not yet due is filed again by the caller, after this
+    /// returns. Taking bucket by bucket while filing would take that key
+    /// again, without end.
+    fn take_due(&self, now: Instant) -> BTreeMap<u64, Vec<K>> {
+        let due = self.bucket_of(now);
+        let mut buckets = self.buckets.lock();
+        // A split builds new tree nodes even when it takes nothing.
+        if buckets
+            .first_key_value()
+            .is_none_or(|(&first, _)| first > due)
+        {
+            return BTreeMap::new();
+        }
+        match due.checked_add(1) {
+            Some(next) => {
+                let later = buckets.split_off(&next);
+                std::mem::replace(&mut *buckets, later)
+            }
+            None => std::mem::take(&mut *buckets),
+        }
+    }
+
+    /// Keys filed, counting a key filed twice twice.
+    #[cfg(test)]
+    fn filed(&self) -> usize {
+        self.buckets.lock().values().map(Vec::len).sum()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.buckets.lock().is_empty()
+    }
 }
 
-/// The two counts that keep a slot alive.
-#[derive(Debug, Clone, Copy)]
-enum Count {
-    ReadLocks,
-    References,
-}
-
-/// A test's code to run inside `DataStore::register_body`.
+/// A test's code to run at a fixed point inside a store call.
 #[cfg(test)]
-type RegisterHook = Box<dyn Fn(&DataStore) + Send + Sync>;
+type StoreHook = Box<dyn Fn(&DataStore) + Send + Sync>;
 
-/// Options for registering data.
-#[derive(Debug, Clone)]
-pub struct RegisterOptions {
-    /// Optional time-to-live for the staged data. When it is up, the slot is
-    /// freed and every lease on it ended, whether or not a consumer is still
-    /// reading. Enforced by the instance's reaper.
-    pub ttl: Option<Duration>,
-}
-
-impl RegisterOptions {
-    pub fn new() -> Self {
-        Self { ttl: None }
-    }
-
-    pub fn ttl(mut self, ttl: Duration) -> Self {
-        self.ttl = Some(ttl);
-        self
-    }
-}
-
-impl Default for RegisterOptions {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+/// A done the `_rv_done` handler answered: its outcome and the verdict.
+#[cfg(test)]
+pub(crate) type DoneRecord = (
+    crate::rendezvous::protocol::ReadOutcome,
+    crate::rendezvous::protocol::Verdict,
+);
 
 /// Owner-side registry of staged rendezvous data.
 ///
-/// Holds data slots keyed by local ID and active chunked transfer state.
-/// Thread-safe via [`DashMap`] and atomic counters.
+/// Holds the anchors keyed by anchor id, the holds on them, and the receipts
+/// of ended reads. Thread-safe via [`DashMap`] and atomic counters.
 pub struct DataStore {
-    /// Monotonically increasing slot ID counter. Starts at 1 (0 is reserved).
-    next_id: AtomicU64,
-    /// Active data slots.
-    pub(crate) slots: DashMap<u64, DataSlot>,
-    /// Active chunked transfers keyed by transfer_id.
-    pub(crate) transfers: DashMap<u64, TransferState>,
-    /// Monotonically increasing transfer ID counter.
-    next_transfer_id: AtomicU64,
-    /// Monotonically increasing lease ID counter.
-    next_lease_id: AtomicU64,
-    /// Outstanding leases: lease_id → local_id. Consumed on detach/release.
-    active_leases: DashMap<u64, u64>,
-    /// Deadlines for the leases that carry one: RDMA leases, and chunked
-    /// leases whose consumer asked for one. Entries are removed by the same
-    /// [`consume_lease`](Self::consume_lease) that ends the lease, so a
-    /// deadline never outlives the thing it bounds.
-    lease_deadlines: DashMap<u64, LeaseDeadline>,
-    /// When each slot registered with a time-to-live expires. Only those
-    /// slots are here, so the reaper never walks the whole table.
-    expiring: DashMap<u64, Instant>,
+    /// The instance this store stages data for. Every handle it mints names
+    /// it, and the hold calls refuse any other.
+    owner: InstanceId,
     /// Whether [`ensure_reaper`]'s sweep is running, and what stops it.
     reaper: Reaper,
-    /// Runs inside `register_body`, between its two inserts, so a test can
-    /// put a sweep in that window.
+    /// Anchors and the holds on them. See [`holds`].
+    anchors: DashMap<AnchorId, holds::Anchor>,
+    /// The receipts of ended attaches that may have carried a GET.
+    receipts: holds::Receipts,
+    /// How long a receipt is kept.
+    receipt_window: Duration,
+    /// How long an attach lives without a renewal or a chunk pull.
+    attach_timeout: Duration,
+    /// The deadline of a staged message's reference when its send has none.
+    handoff_timeout: Duration,
+    /// References and attaches with a deadline, by the bucket of that
+    /// deadline. Times come from `clock`.
+    hold_wheel: DeadlineWheel<holds::HoldKey>,
+    /// The owner's clock for holds.
+    clock: holds::Clock,
+    /// Set by the latest shutdown call with a bounded drain. From then on
+    /// no renewal or pull moves a deadline past it, and a new attach ends
+    /// by it.
+    cutoff: holds::Cutoff,
+    /// Set when shutdown's drain has nothing left to wait for. From then on
+    /// no new attach is granted.
+    attaches_closed: AtomicBool,
+    /// Runs right after a hold call takes an anchor's entry, so a test can
+    /// move the clock as if the call had waited for the entry.
     #[cfg(test)]
-    between_inserts: std::sync::OnceLock<RegisterHook>,
+    entry_taken: std::sync::OnceLock<StoreHook>,
+    /// Runs after a hold sweep took its due keys, before it takes an
+    /// anchor's entry, so a test can end a hold the sweep has listed.
+    #[cfg(test)]
+    sweep_listed: std::sync::OnceLock<StoreHook>,
+    /// Runs when shutdown's drain is about to close attaches, so a test can
+    /// get an attach granted just before the close.
+    #[cfg(test)]
+    closing: std::sync::OnceLock<StoreHook>,
+    /// Runs when shutdown's drain found no live hold, before it waits for
+    /// the handlers in flight, so a test can start one there.
+    #[cfg(test)]
+    drain_quiet: std::sync::OnceLock<StoreHook>,
+    /// Anchor entries the hold sweeps took.
+    #[cfg(test)]
+    hold_sweep_entries: AtomicU64,
+    /// Warnings the sweeps logged about attaches they ended.
+    #[cfg(test)]
+    reap_warnings: AtomicU64,
+    /// `_rv_attach` requests the handler served, granted or not.
+    #[cfg(test)]
+    attach_requests: AtomicU64,
+    /// `_rv_ref_drop` requests the handler served.
+    #[cfg(test)]
+    ref_drop_requests: AtomicU64,
+    /// Runs when the `_rv_attach` handler takes a request, so a test can act
+    /// between a reader's request and its answer.
+    #[cfg(test)]
+    attach_taken: std::sync::OnceLock<StoreHook>,
+    /// The dones the `_rv_done` handler gave a verdict, in order.
+    #[cfg(test)]
+    dones: parking_lot::Mutex<Vec<DoneRecord>>,
+    /// Runs after the `_rv_done` handler gave a done its verdict, before it
+    /// answers, so a test can hold the answer.
+    #[cfg(test)]
+    done_taken: std::sync::OnceLock<StoreHook>,
+    /// The attaches of each `_rv_renew` request the handler took, in order.
+    #[cfg(test)]
+    renew_batches: parking_lot::Mutex<Vec<Vec<holds::HoldId>>>,
+    /// Runs when the `_rv_done` handler takes a request, before its
+    /// verdict, so a test can move the clock under it.
+    #[cfg(test)]
+    done_requested: std::sync::OnceLock<StoreHook>,
+    /// Runs when the `_rv_renew` handler takes a request, before it renews,
+    /// so a test can hold the renewal.
+    #[cfg(test)]
+    renew_taken: std::sync::OnceLock<StoreHook>,
+    /// Runs after the `_rv_renew` handler renewed, before it answers, so a
+    /// test can hold the answer.
+    #[cfg(test)]
+    renewed: std::sync::OnceLock<StoreHook>,
+    /// `_rv_chunk` requests the handler took, served or not.
+    #[cfg(test)]
+    chunk_requests: AtomicU64,
+    /// Runs after the `_rv_chunk` handler took its chunk, before it copies,
+    /// so a test can act while the copy waits.
+    #[cfg(test)]
+    chunk_taken: std::sync::OnceLock<StoreHook>,
     /// Observability, for the decisions taken inside the handlers this store
     /// backs. `None` when the instance was built without metrics.
     metrics: Option<Arc<VeloMetrics>>,
@@ -301,7 +386,7 @@ pub struct DataStore {
     ///
     /// # Why this lives on the store rather than beside it
     ///
-    /// The `_rv_acquire` handler is a closure built at `register_handlers`
+    /// The `_rv_attach` handler is a closure built at `register_handlers`
     /// time, which is *before* `VeloBuilder::build` has constructed the
     /// registry — the registry wraps an RMA endpoint on a transport that must
     /// already have started. So the handler cannot capture the context by
@@ -314,33 +399,116 @@ pub struct DataStore {
     /// by `RendezvousManager::set_rdma_context`.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     rdma: std::sync::OnceLock<super::RdmaContext>,
+    #[cfg(all(
+        target_os = "linux",
+        feature = "ucx",
+        any(test, feature = "test-helpers")
+    ))]
+    answer_without_offer: std::sync::atomic::AtomicBool,
 }
 
 impl DataStore {
+    /// A store for a new random instance, for a test.
     pub fn new() -> Self {
+        Self::for_owner(InstanceId::new_v4())
+    }
+
+    /// A store that stages data for `owner`.
+    pub(crate) fn for_owner(owner: InstanceId) -> Self {
         Self {
-            next_id: AtomicU64::new(1),
-            slots: DashMap::new(),
-            transfers: DashMap::new(),
-            next_transfer_id: AtomicU64::new(1),
-            next_lease_id: AtomicU64::new(1),
-            active_leases: DashMap::new(),
-            lease_deadlines: DashMap::new(),
-            expiring: DashMap::new(),
+            owner,
             reaper: Reaper::default(),
+            anchors: DashMap::new(),
+            receipts: holds::Receipts::default(),
+            receipt_window: DEFAULT_RECEIPT_WINDOW,
+            attach_timeout: DEFAULT_ATTACH_TIMEOUT,
+            handoff_timeout: DEFAULT_HANDOFF_TIMEOUT,
+            hold_wheel: DeadlineWheel::new(),
+            clock: holds::Clock::default(),
+            cutoff: holds::Cutoff::new(),
+            attaches_closed: AtomicBool::new(false),
             #[cfg(test)]
-            between_inserts: std::sync::OnceLock::new(),
+            entry_taken: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            sweep_listed: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            closing: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            drain_quiet: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            hold_sweep_entries: AtomicU64::new(0),
+            #[cfg(test)]
+            reap_warnings: AtomicU64::new(0),
+            #[cfg(test)]
+            attach_requests: AtomicU64::new(0),
+            #[cfg(test)]
+            ref_drop_requests: AtomicU64::new(0),
+            #[cfg(test)]
+            attach_taken: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            dones: parking_lot::Mutex::default(),
+            #[cfg(test)]
+            done_taken: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            renew_batches: parking_lot::Mutex::default(),
+            #[cfg(test)]
+            renew_taken: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            renewed: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            done_requested: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            chunk_requests: AtomicU64::new(0),
+            #[cfg(test)]
+            chunk_taken: std::sync::OnceLock::new(),
             metrics: None,
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             rdma: std::sync::OnceLock::new(),
+            #[cfg(all(
+                target_os = "linux",
+                feature = "ucx",
+                any(test, feature = "test-helpers")
+            ))]
+            answer_without_offer: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// A store that emits into `metrics`.
-    pub(crate) fn with_metrics(metrics: Option<Arc<VeloMetrics>>) -> Self {
-        let mut store = Self::new();
+    /// This store, with `timeouts` for its attaches and receipts.
+    pub(crate) fn with_hold_timeouts(mut self, timeouts: HoldTimeouts) -> Self {
+        self.attach_timeout = timeouts.attach.max(MIN_ATTACH_TIMEOUT);
+        self.receipt_window = timeouts.receipt_window;
+        self.handoff_timeout = timeouts.handoff;
+        self
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "ucx",
+        any(test, feature = "test-helpers")
+    ))]
+    pub(crate) fn arm_answer_without_offer(&self) {
+        self.answer_without_offer.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "ucx",
+        any(test, feature = "test-helpers")
+    ))]
+    pub(crate) fn take_answer_without_offer(&self) -> bool {
+        self.answer_without_offer.swap(false, Ordering::SeqCst)
+    }
+
+    /// A store for `owner` that emits into `metrics`.
+    pub(crate) fn with_metrics(owner: InstanceId, metrics: Option<Arc<VeloMetrics>>) -> Self {
+        let mut store = Self::for_owner(owner);
         store.metrics = metrics;
         store
+    }
+
+    /// The instance this store stages data for.
+    pub(crate) fn owner(&self) -> InstanceId {
+        self.owner
     }
 
     /// The metrics handle, if this instance was built with one.
@@ -351,14 +519,14 @@ impl DataStore {
 
     /// Take one from `velo_rendezvous_active_slots`.
     ///
-    /// Called by each call here that removes a slot, so every path that frees
-    /// one moves the gauge: the owner's call, local and remote detach and
-    /// release, a `LeaseGuard` drop, and the reapers. A caller that refreshed
-    /// it after its own free missed the frees it did not know it caused.
+    /// Called by each call here that frees an anchor, so every path that
+    /// frees one moves the gauge: a done, a reference drop, the owner's drop
+    /// and the sweep. A caller that refreshed it after its own free missed
+    /// the frees it did not know it caused.
     ///
-    /// A step of one, not the slot count: a count read after a free can be
+    /// A step of one, not the anchor count: a count read after a free can be
     /// older than another thread's, and set last. Only the call whose remove
-    /// returned the slot gets here, so each slot is counted out once.
+    /// returned the anchor gets here, so each anchor is counted out once.
     fn note_slot_removed(&self) {
         if let Some(m) = &self.metrics {
             m.dec_rendezvous_active_slots();
@@ -386,564 +554,220 @@ impl DataStore {
         }
     }
 
-    /// Register an already-built body and return the local slot ID.
-    ///
-    /// The staging path — pool, external region, or plain bytes — decides the
-    /// body; everything after that is the same slot.
-    pub(crate) fn register_body(&self, body: SlotBody, opts: Option<RegisterOptions>) -> u64 {
-        let local_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let total_len = body.total_len();
-        let ttl = opts.as_ref().and_then(|o| o.ttl);
-        // Counted in before the insert, so that a free on another thread
-        // cannot count the slot out first and leave the gauge below 0.
-        if let Some(m) = &self.metrics {
-            m.inc_rendezvous_active_slots();
-        }
-        self.slots.insert(
-            local_id,
-            DataSlot {
-                body,
-                refcount: AtomicU32::new(1),
-                read_lock_count: AtomicU32::new(0),
-                owner_released: AtomicBool::new(false),
-                total_len,
-                created_at: Instant::now(),
-                ttl,
-            },
-        );
-        #[cfg(test)]
-        if let Some(hook) = self.between_inserts.get() {
+    /// Anchor entries the hold sweeps took.
+    #[cfg(test)]
+    pub(crate) fn hold_sweep_entries(&self) -> u64 {
+        self.hold_sweep_entries.load(Ordering::Relaxed)
+    }
+
+    /// Warnings the sweeps have logged about attaches they ended.
+    #[cfg(test)]
+    pub(crate) fn reap_warnings(&self) -> u64 {
+        self.reap_warnings.load(Ordering::Relaxed)
+    }
+
+    /// Count an `_rv_attach` request the handler served.
+    #[cfg(test)]
+    pub(crate) fn note_attach_request(&self) {
+        self.attach_requests.fetch_add(1, Ordering::SeqCst);
+        if let Some(hook) = self.attach_taken.get() {
             hook(self);
         }
-        // After the slot. Listed first, a due expiry could be swept before
-        // its slot existed: the sweep would drop the listing and the slot
-        // would never be swept. A slot freed before it is listed leaves a
-        // listing with no slot, which the sweep drops at its deadline.
-        if let Some(ttl) = ttl
-            && let Some(at) = Instant::now().checked_add(ttl)
-        {
-            self.expiring.insert(local_id, at);
-        }
-        local_id
     }
 
-    /// Query metadata for a slot (no lock acquired).
-    pub fn metadata(&self, local_id: u64) -> Option<DataMetadata> {
-        self.slots.get(&local_id).map(|slot| DataMetadata {
-            total_len: slot.total_len,
-            refcount: slot.refcount.load(Ordering::Relaxed),
-            pinned: slot.body.stage_mode() == StageMode::Pinned,
-        })
-    }
-
-    /// How a slot is staged, or `None` if it does not exist.
-    #[cfg(any(test, all(target_os = "linux", feature = "ucx")))]
-    pub fn stage_mode(&self, local_id: u64) -> Option<StageMode> {
-        self.slots.get(&local_id).map(|slot| slot.body.stage_mode())
-    }
-
-    /// Run `f` against a slot's pinned body, if it has one.
-    ///
-    /// Scoped rather than returning the body so the `DashMap` guard is released
-    /// at a point the caller cannot get wrong: a descriptor built from a slot
-    /// must not be held while the map shard is locked, and the read paths that
-    /// copy out of pinned memory must not be reentered from inside one.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub(crate) fn with_pinned<R>(
-        &self,
-        local_id: u64,
-        f: impl FnOnce(&super::pinned::PinnedSlot) -> R,
-    ) -> Option<R> {
-        let slot = self.slots.get(&local_id)?;
-        match &slot.body {
-            SlotBody::Pinned(pinned) => Some(f(pinned)),
-            SlotBody::InMemory(_) => None,
-        }
-    }
-
-    /// Acquire a read lock on a slot. Returns a lease ID, or None if the slot doesn't exist.
-    pub fn acquire_read_lock(&self, local_id: u64) -> Option<u64> {
-        let slot = self.slots.get(&local_id)?;
-        slot.read_lock_count.fetch_add(1, Ordering::Relaxed);
-        let lease_id = self.next_lease_id.fetch_add(1, Ordering::Relaxed);
-        self.active_leases.insert(lease_id, local_id);
-        Some(lease_id)
-    }
-
-    /// Consume a lease **only** if it holds the slot the caller named.
-    ///
-    /// Each lease can be consumed once, which is what prevents a double detach
-    /// or release. The `expected_local_id` check is part of the same atomic
-    /// step rather than something the caller does afterwards, and that is the
-    /// point of the signature:
-    ///
-    /// A lease id is a small integer travelling on the wire beside a handle
-    /// that names a slot. A request pairing a real lease with the *wrong*
-    /// handle — a confused peer, a replayed frame, a guess — must change
-    /// nothing. Consuming first and checking afterwards left the slot's read
-    /// lock permanently elevated (the lock is only released on the matching
-    /// arm) and, worse, silently discarded the lease's reaper deadline, so the
-    /// backstop that exists precisely for leases nobody ends could no longer
-    /// see it. One mismatched frame turned a recoverable leak into an immortal
-    /// slot.
-    ///
-    /// So: nothing is consumed unless it matches, the deadline survives a
-    /// mismatch, and the reaper still reclaims the lease when it expires.
-    ///
-    /// This is also the single point where a lease's deadline is discarded, so
-    /// every path that ends a lease — detach, release, and the reaper's own
-    /// forced release — drops the deadline with it.
-    pub fn consume_lease(&self, lease_id: u64, expected_local_id: u64) -> LeaseOutcome {
-        // `remove_if` decides and removes under one shard lock: a concurrent
-        // detach for the same lease cannot slip between the comparison and the
-        // removal, so exactly one caller can be told `Consumed`.
-        if self
-            .active_leases
-            .remove_if(&lease_id, |_, held| *held == expected_local_id)
-            .is_some()
-        {
-            self.lease_deadlines.remove(&lease_id);
-            return LeaseOutcome::Consumed;
-        }
-        // Diagnosis only, and deliberately a second lookup: the lease was not
-        // consumed either way, and whether it is absent or merely held by
-        // another slot only changes the log line.
-        match self
-            .active_leases
-            .get(&lease_id)
-            .map(|entry| *entry.value())
-        {
-            Some(actual) => LeaseOutcome::Mismatch { actual },
-            None => LeaseOutcome::Unknown,
-        }
-    }
-
-    /// Which slot a lease holds a read lock on, without consuming it.
-    ///
-    /// For the one caller that must check a lease's identity but must *not* end
-    /// it: `_rv_lease_renew`. Detach and release check identity as a side
-    /// effect of consuming, which is not an option for a keepalive.
-    pub(crate) fn lease_slot(&self, lease_id: u64) -> Option<u64> {
-        self.active_leases
-            .get(&lease_id)
-            .map(|entry| *entry.value())
-    }
-
-    /// Give a lease a deadline, after which the reaper force-releases it.
-    ///
-    /// RDMA leases, and chunked leases whose consumer asked: see the module
-    /// docs.
-    pub(crate) fn set_lease_deadline(&self, lease_id: u64, local_id: u64, timeout: Duration) {
-        self.lease_deadlines.insert(
-            lease_id,
-            LeaseDeadline {
-                local_id,
-                expires_at: Instant::now() + timeout,
-                timeout,
-            },
+    /// Run `hook` each time the `_rv_attach` handler takes a request. Set
+    /// once.
+    #[cfg(test)]
+    pub(crate) fn on_attach_request(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
+        assert!(
+            self.attach_taken.set(Box::new(hook)).is_ok(),
+            "an attach hook is already set"
         );
     }
 
-    /// Push a lease's deadline out by the timeout it was granted under.
-    ///
-    /// Returns whether the lease still had a deadline to push. A renewal for a
-    /// lease that has already been released or reaped is not an error — the
-    /// keepalive is fire-and-forget and races the release it is renewing past
-    /// by construction — so the caller logs at most a debug line.
-    pub(crate) fn renew_lease(&self, lease_id: u64) -> bool {
-        match self.lease_deadlines.get_mut(&lease_id) {
-            Some(mut entry) => {
-                entry.expires_at = Instant::now() + entry.timeout;
-                true
-            }
-            None => false,
+    /// Run the hook for a done the `_rv_done` handler took, before its
+    /// verdict.
+    #[cfg(test)]
+    pub(crate) fn note_done_request(&self) {
+        if let Some(hook) = self.done_requested.get() {
+            hook(self);
         }
     }
 
-    /// Leases whose deadline has passed, as `(lease_id, local_id)`.
-    ///
-    /// Collected into a `Vec` and returned rather than acted on in place. The
-    /// forced release that follows removes from `lease_deadlines`,
-    /// `active_leases`, `transfers` and `slots`, and doing any of that while a
-    /// `DashMap` iterator holds a shard lock deadlocks rather than fails.
-    pub(crate) fn expired_leases(&self, now: Instant) -> Vec<(u64, u64)> {
-        self.lease_deadlines
+    /// Run `hook` each time the `_rv_done` handler takes a request, before
+    /// it decides the verdict. Set once.
+    #[cfg(test)]
+    pub(crate) fn on_done_request(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
+        assert!(
+            self.done_requested.set(Box::new(hook)).is_ok(),
+            "a done request hook is already set"
+        );
+    }
+
+    /// Record a done the `_rv_done` handler gave a verdict, then run the
+    /// done hook.
+    #[cfg(test)]
+    pub(crate) fn note_done(&self, done: DoneRecord) {
+        self.dones.lock().push(done);
+        if let Some(hook) = self.done_taken.get() {
+            hook(self);
+        }
+    }
+
+    /// Run `hook` each time the `_rv_done` handler gave a done its verdict,
+    /// before it answers. Set once.
+    #[cfg(test)]
+    pub(crate) fn on_done(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
+        assert!(
+            self.done_taken.set(Box::new(hook)).is_ok(),
+            "a done hook is already set"
+        );
+    }
+
+    /// The dones the `_rv_done` handler gave a verdict, in order.
+    #[cfg(test)]
+    pub(crate) fn dones(&self) -> Vec<DoneRecord> {
+        self.dones.lock().clone()
+    }
+
+    /// Record the attaches of a `_rv_renew` request, then run the renew
+    /// hook.
+    #[cfg(test)]
+    pub(crate) fn note_renew(&self, attaches: impl Iterator<Item = holds::HoldId>) {
+        self.renew_batches.lock().push(attaches.collect());
+        if let Some(hook) = self.renew_taken.get() {
+            hook(self);
+        }
+    }
+
+    /// Run the hook for a renewal that is done and not yet answered.
+    #[cfg(test)]
+    pub(crate) fn note_renewed(&self) {
+        if let Some(hook) = self.renewed.get() {
+            hook(self);
+        }
+    }
+
+    /// Run `hook` each time the `_rv_renew` handler renewed, before it
+    /// answers. Set once.
+    #[cfg(test)]
+    pub(crate) fn on_renewed(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
+        assert!(
+            self.renewed.set(Box::new(hook)).is_ok(),
+            "a renewed hook is already set"
+        );
+    }
+
+    /// The attaches of every `_rv_renew` request the handler took, in order.
+    #[cfg(test)]
+    pub(crate) fn renewed_ids(&self) -> Vec<holds::HoldId> {
+        self.renew_batches
+            .lock()
             .iter()
-            .filter(|entry| entry.value().expires_at <= now)
-            .map(|entry| (*entry.key(), entry.value().local_id))
+            .flatten()
+            .copied()
             .collect()
     }
 
-    /// Leases currently carrying a deadline.
+    /// Run `hook` each time the `_rv_renew` handler takes a request, before
+    /// it renews. Set once.
     #[cfg(test)]
-    pub(crate) fn deadline_count(&self) -> usize {
-        self.lease_deadlines.len()
-    }
-
-    /// End a lease the consumer never ended itself.
-    ///
-    /// Full release semantics, not a detach: a consumer that vanished
-    /// mid-transfer also never sent `_rv_release`, so its refcount contribution
-    /// would leak with the read lock and the slot would be immortal. That
-    /// compounding leak is what the reaper exists to prevent (D8).
-    ///
-    /// Returns whether it ended the lease: `false` if a detach or release that
-    /// raced the reaper had already ended it.
-    ///
-    /// A lease that is already gone has its deadline dropped. Ending a lease
-    /// drops its deadline, so one left behind was set after the lease ended:
-    /// the `_rv_acquire` handler sets it after creating the transfer, and a
-    /// slot whose time-to-live runs out in between ends the lease first. Kept,
-    /// it would hold the sweep running for the life of the process.
-    pub(crate) fn force_release_lease(&self, lease_id: u64, local_id: u64) -> bool {
-        match self.end_lease(lease_id, local_id, LeaseEnd::Release) {
-            LeaseOutcome::Consumed => true,
-            LeaseOutcome::Unknown => {
-                self.lease_deadlines.remove(&lease_id);
-                false
-            }
-            LeaseOutcome::Mismatch { .. } => false,
-        }
-    }
-
-    /// End a reader's lease: consume it, drop its read lock and transfers,
-    /// drop its reference too for [`LeaseEnd::Release`], and free the slot if
-    /// nothing is left on it.
-    ///
-    /// Every path that ends a lease comes here: local and remote detach and
-    /// release, a `LeaseGuard` drop, and the reaper. The free must not depend
-    /// on which counter this call took to zero. An owner may drop its
-    /// reference while a reader holds a lease, so the reference count is
-    /// already 0 when the last reader leaves. A path that freed only when it
-    /// took the reference count to zero itself, or that looked at nothing on
-    /// a detach, left that slot for the life of the process, and an RDMA slot
-    /// kept its region's in-flight guard with it.
-    ///
-    /// The rule: whichever call takes a count to zero calls
-    /// [`try_free`](Self::try_free), which checks both counts as it removes
-    /// the slot. Each count changes under a read guard on the slot's shard and
-    /// `try_free` takes that shard's write lock, so of two calls that each take
-    /// one count to zero, the later `try_free` sees both zeros. Comparing
-    /// relaxed loads of the other count instead can miss on a weakly ordered
-    /// CPU: each side can read the other's old value.
-    ///
-    /// A reaped lease does not prove that the reader's RDMA GET finished.
-    /// Freeing the slot then follows the lease-expiry contract the reaper
-    /// already has (see `RendezvousManager::shutdown` and the RDMA design
-    /// chapter of the book): a peer still reading has its GET fail or read
-    /// freed memory. This call does not wait for a GET in flight.
-    ///
-    /// Returns what [`consume_lease`](Self::consume_lease) found. Nothing is
-    /// changed unless that is [`LeaseOutcome::Consumed`].
-    pub(crate) fn end_lease(&self, lease_id: u64, local_id: u64, end: LeaseEnd) -> LeaseOutcome {
-        let outcome = self.consume_lease(lease_id, local_id);
-        if outcome != LeaseOutcome::Consumed {
-            return outcome;
-        }
-        let mut last = matches!(self.take_one(local_id, Count::ReadLocks), Some((0, _)));
-        self.remove_transfers_by_lease(lease_id);
-        if end == LeaseEnd::Release {
-            last |= matches!(self.take_one(local_id, Count::References), Some((0, _)));
-        }
-        if last {
-            self.try_free(local_id);
-        }
-        outcome
-    }
-
-    /// Take one from a slot's read locks or references.
-    ///
-    /// Returns what is left of that count and the other count's value, read
-    /// under the same shard guard. `None` if the slot is gone, or the count
-    /// was already zero (logged, not underflowed).
-    fn take_one(&self, local_id: u64, count: Count) -> Option<(u32, u32)> {
-        let slot = self.slots.get(&local_id)?;
-        let (this, other) = match count {
-            Count::ReadLocks => (&slot.read_lock_count, &slot.refcount),
-            Count::References => (&slot.refcount, &slot.read_lock_count),
-        };
-        match this.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1)) {
-            Ok(prev) => Some((prev - 1, other.load(Ordering::Relaxed))),
-            Err(_) => {
-                tracing::warn!("rendezvous: {count:?} already 0 for slot {local_id}");
-                None
-            }
-        }
-    }
-
-    /// Increment the reference count for a slot.
-    pub fn ref_increment(&self, local_id: u64) -> bool {
-        if let Some(slot) = self.slots.get(&local_id) {
-            slot.refcount.fetch_add(1, Ordering::Relaxed);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Drop the reference the owner got from `register`, once.
-    ///
-    /// Returns true if this call dropped it. A second call, a call for a slot
-    /// that is gone, or a call after the count was taken to 0 some other way
-    /// changes nothing and returns false. The flag is what keeps a repeat
-    /// call from taking a reference that `ref_increment` gave a reader.
-    ///
-    /// Frees the slot now if no reader holds a lease. Otherwise the call that
-    /// ends the last lease frees it ([`end_lease`](Self::end_lease)). As
-    /// there, a call that takes its count to 0 always goes to `try_free`,
-    /// which compares both counts under the shard's write lock.
-    ///
-    /// Synchronous and runtime-free, so an owner can call it from `Drop`.
-    pub(crate) fn release_owner_reference(&self, local_id: u64) -> bool {
-        {
-            let Some(slot) = self.slots.get(&local_id) else {
-                return false;
-            };
-            if slot.owner_released.swap(true, Ordering::Relaxed) {
-                return false;
-            }
-        }
-        match self.take_one(local_id, Count::References) {
-            Some((0, _)) => {
-                self.try_free(local_id);
-                true
-            }
-            Some(_) => true,
-            None => false,
-        }
-    }
-
-    /// Try to free a slot if both refcount and read_lock_count are zero.
-    pub fn try_free(&self, local_id: u64) {
-        // Use entry API to avoid TOCTOU: only remove if both counters are zero.
-        let freed = self.slots.remove_if(&local_id, |_, slot| {
-            slot.refcount.load(Ordering::Relaxed) == 0
-                && slot.read_lock_count.load(Ordering::Relaxed) == 0
-        });
-        let Some((_, slot)) = freed else {
-            return;
-        };
-        if slot.ttl.is_some() {
-            self.expiring.remove(&local_id);
-        }
-        self.note_slot_removed();
-    }
-
-    /// Get the data bytes for a slot (for inline responses or local fast-path).
-    ///
-    /// Free for an in-memory slot (a refcount bump) and a copy for a pinned
-    /// one, because the caller gets bytes it may hold indefinitely and pinned
-    /// staging cannot promise to outlive them.
-    pub fn get_data(&self, local_id: u64) -> Option<Bytes> {
-        self.slots
-            .get(&local_id)
-            .and_then(|slot| slot.body.to_bytes())
-    }
-
-    /// Get the total length of data in a slot.
-    pub fn get_total_len(&self, local_id: u64) -> Option<u64> {
-        self.slots.get(&local_id).map(|slot| slot.total_len)
-    }
-
-    /// Create a new chunked transfer for a slot.
-    /// Returns (transfer_id, chunk_size, chunk_count).
-    pub fn create_transfer(
-        &self,
-        local_id: u64,
-        lease_id: u64,
-        max_chunk_size: u32,
-    ) -> Option<(u64, u32, u32)> {
-        let slot = self.slots.get(&local_id)?;
-        let total_len = slot.total_len;
-        let chunk_size = max_chunk_size.min(DEFAULT_CHUNK_SIZE);
-        let chunk_count = total_len.div_ceil(chunk_size as u64) as u32;
-
-        let transfer_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed);
-        self.transfers.insert(
-            transfer_id,
-            TransferState {
-                slot_local_id: local_id,
-                lease_id,
-                chunk_size,
-                chunk_count,
-                created_at: Instant::now(),
-            },
+    pub(crate) fn on_renew(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
+        assert!(
+            self.renew_taken.set(Box::new(hook)).is_ok(),
+            "a renew hook is already set"
         );
-
-        Some((transfer_id, chunk_size, chunk_count))
     }
 
-    /// Get a specific chunk from an active transfer.
-    ///
-    /// Serves both bodies. A pinned slot answers here exactly as an in-memory
-    /// one does — see the module docs for why that is not optional.
-    pub fn get_chunk(&self, transfer_id: u64, chunk_index: u32) -> Option<Bytes> {
-        let transfer = self.transfers.get(&transfer_id)?;
-        let slot = self.slots.get(&transfer.slot_local_id)?;
-
-        let offset = chunk_index as u64 * transfer.chunk_size as u64;
-        if offset >= slot.total_len {
-            return None;
-        }
-        let end = (offset + transfer.chunk_size as u64).min(slot.total_len);
-
-        slot.body.read_at(offset, (end - offset) as usize)
+    /// The entries of each `_rv_renew` request the handler took, in order.
+    #[cfg(test)]
+    pub(crate) fn renewals(&self) -> Vec<usize> {
+        self.renew_batches.lock().iter().map(Vec::len).collect()
     }
 
-    /// Serve one chunk to a consumer, and renew its lease's deadline if the
-    /// lease has one: a consumer that is still pulling is still reading.
-    pub(crate) fn pull_chunk(&self, transfer_id: u64, chunk_index: u32) -> Option<Bytes> {
-        let chunk = self.get_chunk(transfer_id, chunk_index)?;
-        if let Some(lease_id) = self.transfers.get(&transfer_id).map(|t| t.lease_id) {
-            self.renew_lease(lease_id);
-        }
-        Some(chunk)
+    /// Count a `_rv_chunk` request the handler took.
+    #[cfg(test)]
+    pub(crate) fn note_chunk_request(&self) {
+        self.chunk_requests.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Move every slot out of registered memory and into the heap, releasing
-    /// what the registration layer is waiting on.
-    ///
-    /// Called once, from `RendezvousManager::shutdown`, before the registration
-    /// sweep. A pinned body holds a pool suballocation and, for an anchor
-    /// inside a caller's region, the in-flight guard that region's
-    /// deregistration waits on. Without releasing those, a single long-lived
-    /// anchor burns the *entire* shutdown budget on a drain that can never
-    /// finish, and every unmap behind it — and the messenger phase after that —
-    /// is starved.
-    ///
-    /// # Demoted, not dropped
-    ///
-    /// The body is replaced with a heap copy of the same bytes rather than
-    /// removed. The messenger has only just gated *new* inbound requests; a
-    /// chunked pull admitted before that gate is still entitled to finish, and
-    /// dropping the slot underneath it would turn a completion into "chunk not
-    /// found" mid-transfer. Demotion keeps the slot, its transfer state and its
-    /// data exactly where the puller expects them, and still hands the sweep
-    /// back everything it was waiting for.
-    ///
-    /// A slot whose region has already gone is dropped, because there is
-    /// nothing left to copy — an in-flight pull against it was going to fail
-    /// either way.
-    ///
-    /// # It costs memory, once
-    ///
-    /// Every staged pinned byte is copied to the heap here. That is the price
-    /// of not breaking an admitted pull, it is bounded by what was staged, and
-    /// it is transient: the copies go when the slots do.
-    ///
-    /// Returns `(demoted, dropped)`.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
-    pub(crate) fn demote_pinned_slots(&self) -> (usize, usize) {
-        // Collected first: the copy below happens under a *read* guard on the
-        // slot, and taking that while iterating the same map would hold a shard
-        // lock across every copy in it.
-        let pinned: Vec<u64> = self
-            .slots
-            .iter()
-            .filter(|entry| matches!(entry.value().body, SlotBody::Pinned(_)))
-            .map(|entry| *entry.key())
-            .collect();
-
-        let (mut demoted, mut dropped) = (0usize, 0usize);
-        for local_id in pinned {
-            // Read under a shared guard, so a concurrent `get_chunk` on the
-            // same shard is not blocked by the copy. Chunk-gated, so a large
-            // anchor does not park a deregistration either.
-            let copied = self.slots.get(&local_id).and_then(|slot| match &slot.body {
-                SlotBody::Pinned(pinned) => Some(pinned.to_bytes()),
-                SlotBody::InMemory(_) => None,
-            });
-            match copied {
-                Some(Some(bytes)) => {
-                    if let Some(mut slot) = self.slots.get_mut(&local_id)
-                        && matches!(slot.body, SlotBody::Pinned(_))
-                    {
-                        // The pinned body drops here, which is what releases
-                        // the pool suballocation and the region's in-flight
-                        // guard.
-                        slot.body = SlotBody::InMemory(bytes);
-                        demoted += 1;
-                    }
-                }
-                // The region behind it is already released, so there is nothing
-                // to preserve and nothing an in-flight pull could have read.
-                Some(None) => {
-                    if self.slots.remove(&local_id).is_some() {
-                        self.note_slot_removed();
-                        dropped += 1;
-                    }
-                }
-                None => {}
-            }
+    /// Run the chunk hook: the handler took its chunk and has not copied it.
+    #[cfg(test)]
+    pub(crate) fn note_chunk_taken(&self) {
+        if let Some(hook) = self.chunk_taken.get() {
+            hook(self);
         }
-        (demoted, dropped)
     }
 
-    /// Remove all transfers associated with a given lease ID.
-    pub fn remove_transfers_by_lease(&self, lease_id: u64) {
-        self.transfers.retain(|_, state| state.lease_id != lease_id);
+    /// Run `hook` each time the `_rv_chunk` handler took its chunk, before
+    /// it copies. Set once.
+    #[cfg(test)]
+    pub(crate) fn on_chunk(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
+        assert!(
+            self.chunk_taken.set(Box::new(hook)).is_ok(),
+            "a chunk hook is already set"
+        );
     }
 
-    /// End what is past its time at `now`: leases past their deadline, and
-    /// slots past their time-to-live.
-    ///
-    /// Returns `(leases, slots)`, the leases force-released and the slots
-    /// freed by expiry. A slot that a lease's release frees counts as a lease.
-    pub fn sweep_expired(&self, now: Instant) -> (usize, usize) {
-        let mut leases = 0;
-        for (lease_id, local_id) in self.expired_leases(now) {
-            if self.force_release_lease(lease_id, local_id) {
-                leases += 1;
-            }
-        }
-        // Collected first, as `expired_leases` is: freeing a slot touches
-        // the maps this iterator would be holding a shard of.
-        let due: Vec<u64> = self
-            .expiring
-            .iter()
-            .filter(|entry| *entry.value() <= now)
-            .map(|entry| *entry.key())
-            .collect();
-        let mut slots = 0;
-        for local_id in due {
-            if self.expire_slot(local_id) {
-                slots += 1;
-            }
-        }
-        (leases, slots)
+    /// Run `hook` when shutdown's drain is about to close attaches. Set
+    /// once.
+    #[cfg(test)]
+    pub(crate) fn on_closing(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
+        assert!(
+            self.closing.set(Box::new(hook)).is_ok(),
+            "a closing hook is already set"
+        );
     }
 
-    /// Free a slot whose time-to-live is up, and end every lease on it.
-    ///
-    /// The leases go with it, deadlines and transfers included, so that a
-    /// lease granted to a consumer that has since given up holds nothing. A
-    /// consumer still reading gets "chunk not found", and its later release
-    /// finds no lease, which is a no-op.
-    fn expire_slot(&self, local_id: u64) -> bool {
-        self.expiring.remove(&local_id);
-        if self.slots.remove(&local_id).is_none() {
-            return false;
-        }
-        self.note_slot_removed();
-        let mut ended = Vec::new();
-        self.active_leases.retain(|lease_id, held| {
-            if *held == local_id {
-                ended.push(*lease_id);
-                false
-            } else {
-                true
-            }
-        });
-        for lease_id in ended {
-            self.lease_deadlines.remove(&lease_id);
-            self.remove_transfers_by_lease(lease_id);
-        }
-        true
+    /// Run `hook` each time shutdown's drain finds no live hold, before it
+    /// waits for the handlers in flight. Set once.
+    #[cfg(test)]
+    pub(crate) fn on_drain_quiet(&self, hook: impl Fn(&DataStore) + Send + Sync + 'static) {
+        assert!(
+            self.drain_quiet.set(Box::new(hook)).is_ok(),
+            "a drain-quiet hook is already set"
+        );
     }
 
-    /// Whether a lease deadline or a time-to-live is pending.
-    fn has_pending_expiry(&self) -> bool {
-        !self.lease_deadlines.is_empty() || !self.expiring.is_empty()
+    /// Run the drain-quiet hook.
+    #[cfg(test)]
+    pub(crate) fn note_drain_quiet(&self) {
+        if let Some(hook) = self.drain_quiet.get() {
+            hook(self);
+        }
+    }
+
+    /// `_rv_chunk` requests the handler took, served or not.
+    #[cfg(test)]
+    pub(crate) fn chunk_requests(&self) -> u64 {
+        self.chunk_requests.load(Ordering::SeqCst)
+    }
+
+    /// `_rv_attach` requests the handler served, granted or not.
+    #[cfg(test)]
+    pub(crate) fn attach_requests(&self) -> u64 {
+        self.attach_requests.load(Ordering::SeqCst)
+    }
+
+    /// Count an `_rv_ref_drop` request the handler served.
+    #[cfg(test)]
+    pub(crate) fn note_ref_drop_request(&self) {
+        self.ref_drop_requests.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// `_rv_ref_drop` requests the handler served, whatever they named.
+    #[cfg(test)]
+    pub(crate) fn ref_drop_requests(&self) -> u64 {
+        self.ref_drop_requests.load(Ordering::SeqCst)
+    }
+
+    /// End every hold whose deadline has passed at `now`, free the anchors
+    /// left with no hold, and evict the receipts whose window has passed.
+    /// Returns how many anchors it freed.
+    pub fn sweep_expired(&self, now: Instant) -> usize {
+        let freed = self.sweep_holds(now).freed;
+        self.evict_receipts(now);
+        freed
     }
 
     /// The runtime [`ensure_reaper`] starts the sweep on. Set once; a second
@@ -953,14 +777,13 @@ impl DataStore {
     }
 
     /// Stop the reaper, for good. Called when the instance shuts down.
-    #[cfg_attr(not(all(target_os = "linux", feature = "ucx")), allow(dead_code))]
     pub(crate) fn stop_reaper(&self) {
         self.reaper.stop.cancel();
     }
 }
 
 /// How often the reaper sweeps while something is pending: how long past its
-/// deadline a lease or a slot can live.
+/// deadline a hold can live before the sweep ends it.
 const SWEEP_PERIOD: Duration = Duration::from_millis(100);
 
 /// Whether the sweep task is running, what stops it, and where it runs.
@@ -974,17 +797,15 @@ struct Reaper {
     runtime: std::sync::OnceLock<tokio::runtime::Handle>,
 }
 
-/// Make sure a task sweeps `store` while a lease deadline or a time-to-live
-/// is pending. Call it after setting either.
+/// Make sure a task sweeps `store` while a hold deadline or a receipt is
+/// pending. Call it after filing either.
 ///
-/// The task exits when nothing is pending, so an instance that stages nothing
-/// with a deadline arms no timer at all. It holds the store weakly, so it
-/// never keeps a dropped instance alive. It runs on the instance's runtime
-/// ([`DataStore::set_runtime`]), or else on the caller's. With neither, it
-/// does not start, and the deadline waits for the next call that has one.
-///
-/// In a UCX build with RDMA configured, the RDMA reaper sweeps the same
-/// deadlines; the two racing is harmless, because a lease is consumed once.
+/// The task exits when nothing is pending, so an instance that has no hold
+/// with a deadline and no receipt arms no timer at all. It holds the store
+/// weakly, so it never keeps a dropped instance alive. It runs on the
+/// instance's runtime ([`DataStore::set_runtime`]), or else on the caller's.
+/// With neither, it does not start, and the deadline waits for the next call
+/// that has one.
 pub(crate) fn ensure_reaper(store: &Arc<DataStore>) {
     // Pairs with the fence in `sweep_while_pending`: either that sweep sees
     // the deadline just set, or this swap sees the sweep has stopped.
@@ -1014,15 +835,15 @@ async fn sweep_while_pending(store: Weak<DataStore>, stop: tokio_util::sync::Can
             () = tokio::time::sleep(SWEEP_PERIOD) => {}
         }
         let Some(store) = store.upgrade() else { return };
-        let (leases, slots) = store.sweep_expired(Instant::now());
-        if leases + slots != 0 {
+        // The store's clock, which a test can move.
+        let freed = store.sweep_expired(store.clock().now());
+        if freed != 0 {
             tracing::debug!(
-                leases,
-                slots,
-                "rendezvous: ended staged payloads past their deadline"
+                freed,
+                "rendezvous: freed staged payloads past their deadline"
             );
         }
-        if store.has_pending_expiry() {
+        if store.holds_pending() {
             continue;
         }
         store.reaper.running.store(false, Ordering::Release);
@@ -1033,7 +854,7 @@ async fn sweep_while_pending(store: Weak<DataStore>, stop: tokio_util::sync::Can
         // `ensure_reaper`: without both, this look and that caller's swap
         // can each miss the other's write.
         std::sync::atomic::fence(Ordering::SeqCst);
-        if !store.has_pending_expiry() || store.reaper.running.swap(true, Ordering::AcqRel) {
+        if !store.holds_pending() || store.reaper.running.swap(true, Ordering::AcqRel) {
             return;
         }
     }
@@ -1046,12 +867,12 @@ impl Default for DataStore {
 }
 
 impl Drop for DataStore {
-    /// Count the slots still staged out of the gauge, which counts by steps
-    /// of one: a node rebuilt on the same metrics would start from them.
-    /// `&mut self` means no other call can change the slots now.
+    /// Count the anchors still staged out of the gauge, which counts by
+    /// steps of one: a node rebuilt on the same metrics would start from
+    /// them. `&mut self` means no other call can change the anchors now.
     fn drop(&mut self) {
         if let Some(m) = &self.metrics {
-            m.sub_rendezvous_active_slots(self.slots.len());
+            m.sub_rendezvous_active_slots(self.anchors.len());
         }
     }
 }
@@ -1060,335 +881,23 @@ impl Drop for DataStore {
 mod tests {
     use super::*;
 
+    /// A sweep with nothing due allocates nothing and takes no anchor's
+    /// entry. The sweep runs every 100 ms while any deadline is pending, and
+    /// splitting the wheel when no bucket was due built new tree nodes on
+    /// every tick.
     #[test]
-    fn test_register_and_get() {
-        let store = DataStore::new();
-        let data = Bytes::from(vec![1u8, 2, 3, 4]);
-        let id = store.register_body(SlotBody::InMemory(data.clone()), None);
-        assert_eq!(id, 1);
-        assert_eq!(store.get_data(id).unwrap(), data);
-    }
-
-    #[test]
-    fn test_metadata() {
-        let store = DataStore::new();
-        let data = Bytes::from(vec![0u8; 1024]);
-        let id = store.register_body(SlotBody::InMemory(data), None);
-        let meta = store.metadata(id).unwrap();
-        assert_eq!(meta.total_len, 1024);
-        assert_eq!(meta.refcount, 1);
-        assert!(!meta.pinned);
-        assert_eq!(store.stage_mode(id), Some(StageMode::InMemory));
-    }
-
-    #[test]
-    fn test_ref_counting() {
-        let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("hello")), None);
-
-        // Initial refcount is 1
-        assert_eq!(store.metadata(id).unwrap().refcount, 1);
-
-        // Increment
-        assert!(store.ref_increment(id));
-        assert_eq!(store.metadata(id).unwrap().refcount, 2);
-
-        // The owner drops its reference once: a repeat changes nothing, so it
-        // cannot take the reference the increment gave a reader.
-        assert!(store.release_owner_reference(id));
-        assert!(!store.release_owner_reference(id));
-        assert_eq!(store.metadata(id).unwrap().refcount, 1);
-
-        // The reader's release drops the last reference and frees the slot.
-        let lease = store.acquire_read_lock(id).unwrap();
-        assert_eq!(
-            store.end_lease(lease, id, LeaseEnd::Release),
-            LeaseOutcome::Consumed
-        );
-        assert!(store.metadata(id).is_none());
-    }
-
-    #[test]
-    fn test_read_lock_prevents_free() {
-        let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
-
-        let lease = store.acquire_read_lock(id).unwrap();
-
-        // The owner's reference goes, but the read lock keeps the slot.
-        assert!(store.release_owner_reference(id));
-        assert_eq!(store.metadata(id).unwrap().refcount, 0);
-
-        // The reader's detach drops the last read lock and frees it.
-        assert_eq!(
-            store.end_lease(lease, id, LeaseEnd::Detach),
-            LeaseOutcome::Consumed
-        );
-        assert!(store.metadata(id).is_none());
-    }
-
-    #[test]
-    fn test_chunked_transfer() {
-        let store = DataStore::new();
-        let data = Bytes::from(vec![0xAA; 2000]);
-        let id = store.register_body(SlotBody::InMemory(data), None);
-        let lease_id = store.acquire_read_lock(id).unwrap();
-
-        let (transfer_id, chunk_size, chunk_count) =
-            store.create_transfer(id, lease_id, 1024).unwrap();
-        assert_eq!(chunk_size, 1024);
-        assert_eq!(chunk_count, 2);
-
-        // Get chunk 0
-        let chunk0 = store.get_chunk(transfer_id, 0).unwrap();
-        assert_eq!(chunk0.len(), 1024);
-        assert!(chunk0.iter().all(|&b| b == 0xAA));
-
-        // Get chunk 1 (partial)
-        let chunk1 = store.get_chunk(transfer_id, 1).unwrap();
-        assert_eq!(chunk1.len(), 976); // 2000 - 1024
-        assert!(chunk1.iter().all(|&b| b == 0xAA));
-
-        // Chunk 2 doesn't exist
-        assert!(store.get_chunk(transfer_id, 2).is_none());
-
-        // Ending the lease's transfers removes this one.
-        store.remove_transfers_by_lease(lease_id);
-        assert!(store.transfers.get(&transfer_id).is_none());
-    }
-
-    /// A lease with no deadline is invisible to the reaper, however long it is
-    /// held. Chunked leases must keep exactly the behaviour they had.
-    #[test]
-    fn chunked_leases_never_expire() {
-        let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
-        let lease = store.acquire_read_lock(id).unwrap();
-
-        assert_eq!(store.deadline_count(), 0);
-        assert!(
-            store
-                .expired_leases(Instant::now() + Duration::from_secs(3600))
-                .is_empty(),
-            "a lease with no deadline must never be reported expired"
-        );
-        assert!(!store.renew_lease(lease));
-    }
-
-    #[test]
-    fn a_deadline_expires_and_renewal_pushes_it_out() {
-        let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
-        let lease = store.acquire_read_lock(id).unwrap();
-        store.set_lease_deadline(lease, id, Duration::from_secs(3600));
-        assert!(
-            store.expired_leases(Instant::now()).is_empty(),
-            "a fresh deadline is not expired"
-        );
-
-        // Expire it by re-granting under a zero timeout, which is what a
-        // deadline that has passed looks like from the reaper's side.
-        store.set_lease_deadline(lease, id, Duration::from_millis(0));
-        assert_eq!(store.expired_leases(Instant::now()), vec![(lease, id)]);
-
-        // A renewal pushes the deadline out by the timeout the lease was
-        // granted under, which is now zero — so re-grant under a real one and
-        // check that renewal keeps it alive.
-        store.set_lease_deadline(lease, id, Duration::from_secs(3600));
-        assert!(store.renew_lease(lease));
-        assert!(
-            store.expired_leases(Instant::now()).is_empty(),
-            "renewal must push the deadline past now"
-        );
-    }
-
-    /// Ending a lease drops its deadline, so the reaper cannot resurrect a
-    /// lease id that a detach or release already consumed.
-    #[test]
-    fn consuming_a_lease_drops_its_deadline() {
-        let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from("data")), None);
-        let lease = store.acquire_read_lock(id).unwrap();
-        store.set_lease_deadline(lease, id, Duration::from_secs(30));
-        assert_eq!(store.deadline_count(), 1);
-
-        assert_eq!(store.consume_lease(lease, id), LeaseOutcome::Consumed);
-        assert_eq!(store.deadline_count(), 0);
-        assert!(!store.renew_lease(lease));
-    }
-
-    /// A detach or release that names the right lease and the wrong slot must
-    /// change nothing at all.
-    ///
-    /// The dangerous half is the deadline. Consuming first and checking the
-    /// handle afterwards discarded it, which blinded the reaper to the one kind
-    /// of lease it exists for; the read lock was then elevated forever and the
-    /// slot became immortal. So the assertion is not only "the lease survived"
-    /// but "the reaper can still reclaim it".
-    #[test]
-    fn a_mismatched_lease_is_not_consumed_and_stays_reapable() {
-        let store = DataStore::new();
-        let mine = store.register_body(SlotBody::InMemory(Bytes::from(vec![0u8; 4096])), None);
-        let theirs = store.register_body(SlotBody::InMemory(Bytes::from(vec![1u8; 4096])), None);
-        let lease = store.acquire_read_lock(mine).unwrap();
-        store.set_lease_deadline(lease, mine, Duration::from_millis(0));
-
-        assert_eq!(
-            store.consume_lease(lease, theirs),
-            LeaseOutcome::Mismatch { actual: mine },
-            "a lease held by another slot must not be consumed"
-        );
-        assert_eq!(
-            store.deadline_count(),
-            1,
-            "the mismatch discarded the deadline, blinding the reaper"
-        );
-        assert_eq!(
-            store.lease_slot(lease),
-            Some(mine),
-            "the lease must survive"
-        );
-
-        // The backstop still works, which is the property the whole fix is for.
-        assert_eq!(store.expired_leases(Instant::now()), vec![(lease, mine)]);
-        assert!(store.force_release_lease(lease, mine));
-        assert!(
-            store.metadata(mine).is_none(),
-            "the reaper must free the slot"
-        );
-
-        // And an unknown lease is distinguishable from a mismatched one.
-        assert_eq!(store.consume_lease(lease, mine), LeaseOutcome::Unknown);
-        assert_eq!(store.consume_lease(9_999, mine), LeaseOutcome::Unknown);
-    }
-
-    /// A forced release is a release, not a detach: the refcount the vanished
-    /// consumer was holding goes with the read lock, so the slot can be freed.
-    #[test]
-    fn force_release_frees_a_transparent_style_slot() {
-        let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from(vec![0u8; 4096])), None);
-        let lease = store.acquire_read_lock(id).unwrap();
-        let (transfer_id, _, _) = store.create_transfer(id, lease, 1024).unwrap();
-        store.set_lease_deadline(lease, id, Duration::from_millis(0));
-
-        assert!(store.force_release_lease(lease, id));
-        assert!(store.metadata(id).is_none(), "the slot must be freed");
-        assert!(store.get_chunk(transfer_id, 0).is_none());
-        assert_eq!(store.deadline_count(), 0);
-        assert!(
-            !store.force_release_lease(lease, id),
-            "a lease is force-released at most once"
-        );
-    }
-
-    /// A chunked lease with a deadline lives while its consumer pulls, and is
-    /// reaped once the pulls stop. This is the lease of a fetch that gave up
-    /// at its bound without a word: without the deadline, it held the slot
-    /// until the owner tore down.
-    #[test]
-    fn a_chunked_lease_deadline_is_renewed_by_pulls_and_reaped_without_them() {
-        let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from(vec![7u8; 4096])), None);
-        let lease = store.acquire_read_lock(id).unwrap();
-        let (transfer, _, _) = store.create_transfer(id, lease, 1024).unwrap();
-        let granted = Instant::now();
-        store.set_lease_deadline(lease, id, Duration::from_millis(100));
-
-        // A pull at least 60 ms after the grant pushes the deadline past
-        // granted + 160 ms, so a sweep at granted + 130 ms, which would reap
-        // the lease as granted, finds nothing due.
-        std::thread::sleep(Duration::from_millis(60));
-        assert!(store.pull_chunk(transfer, 0).is_some());
-        assert_eq!(
-            store.sweep_expired(granted + Duration::from_millis(130)),
-            (0, 0),
-            "a pull renews the deadline"
-        );
-
-        let (leases, slots) = store.sweep_expired(Instant::now() + Duration::from_secs(1));
-        assert_eq!((leases, slots), (1, 0));
-        assert!(
-            store.metadata(id).is_none(),
-            "the reaped lease freed the slot"
-        );
-        assert!(
-            store.get_chunk(transfer, 1).is_none(),
-            "its transfer is gone"
-        );
-        assert!(!store.has_pending_expiry());
-    }
-
-    /// A lease without a deadline, as a public `get` takes, is never reaped,
-    /// however long its holder keeps it after the last pull.
-    #[test]
-    fn a_lease_without_a_deadline_is_never_reaped() {
-        let store = DataStore::new();
-        let id = store.register_body(SlotBody::InMemory(Bytes::from(vec![7u8; 4096])), None);
-        let lease = store.acquire_read_lock(id).unwrap();
-        let (transfer, _, _) = store.create_transfer(id, lease, 4096).unwrap();
-        assert!(store.pull_chunk(transfer, 0).is_some());
-        assert_eq!(
-            store.sweep_expired(Instant::now() + Duration::from_secs(3600)),
-            (0, 0)
-        );
-        assert_eq!(store.lease_slot(lease), Some(id));
-    }
-
-    /// A slot past its time-to-live is freed with every lease on it, deadlines
-    /// and transfers included, whether or not anyone fetched it. The late
-    /// release of a lease it ended is a no-op.
-    #[test]
-    fn a_slot_past_its_time_to_live_is_freed_with_every_lease_on_it() {
-        let store = DataStore::new();
-        let ttl = RegisterOptions::new().ttl(Duration::from_millis(100));
-        let unread = store.register_body(
-            SlotBody::InMemory(Bytes::from(vec![1u8; 4096])),
-            Some(ttl.clone()),
-        );
-        let read = store.register_body(SlotBody::InMemory(Bytes::from(vec![2u8; 4096])), Some(ttl));
-        let kept = store.register_body(SlotBody::InMemory(Bytes::from(vec![3u8; 4096])), None);
-        let lease = store.acquire_read_lock(read).unwrap();
-        let (transfer, _, _) = store.create_transfer(read, lease, 1024).unwrap();
-        store.set_lease_deadline(lease, read, Duration::from_secs(3600));
-
-        assert_eq!(store.sweep_expired(Instant::now()), (0, 0), "not yet due");
-        let due = Instant::now() + Duration::from_millis(200);
-        assert_eq!(store.sweep_expired(due), (0, 2));
-        assert!(store.metadata(unread).is_none());
-        assert!(store.metadata(read).is_none());
-        assert!(store.metadata(kept).is_some(), "a slot without a ttl stays");
-        assert_eq!(store.lease_slot(lease), None, "the lease on it ended");
-        assert_eq!(store.deadline_count(), 0, "with its deadline");
-        assert!(store.get_chunk(transfer, 0).is_none(), "and its transfer");
-        assert_eq!(store.consume_lease(lease, read), LeaseOutcome::Unknown);
-        assert!(!store.has_pending_expiry());
-    }
-
-    /// A slot freed by its release, before its time-to-live, leaves nothing
-    /// for the reaper to look at, so the reaper can stop.
-    #[test]
-    fn a_slot_released_before_its_time_to_live_leaves_no_expiry_behind() {
-        let store = DataStore::new();
-        let ttl = RegisterOptions::new().ttl(Duration::from_secs(3600));
-        let id = store.register_body(SlotBody::InMemory(Bytes::from(vec![1u8; 4096])), Some(ttl));
-        assert!(store.has_pending_expiry());
-        let lease = store.acquire_read_lock(id).unwrap();
-        assert!(store.release_owner_reference(id));
-        assert_eq!(
-            store.end_lease(lease, id, LeaseEnd::Detach),
-            LeaseOutcome::Consumed
-        );
-        assert!(store.metadata(id).is_none());
-        assert!(!store.has_pending_expiry());
-
-        let removed = store.register_body(
-            SlotBody::InMemory(Bytes::from(vec![1u8; 16])),
-            Some(RegisterOptions::new().ttl(Duration::from_secs(3600))),
-        );
-        assert!(store.release_owner_reference(removed));
-        assert!(store.metadata(removed).is_none());
-        assert!(!store.has_pending_expiry());
+    fn a_sweep_with_nothing_due_allocates_nothing() {
+        let store = Arc::new(DataStore::new());
+        let handle = store.insert_anchor(SlotBody::InMemory(Bytes::from("data")));
+        for i in 0..64u32 {
+            let ttl = Duration::from_secs(30) + BUCKET_WIDTH * i;
+            store.add_ref(&handle, holds::new_hold_id(), ttl).unwrap();
+        }
+        let later = store.clock().now() + Duration::from_secs(1);
+        let (_, allocations) = crate::test_alloc::allocations_in(|| store.sweep_expired(later));
+        assert_eq!(allocations, 0, "a sweep with nothing due allocated");
+        assert_eq!(store.hold_sweep_entries(), 0, "a sweep took an entry");
+        assert_eq!(store.ref_count(handle.id()), 64);
     }
 
     /// Poll `done` until it holds, for at most five seconds.
@@ -1402,117 +911,60 @@ mod tests {
         .is_ok()
     }
 
-    /// The reaper sweeps while something is pending and stops when nothing
-    /// is, so an instance that stages nothing with a deadline arms no timer.
-    /// A deadline set after it stopped starts it again.
+    /// The reaper sweeps while a deadline is pending and stops when none is,
+    /// so an instance with no deadline arms no timer. A deadline filed after
+    /// it stopped starts it again.
     ///
-    /// Real time, not a paused clock: expiry is measured on `std`'s clock,
-    /// which a paused Tokio clock does not move.
+    /// Real time, not a paused clock: hold deadlines are measured on `std`'s
+    /// clock, which a paused Tokio clock does not move.
     #[tokio::test]
     async fn the_reaper_runs_only_while_something_is_pending() {
         let store = Arc::new(DataStore::new());
-        let ttl = || Some(RegisterOptions::new().ttl(Duration::from_millis(20)));
-        let first = store.register_body(SlotBody::InMemory(Bytes::from(vec![1u8; 16])), ttl());
-        ensure_reaper(&store);
+        let hand_off = || {
+            let handle = store.insert_anchor(SlotBody::InMemory(Bytes::from(vec![1u8; 16])));
+            store
+                .add_ref(&handle, holds::new_hold_id(), Duration::from_millis(20))
+                .unwrap();
+            assert!(store.release_owner_hold(handle.id()));
+            handle
+        };
+        let first = hand_off();
         assert!(store.reaper.running.load(Ordering::Acquire));
         assert!(
-            eventually(|| store.metadata(first).is_none()).await,
-            "reaped at its ttl"
+            eventually(|| !store.holds_anchor(first.id())).await,
+            "freed at its reference's deadline"
         );
         assert!(
             eventually(|| !store.reaper.running.load(Ordering::Acquire)).await,
             "the reaper stopped with nothing pending"
         );
 
-        let second = store.register_body(SlotBody::InMemory(Bytes::from(vec![2u8; 16])), ttl());
-        ensure_reaper(&store);
+        let second = hand_off();
         assert!(
-            eventually(|| store.metadata(second).is_none()).await,
+            eventually(|| !store.holds_anchor(second.id())).await,
             "a second reaper ran"
         );
         assert!(eventually(|| !store.reaper.running.load(Ordering::Acquire)).await);
     }
 
     /// A stopped reaper does not run again, which is what shutdown needs.
+    ///
+    /// The reference's deadline passes on the store's clock, after the owner
+    /// let go. A deadline that passes in real time can pass before the owner
+    /// lets go, and the owner's release then frees the anchor with no sweep:
+    /// a 1 ms reference made this test fail about one run in five.
     #[tokio::test]
     async fn a_stopped_reaper_stays_stopped() {
         let store = Arc::new(DataStore::new());
-        let id = store.register_body(
-            SlotBody::InMemory(Bytes::from(vec![1u8; 16])),
-            Some(RegisterOptions::new().ttl(Duration::from_millis(1))),
-        );
         store.stop_reaper();
+        let handle = store.insert_anchor(SlotBody::InMemory(Bytes::from(vec![1u8; 16])));
+        store
+            .add_ref(&handle, holds::new_hold_id(), Duration::from_secs(1))
+            .unwrap();
+        assert!(store.release_owner_hold(handle.id()));
+        store.clock().advance(Duration::from_secs(2));
         ensure_reaper(&store);
         tokio::time::sleep(SWEEP_PERIOD * 3).await;
-        assert!(store.metadata(id).is_some(), "a stopped reaper reaped");
-    }
-
-    /// A sweep that runs while a slot with a time-to-live is registered
-    /// cannot leave that slot unlisted.
-    ///
-    /// Registration lists the expiry and inserts the slot in two steps. A
-    /// sweep between them found a due listing with no slot behind it and
-    /// dropped the listing, and the slot that arrived next was never swept.
-    /// The payload of a call whose deadline had passed by the time it was
-    /// staged then stayed staged until the sender shut down.
-    #[test]
-    fn a_sweep_during_registration_cannot_unlist_the_slot() {
-        let store = DataStore::new();
-        let later = Instant::now() + Duration::from_secs(3600);
-        let _ = store
-            .between_inserts
-            .set(Box::new(move |store: &DataStore| {
-                store.sweep_expired(later);
-            }));
-        let id = store.register_body(
-            SlotBody::InMemory(Bytes::from(vec![1u8; 16])),
-            Some(RegisterOptions::new().ttl(Duration::ZERO)),
-        );
-        assert_eq!(
-            store.sweep_expired(later),
-            (0, 1),
-            "the sweep during registration unlisted the slot"
-        );
-        assert!(store.metadata(id).is_none());
-        assert!(!store.has_pending_expiry());
-    }
-
-    /// A deadline set for a lease that its slot's time-to-live already ended
-    /// is dropped by the next sweep that finds it due, and the sweep can stop.
-    ///
-    /// The `_rv_acquire` handler takes the lease, creates the transfer, and
-    /// only then sets the deadline. When the slot expires between the
-    /// transfer and the deadline, `expire_slot` ends the lease first, and
-    /// the deadline set after it names a lease that is gone. The sweep left
-    /// such a deadline in place for good, so it never stopped: ten wakes a
-    /// second until the owner shut down. This replays the handler's steps
-    /// with the expiry between them.
-    #[test]
-    fn a_deadline_for_a_lease_that_expiry_ended_is_dropped() {
-        let store = DataStore::new();
-        let id = store.register_body(
-            SlotBody::InMemory(Bytes::from(vec![1u8; 4096])),
-            Some(RegisterOptions::new().ttl(Duration::ZERO)),
-        );
-        let lease = store.acquire_read_lock(id).unwrap();
-        store.create_transfer(id, lease, 1024).unwrap();
-        assert_eq!(
-            store.sweep_expired(Instant::now()),
-            (0, 1),
-            "the slot expires"
-        );
-        store.set_lease_deadline(lease, id, Duration::ZERO);
-        assert!(store.has_pending_expiry());
-
-        let later = Instant::now() + Duration::from_secs(1);
-        assert_eq!(
-            store.sweep_expired(later),
-            (0, 0),
-            "a lease that is gone is not counted as reaped"
-        );
-        assert!(
-            !store.has_pending_expiry(),
-            "the deadline of a lease that is gone keeps the sweep running"
-        );
+        assert!(store.holds_anchor(handle.id()), "a stopped reaper swept");
     }
 }

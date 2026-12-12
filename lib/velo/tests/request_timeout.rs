@@ -57,6 +57,16 @@ async fn connected_pair_with(
     gate: Arc<Semaphore>,
     server: VeloBuilder,
 ) -> (Velo, Velo, Arc<AtomicUsize>) {
+    connected_pair_of(gate, server, Velo::builder()).await
+}
+
+/// [`connected_pair`], with the server built from `server` and the client
+/// from `client`.
+async fn connected_pair_of(
+    gate: Arc<Semaphore>,
+    server: VeloBuilder,
+    client: VeloBuilder,
+) -> (Velo, Velo, Arc<AtomicUsize>) {
     let server = server.add_transport(new_transport()).build().await.unwrap();
     let echoes = Arc::new(AtomicUsize::new(0));
     let counter = echoes.clone();
@@ -109,11 +119,7 @@ async fn connected_pair_with(
         )
         .unwrap();
 
-    let client = Velo::builder()
-        .add_transport(new_transport())
-        .build()
-        .await
-        .unwrap();
+    let client = client.add_transport(new_transport()).build().await.unwrap();
     client.register_peer(server.peer_info()).unwrap();
     server.register_peer(client.peer_info()).unwrap();
     client
@@ -217,7 +223,7 @@ fn a_staged_send_created_outside_tokio_still_expires_on_its_owner() {
 ///
 /// A payload over the staging threshold does not travel in the request. The
 /// sender stages it, and the receiver fetches it with unary calls of its own
-/// to the sender (`_rv_acquire`, then `_rv_pull`) before the handler runs.
+/// to the sender (`_rv_attach`, then `_rv_chunk`) before the handler runs.
 /// Each of those calls holds one of the receiver's response slots until the
 /// sender answers. When the sender stalls, the caller's `.timeout` ends the
 /// call on the caller's side, but nothing ended the fetch: the receiver kept
@@ -340,10 +346,10 @@ async fn the_receivers_bound_ends_a_stalled_fetch_and_the_caller_hears_why() {
 /// When the fetch had no bound, the receiver kept waiting on a slow sender,
 /// then pulled and released, and the payload was freed. With the bound, the
 /// receiver drops the fetch at the caller's deadline and tells the sender
-/// nothing, so a payload whose fetch never got a lease stayed staged until
+/// nothing, so a payload whose fetch never attached stayed staged until
 /// the sender shut down: one payload for each call that timed out. Its
 /// time-to-live, the caller's own deadline, now frees it, and the late
-/// acquire finds nothing to lease.
+/// attach finds nothing to read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_timed_out_staged_call_leaves_nothing_staged_on_a_slow_sender() {
     let (client, server, _echoes) = connected_pair(Arc::new(Semaphore::new(0))).await;
@@ -376,14 +382,17 @@ async fn a_timed_out_staged_call_leaves_nothing_staged_on_a_slow_sender() {
 /// A fetch that the receiver's own bound ended leaves nothing staged on a
 /// slow sender.
 ///
-/// The call has no timeout, so its payload has no time-to-live. The fetch
-/// asks the sender for a lease deadline of its bound, so the lease the slow
-/// sender grants after the receiver gave up ends once no pull renews it.
+/// The call has no timeout, so the sender hands its payload off for the
+/// hand-off timeout, a minute. The receiver gives the reference up when its
+/// bound ends the fetch. The slow sender then grants an attach to a fetch
+/// that is gone, and that attach holds the payload until it lapses: the
+/// sender's attach timeout, here the 1 s floor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fetch_ended_by_the_receivers_bound_leaves_nothing_staged_on_a_slow_sender() {
-    let (client, server, _echoes) = connected_pair_with(
+    let (client, server, _echoes) = connected_pair_of(
         Arc::new(Semaphore::new(0)),
         Velo::builder().staged_fetch_timeout(TIMEOUT),
+        Velo::builder().rendezvous_attach_timeout(Duration::from_secs(1)),
     )
     .await;
     let stall = Stall::new();
@@ -403,12 +412,8 @@ async fn a_fetch_ended_by_the_receivers_bound_leaves_nothing_staged_on_a_slow_se
         .expect("the server's bound ended the call")
         .expect_err("the payload never arrived");
     let staged = stall.asked()[0];
-    assert!(
-        staged_fetch::still_staged(&client, staged),
-        "freed before its lease was granted: this test is not about the lease"
-    );
 
-    // The sender catches up, and grants a lease to a fetch that is gone.
+    // The sender catches up, and grants an attach to a fetch that is gone.
     stall.gate.add_permits(1);
     assert!(
         released_within(&client, staged, BOUND).await,

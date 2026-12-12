@@ -23,30 +23,36 @@ pub struct HandlersResponse {
     pub handlers: Vec<String>,
 }
 
+/// Name of the system handshake handler.
+pub(crate) const HELLO_HANDLER: &str = "_hello";
+
 /// Create the _hello system handler.
 fn create_hello_handler() -> Handler {
-    Handler::typed_unary_async("_hello", |ctx: TypedContext<HelloRequest>| async move {
-        let peer_info = ctx.input.peer_info;
+    Handler::typed_unary_async(
+        HELLO_HANDLER,
+        |ctx: TypedContext<HelloRequest>| async move {
+            let peer_info = ctx.input.peer_info;
 
-        tracing::debug!(
-            target: "crate::messenger::system",
-            instance_id = %peer_info.instance_id(),
-            "Received _hello handshake from peer"
-        );
+            tracing::debug!(
+                target: "crate::messenger::system",
+                instance_id = %peer_info.instance_id(),
+                "Received _hello handshake from peer"
+            );
 
-        ctx.msg.register_peer(peer_info.clone())?;
+            ctx.msg.register_peer(peer_info.clone())?;
 
-        let handlers = ctx.msg.list_local_handlers();
+            let handlers = ctx.msg.list_local_handlers();
 
-        tracing::debug!(
-            target: "crate::messenger::system",
-            instance_id = %peer_info.instance_id(),
-            handler_count = handlers.len(),
-            "Completed _hello handshake"
-        );
+            tracing::debug!(
+                target: "crate::messenger::system",
+                instance_id = %peer_info.instance_id(),
+                handler_count = handlers.len(),
+                "Completed _hello handshake"
+            );
 
-        Ok(HandlersResponse { handlers })
-    })
+            Ok(HandlersResponse { handlers })
+        },
+    )
     .spawn()
     .build()
 }

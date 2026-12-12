@@ -91,6 +91,19 @@ impl InboundCall {
     }
 }
 
+/// A staged message whose payload could not be fetched, waiting for its
+/// handler's refusal hook.
+pub(crate) struct StagedRefusal {
+    pub(crate) sender: WorkerId,
+    pub(crate) headers: Option<std::collections::HashMap<String, String>>,
+    pub(crate) error: anyhow::Error,
+    /// Held until the hook has run, so the drain waits for it.
+    pub(crate) in_flight: Option<Arc<velo_ext::InFlightGuard>>,
+}
+
+/// A refusal hook bound to its refusal, ready to run.
+pub(crate) type RefusalRun = Box<dyn FnOnce() + Send>;
+
 /// Base trait for active message handlers.
 pub(crate) trait ActiveMessageHandler: Send + Sync {
     /// Handle a message asynchronously
@@ -110,6 +123,14 @@ pub(crate) trait ActiveMessageDispatcher: Send + Sync {
 
     /// Dispatch a message to the handler (non-async, kicks off handler execution)
     fn dispatch(&self, call: InboundCall, system: &Arc<Messenger>);
+
+    /// Run the refusal hook of a staged message from `sender` in the order
+    /// this dispatcher keeps for that sender. With no order to keep, it runs
+    /// now.
+    fn dispatch_refusal(&self, run: RefusalRun, sender: WorkerId, system: &Arc<Messenger>) {
+        let _ = (sender, system);
+        run();
+    }
 }
 
 /// Catch both a panic in `handle()` and a panic while its future is polled.
@@ -294,10 +315,15 @@ struct LaneShared<H> {
     messenger: Weak<Messenger>,
 }
 
-/// A message queued on an ordering lane.
+/// A message queued on an ordering lane, or the refusal of a staged one.
 struct LaneItem {
-    call: InboundCall,
+    work: LaneWork,
     enqueued_at: Instant,
+}
+
+enum LaneWork {
+    Call(InboundCall),
+    Refusal(RefusalRun),
 }
 
 /// Bridges lane lifecycle events onto the Prometheus handle.
@@ -331,16 +357,20 @@ impl<H: ActiveMessageHandler + 'static> OrderedDispatcher<H> {
     }
 
     fn lane_key(&self, call: &InboundCall) -> LaneKey {
+        // The sender's worker id is bit-packed into the response id it
+        // minted, so this needs no wire support. `WorkerId` is a
+        // collision-resistant hash of the sender's `InstanceId`, so keying on
+        // it partitions by sending instance. It is 128 bits down to 64, so a
+        // collision would merge two peers onto one lane -- harmless for
+        // ordering (it only over-serialises), which is why this is the lane
+        // key rather than the identity handlers see.
+        self.sender_lane(WorkerId::from_u64(call.message_id.worker_id()))
+    }
+
+    fn sender_lane(&self, sender: WorkerId) -> LaneKey {
         match self.config.key {
             OrderingKey::Global => None,
-            // The sender's worker id is bit-packed into the response id it
-            // minted, so this needs no wire support. `WorkerId` is a
-            // collision-resistant hash of the sender's `InstanceId`, so
-            // keying on it partitions by sending instance. It is 128 bits down
-            // to 64, so a collision would merge two peers onto one lane --
-            // harmless for ordering (it only over-serialises), which is why
-            // this is the lane key rather than the identity handlers see.
-            OrderingKey::Sender => Some(WorkerId::from_u64(call.message_id.worker_id())),
+            OrderingKey::Sender => Some(sender),
         }
     }
 
@@ -374,13 +404,24 @@ impl<H: ActiveMessageHandler + 'static> OrderedDispatcher<H> {
                     None => None,
                 };
 
-                // Upgraded only now, after the permit: a reference held while
-                // the item waited would keep the Messenger alive behind a
-                // stalled reply. Gone means the instance is being torn down,
-                // and the item, with its drain guard, drops unhandled.
-                if let Some(system) = shared.messenger.upgrade() {
-                    let ctx = item.call.into_context(system);
-                    run_handler(&*shared.handler, ctx, DispatchFailure::OrderedHandlerPanic).await;
+                match item.work {
+                    // Upgraded only now, after the permit: a reference held
+                    // while the item waited would keep the Messenger alive
+                    // behind a stalled reply. Gone means the instance is being
+                    // torn down, and the item, with its drain guard, drops
+                    // unhandled.
+                    LaneWork::Call(call) => {
+                        if let Some(system) = shared.messenger.upgrade() {
+                            let ctx = call.into_context(system);
+                            run_handler(
+                                &*shared.handler,
+                                ctx,
+                                DispatchFailure::OrderedHandlerPanic,
+                            )
+                            .await;
+                        }
+                    }
+                    LaneWork::Refusal(run) => run_refusal(run, shared.handler.name()),
                 }
 
                 if let Some(metrics) = shared.metrics.as_ref() {
@@ -451,7 +492,7 @@ impl<H: ActiveMessageHandler + 'static> ActiveMessageDispatcher for OrderedDispa
         match bound.router.route(
             key,
             LaneItem {
-                call,
+                work: LaneWork::Call(call),
                 enqueued_at: Instant::now(),
             },
             capacity,
@@ -504,10 +545,13 @@ impl<H: ActiveMessageHandler + 'static> ActiveMessageDispatcher for OrderedDispa
                 // tracker keeps it from being untracked.
                 // The backend, not the Messenger, for the reason `run_handler`
                 // gives.
+                let LaneWork::Call(call) = shed.work else {
+                    return;
+                };
                 let backend = Arc::clone(system.backend());
                 let handler_name = self.handler.name().to_string();
-                let in_flight = shed.call.in_flight;
-                let origin = shed.call.origin;
+                let in_flight = call.in_flight;
+                let origin = call.origin;
                 system.tracker().clone().spawn(async move {
                     fail_fast(
                         &backend,
@@ -522,6 +566,43 @@ impl<H: ActiveMessageHandler + 'static> ActiveMessageDispatcher for OrderedDispa
                 });
             }
         }
+    }
+
+    /// Queue the refusal on the sender's lane, behind the messages that
+    /// arrived before the staged one. Its fetch ran on a task of its own, so
+    /// a refusal run at once can overtake them. No queue cap: a refusal
+    /// that was shed would leave the messages it ends waiting for good.
+    fn dispatch_refusal(&self, run: RefusalRun, sender: WorkerId, system: &Arc<Messenger>) {
+        let bound = self.bound.get_or_init(|| self.bind(system));
+        let item = LaneItem {
+            work: LaneWork::Refusal(run),
+            enqueued_at: Instant::now(),
+        };
+        match bound.router.route(self.sender_lane(sender), item, None) {
+            Ok(_) => {
+                if let Some(metrics) = bound.metrics.as_ref() {
+                    metrics.enqueued();
+                }
+            }
+            // Only a cap sheds, and this route has none.
+            Err(shed) => {
+                if let LaneWork::Refusal(run) = shed.work {
+                    run_refusal(run, self.handler.name());
+                }
+            }
+        }
+    }
+}
+
+/// Run a refusal hook. A panic in it is logged, so it cannot end the lane
+/// that runs it.
+fn run_refusal(run: RefusalRun, handler: &str) {
+    if std::panic::catch_unwind(AssertUnwindSafe(run)).is_err() {
+        error!(
+            target: "crate::messenger::dispatcher",
+            handler = %handler,
+            "A refusal hook panicked"
+        );
     }
 }
 
@@ -540,8 +621,8 @@ pub(crate) struct DispatcherHub {
     /// Notifies waiters when `system` has been set
     system_ready: tokio::sync::Notify,
 
-    /// Hooks run when a payload staged for the named handler is refused for
-    /// its size. Written once per handler at startup, read only on a refusal.
+    /// Hooks run when a payload staged for the named handler cannot be
+    /// fetched. Written once per handler at startup, read only on a refusal.
     refusals: DashMap<String, RefusalHook>,
 }
 
@@ -596,22 +677,43 @@ impl DispatcherHub {
             .collect()
     }
 
-    /// Run `hook` when a payload staged for `handler_name` is refused for its
-    /// size.
+    /// Run `hook` when a payload staged for `handler_name` cannot be fetched.
     pub(crate) fn on_refused(&self, handler_name: &str, hook: RefusalHook) {
         self.refusals.insert(handler_name.to_string(), hook);
     }
 
     /// Tell `handler_name`'s refusal hook, if it has one, that a payload
-    /// staged for it was refused.
-    pub(crate) fn refused(&self, handler_name: &str, refused: &RefusedPayload<'_>) {
+    /// staged for it could not be fetched. The hook runs in the order the
+    /// handler's dispatcher keeps for the sender: on an ordered handler,
+    /// after the messages from that sender that arrived before the staged
+    /// one.
+    pub(crate) fn refused(&self, handler_name: &str, refusal: StagedRefusal) {
         // Cloned out so the hook does not run under the map's shard lock.
-        let hook = self
+        let Some(hook) = self
             .refusals
             .get(handler_name)
+            .map(|entry| Arc::clone(entry.value()))
+        else {
+            return;
+        };
+        let sender = refusal.sender;
+        let run: RefusalRun = Box::new(move || {
+            hook(&RefusedPayload {
+                sender: refusal.sender,
+                headers: refusal.headers.as_ref(),
+                error: &refusal.error,
+            });
+            drop(refusal.in_flight);
+        });
+        let dispatcher = self
+            .handlers
+            .get(handler_name)
             .map(|entry| Arc::clone(entry.value()));
-        if let Some(hook) = hook {
-            hook(refused);
+        match (dispatcher, self.system()) {
+            (Some(dispatcher), Some(system)) => dispatcher.dispatch_refusal(run, sender, &system),
+            // No dispatcher, so no order to keep. Without the messenger the
+            // instance is being torn down.
+            _ => run(),
         }
     }
 
@@ -695,6 +797,7 @@ impl DispatcherHub {
         crate::messenger::handlers::send_reply(
             backend,
             origin,
+            false,
             response_id,
             crate::transports::OutboundFrame {
                 header,
@@ -895,5 +998,139 @@ mod tests {
             tasks,
             "a shed fire-and-forget message started a task"
         );
+    }
+
+    /// Notes "message" once the test lets it run.
+    struct GatedHandler {
+        seen: Arc<parking_lot::Mutex<Vec<&'static str>>>,
+        gate: Arc<Semaphore>,
+    }
+
+    impl ActiveMessageHandler for GatedHandler {
+        fn handle(&self, _ctx: HandlerContext) -> BoxFuture<'static, ()> {
+            let (seen, gate) = (Arc::clone(&self.seen), Arc::clone(&self.gate));
+            Box::pin(async move {
+                let _permit = gate.acquire().await;
+                seen.lock().push("message");
+            })
+        }
+
+        fn name(&self) -> &str {
+            "gated"
+        }
+    }
+
+    /// The refusal hook of an ordered handler runs on the sender's lane,
+    /// after the messages queued there before it. The staged message reached
+    /// the receive loop after them, but its fetch ran on a task of its own,
+    /// and a fetch refused at once finished before the lane ran them. The
+    /// messenger mux then ended a stream before the items that came before
+    /// the refused one, and the consumer never got them. Another sender's
+    /// lane does not wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_waits_for_the_messages_on_its_senders_lane() {
+        let registry = prometheus::Registry::new();
+        let messenger = crate::messenger::MessengerParts::new()
+            .metrics(Arc::new(
+                crate::observability::VeloMetrics::register(&registry).unwrap(),
+            ))
+            .build()
+            .await
+            .unwrap();
+        let hub = DispatcherHub::new(Arc::clone(messenger.backend()));
+        hub.set_system(Arc::clone(&messenger)).unwrap();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let gate = Arc::new(Semaphore::new(0));
+        hub.handlers_arc().insert(
+            "gated".to_string(),
+            Arc::new(OrderedDispatcher::new(
+                GatedHandler {
+                    seen: Arc::clone(&seen),
+                    gate: Arc::clone(&gate),
+                },
+                OrderedConfig::by_sender(),
+            )),
+        );
+        hub.on_refused(
+            "gated",
+            Arc::new({
+                let seen = Arc::clone(&seen);
+                move |refused: &RefusedPayload<'_>| {
+                    seen.lock()
+                        .push(if format!("{:#}", refused.error) == "first" {
+                            "first sender's refusal"
+                        } else {
+                            "second sender's refusal"
+                        });
+                }
+            }),
+        );
+        let (first, second) = (ResponseId::from_u128(1), ResponseId::from_u128(2));
+        let sender = |id: ResponseId| velo_ext::WorkerId::from_u64(id.worker_id());
+        assert_ne!(sender(first), sender(second));
+        let refusal = |id: ResponseId, error: &str| StagedRefusal {
+            sender: sender(id),
+            headers: None,
+            error: anyhow::anyhow!("{error}"),
+            in_flight: None,
+        };
+
+        hub.dispatch_message(
+            "gated",
+            InboundCall {
+                message_id: first,
+                payload: Bytes::new(),
+                response_type: ResponseType::FireAndForget,
+                headers: None,
+                staged: false,
+                in_flight: None,
+                origin: None,
+            },
+            &messenger,
+        );
+        hub.refused("gated", refusal(first, "first"));
+        hub.refused("gated", refusal(second, "second"));
+        let waited = tokio::time::timeout(Duration::from_secs(2), async {
+            while seen.lock().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "the second sender's refusal waited");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(*seen.lock(), ["second sender's refusal"]);
+        let depth = || {
+            crate::observability::test_helpers::MetricSnapshot::from_registry(&registry)
+                .gauge("velo_messenger_ordered_lane_depth", &[("handler", "gated")])
+        };
+        // The gated message and the refusal behind it.
+        assert_eq!(depth(), 2.0);
+
+        gate.add_permits(1);
+        let ran = tokio::time::timeout(Duration::from_secs(2), async {
+            while seen.lock().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(ran.is_ok(), "the first sender's refusal never ran");
+        assert_eq!(
+            *seen.lock(),
+            [
+                "second sender's refusal",
+                "message",
+                "first sender's refusal"
+            ]
+        );
+
+        // A refusal leaves its lane as a message does, so the depth falls back
+        // to zero. The last item counts itself out after its hook returns.
+        let drained = tokio::time::timeout(Duration::from_secs(2), async {
+            while depth() != 0.0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(drained.is_ok(), "the lane depth stayed at {}", depth());
     }
 }

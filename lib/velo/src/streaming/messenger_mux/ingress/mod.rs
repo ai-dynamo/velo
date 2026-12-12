@@ -340,24 +340,26 @@ impl IngressRegistry {
         })
     }
 
-    /// End the one stream whose staged record this node refused, unread, for
-    /// its size, and report the reply its producer is owed.
+    /// End the one stream whose staged record this node refused, unread,
+    /// because it could not fetch the payload, and report the reply its
+    /// producer is owed.
     ///
-    /// The consumer gets `frame` (a `TransportError` that names both sizes) as
-    /// its terminal, then the slot retires. It does not wait for records ahead
+    /// The consumer gets `frame` (a `TransportError` that says why) as its
+    /// terminal, then the slot retires. It does not wait for records ahead
     /// of the refused one that are still on their way: the stream has failed,
     /// and a gap that never closes would leave it open until its watchdog.
-    /// Other slots from the peer are not touched.
+    /// Records that already arrived are not lost: the server runs the
+    /// refusal on the sender's ordered lane, after the batches that arrived
+    /// before the staged one. Other slots from the peer are not touched.
     ///
     /// The producer is told to cancel the stream by its session
     /// (`LifecycleSlot`), not by its slot id alone (`CloseSlot`). The reply
     /// can arrive after the producer has reused the id, and a session names
     /// one stream and no other.
     ///
-    /// The refusal comes from the resolver, not along the ordered lane, so it
-    /// can arrive while the stream's `OpenSlot` still waits on that lane.
-    /// Then the slot is not open here, but its bind is waiting, and the
-    /// refusal is parked on the bind for `open_slot` to apply. This table's
+    /// If the stream's `OpenSlot` has not been applied yet, the slot is not
+    /// open here, but its bind is waiting, and the refusal is parked on the
+    /// bind for `open_slot` to apply. This table's
     /// lock, which `open_slot` holds when it claims a bind, keeps the claim
     /// from falling between this look and the mark. `peer_byte_budget` sizes
     /// the table if no batch from this peer has made one yet.

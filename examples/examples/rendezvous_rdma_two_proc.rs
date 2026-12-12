@@ -18,8 +18,8 @@
 //! # What it demonstrates
 //!
 //! * **UCX is not the control plane.** Both instances register a TCP transport
-//!   *and* a UCX one. The acquire, the pull and the release are ordinary
-//!   messages; only the payload moves over UCX. That is the deployment the
+//!   *and* a UCX one. The attach and the done are ordinary messages. Only the
+//!   payload moves over UCX. That is the deployment the
 //!   eligibility rule was written for — a consumer offers the RDMA path because
 //!   UCX is *registered* for the owner, not because it is primary.
 //! * **Which path was actually taken.** Both sides print
@@ -57,6 +57,8 @@ use velo::transports::tcp::TcpTransportBuilder;
 use velo::{DataHandle, PeerInfo, ShutdownPolicy, Velo};
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
+use velo::rendezvous::rdma::{RdmaConfig, RdmaPoolConfig};
+#[cfg(all(target_os = "linux", feature = "ucx"))]
 use velo::transports::ucx::UcxTransportBuilder;
 
 /// How long either side waits for the other to appear.
@@ -83,7 +85,8 @@ struct Args {
     #[arg(long, default_value = "/tmp/velo-rendezvous-rdma")]
     dir: PathBuf,
 
-    /// Payload size in bytes.
+    /// Payload size in bytes. A consumer started alone reads it from the
+    /// owner's card instead.
     #[arg(long, default_value_t = 8 * 1024 * 1024)]
     size: usize,
 }
@@ -92,7 +95,7 @@ struct Args {
 #[derive(Serialize, Deserialize)]
 struct OwnerCard {
     peer: PeerInfo,
-    /// The staged payload's handle, as its `u128` decimal form.
+    /// The staged payload's handle, in its `Display` form.
     handle: String,
     size: usize,
 }
@@ -163,16 +166,15 @@ async fn run(args: Args) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 async fn owner(args: Args) -> Result<()> {
-    let (velo, registry) = build().await?;
+    let (velo, registry) = build(args.size).await?;
 
-    // Staged in registered memory, so a capable consumer can read it with one
-    // GET. This never fails: under pool pressure it stages in plain memory and
-    // the consumer pulls chunks instead.
-    let payload = pattern(args.size);
-    let handle = velo.register_data_pinned(&payload).await;
-    let staged_pinned = velo.metadata(handle).await?.pinned;
+    // Staged in the RDMA arena, so a capable consumer can read it with one
+    // GET. This never fails: when the arena has no room, the bytes stay on
+    // the heap and the consumer pulls chunks instead. The anchor holds the
+    // payload until this side drops it, after the consumer is done.
+    let anchor = velo.data_anchor(bytes::Bytes::from(pattern(args.size)));
     println!(
-        "owner: staged {} MiB, pinned={staged_pinned}, registered_bytes={}",
+        "owner: staged {} MiB, registered_bytes={}",
         args.size / (1024 * 1024),
         velo.rdma_registered_bytes()
     );
@@ -181,7 +183,7 @@ async fn owner(args: Args) -> Result<()> {
         &args.dir.join("owner.json"),
         &OwnerCard {
             peer: velo.peer_info(),
-            handle: handle.as_u128().to_string(),
+            handle: anchor.handle().to_string(),
             size: args.size,
         },
     )?;
@@ -196,18 +198,19 @@ async fn owner(args: Args) -> Result<()> {
 
     println!("owner: {}", path_summary(&registry));
     // Read before shutting down, and asserted the same way the consumer does:
-    // the owner is the side that *decides* whether a descriptor goes out, so an
-    // owner that quietly answered chunked is exactly the failure this example
-    // exists to make visible.
+    // the owner is the side that *decides* whether an arena place goes out, so
+    // an owner that quietly answered chunked is exactly the failure this
+    // example exists to make visible.
     let served_rdma = path_count(&registry, "ok") > 0;
 
+    drop(anchor);
     velo.shutdown(ShutdownPolicy::Timeout(Duration::from_secs(30)))
         .await;
 
     if !served_rdma {
         bail!(
-            "the owner answered chunked rather than with a descriptor; see the reason label \
-             above"
+            "the owner answered chunked rather than with an arena place; see the reason \
+             label above"
         );
     }
     Ok(())
@@ -219,7 +222,8 @@ async fn owner(args: Args) -> Result<()> {
 
 async fn consumer(args: Args) -> Result<()> {
     let card: OwnerCard = await_card(&args.dir.join("owner.json")).await?;
-    let (velo, registry) = build().await?;
+    // Sized from the owner's card: the consumer's own `--size` may differ.
+    let (velo, registry) = build(card.size).await?;
 
     let owner_instance = card.peer.instance_id();
     velo.register_peer(card.peer)?;
@@ -234,16 +238,15 @@ async fn consumer(args: Args) -> Result<()> {
     // arrives, so there is nothing to sleep for.
     tokio::time::timeout(
         RENDEZVOUS_TIMEOUT,
-        velo.wait_for_handler(owner_instance, "_rv_acquire"),
+        velo.wait_for_handler(owner_instance, "_rv_attach"),
     )
     .await
     .context("the owner's handler list never arrived")??;
 
-    let handle = DataHandle::from_u128(card.handle.parse()?);
+    let handle: DataHandle = card.handle.parse()?;
     let started = Instant::now();
-    let (data, lease) = velo.get(handle).await?;
+    let data = velo.get(handle).bytes().await?;
     let elapsed = started.elapsed();
-    velo.release(handle, lease).await?;
 
     if data.len() != card.size {
         bail!("expected {} bytes, got {}", card.size, data.len());
@@ -283,7 +286,10 @@ async fn consumer(args: Args) -> Result<()> {
 /// messages; the RDMA path only needs UCX to be *registered* for the peer,
 /// which is what makes "control plane on TCP" a supported deployment rather
 /// than a compromise.
-async fn build() -> Result<(Velo, Registry)> {
+///
+/// Each side sizes its RDMA arena for the one payload, so a payload larger than
+/// the default arena still takes the fast path.
+async fn build(size: usize) -> Result<(Velo, Registry)> {
     let registry = Registry::new();
     let metrics = Arc::new(VeloMetrics::register(&registry)?);
 
@@ -296,13 +302,24 @@ async fn build() -> Result<(Velo, Registry)> {
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     let velo = {
         let ucx = Arc::new(UcxTransportBuilder::new().build()?);
+        let arena = arena_for(size);
+        let pool = RdmaPoolConfig {
+            arena_bytes: arena,
+            registered_bytes_budget: arena.max(RdmaPoolConfig::default().registered_bytes_budget),
+        };
         Velo::builder()
             .metrics(metrics)
             .add_transport(tcp)
             .add_ucx_transport(ucx)
+            .rdma_config(RdmaConfig {
+                pool,
+                ..RdmaConfig::default()
+            })
             .build()
             .await?
     };
+    #[cfg(not(all(target_os = "linux", feature = "ucx")))]
+    let _ = size;
     #[cfg(not(all(target_os = "linux", feature = "ucx")))]
     let velo = {
         // Without the feature there is no RDMA path to demonstrate; the example
@@ -316,6 +333,16 @@ async fn build() -> Result<(Velo, Registry)> {
     };
 
     Ok((velo, registry))
+}
+
+/// An arena for one payload of `size` bytes: at least the default 64 MiB, and a
+/// power of two. The suballocator rounds a request up to a size class, so an
+/// arena of exactly `size` bytes can be too small for a payload of that size.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+fn arena_for(size: usize) -> u64 {
+    (size as u64)
+        .next_power_of_two()
+        .max(RdmaPoolConfig::default().arena_bytes)
 }
 
 // ---------------------------------------------------------------------------

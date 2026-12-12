@@ -35,10 +35,10 @@ A send can name a transport: `.transport("uds")` on an `am_send`, `am_sync`, `un
 - `PeerNotRegistered`: the instance is not registered on this node.
 - `NotServedByPeer`: the peer is registered, but not on that transport. Its address has no entry for it, or the transport refused the entry.
 - `ForeignRoute`: the route was made by another node.
-- `WouldStage`: the payload is over the staging threshold. A named send is never staged, because the receiver would fetch the staged payload apart from the call's route, maybe by RDMA. So a named call never moves its data off its route. The `_hello` that goes before a named call follows the same rule: it carries the node's address, and over the threshold the call fails with this error.
-- `StagingHeader`: the send's headers carry staging metadata (`_rv`). The send is refused for the same reason, whatever the size of its payload.
+- `WouldStage`: the payload is over the staging threshold, and either the receiver's peer record does not list `velo.routed-fetch/1` or the frame is any named `_hello` over the threshold, from the handshake or from a caller. A named `_hello` over the threshold is always refused before taking a slot, because a first-contact `_hello` carries the address the receiver would need to fetch it.
+- `StagingHeader`: the send's headers carry staging metadata (`_rv`), which bypasses the sender's route check. A named send refuses caller-written staging headers whatever the size of its payload.
 
-A refused send takes no response slot and sends nothing, on every path. A send to a worker that discovery must find first runs the discovery, checks the route against the peer it found, and only then takes a slot. With every slot taken, a refused route still reports `NotServedByPeer` or `PeerNotRegistered`, not a full arena. A discovery that fails reports its own error, not a `TransportChoiceError`, and takes no slot either.
+A refusal found before dispatch takes no response slot and sends nothing. A send that waited for a slot or a handshake checks the routed fetch again where its payload stages. If the peer was forgotten and registered again with no routed fetch during the wait, the send refuses with `WouldStage` and stages nothing. A send to a worker that discovery must find first runs the discovery, checks the route against the peer it found, and only then takes a slot. With every slot taken, a refused route still reports `NotServedByPeer` or `PeerNotRegistered`, not a full arena. A discovery that fails reports its own error, not a `TransportChoiceError`, and takes no slot either.
 
 To send many times over one transport, resolve the key once with `Velo::transport_route(key)`, and give the `TransportRoute` it returns to `.route(route)`. A send with a route hashes nothing. It checks one bit in the peer's route, which the send reads anyway to find the primary.
 
@@ -49,7 +49,8 @@ let reply = node_a.unary("ping")?.route(uds).raw_payload(Bytes::new()).instance(
 
 Everything the call sends goes over the named transport:
 
-- **The handshake.** A call to a peer whose handlers are not known yet sends `_hello` first, over the same transport.
+- **The handshake.** A call to a peer whose handlers are not known yet sends `_hello` first, over the same transport. A named `_hello` over the staging threshold is never staged and fails with `WouldStage`.
+- **Staged payloads.** A named send over the staging threshold stages its payload and encodes the transport key in `_rv` as `<handle>@<key>` when the peer's record lists `velo.routed-fetch/1`. The receiver fetches the payload over that transport. See [Which transport carries the chunks](rendezvous.md#which-transport-carries-the-chunks).
 - **The frame size check.** Each transport checks its own frames, so the named transport's limit applies. The staging decision compares the payload with the staging threshold only, for every send.
 
 Two calls let a caller check an edge before it sends:
@@ -83,7 +84,8 @@ A `WorkerAddress` is a MessagePack map from `TransportKey` to endpoint bytes. Ea
 
 Every transport implements the `Transport` trait from `velo-ext`. The runtime relies on these rules:
 
-- **Sends do not wait for the wire.** `send_message` takes the frame and reports when it reached the send channel for the target. Failures after that point go to a `TransportErrorHandler` callback.
+- **Sends do not wait for the wire.** `send_message` takes the frame and reports when it reached the send channel for the target. Failures after that point go to a `TransportErrorHandler` callback. A handler can register or unregister peers, so the runtime holds no lock on the peer's route during the send, and a transport calls a handler with no lock of its own held.
+- **A send can arrive after the peer's `unregister`.** The runtime reads the peer's route, then calls the transport, and an unregister can run between the two. The transport fails that send through its handler and keeps no state for the peer.
 - **Order holds per lane.** `lanes(target)` tells how many ordered channels the transport keeps to a peer. The default is 1. `send_message_on_lane` keeps order within one lane only, and `send_message` sends on lane 0. A lane never fails over to another lane's connection, because that would reorder it. The messenger sends its own traffic on lane 0, because ordered handlers need the messages of one peer on one lane. QUIC and TCP implement lanes. The other transports keep one lane.
 - **Inbound frames go to four streams**: message, response, event, and shutdown. The `TransportAdapter` routes each frame to its stream.
 - **Admission owns the in-flight count.** Each inbound `MessageType::Message` goes through `TransportAdapter::admit_message`. See [Shutdown and drain](shutdown.md) for why a transport must not check `is_draining()` itself.

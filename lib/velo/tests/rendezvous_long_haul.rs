@@ -97,9 +97,11 @@ async fn local() -> Node {
         .allow_software_rma(true)
         .build()
         .unwrap();
+    // 8 MiB rather than the default 64: the payloads here are 1 MiB.
     let builder = Velo::builder()
         .add_transport(Arc::new(tcp))
         .add_ucx_transport(Arc::new(ucx))
+        .rdma_arena_bytes(8 << 20)
         .add_transport(quic());
     build(builder, Registry::new()).await
 }
@@ -334,9 +336,9 @@ async fn a_quic_only_node_stages_over_quic_while_its_peers_use_rdma_between_them
     for (from, to, handler) in [
         (&a, &b, "work"),
         (&b, &c, "produce"),
-        (&b, &a, "_rv_acquire"),
-        (&c, &b, "_rv_acquire"),
-        (&a, &c, "_rv_acquire"),
+        (&b, &a, "_rv_attach"),
+        (&c, &b, "_rv_attach"),
+        (&a, &c, "_rv_attach"),
         (&c, &a, "_anchor_attach"),
     ] {
         wait_for(from, to, handler).await;
@@ -360,14 +362,6 @@ async fn a_quic_only_node_stages_over_quic_while_its_peers_use_rdma_between_them
         Some(vec![key("tcp"), key("ucx"), key("quic")])
     );
     assert_eq!(c.velo.primary_transport_key(id(&b)).as_deref(), Some("tcp"));
-
-    // The transparent stager cuts from a mapped arena only; one pinned
-    // registration maps it (see `rendezvous_rdma`). Without it B stages in
-    // plain memory and C's fetch is chunked.
-    for n in [&b, &c] {
-        let warm = n.velo.register_data_pinned(&pattern(4096)).await;
-        assert!(n.velo.metadata(warm).await.unwrap().pinned);
-    }
 
     let paths_before = [&a, &b, &c].map(|n| (path(n, "ok"), path(n, "no_offer")));
     let payload = pattern(LARGE);
@@ -418,14 +412,14 @@ async fn a_quic_only_node_stages_over_quic_while_its_peers_use_rdma_between_them
         on(&seen.a_in, "quic"),
         "B and C sent QUIC frames that A did not take in: they used QUIC between them"
     );
-    // B's fetch from A: the acquire, at least two chunk pulls, the release.
+    // B's fetch from A: the attach, at least two chunk pulls, the done.
     let b_to_a = on(&seen.b_out, "quic");
     assert!(
         b_to_a.get(&("quic".into(), "message".into())) >= Some(&4),
         "B fetched A's request off QUIC: {b_to_a:?}"
     );
-    // A's request to B, then its fetch from C: the acquire, at least two
-    // chunk pulls, the release.
+    // A's request to B, then its fetch from C: the attach, at least two
+    // chunk pulls, the done.
     let a_out = on(&seen.a_out, "quic");
     assert!(
         a_out.get(&("quic".into(), "message".into())) >= Some(&5),

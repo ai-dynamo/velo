@@ -7,7 +7,7 @@ This guide builds velo with the `ucx` feature and wires the UCX transport for th
 - Linux on x86_64 or aarch64. On other platforms the `ucx` feature builds but adds no transport.
 - A C compiler and GNU `make`. The vendored UCX tarball ships a generated `configure`, so autotools and `cmake` are not necessary for this crate.
 - The rdma-core development headers. The build looks for three files: `infiniband/verbs.h`, `infiniband/mlx5dv.h`, and `rdma/rdma_cma.h`. On Debian and Ubuntu, `libibverbs-dev` and `librdmacm-dev` supply them.
-- For real RDMA: an InfiniBand or RoCE port in state `PORT_ACTIVE`, and a memlock limit large enough for the registered-bytes budget.
+- For real RDMA: an InfiniBand or RoCE port in state `PORT_ACTIVE`, and a memlock limit large enough for the arena (64 MiB by default).
 
 The headers are necessary even for a build that only runs over `UCX_TLS=tcp`. The UCX tests and CI run that way with no RDMA hardware.
 
@@ -79,13 +79,15 @@ let velo = Velo::builder()
     .build()
     .await?;
 
-// Owner: stage in registered memory. This call also maps the first arena.
-let handle = velo.register_data_pinned(&payload).await;
+// Owner: stage `payload`, a `Bytes`, in the arena that `build` mapped and
+// registered. Keep the anchor while readers need the bytes.
+let anchor = velo.data_anchor(payload);
+let handle = anchor.handle();
 ```
 
-The consumer calls `get`, `get_pinned`, or `get_into` as usual. Register the peers before the first `get`. A `get` to an owner that is not registered yet takes the chunked path.
+A reader runs `velo.get(handle)` or `velo.take(owned)` with `.bytes()`, `.pinned()` or `.write_into(writer)`, as over any transport. Register the peers before the first read. A read from an owner that is not registered on UCX yet takes the chunked path.
 
-If the only staging in a process is transparent (large messenger payloads), call `register_data_pinned` once at startup. The transparent stager never maps an arena, so without that call it never uses the RDMA path.
+`build` maps and registers the arena, so transparent staging (large messenger payloads) uses the RDMA path from the first send. `VeloBuilder::rdma_arena_bytes` sets the arena's size. A payload that the arena has no room for is staged on the heap and read chunked.
 
 ## Set the runtime environment
 
@@ -98,7 +100,7 @@ Velo reads the UCX variables from the environment. **The environment wins over t
 | `UCX_PROTO_INFO` | `y` | Prints the protocol table, with the device for each range. |
 | `UCX_LOG_LEVEL` | `debug` | Shows which memory domain opened. |
 | `UCX_IB_MLX5_DEVX` | `y` | Forces the DEVX memory domain open. See the failures table. |
-| `VELO_RDMA_RENDEZVOUS_DISABLE` | `1` | Turns the RDMA path off with no rebuild. |
+| `VELO_RDMA_RENDEZVOUS_DISABLE` | `1` | Turns the RDMA path off with no rebuild. The arena stays mapped. See [The kill switch](../concepts/rendezvous.md#the-kill-switch). |
 
 NOTE: No hardware run has used velo's build on `rc_mlx5` yet. All two-node results so far are on `rc_verbs` (see [RDMA performance](../operations/rdma-performance.md)). On `rc_mlx5`, do all steps in [Verify the lane](#verify-the-lane).
 
@@ -125,7 +127,7 @@ Do not set `UCX_PROTO_ENABLE=n`. It is a common workaround for protocol-v2 fault
 
 6. If the IB partition gives this node partial pkey membership (`0x7fff`), set `UCX_IB_PKEY` explicitly. `UCX_IB_PKEY=auto` needs full membership, and raw verbs works where UCX fails.
 
-Some systems ship a memlock limit of 8 MiB. With that limit, `ibv_reg_mr` fails at 32 MiB, and the first 64 MiB arena cannot map.
+Some systems ship a memlock limit of 8 MiB. With that limit, `ibv_reg_mr` fails at 32 MiB, and the default 64 MiB arena cannot map. Velo then warns at build and stages on the heap.
 
 ## Verify the lane
 
@@ -141,7 +143,7 @@ A correct transfer does not prove that RDMA ran. The chunked path also returns c
 
 2. Run with `UCX_PROTO_INFO=y`. Find the row `rendezvous zero-copy read from remote`. It must name the transport and device that you set, for example `rc_mlx5/mlx5_2:1`.
 
-3. Read `velo_rendezvous_rdma_path_total` on the consumer. The series `{path="rdma", reason="ok"}` must increase with each transfer. Any other reason names why the path was not used. See [Rendezvous and RDMA](../concepts/rendezvous.md#when-the-owner-answers-rdma).
+3. Read `velo_rendezvous_rdma_path_total` on the reader. The series `{path="rdma", reason="ok"}` must increase with each read. Any other reason names why the path was not used. See [Rendezvous and RDMA](../concepts/rendezvous.md#when-the-owner-answers-rdma).
 
 Do not use the system `ucx_info` to verify velo's build. The system UCX loads its transports as plugins and is a different library. On the same NIC, the system UCX can report `rc_mlx5` while velo's static build does not.
 
@@ -157,7 +159,7 @@ The current version is 2, from velo 0.15.0. Version 2 starts every frame header 
 
 ## Run the two-process example
 
-The example stages 8 MiB on an owner and pulls it on a consumer, with a TCP control plane and UCX beside it. The consumer exits non-zero if the transfer did not take the RDMA path.
+The example stages 8 MiB on an owner and reads it on a reader, with a TCP control plane and UCX beside it. The reader exits non-zero if the read did not take the RDMA path.
 
 On one host, over TCP, with UCX's software GET turned back on (velo leaves it off, see [No RDMA rendezvous over a TCP-only lane](../appendix/limitations.md#no-rdma-rendezvous-over-a-tcp-only-lane)):
 
@@ -183,7 +185,7 @@ On two nodes:
      ./examples/target/release/examples/rendezvous_rdma_two_proc --role owner --dir /shared/rv
    ```
 
-4. Start the consumer on node B, with the same variables and `--role consumer`.
+4. Start the reader on node B, with the same variables and `--role consumer`.
 5. Read the `velo_rendezvous_rdma_path_total` lines that both sides print at the end.
 
 Use `--size <bytes>` to change the payload. The two processes find each other through JSON files in `--dir`. On NFS, negative-dentry caching can delay that exchange by about 30 s. That delay is not a velo latency.
@@ -232,17 +234,16 @@ timeout 300 cargo test -p velo --features ucx,test-helpers --lib transports::ucx
 | `undefined symbol: __aarch64_ldclr4_sync` (aarch64) | The linker did not find the static `libgcc.a`. | Install the `libgcc-<version>-dev` package. |
 | `relocation R_AARCH64_ADR_PREL_PG_HI21 ... recompile with -fPIC` | A UCX built without `--with-pic` went into a shared object. | Use the vendored build, or rebuild the system UCX with `--with-pic`. |
 | `anonymous version tag cannot be combined with other version tags` | A cdylib added its own `--version-script`. rustc already supplies one. | Remove the extra script. rustc's script already hides every UCX symbol. |
-| Consumer reports `no_offer` | The owner was not registered on the consumer yet (first `get`), or UCX is not registered for the owner. | Register the peer before the first `get`. Make sure that the owner advertises a UCX address. |
-| Owner reports `no_offer` | The consumer sent no offer: it has no UCX, its kill switch is on, or this was the fallback acquire after a failed GET. | Read the consumer's own `path_total` reasons. |
+| Reader reports `no_offer` | The reader does not hold the owner and has no discovery to find it, or UCX is not registered for the owner. | Register the peer before the first read, or configure discovery. Make sure that the owner advertises a UCX address. |
+| Owner reports `no_offer` | The reader sent no offer: it has no UCX, its kill switch is on, its arena had no room, or UCX has no native GET to this owner. | Read the reader's own `path_total` reasons. |
 | Either side reports `kill_switch` | `VELO_RDMA_RENDEZVOUS_DISABLE` is set to an affirmative value, or `RdmaRendezvousConfig::enabled` is `false`. | Unset the variable and restart. |
-| `not_configured` | UCX was added with `add_transport`. | Use `add_ucx_transport`. |
-| Owner reports `draining` | The owner called `begin_drain`. It serves pulls of staged payloads chunked until it shuts down. | Nothing to do. This is expected during a shutdown. |
-| `pool_exhausted` on transparent sends | No arena is mapped. | Call `register_data_pinned` once at startup. |
-| `budget` | The registered-bytes budget is spent. | Raise `RdmaPoolConfig::registered_bytes_budget`, or set `arena_reclaim_after`. |
+| `not_configured` | UCX was added with `add_transport`, the arena size is zero, or the arena did not map. | Use `add_ucx_transport`. Read the build's warning for the arena, and check the memlock limit and `registered_bytes_budget`. |
+| Owner reports `draining` | The owner is shutting down. It answers attaches chunked until its rendezvous drain refuses them. | Nothing to do. This is expected during a shutdown. |
+| `pool_exhausted` | The arena had no room. | Raise `VeloBuilder::rdma_arena_bytes`, or drop anchors and release references sooner. |
 | `ibv_reg_mr` fails at 32 MiB | The memlock limit is 8 MiB. | Set `ulimit -l unlimited`, or grant `IPC_LOCK` in a container. |
 | Process abort: `rc_verbs_impl.h:104 Fatal: receive completion ... with error` | A GET used an unusable or stale rkey on InfiniBand. | Report it. The single-use rkey rule was broken, or the TCP-only test above ran on InfiniBand. |
 | Process abort on the owner, over TCP: `ucp_request.inl:356 Fatal: unexpected error: Endpoint timeout`, or `stubs.c:107 Assertion '0' failed` | A puller with software RMA on went away (shut down or crashed) in the middle of a GET. UCX 1.22 aborts while it sends the reply, or while it discards the endpoint that still holds replies. | Find the puller that sets `UCX_PROTO_EMULATION_ENABLE=y`, or that runs an older velo, and turn the emulation off. See [A puller that goes away can abort the owner over TCP](../development/rdma-design.md#a-puller-that-goes-away-can-abort-the-owner-over-tcp). |
-| `UCX ERROR No zero-copy protocol found for get into host from host`, and the consumer reports `get_failed`, then `no_native_get` | UCX has no native GET to that owner, as over a TCP-only lane. Velo does not use UCX's software GET. | None, if the lane is TCP. Otherwise check the lane, as in [Verify the lane](#verify-the-lane). See [No RDMA rendezvous over a TCP-only lane](../appendix/limitations.md#no-rdma-rendezvous-over-a-tcp-only-lane). |
+| `UCX ERROR No zero-copy protocol found for get into host from host`, and the reader reports `get_failed`, then `no_native_get` | UCX has no native GET to that owner, as over a TCP-only lane. Velo does not use UCX's software GET. | None, if the lane is TCP. Otherwise check the lane, as in [Verify the lane](#verify-the-lane). See [No RDMA rendezvous over a TCP-only lane](../appendix/limitations.md#no-rdma-rendezvous-over-a-tcp-only-lane). |
 | `ucp_ep.c:2222 UCX ERROR ep ... has already been closed` at teardown on InfiniBand | A double close during teardown. Assertions still pass. | None. This is known log noise. |
 | `register()` returns `InvalidEndpoint`, with the warning `ucx: rejecting peer blob: unsupported ucx blob version` | The peer runs a velo with a different UCX wire version. | Upgrade all UCX peers together. See [Version compatibility](#version-compatibility). |
 | `tcp_ep ... recv(-1) failed: Input/output error` on a peer | The endpoint idle reaper closed an endpoint. | None, if `ep_idle_timeout` is on. The node that logged this loses its Messages to the node that closed the endpoint, and, inferred, its pings, until keepalive fails its endpoint (about 20 s). See [Endpoint idle reaper](../concepts/rendezvous.md#endpoint-idle-reaper). |

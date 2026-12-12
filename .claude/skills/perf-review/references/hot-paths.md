@@ -46,8 +46,14 @@ A file that is not compiled (docs, CI, scripts) has no tier. Check for
 - `lib/velo/src/messenger/common/responses.rs`: `try_register_outcome`,
   `register_outcome`, `SlotArena`, `try_acquire`, `complete_outcome`.
 - `lib/velo/src/messenger/common/messages.rs`: `encode_active_message`.
-- `lib/velo/src/transports.rs`: `VeloBackend::send_message_on_lane`,
-  `instrument_transport_error_handler`, `finalize_send_outcome`.
+- `lib/velo/src/transports.rs`: `VeloBackend::try_send_routed`, `route_of`,
+  `instrument_transport_error_handler`, `finalize_send_outcome`. A send
+  copies its peer's route, and holds no lock on it while it calls the
+  transport (`no_transport_call_runs_under_the_route`). Without metrics an
+  admitted send allocates nothing
+  (`a_send_without_metrics_allocates_nothing`). With metrics it allocates
+  one counting handler
+  (`a_send_with_metrics_allocates_only_its_counting_handler`).
 - `lib/velo/src/transports/{tcp,quic}/transport.rs`:
   `send_message_on_lane`, `admit`. `transports/uds/transport.rs`:
   `send_message`, `admit`.
@@ -160,8 +166,8 @@ mux harnesses install them, so these are T1 when metrics are on.
 - `coalesce/mod.rs`: `EgressLog` and `EgressMetrics` take an `Instant::now`
   and one observe per frame. That cost is accepted in
   response-plane-performance.md, "Instrumentation cost".
-- The `distributed-tracing` span in `VeloBackend::send_message_on_lane` is
-  T1 when that feature is on.
+- The `distributed-tracing` span in `VeloBackend::try_send_routed` is T1
+  when that feature is on.
 
 ## Measured defaults: a change to one is a T1 change
 
@@ -177,6 +183,7 @@ mux harnesses install them, so these are T1 when metrics are on.
 | `DEFAULT_PEER_BYTE_BUDGET`, `DEFAULT_SLOT_BYTE_BUDGET` | `streaming/messenger_mux/flow_control/mod.rs` | guides/tune-batched-streaming.md, "Change the byte budgets" |
 | `GSO_SAFE_MAX_MTU` 6550, `DEFAULT_SERVER_ENDPOINTS`, UDP buffers | `transports/quic/transport/builder.rs` | operations/quic-performance.md |
 | `UcxConfig::spin_us` 20 | `transports/ucx/transport.rs` | operations/rdma-performance.md |
+| `RdmaPoolConfig::arena_bytes` 64 MiB | `rendezvous/rdma/arena.rs` | none. A transfer that does not fit goes chunked, and operations/rdma-performance.md times chunked against RDMA |
 | `DEFAULT_SENDER_CAPACITY` 1024 | `transports/nats/transport.rs` | none |
 
 ## Perf-sensitive dependencies

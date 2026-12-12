@@ -59,7 +59,11 @@
 //!   mapped and retryable, and once enqueued the id stops gating regardless.
 //! * **`get`** — dropping it abandons only the notification. The operation keeps
 //!   running and keeps the region's in-flight count raised, which is exactly
-//!   what stops the destination being unmapped underneath UCX.
+//!   what stops the destination being unmapped underneath UCX. The worker also
+//!   keeps the caller's hold on the destination, so the range is not reused
+//!   while UCX may still write it.
+//! * **`endpoint`** — dropping it can leave a new endpoint. It is kept like
+//!   an endpoint a GET made, and later uses take it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -68,11 +72,11 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use velo_ext::InstanceId;
 
-use super::worker::{Cmd, WorkerShared};
+use super::worker::{Cmd, RegionKeepalive, RmaGetCmd, WorkerShared};
 
 /// Largest packed rkey this side will accept.
 ///
-/// Bounds the copy and the pre-parse loop. Descriptors are velo-authored and a
+/// Bounds the copy and the pre-parse loop. Arena keys are velo-authored and a
 /// real packed rkey is tens of bytes even with several memory domains, so a blob
 /// past this size is malformed by definition.
 pub(crate) const MAX_PACKED_RKEY: usize = 1024;
@@ -147,6 +151,17 @@ pub(crate) enum RmaError {
     #[error("ucx: no native GET to this peer (software RMA is off)")]
     NoNativeGet,
 
+    /// The peer is not registered under the incarnation the read names: it
+    /// restarted, or this side has not seen its new address yet. Nothing was
+    /// posted.
+    #[error("ucx: {0} is not registered under the incarnation the read names")]
+    PeerChanged(InstanceId),
+
+    /// The endpoint an earlier segment of the read went over was closed or
+    /// replaced. Nothing was posted.
+    #[error("ucx: the endpoint to {0} changed after the read's first segment")]
+    EndpointChanged(InstanceId),
+
     /// The transport is shutting down; the operation was refused or abandoned.
     #[error("ucx transport shutting down")]
     ShuttingDown,
@@ -189,6 +204,15 @@ pub(crate) struct RmaGetRequest {
     pub local_offset: u64,
     /// Bytes to read. Zero completes successfully without touching UCX.
     pub len: u64,
+    /// The peer incarnation that granted the read. The worker refuses the
+    /// GET, before it unpacks the key, unless the peer is registered under
+    /// this incarnation and the endpoint was made for it.
+    pub incarnation: u64,
+    /// The endpoint every segment of the read goes over, as
+    /// [`RdmaEndpoint::endpoint`] answered it. The worker refuses the GET
+    /// unless that endpoint is still the peer's, and makes no endpoint for
+    /// it. `None` lets a read of one segment use or make the peer's endpoint.
+    pub endpoint: Option<u64>,
 }
 
 /// Submit-side state shared by every [`RdmaEndpoint`] clone of one transport.
@@ -272,11 +296,13 @@ impl RdmaEndpoint {
 
     /// Register `[ptr, ptr + len)` for RMA and pack a remote key for it.
     ///
-    /// The memory must stay allocated and un-freed until the matching
-    /// [`unmap_region`](Self::unmap_region) resolves (or the transport has shut
-    /// down): UCX holds the pages pinned and a peer holding the packed rkey can
-    /// read them at any time. The registration layer in `rendezvous::rdma` owns
-    /// that contract for callers outside this module; nothing here can enforce it.
+    /// The memory must stay allocated while UCX has it registered: a peer
+    /// holding the packed rkey can read it at any time. `keepalive` carries
+    /// that duty when it owns the memory. The progress thread holds it until
+    /// `ucp_mem_unmap` succeeds, at [`unmap_region`](Self::unmap_region) or at
+    /// teardown after the worker is destroyed, and leaks it if the unmap fails.
+    /// A caller whose keepalive does not own the memory must keep the memory
+    /// itself until the region is unmapped.
     ///
     /// **Cancellation rolls the registration back.** Dropping this future means
     /// no region exists under the id it was minting — the progress thread either
@@ -287,6 +313,7 @@ impl RdmaEndpoint {
         &self,
         ptr: usize,
         len: usize,
+        keepalive: super::worker::RegionKeepalive,
     ) -> Result<MappedRegion, RmaError> {
         if ptr == 0 || len == 0 || ptr.checked_add(len).is_none() {
             return Err(RmaError::OutOfRange);
@@ -301,6 +328,7 @@ impl RdmaEndpoint {
                 ptr,
                 len,
                 region_id,
+                keepalive,
                 reply: tx,
             })
             .await
@@ -370,12 +398,23 @@ impl RdmaEndpoint {
     ///
     /// Resolves when the GET has completed at *both* ends — `ucp_get_nbx`
     /// completion is authoritative for the remote side too, so no flush or
-    /// fence follows.
+    /// fence follows. A zero-length GET posts nothing.
+    ///
+    /// `hold` keeps the destination reserved, as `map_region`'s keepalive
+    /// keeps the memory. The worker lets it go before it answers, once UCX
+    /// can no longer write the destination: at once if nothing was posted,
+    /// when UCX completes the GET, or after the worker is destroyed. A
+    /// `ShuttingDown` answer can come before UCX is done, and the hold
+    /// outlives it.
     ///
     /// Dropping this future abandons the notification only. The transfer runs to
     /// completion and holds the destination region against unmapping until it
     /// does, which is what keeps UCX from writing into a deregistered range.
-    pub(crate) async fn get(&self, req: RmaGetRequest) -> Result<(), RmaError> {
+    pub(crate) async fn get(
+        &self,
+        req: RmaGetRequest,
+        hold: RegionKeepalive,
+    ) -> Result<(), RmaError> {
         let (_, mapped_len) = self
             .state
             .ranges
@@ -395,7 +434,34 @@ impl RdmaEndpoint {
             return Ok(());
         }
         validate_packed_rkey(&req.packed_rkey)?;
-        self.submit(|reply| Cmd::RmaGet { req, reply }).await
+        self.submit(|reply| Cmd::RmaGet(Box::new(RmaGetCmd { req, hold, reply })))
+            .await
+    }
+
+    /// The generation of the endpoint to `peer`, made now if there is none.
+    ///
+    /// A read with more than one segment asks for it before it posts any,
+    /// and names it in each segment's [`RmaGetRequest::endpoint`]. So its
+    /// segments can all be in flight at once, and none goes over an endpoint
+    /// that replaced this one. Refused with [`RmaError::PeerChanged`], and no
+    /// endpoint is made, when `peer` is registered under another incarnation.
+    pub(crate) async fn endpoint(
+        &self,
+        peer: InstanceId,
+        incarnation: u64,
+    ) -> Result<u64, RmaError> {
+        self.submit(|reply| Cmd::RmaEndpoint {
+            peer,
+            incarnation,
+            reply,
+        })
+        .await
+    }
+
+    /// This worker's incarnation, as its address publishes it. A restarted
+    /// worker has a new one.
+    pub(crate) fn incarnation(&self) -> u64 {
+        self.shared.incarnation
     }
 
     /// Regions the progress thread currently holds mapped.
@@ -569,11 +635,14 @@ pub(crate) fn validate_packed_rkey(packed: &[u8]) -> Result<(), RmaError> {
 /// ordinary `Err`, so no tcp-only test can reach the class (see
 /// `docs/src/operations/rdma-performance.md`).
 ///
-/// What keeps that unreachable is D3 — single-use rkeys plus revalidation at
-/// every acquire — not this function. Anything that lets an rkey outlive its
-/// op, a consumer-side rkey cache or an arena reclaimed under a live
-/// descriptor, removes the only guard there is, and this pre-parse is what
-/// stands between a bad descriptor and `ucs_fatal` after that.
+/// This function does not keep that unreachable. A reader uses an owner's
+/// arena key only for an attach answer that names the worker incarnation it
+/// keeps the key under (`rendezvous::reader::arena_cache`), and a GET whose
+/// incarnation is not the one registered for the peer is refused before UCX
+/// sees it. The owner's arena is one registration from build until teardown,
+/// and teardown destroys the UCX worker before it deregisters the arena. A
+/// change that lets a key outlive its registration removes that guard, and
+/// this pre-parse checks only the framing.
 pub(crate) fn preparse_packed_rkey(packed: &[u8]) -> Result<(), RmaError> {
     let bad = || RmaError::InvalidRkey;
 

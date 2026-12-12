@@ -112,10 +112,7 @@ impl FilesystemPeerDiscovery {
         &self,
         peer_info: &PeerInfo,
     ) -> Result<FilesystemRegistrationGuard> {
-        let instance_id = peer_info.instance_id();
-        let worker_address = peer_info.worker_address().clone();
-        self.register_instance_async(instance_id, worker_address)
-            .await
+        self.register_record(peer_info.clone()).await
     }
 
     /// Register an instance with an address.
@@ -126,6 +123,12 @@ impl FilesystemPeerDiscovery {
         instance_id: InstanceId,
         worker_address: WorkerAddress,
     ) -> Result<FilesystemRegistrationGuard> {
+        self.register_record(PeerInfo::new(instance_id, worker_address))
+            .await
+    }
+
+    async fn register_record(&self, peer_info: PeerInfo) -> Result<FilesystemRegistrationGuard> {
+        let instance_id = peer_info.instance_id();
         let _guard = self.write_mutex.lock().await;
 
         self.load_from_disk().await?;
@@ -146,19 +149,20 @@ impl FilesystemPeerDiscovery {
             }
 
             if let Some(existing_peer_info) = state.by_instance_id.get(&instance_id) {
-                if existing_peer_info.worker_address().checksum() == worker_address.checksum() {
+                if existing_peer_info.worker_address().checksum()
+                    == peer_info.worker_address().checksum()
+                {
                     anyhow::bail!("Instance {} is already registered", instance_id);
                 } else {
                     anyhow::bail!(
                         "Instance {} already registered with a different address (checksum mismatch: {} vs {})",
                         instance_id,
                         existing_peer_info.worker_address().checksum(),
-                        worker_address.checksum()
+                        peer_info.worker_address().checksum()
                     );
                 }
             }
 
-            let peer_info = PeerInfo::new(instance_id, worker_address);
             state.by_worker_id.insert(worker_id, instance_id);
             state.by_instance_id.insert(instance_id, peer_info);
         }
@@ -368,6 +372,8 @@ struct SerializedPeerInfo {
     worker_id: u64,
     worker_address: WorkerAddress,
     address_checksum: u64,
+    #[serde(default, skip_serializing_if = "velo_ext::PeerCapabilities::is_empty")]
+    capabilities: velo_ext::PeerCapabilities,
 }
 
 impl SerializedPeerInfo {
@@ -377,6 +383,7 @@ impl SerializedPeerInfo {
             worker_id: peer_info.worker_id().as_u64(),
             worker_address: peer_info.worker_address().clone(),
             address_checksum: peer_info.worker_address().checksum(),
+            capabilities: peer_info.capabilities().clone(),
         }
     }
 
@@ -384,7 +391,8 @@ impl SerializedPeerInfo {
         let uuid =
             uuid::Uuid::parse_str(&self.instance_id).context("Failed to parse instance_id")?;
         let instance_id = InstanceId::from(uuid);
-        Ok(PeerInfo::new(instance_id, self.worker_address.clone()))
+        Ok(PeerInfo::new(instance_id, self.worker_address.clone())
+            .with_capabilities(self.capabilities.clone()))
     }
 }
 
@@ -405,6 +413,41 @@ mod tests {
         let instance_id = InstanceId::new_v4();
         let worker_address = make_test_address(b"test-address");
         (instance_id, worker_address)
+    }
+
+    #[tokio::test]
+    async fn a_filesystem_registration_keeps_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.json");
+        let writer = FilesystemPeerDiscovery::new(&path).unwrap();
+        let (id, addr) = create_test_peer_info();
+        let caps: velo_ext::PeerCapabilities = ["velo.routed-fetch/1"].into_iter().collect();
+        let peer = PeerInfo::new(id, addr).with_capabilities(caps.clone());
+        let _guard = writer.register_peer_info(&peer).await.unwrap();
+
+        let reader = FilesystemPeerDiscovery::new(&path).unwrap();
+        let loaded = reader.discover_by_instance_id(id).await.unwrap();
+        assert_eq!(loaded.capabilities(), &caps);
+
+        // Also read a legacy file without the capabilities field.
+        let legacy_path = dir.path().join("legacy.json");
+        let legacy_id = InstanceId::new_v4();
+        let legacy_addr = make_test_address(b"legacy");
+        let legacy_json = serde_json::json!({
+            "peers": [{
+                "instance_id": legacy_id.to_string(),
+                "worker_id": legacy_id.worker_id().as_u64(),
+                "worker_address": legacy_addr,
+                "address_checksum": legacy_addr.checksum(),
+            }]
+        });
+        std::fs::write(&legacy_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let legacy_reader = FilesystemPeerDiscovery::new(&legacy_path).unwrap();
+        let legacy_loaded = legacy_reader
+            .discover_by_instance_id(legacy_id)
+            .await
+            .unwrap();
+        assert!(legacy_loaded.capabilities().is_empty());
     }
 
     #[tokio::test]

@@ -122,7 +122,7 @@ pub(crate) fn complete_peer_info(
         return messenger_peer;
     }
     match builder.build() {
-        Ok(merged) => PeerInfo::new(messenger_peer.instance_id(), merged),
+        Ok(merged) => messenger_peer.with_worker_address(merged),
         Err(e) => {
             tracing::warn!(
                 instance_id = %messenger_peer.instance_id(),
@@ -293,5 +293,15 @@ mod tests {
             complete_peer_info(messenger.clone(), colliding.as_ref()).worker_address(),
             messenger.worker_address()
         );
+    }
+
+    #[test]
+    fn completing_a_peer_record_keeps_its_capabilities() {
+        let caps: velo_ext::PeerCapabilities = ["velo.routed-fetch/1"].into_iter().collect();
+        let messenger =
+            PeerInfo::new(InstanceId::new_v4(), address(&["tcp"])).with_capabilities(caps.clone());
+        let stream = Recording::new("stream", address(&["stream"]), false);
+        let completed = complete_peer_info(messenger, stream.as_ref());
+        assert_eq!(completed.capabilities(), &caps);
     }
 }
