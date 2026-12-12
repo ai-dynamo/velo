@@ -295,30 +295,32 @@ impl MessengerMuxTransport {
         key: Option<u64>,
         route: Option<TransportRoute>,
     ) -> Result<(LaneReservation, TransportKey), TransportChoiceError> {
-        let (lanes, transport) = if let Some(route) = route {
+        let (lanes, transport, placement) = if let Some(route) = route {
             let backend = self.core.messenger.backend();
             backend.named_route(route)?;
+            let placement = self.core.ingress.placement(Some(route.origin));
             let target = peer
                 .and_then(|p| backend.try_translate_worker_id(p).ok())
                 .unwrap_or_else(|| backend.instance_id());
-            let key = backend.transport_key(route.origin);
+            let key = placement.ticket_key.get_or_init(|| {
+                crate::streaming::negotiation::mux_key(&backend.transport_key(route.origin))
+            });
             (
                 backend.lanes_on(target, route.origin),
-                crate::streaming::negotiation::mux_key(&key),
+                key.clone(),
+                placement,
             )
         } else {
             let lanes = peer.map_or_else(
                 || self.core.local_lanes(),
                 |peer| self.core.transport_lanes(peer),
             );
-            (lanes, self.key.clone())
+            (lanes, self.key.clone(), self.core.ingress.placement(None))
         };
-        let origin = route.map(|r| r.origin);
-        let placement = self.core.ingress.placement(origin);
         let mut reservation = placement
             .binds
             .reserve(peer, key, lanes, |peer, lane| placement.live(peer, lane));
-        reservation.route = origin;
+        reservation.route = route.map(|r| r.origin);
         Ok((reservation, transport))
     }
 
@@ -356,7 +358,7 @@ impl MessengerMuxTransport {
             return Ok((PeerLane::new(peer, lane), None));
         };
         let backend = self.core.messenger.backend();
-        let route = backend.transport_route(&transport.into())?;
+        let route = backend.transport_route(transport)?;
         let target = match backend.try_translate_worker_id(peer) {
             Ok(target) => target,
             // Keep the discovery future out of every ordinary stream open.

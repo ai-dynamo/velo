@@ -172,6 +172,8 @@ pub(crate) struct IngressRegistry {
 /// on the consumer. An idle lane on QUIC stays idle however busy TCP is.
 #[derive(Default)]
 pub(super) struct Placement {
+    /// All tickets on a named route carry the same qualified mux key.
+    pub(super) ticket_key: OnceLock<velo_ext::TransportKey>,
     pub(super) binds: LaneLoad,
     /// Live slots per lane, summed over every peer.
     ///

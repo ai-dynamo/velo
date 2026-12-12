@@ -1843,6 +1843,37 @@ async fn tcp_nodes() -> (crate::Velo, crate::Velo) {
     (a, b)
 }
 
+/// Repeated stream opens can share the ticket key. Resolving that name
+/// on a known peer should allocate only the sender's staging guard.
+#[tokio::test]
+async fn repeated_route_selection_reuses_the_transport_names() {
+    use crate::test_alloc::allocations_in;
+    use futures::FutureExt;
+
+    let (a, b) = tcp_nodes().await;
+    let mux = a
+        .inner
+        .anchor_manager
+        .mux_handle()
+        .unwrap()
+        .upgrade()
+        .unwrap();
+    let route = a.transport_route("tcp").unwrap();
+    let choose = || mux.choose_lane(None, None, Some(route)).unwrap();
+    let (_, key) = choose();
+    let name = crate::streaming::negotiation::mux_route(&key);
+    let resolve = || {
+        mux.sender_lane(b.instance_id().worker_id(), 0, name)
+            .now_or_never()
+            .unwrap()
+            .unwrap()
+    };
+    resolve();
+    let (_, bind_allocs) = allocations_in(choose);
+    let ((_, guard), open_allocs) = allocations_in(resolve);
+    assert_eq!((bind_allocs, open_allocs), (0, u64::from(guard.is_some())));
+}
+
 #[tokio::test]
 async fn naming_the_primary_keeps_its_own_batcher_and_slot_table() {
     let (a, b) = tcp_nodes().await;

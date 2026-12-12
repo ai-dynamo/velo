@@ -974,7 +974,7 @@ impl VeloBackend {
     /// The route for this node's transport `key`, to name on sends.
     pub(crate) fn transport_route(
         &self,
-        key: &TransportKey,
+        key: &str,
     ) -> Result<TransportRoute, TransportChoiceError> {
         self.index_of
             .get(key)
@@ -983,7 +983,7 @@ impl VeloBackend {
                 origin: *origin,
             })
             .ok_or_else(|| TransportChoiceError::NotInstalled {
-                transport: key.clone(),
+                transport: key.into(),
             })
     }
 

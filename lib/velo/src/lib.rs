@@ -1348,7 +1348,10 @@ impl Velo {
         &self,
         key: impl Into<TransportKey>,
     ) -> Result<TransportRoute, TransportChoiceError> {
-        self.inner.messenger.backend().transport_route(&key.into())
+        self.inner
+            .messenger
+            .backend()
+            .transport_route(key.into().as_str())
     }
 
     /// The transports `instance` is registered on, its primary first and then

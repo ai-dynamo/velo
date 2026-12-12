@@ -280,7 +280,7 @@ async fn the_named_budget_is_exact_at_the_named_transports_capacity() {
     let node = node(&["wide", "narrow"]).await;
     let backend = node.messenger.backend();
     let route = backend
-        .named_route(backend.transport_route(&"narrow".into()).unwrap())
+        .named_route(backend.transport_route("narrow").unwrap())
         .unwrap();
     let budget = node
         .messenger
@@ -387,7 +387,7 @@ async fn choice_errors_are_typed_and_send_nothing() {
     let backend = node.messenger.backend();
 
     assert_eq!(
-        backend.transport_route(&"quic".into()),
+        backend.transport_route("quic"),
         Err(TransportChoiceError::NotInstalled {
             transport: "quic".into()
         })
@@ -418,7 +418,7 @@ async fn choice_errors_are_typed_and_send_nothing() {
     );
 
     let other = node_with_id().await;
-    let foreign = other.backend().transport_route(&"wide".into()).unwrap();
+    let foreign = other.backend().transport_route("wide").unwrap();
     let error = node
         .messenger
         .am_send("sized")
@@ -486,7 +486,7 @@ async fn peer_transports_capacity_and_probe_read_the_named_transport() {
         backend.transport_keys(),
         vec!["wide".into(), "narrow".into()]
     );
-    let narrow = backend.transport_route(&"narrow".into()).unwrap();
+    let narrow = backend.transport_route("narrow").unwrap();
     assert_eq!(backend.route_capacity(node.peer, narrow), Ok(Some(NARROW)));
     backend
         .probe_peer(node.peer, narrow, Duration::from_secs(1))
@@ -514,7 +514,7 @@ async fn peer_transports_capacity_and_probe_read_the_named_transport() {
 
     let only_wide = node_only_wide().await;
     let backend = only_wide.messenger.backend();
-    let narrow = backend.transport_route(&"narrow".into()).unwrap();
+    let narrow = backend.transport_route("narrow").unwrap();
     assert_eq!(
         backend.peer_transports(only_wide.peer),
         Some(vec!["wide".into()])
@@ -547,7 +547,7 @@ async fn node_only_wide() -> Node {
 async fn a_re_registration_replaces_the_served_transports() {
     let node = node(&["wide", "narrow"]).await;
     let backend = node.messenger.backend();
-    let narrow = backend.transport_route(&"narrow".into()).unwrap();
+    let narrow = backend.transport_route("narrow").unwrap();
     assert!(
         backend
             .check_served(node.peer, Route::Named(narrow.origin))
@@ -1236,7 +1236,7 @@ async fn a_peer_removed_between_route_and_readiness_checks_keeps_its_error_type(
     let node = node(&["wide", "narrow"]).await;
     let peer = node.peer;
     let backend = node.messenger.backend();
-    let narrow = backend.transport_route(&"narrow".into()).unwrap();
+    let narrow = backend.transport_route("narrow").unwrap();
     let route = Route::Named(narrow.origin);
     backend.check_served(peer, route).unwrap();
     node.messenger.unregister_peer(peer);
@@ -1741,7 +1741,7 @@ async fn an_endpoint_named_like_a_capability_is_not_support() {
     let without_caps = PeerInfo::new(peer, info.worker_address().clone());
     sender.messenger.register_peer(without_caps).unwrap();
     let backend = sender.messenger.backend();
-    let origin = backend.transport_route(&"wide".into()).unwrap().origin;
+    let origin = backend.transport_route("wide").unwrap().origin;
     assert!(
         matches!(
             backend.check_named_stage(peer, origin, 4096, 64),
@@ -1766,7 +1766,7 @@ async fn an_endpoint_named_like_a_capability_is_not_support() {
 async fn a_record_without_a_capability_does_not_remove_it() {
     let n = node_routed(&["wide", "narrow"]).await;
     let backend = n.messenger.backend();
-    let origin = backend.transport_route(&"narrow".into()).unwrap().origin;
+    let origin = backend.transport_route("narrow").unwrap().origin;
     let bare = || PeerInfo::new(n.peer, address(&["wide", "narrow"]));
     assert!(backend.check_named_stage(n.peer, origin, 17, 16).is_ok());
 
@@ -1793,11 +1793,7 @@ async fn a_record_without_a_capability_does_not_remove_it() {
 async fn a_caller_sent_named_hello_never_reaches_the_stager() {
     let n = node_routed(&["wide", "narrow"]).await;
     refuse_to_stage(&n.messenger);
-    let route = n
-        .messenger
-        .backend()
-        .transport_route(&"narrow".into())
-        .unwrap();
+    let route = n.messenger.backend().transport_route("narrow").unwrap();
     let err = n
         .messenger
         .unary_streaming("_hello")
@@ -1838,7 +1834,7 @@ async fn send_message_refuses_a_named_hello_before_staging() {
     let origin = n
         .messenger
         .backend()
-        .transport_route(&"narrow".into())
+        .transport_route("narrow")
         .unwrap()
         .origin;
     let outcome = n.messenger.client().register_outcome().unwrap();
@@ -1960,7 +1956,7 @@ async fn send_message_refuses_to_stage_for_a_record_without_routed_fetch() {
     let origin = n
         .messenger
         .backend()
-        .transport_route(&"narrow".into())
+        .transport_route("narrow")
         .unwrap()
         .origin;
     let outcome = n.messenger.client().register_outcome().unwrap();

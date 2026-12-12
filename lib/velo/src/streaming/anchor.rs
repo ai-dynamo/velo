@@ -2477,6 +2477,14 @@ impl AnchorManager {
         let cancel_token = identity.entry.cancel_token.clone();
         identity.armed = false;
 
+        let transport = if mux_route(&ticket.streaming_transport_key).is_some()
+            && let Some(mux) = self.mux.get()
+        {
+            use crate::streaming::transport::FrameTransport;
+            mux.key()
+        } else {
+            ticket.streaming_transport_key.clone()
+        };
         // Build StreamSender: frame_tx from the transport (not a local registry
         // frame_tx). No local AnchorEntry is created for the remote anchor.
         let sender = crate::streaming::sender::StreamSender::new(
@@ -2495,11 +2503,7 @@ impl AnchorManager {
             },
             Duration::from_millis(ticket.heartbeat_interval_ms),
             self.metrics.clone(),
-            Some(if mux_route(&ticket.streaming_transport_key).is_some() {
-                crate::streaming::MESSENGER_MUX_KEY.into()
-            } else {
-                ticket.streaming_transport_key.clone()
-            }),
+            Some(transport),
         );
         self.record_streaming_operation(
             StreamingOp::Open,

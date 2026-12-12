@@ -1705,7 +1705,7 @@ async fn no_transport_call_runs_under_the_route() {
     assert!(probe.backend.set(Arc::downgrade(&backend)).is_ok());
     probe.peer.set(id).unwrap();
     backend.register_peer(peer.clone()).unwrap();
-    let route = backend.transport_route(&"probe".into()).unwrap();
+    let route = backend.transport_route("probe").unwrap();
     let origin = route.origin;
 
     for send_route in [
