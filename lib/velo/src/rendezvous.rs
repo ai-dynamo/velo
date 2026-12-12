@@ -831,34 +831,44 @@ impl RendezvousManager {
     ///
     /// A named transfer resolves the named transport key on this node. An
     /// unnamed transfer resolves the owner's current primary transport once
-    /// (discovering the worker first when discovery is configured) so the
-    /// attach and every chunk stay on that route. A frame with no payload
-    /// goes on it first and can leave it: see [`reader::route_lost`].
+    /// so the attach and every chunk stay on that route. Either discovers an
+    /// owner this node does not hold first, when discovery is configured, so
+    /// the RDMA offer can see the owner. A frame with no payload goes on the
+    /// route first and can leave it: see [`reader::route_lost`].
     pub(crate) async fn transfer_route(
         &self,
         worker: WorkerId,
         named: Option<&str>,
     ) -> Result<reader::TransferRoute> {
         let backend = Arc::clone(self.messenger()?.backend());
-        if let Some(key) = named {
-            let route = backend.transport_route(&velo_ext::TransportKey::from(key))?;
-            return Ok(reader::TransferRoute::named(route));
-        }
-        let instance = match backend.try_translate_worker_id(worker) {
-            Ok(instance) => instance,
-            Err(_) if backend.has_peer_discovery() => {
-                backend
-                    .resolve_peer(
-                        crate::transports::PeerKey::Worker(worker),
-                        None,
-                        crate::transports::LookupFor::Send,
-                    )
-                    .await?
-            }
-            Err(miss) => return Err(miss.into()),
+        let found = match backend.try_translate_worker_id(worker) {
+            Ok(instance) => Ok(instance),
+            Err(_) if backend.has_peer_discovery() => Ok(backend
+                .resolve_peer(
+                    crate::transports::PeerKey::Worker(worker),
+                    None,
+                    crate::transports::LookupFor::Send,
+                )
+                .await?),
+            Err(miss) => Err(miss),
         };
-        let route = backend.primary_route(instance)?;
+        // A named transfer to an owner nobody can find still goes: its
+        // attach reports the miss, as it always has.
+        if let Some(key) = named {
+            return self.named_route(key);
+        }
+        let route = backend.primary_route(found?)?;
         Ok(reader::TransferRoute::primary(route))
+    }
+
+    /// The route of a transfer that names its transport. It needs no lookup
+    /// of the owner.
+    pub(crate) fn named_route(&self, key: &str) -> Result<reader::TransferRoute> {
+        let route = self
+            .messenger()?
+            .backend()
+            .transport_route(&velo_ext::TransportKey::from(key))?;
+        Ok(reader::TransferRoute::named(route))
     }
 
     /// Backs [`Velo::alloc_pinned_writer`](crate::Velo::alloc_pinned_writer).

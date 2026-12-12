@@ -726,53 +726,67 @@ async fn an_attach_granted_as_the_drain_closes_gets_its_done_answered() {
     reader.shutdown(ShutdownPolicy::WaitForever).await;
 }
 
-/// An attach granted near the cutoff ends at the cutoff, so it does not
-/// hold the drain past it, and a read cannot start after the shutdown.
+/// An attach granted during a bounded shutdown ends at the cutoff, so it does
+/// not hold the drain past it, and a read cannot start after the shutdown.
 ///
 /// A reference that a send handed off, and that no reader takes, keeps the
-/// drain open until the cutoff. A read starts 600 ms into the 1 s budget,
-/// and needs longer than the 400 ms left.
+/// drain open until the cutoff. So the drain can end only at the cutoff. The
+/// read's first pull is held, so its attach is live at the cutoff. The
+/// store's clock moves past the cutoff. A sleep of 600 ms into a 1 s budget
+/// on the wall clock raced the cutoff: a host stalled for 400 ms refused the
+/// attach.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_attach_near_the_cutoff_does_not_hold_the_drain_past_it() {
-    const BUDGET: Duration = Duration::from_secs(1);
+    const BUDGET: Duration = Duration::from_secs(5);
     let (owner, reader) = pair(None).await;
     let unread = owner
         .data_anchor(pattern(1024))
         .hand_off_for_send(Duration::from_secs(60));
     let anchor = owner.data_anchor(pattern(CHUNK * 4));
     let handle = anchor.handle();
-    store(&owner).on_chunk(stall(300));
+    let pull = Gate::default();
+    store(&owner).on_chunk(pull.hook());
 
-    let shutdown = shut_down(&owner, ShutdownPolicy::Timeout(BUDGET));
-    tokio::time::sleep(BUDGET * 3 / 5).await;
+    let mut shutdown = shut_down(&owner, ShutdownPolicy::Timeout(BUDGET));
+    let store = store(&owner);
+    assert!(
+        wait_until(T, || store.cutoff().is_some()).await,
+        "a bounded shutdown sets a cutoff"
+    );
     let read = tokio::spawn({
         let reader = reader.clone();
         async move {
             reader
                 .get(handle)
-                .timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(8))
                 .bytes()
                 .await
         }
     });
     assert!(
-        wait_until(T, || store(&owner).chunk_requests() >= 1).await,
+        wait_until(T, || pull.reached()).await,
         "the read never pulled"
     );
-    let store = store(&owner);
-    let cutoff = store.cutoff().expect("a bounded shutdown sets a cutoff");
+    let cutoff = store.cutoff().unwrap();
     let wait = store.drain_wait(store.clock().now());
     assert_eq!((wait.attaches, wait.sent_refs), (1, 1));
     assert!(
         wait.next.is_some_and(|next| next <= cutoff),
         "the attach outlives the cutoff"
     );
-
-    let took = tokio::time::timeout(T, shutdown).await.unwrap().unwrap();
     assert!(
-        took < BUDGET + Duration::from_secs(1),
-        "the shutdown took {took:?}: an attach held it past its cutoff"
+        tokio::time::timeout(super::DRAIN_POLL * 3, &mut shutdown)
+            .await
+            .is_err(),
+        "the shutdown returned before its cutoff"
     );
+
+    store.clock().advance(BUDGET);
+    pull.open();
+    tokio::time::timeout(T, shutdown)
+        .await
+        .expect("the shutdown did not end at its cutoff")
+        .unwrap();
     let read = tokio::time::timeout(T, read).await.unwrap().unwrap();
     assert!(read.is_err(), "a read the cutoff cut short returned bytes");
     let late = tokio::time::timeout(

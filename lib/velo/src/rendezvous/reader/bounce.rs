@@ -203,7 +203,12 @@ impl Transfer {
             return self.read_chunks(grant, chunks, buffer, reply).await;
         };
         let len = chunks.len;
-        let Some(meta) = rdma.owner_meta(self.spec.handle, place.incarnation, place.arena) else {
+        let Some(meta) = rdma.owner_meta(
+            self.spec.handle,
+            place.incarnation,
+            place.arena,
+            &self.client.backend,
+        ) else {
             rdma.store.record_path(RdmaPathReason::DecodeError);
             return self.read_chunks(grant, chunks, buffer, reply).await;
         };

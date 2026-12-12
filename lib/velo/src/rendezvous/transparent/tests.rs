@@ -500,3 +500,91 @@ async fn a_stream_item_with_a_legacy_token_fails_its_stream() {
     assert_eq!(store.attach_requests(), 0);
     assert_eq!(store.ref_drop_requests(), 0);
 }
+
+/// A take's route lookup ends at the take's deadline, named or not. The
+/// lookup asks discovery for an owner this node does not hold, and the
+/// discovery here never answers. The take ends with `FetchTimedOut` at its
+/// deadline, as one that runs out at the owner does, and does not wait out
+/// the lookup's own 30 s bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_whose_lookup_never_answers_ends_at_its_deadline() {
+    struct SilentDiscovery;
+    impl crate::discovery::PeerDiscovery for SilentDiscovery {
+        fn discover_by_worker_id(
+            &self,
+            _: velo_ext::WorkerId,
+        ) -> futures::future::BoxFuture<'_, anyhow::Result<velo_ext::PeerInfo>> {
+            Box::pin(futures::future::pending())
+        }
+        fn discover_by_instance_id(
+            &self,
+            _: velo_ext::InstanceId,
+        ) -> futures::future::BoxFuture<'_, anyhow::Result<velo_ext::PeerInfo>> {
+            Box::pin(futures::future::pending())
+        }
+    }
+
+    let reader = node(Velo::builder().discovery(Arc::new(SilentDiscovery) as _)).await;
+    let resolver = resolver(&reader);
+    for route in [None, Some("tcp")] {
+        let handle = crate::DataHandle::new(
+            velo_ext::InstanceId::new_v4(),
+            crate::rendezvous::handle::new_anchor_id(),
+            STAGED as u64,
+        );
+        let owned = OwnedHandle::new(handle, crate::rendezvous::store::holds::new_hold_id());
+        let take = resolver.resolve(&owned.into_wire(), Some(Duration::from_millis(200)), route);
+        let error = tokio::time::timeout(T, take)
+            .await
+            .expect("the take ended by its own time limit")
+            .expect_err("no owner answered");
+        assert!(error.is::<FetchTimedOut>(), "{route:?}: {error:#}");
+    }
+}
+
+/// A take over `staged_payload_max` is refused with `PayloadTooLarge`
+/// before its route lookup, named or not, as a `get` over its `max_len` is.
+/// The token states the payload's length, so the refusal needs no lookup.
+/// The discovery here fails every lookup: a take that looked up the owner
+/// first would end with that failure, not with the error that names both
+/// sizes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_over_the_limit_is_refused_before_its_lookup() {
+    struct FailingDiscovery;
+    impl crate::discovery::PeerDiscovery for FailingDiscovery {
+        fn discover_by_worker_id(
+            &self,
+            _: velo_ext::WorkerId,
+        ) -> futures::future::BoxFuture<'_, anyhow::Result<velo_ext::PeerInfo>> {
+            Box::pin(async { Err(anyhow::anyhow!("discovery was asked")) })
+        }
+        fn discover_by_instance_id(
+            &self,
+            _: velo_ext::InstanceId,
+        ) -> futures::future::BoxFuture<'_, anyhow::Result<velo_ext::PeerInfo>> {
+            Box::pin(async { Err(anyhow::anyhow!("discovery was asked")) })
+        }
+    }
+
+    let reader = node(Velo::builder().discovery(Arc::new(FailingDiscovery) as _)).await;
+    // The limit `staged_payload_max` sets on the node's own resolver.
+    let resolver = resolver(&reader).with_limit(1024);
+    for route in [None, Some("tcp")] {
+        let handle = crate::DataHandle::new(
+            velo_ext::InstanceId::new_v4(),
+            crate::rendezvous::handle::new_anchor_id(),
+            STAGED as u64,
+        );
+        let owned = OwnedHandle::new(handle, crate::rendezvous::store::holds::new_hold_id());
+        let take = resolver.resolve(&owned.into_wire(), None, route);
+        let error = tokio::time::timeout(T, take)
+            .await
+            .expect("the take ended")
+            .expect_err("over staged_payload_max");
+        let refusal = error.downcast_ref::<crate::messenger::large_payload::PayloadTooLarge>();
+        assert!(
+            refusal.is_some_and(|r| r.len == STAGED as u64 && r.limit == 1024),
+            "{route:?}: {error:#}"
+        );
+    }
+}

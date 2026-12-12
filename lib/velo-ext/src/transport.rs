@@ -802,9 +802,10 @@ impl TransportAdapter {
     /// rejects. Both-stale — admitted *and* invisible to the drain — cannot
     /// happen.
     ///
-    /// A rejected message therefore blips the in-flight count up and back
-    /// down. That is harmless: `wait_for_drain` registers its wakeup before
-    /// re-checking, so the blip costs it one extra loop iteration.
+    /// A rejected message therefore moves the in-flight count up and back
+    /// down. That is harmless: the count comes back to zero only when no
+    /// other guard is held, and `wait_for_drain` returns at the first zero
+    /// after it begins.
     ///
     /// Synchronous by design — the inbound channel is unbounded, so the send
     /// never blocks, and callers on non-async threads (a ZMQ listener thread,

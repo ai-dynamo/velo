@@ -212,9 +212,26 @@ async fn take(
         route: None,
         armed: true,
     };
-    let route = manager
-        .transfer_route(handle.owner().worker_id(), named)
-        .await?;
+    // The token states the payload's length, so a payload over the limit is
+    // refused before the lookup, which can ask discovery. The reference is
+    // dropped on the named transport when the take names one.
+    if handle.len() > limit {
+        give_up.route = named.and_then(|key| manager.named_route(key).ok());
+        return Err(PayloadTooLarge {
+            len: handle.len(),
+            limit,
+        }
+        .into());
+    }
+    // The lookup can ask discovery, so it ends at the take's deadline, as a
+    // `get` does.
+    let lookup = manager.transfer_route(handle.owner().worker_id(), named);
+    let route = match deadline {
+        Some(at) => tokio::time::timeout_at(at, lookup)
+            .await
+            .map_err(|_| FetchTimedOut)??,
+        None => lookup.await?,
+    };
     give_up.route = Some(route);
     let mut lapsed = false;
     loop {

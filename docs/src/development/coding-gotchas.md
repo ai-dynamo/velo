@@ -60,6 +60,23 @@ again after the call that can change it.
   take every slot, start the send, register the peer again, then free the
   slots
   (`transports::choice::messenger_tests::a_queued_named_send_uses_the_current_routed_fetch_capability`).
+- Two timers due at the same instant fire in either order. A read and its
+  pull ran out at the read's limit together. When the pull's task ran first,
+  it skipped the done because the limit left no time, and answered
+  `Transport`. The caller got that answer, and the owner kept the attach for
+  its full timeout. Both sides must give the same answer, `TimedOut`, and the
+  cleanup must not depend on the time left. To test it, poll the caller only
+  after the transfer has ended
+  (`rendezvous::reader::tests::over_ucx::a_read_whose_transfer_ends_at_its_deadline_times_out_and_ends_its_attach`).
+- A late reply can add state for a peer that is gone. An attach answer came
+  after an unregister and put the owner's arena metadata back in the reader's
+  cache, where it stayed for the life of the process. The cache hears of an
+  unregister under the route's entry, so a check of the registration under
+  the cache's own entry takes the two locks in the other order and can
+  deadlock. Insert, then read the registration again, and remove the entry
+  if the peer is gone. Keep the answer only if the entry still holds what the
+  request named
+  (`rendezvous::reader::tests::over_ucx::an_attach_reply_after_peer_change_keeps_no_stale_arena`).
 - A list of due items is stale when each item is acted on. A sweep listed
   the expired leases, then reaped each. A renewal between the two moved the
   deadline and returned true, and the lease was reaped anyway. The hold
@@ -139,6 +156,14 @@ section, and take each later step from what it recorded.
   reserved row hides a real removal, and a replacement's row written before its
   member commit lets an old removal through, and an update then sees no
   members.
+- A rendezvous read's `Decision` keeps who ended the read in an atomic and
+  the destination under a lock. The transfer took the destination after the
+  caller had left, and sent an attach failure, with the destination, while
+  the caller left without it. Either way an unused writer was lost. Read the
+  state under the destination's lock before the transfer takes it, and end
+  the read in the state before the transfer answers, so the caller waits for
+  that answer
+  (`rendezvous::reader::tests::over_ucx::decision_keeps_the_unused_writer_when_attach_races_leave`).
 
 **Failure.** A `Members` ran `joined` and added the member in two critical
 sections. An update between them skipped the new member, whose reply held the

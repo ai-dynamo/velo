@@ -7,7 +7,9 @@
 //! when the reader names no incarnation, or another one. The reader keeps
 //! that metadata under the owner's worker incarnation, and uses it only for
 //! an answer that names the same incarnation. A register or an unregister
-//! of the owner drops its entry, so the owner is asked again.
+//! of the owner drops its entry, so the owner is asked again. An answer is
+//! kept only if the entry still holds the incarnation its attach named, so
+//! an answer older than a register, or than another answer, changes nothing.
 
 use dashmap::DashMap;
 use velo_ext::{InstanceId, PeerInfo};
@@ -44,9 +46,32 @@ impl ArenaCache {
     }
 
     /// Keep `meta` for `owner` under `incarnation`, in place of any other.
+    #[cfg(test)]
     pub(crate) fn put(&self, owner: InstanceId, incarnation: u64, meta: ArenaMeta) {
         self.entries
             .insert(owner, CachedArena { incarnation, meta });
+    }
+
+    /// Keep `meta` for `owner` under `incarnation`, if the entry still holds
+    /// `named`: the incarnation the attach named, or none. Otherwise a
+    /// register, an unregister, or another answer changed the entry after
+    /// the attach left, and this answer is older than that change.
+    pub(crate) fn put_if(
+        &self,
+        owner: InstanceId,
+        named: Option<u64>,
+        incarnation: u64,
+        meta: ArenaMeta,
+    ) {
+        match self.entries.entry(owner) {
+            dashmap::Entry::Occupied(mut entry) if Some(entry.get().incarnation) == named => {
+                entry.insert(CachedArena { incarnation, meta });
+            }
+            dashmap::Entry::Vacant(entry) if named.is_none() => {
+                entry.insert(CachedArena { incarnation, meta });
+            }
+            _ => {}
+        }
     }
 
     /// Drop what this instance holds for `owner`.

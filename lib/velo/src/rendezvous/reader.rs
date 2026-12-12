@@ -362,6 +362,25 @@ impl Decision {
         self.buffer.lock().take()
     }
 
+    /// The transfer fails the read before it took the destination: its
+    /// attach failed. It ends the read as a done would, so the caller waits
+    /// for this failure, which holds the destination, and does not leave
+    /// without it. `None` when the caller left first and takes it back.
+    fn answer_failure(&self, error: ReadError) -> Option<ReadFailure> {
+        self.submit().then(|| self.fail(error))
+    }
+
+    /// The transfer takes the destination after the grant. `None` once the
+    /// caller left: it takes the destination back. The state is read under
+    /// the destination's lock, so a caller that left first always finds it.
+    fn take_for_transfer(&self) -> Option<Buffer> {
+        let mut buffer = self.buffer.lock();
+        if self.left() {
+            return None;
+        }
+        buffer.take()
+    }
+
     /// A failure with the destination, if it is still here.
     fn fail(&self, error: ReadError) -> ReadFailure {
         match self.take_buffer() {
@@ -554,12 +573,14 @@ impl Transfer {
         let grant = match self.attach().await {
             Ok(grant) => grant,
             Err(error) => {
-                let _ = reply.send(Err(self.decision.fail(error)));
+                if let Some(failure) = self.decision.answer_failure(error) {
+                    let _ = reply.send(Err(failure));
+                }
                 return;
             }
         };
         // A caller that left before the grant took its destination back.
-        let Some(buffer) = self.decision.take_buffer() else {
+        let Some(buffer) = self.decision.take_for_transfer() else {
             self.end(&grant, ReadOutcome::Abandoned, None, false).await;
             return;
         };
@@ -660,9 +681,17 @@ impl Transfer {
             chunks::Stop::Left => {
                 self.end(grant, ReadOutcome::Abandoned, None, false).await;
             }
+            // A pull that failed at the read's limit leaves no time for the
+            // done's verdict. The caller hears `TimedOut` first, then the done
+            // ends the attach on the owner's time.
+            chunks::Stop::Failed(_) if self.out_of_time() => {
+                let error = ReadError::TimedOut(handle);
+                let _ = reply.send(Err(buffer.fail_written(error, handle.len()).await));
+                self.end(grant, ReadOutcome::Abandoned, None, false).await;
+            }
             chunks::Stop::Failed(cause) => {
                 let error = match self.end(grant, ReadOutcome::Abandoned, None, true).await {
-                    Some(Verdict::Alive) | None => ReadError::transport(handle, cause),
+                    Some(Verdict::Alive) | None => self.call_failed(cause),
                     Some(Verdict::Ended | Verdict::Unknown) => ReadError::AttachLapsed(handle),
                 };
                 let _ = reply.send(Err(buffer.fail_written(error, handle.len()).await));
@@ -694,7 +723,7 @@ impl Transfer {
             handle,
             rdma: self.offer.clone(),
             #[cfg(all(target_os = "linux", feature = "ucx"))]
-            cached_arena: self.rdma.as_ref().and_then(|rdma| rdma.cached(handle)),
+            cached_arena: self.rdma.as_ref().and_then(|rdma| rdma.cached()),
             #[cfg(not(all(target_os = "linux", feature = "ucx")))]
             cached_arena: None,
         };
@@ -745,10 +774,12 @@ impl Transfer {
             let left = deadline.saturating_duration_since(Instant::now());
             // The first attempt leaves half for the retry, and ends inside
             // the receipt window, so the retry finds the owner's verdict.
-            let timeout = if retry {
-                left
-            } else {
-                (window / 2).max(MIN_FIRST_DONE).min(left / 2)
+            // It always goes: when the read's limit has passed, it gets
+            // `MIN_FIRST_DONE`, so the owner still ends the attach.
+            let timeout = match (retry, (window / 2).max(MIN_FIRST_DONE).min(left / 2)) {
+                (true, _) => left,
+                (false, first) if first.is_zero() => MIN_FIRST_DONE,
+                (false, first) => first,
             };
             if timeout.is_zero() {
                 break;
@@ -856,6 +887,11 @@ impl Transfer {
             Some(limit) if caller_waits => at.min(limit),
             _ => at,
         }
+    }
+
+    /// Whether the read's limit has passed.
+    fn out_of_time(&self) -> bool {
+        self.deadline.is_some_and(|at| Instant::now() >= at)
     }
 
     /// The error for a failed call: `TimedOut` once the read's limit passed.

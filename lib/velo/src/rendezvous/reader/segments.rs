@@ -34,6 +34,7 @@ use crate::rendezvous::rdma::{
     BackendGet, Keepalive, PinnedBuf, RdmaBackend, RdmaError, RdmaRegistry, TransferHold,
 };
 use crate::rendezvous::store::DataStore;
+use crate::transports::VeloBackend;
 
 /// What reads an arena place: this instance's arena, the backend that posts
 /// the GETs, and the arena metadata of the owners.
@@ -41,6 +42,8 @@ pub(super) struct RdmaReader {
     pub(super) registry: Arc<RdmaRegistry>,
     pub(super) backend: Arc<dyn RdmaBackend>,
     cache: Arc<ArenaCache>,
+    /// The incarnation of the owner whose metadata the attach names.
+    named: Option<u64>,
     pub(super) store: Arc<DataStore>,
     segments: u64,
     /// Where a test arms a fault for the next GETs.
@@ -70,6 +73,7 @@ impl RdmaReader {
             registry: Arc::clone(&ctx.registry),
             backend,
             cache: Arc::clone(manager.arena_cache()),
+            named: manager.arena_cache().incarnation(handle.owner()),
             store: Arc::clone(manager.data_store()),
             segments,
             #[cfg(feature = "test-helpers")]
@@ -78,26 +82,35 @@ impl RdmaReader {
         (Some(offer), Some(reader))
     }
 
-    /// The incarnation of `handle`'s owner whose arena metadata this
-    /// instance holds.
-    pub(super) fn cached(&self, handle: DataHandle) -> Option<u64> {
-        self.cache.incarnation(handle.owner())
+    /// The incarnation of the owner whose arena metadata this instance
+    /// holds, to name in the attach.
+    pub(super) fn cached(&self) -> Option<u64> {
+        self.named
     }
 
     /// The arena metadata of `handle`'s owner at `incarnation`: the one its
-    /// answer sent, which the cache keeps, or the cached one. `None` when
-    /// neither exists or the memory is not host memory, and the read goes by
-    /// chunks.
+    /// answer sent, or the cached one. The cache keeps an answer's metadata
+    /// only while the entry the attach named is current, and only while
+    /// `peers` holds the owner. `None` when neither exists or the memory is
+    /// not host memory, and the read goes by chunks.
     pub(super) fn owner_meta(
         &self,
         handle: DataHandle,
         incarnation: u64,
         sent: Option<ArenaMeta>,
+        peers: &VeloBackend,
     ) -> Option<ArenaMeta> {
         let owner = handle.owner();
         let meta = match sent {
             Some(meta) => {
-                self.cache.put(owner, incarnation, meta.clone());
+                self.cache
+                    .put_if(owner, self.named, incarnation, meta.clone());
+                // An unregister while the attach was out forgot the owner
+                // before this put. Read the registration again after it, so
+                // the entry goes with the peer.
+                if !peers.is_registered(owner) {
+                    self.cache.forget(owner);
+                }
                 Some(meta)
             }
             None => self.cache.get(owner, incarnation),
@@ -267,7 +280,9 @@ impl Transfer {
         };
         let handle = self.spec.handle;
         let owner = handle.owner();
-        let Some(meta) = rdma.owner_meta(handle, place.incarnation, place.arena) else {
+        let Some(meta) =
+            rdma.owner_meta(handle, place.incarnation, place.arena, &self.client.backend)
+        else {
             rdma.store.record_path(RdmaPathReason::DecodeError);
             return self.read_chunks(grant, chunks, buffer, reply).await;
         };
@@ -432,6 +447,15 @@ impl Transfer {
     pub(super) async fn confirm(&self, grant: &AttachGrant, buffer: Buffer, reply: Reply) {
         let handle = self.spec.handle;
         if !self.decision.submit() {
+            self.end(grant, ReadOutcome::Abandoned, None, false).await;
+            return;
+        }
+        // The GETs ended at or after the read's limit, so no time is left
+        // for the done's verdict. The caller hears `TimedOut` and keeps a
+        // take's reference: the done abandons the attach on the owner's time.
+        if self.out_of_time() {
+            let error = ReadError::TimedOut(handle);
+            let _ = reply.send(Err(buffer.fail_written(error, handle.len()).await));
             self.end(grant, ReadOutcome::Abandoned, None, false).await;
             return;
         }

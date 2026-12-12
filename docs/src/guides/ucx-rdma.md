@@ -234,7 +234,7 @@ timeout 300 cargo test -p velo --features ucx,test-helpers --lib transports::ucx
 | `undefined symbol: __aarch64_ldclr4_sync` (aarch64) | The linker did not find the static `libgcc.a`. | Install the `libgcc-<version>-dev` package. |
 | `relocation R_AARCH64_ADR_PREL_PG_HI21 ... recompile with -fPIC` | A UCX built without `--with-pic` went into a shared object. | Use the vendored build, or rebuild the system UCX with `--with-pic`. |
 | `anonymous version tag cannot be combined with other version tags` | A cdylib added its own `--version-script`. rustc already supplies one. | Remove the extra script. rustc's script already hides every UCX symbol. |
-| Reader reports `no_offer` | The owner was not registered on the reader yet (first read), or UCX is not registered for the owner. | Register the peer before the first read. Make sure that the owner advertises a UCX address. |
+| Reader reports `no_offer` | The reader does not hold the owner and has no discovery to find it, or UCX is not registered for the owner. | Register the peer before the first read, or configure discovery. Make sure that the owner advertises a UCX address. |
 | Owner reports `no_offer` | The reader sent no offer: it has no UCX, its kill switch is on, its arena had no room, or UCX has no native GET to this owner. | Read the reader's own `path_total` reasons. |
 | Either side reports `kill_switch` | `VELO_RDMA_RENDEZVOUS_DISABLE` is set to an affirmative value, or `RdmaRendezvousConfig::enabled` is `false`. | Unset the variable and restart. |
 | `not_configured` | UCX was added with `add_transport`, the arena size is zero, or the arena did not map. | Use `add_ucx_transport`. Read the build's warning for the arena, and check the memlock limit and `registered_bytes_budget`. |
