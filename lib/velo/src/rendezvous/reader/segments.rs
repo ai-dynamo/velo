@@ -26,7 +26,6 @@ use super::{
 };
 use crate::observability::RdmaPathReason;
 use crate::rendezvous::RendezvousManager;
-use crate::rendezvous::handle::DataHandle;
 use crate::rendezvous::protocol::{
     ArenaMeta, AttachGrant, MemType, RdmaOffer, ReadOutcome, Verdict,
 };
@@ -41,6 +40,8 @@ pub(super) struct RdmaReader {
     registry: Arc<RdmaRegistry>,
     backend: Arc<dyn RdmaBackend>,
     cache: Arc<ArenaCache>,
+    /// The incarnation of the owner whose metadata the attach names.
+    named: Option<u64>,
     store: Arc<DataStore>,
     segments: u64,
     /// Where a test arms a fault for the next GETs.
@@ -70,6 +71,7 @@ impl RdmaReader {
             registry: Arc::clone(&ctx.registry),
             backend,
             cache: Arc::clone(manager.arena_cache()),
+            named: manager.arena_cache().incarnation(handle.owner()),
             store: Arc::clone(manager.data_store()),
             segments,
             #[cfg(feature = "test-helpers")]
@@ -78,10 +80,10 @@ impl RdmaReader {
         (Some(offer), Some(reader))
     }
 
-    /// The incarnation of `handle`'s owner whose arena metadata this
-    /// instance holds.
-    pub(super) fn cached(&self, handle: DataHandle) -> Option<u64> {
-        self.cache.incarnation(handle.owner())
+    /// The incarnation of the owner whose arena metadata this instance
+    /// holds, to name in the attach.
+    pub(super) fn cached(&self) -> Option<u64> {
+        self.named
     }
 
     /// Apply a transfer fault a test armed: fail the GETs without posting
@@ -223,7 +225,14 @@ impl Transfer {
         let owner = handle.owner();
         let meta = match place.arena {
             Some(meta) => {
-                rdma.cache.put(owner, place.incarnation, meta.clone());
+                rdma.cache
+                    .put_if(owner, rdma.named, place.incarnation, meta.clone());
+                // An unregister while the attach was out forgot the owner
+                // before this put. Read the registration again after it, so
+                // the entry goes with the peer.
+                if !self.client.backend.is_registered(owner) {
+                    rdma.cache.forget(owner);
+                }
                 Some(meta)
             }
             None => rdma.cache.get(owner, place.incarnation),

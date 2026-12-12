@@ -68,6 +68,15 @@ again after the call that can change it.
   cleanup must not depend on the time left. To test it, poll the caller only
   after the transfer has ended
   (`rendezvous::reader::tests::over_ucx::a_read_whose_transfer_ends_at_its_deadline_times_out_and_ends_its_attach`).
+- A late reply can add state for a peer that is gone. An attach answer came
+  after an unregister and put the owner's arena metadata back in the reader's
+  cache, where it stayed for the life of the process. The cache hears of an
+  unregister under the route's entry, so a check of the registration under
+  the cache's own entry takes the two locks in the other order and can
+  deadlock. Insert, then read the registration again, and remove the entry
+  if the peer is gone. Keep the answer only if the entry still holds what the
+  request named
+  (`rendezvous::reader::tests::over_ucx::an_attach_reply_after_peer_change_keeps_no_stale_arena`).
 - A list of due items is stale when each item is acted on. A sweep listed
   the expired leases, then reaped each. A renewal between the two moved the
   deadline and returned true, and the lease was reaped anyway. The hold

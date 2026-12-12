@@ -3308,4 +3308,76 @@ mod over_ucx {
             store.dones()
         );
     }
+
+    /// An attach answer that arrives after the owner changed keeps nothing
+    /// stale in the arena cache. After an unregister it leaves no entry: an
+    /// owner that restarts comes back under a new id, so such an entry would
+    /// stay for the life of the process. After a register of a new worker,
+    /// an older answer does not replace the newer incarnation's metadata.
+    /// The answer is kept only if the entry still holds what the attach
+    /// named, and the registration is read again after the insert.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_attach_reply_after_peer_change_keeps_no_stale_arena() {
+        let owner = split_node(tcp_transport(), ucx_transport(), None).await;
+        let reader = split_node(tcp_transport(), ucx_transport(), None).await;
+        let pair = Pair::connect(owner, reader);
+        let owner_id = pair.owner.instance_id();
+        let (handle, _, meta) = pair.stage_pinned_at(&pattern(64 << 10));
+
+        let (held, held2) = (Blocker::default(), Blocker::default());
+        pair.store().on_attach_request({
+            let (held, held2) = (held.clone(), held2.clone());
+            let seen = AtomicUsize::new(0);
+            move |_| match seen.fetch_add(1, Ordering::SeqCst) {
+                0 => held.wait(),
+                1 => held2.wait(),
+                _ => {}
+            }
+        });
+
+        // 1. Unregister while `_rv_attach` is in flight: the late reply must
+        //    not leave an entry in `ArenaCache` for an unregistered peer.
+        let read = pair.spawn_read(handle, Destination::Heap).await;
+        assert!(
+            wait_until(T, || pair.store().attach_requests() == 1).await,
+            "the attach did not reach the owner"
+        );
+        pair.reader.unregister_peer(owner_id);
+        assert_eq!(pair.cache().incarnation(owner_id), None);
+        held.open();
+        let result = read.await.expect("the read task");
+        assert!(
+            result.is_err(),
+            "read succeeded after unregister: {result:?}"
+        );
+        let after_unregister = pair.cache().incarnation(owner_id);
+
+        // 2. Re-register with a new worker incarnation while an older
+        //    incarnation's `_rv_attach` is in flight: the stale reply must not
+        //    clobber the newer incarnation's cached arena.
+        pair.reader.register_peer(pair.owner.peer_info()).unwrap();
+        let stale_read = pair.spawn_read(handle, Destination::Heap).await;
+        assert!(
+            wait_until(T, || pair.store().attach_requests() == 2).await,
+            "the second attach did not reach the owner"
+        );
+        let replacement = split_node(tcp_transport(), ucx_transport(), None).await;
+        let new_inc = registry_of(&replacement).incarnation();
+        assert_ne!(new_inc, pair.owner_incarnation());
+        let restarted =
+            velo_ext::PeerInfo::new(owner_id, replacement.peer_info().worker_address().clone())
+                .with_capabilities(replacement.peer_info().capabilities().clone());
+        pair.reader.register_peer(restarted).unwrap();
+        pair.cache().put(owner_id, new_inc, meta);
+        assert_eq!(pair.cache().incarnation(owner_id), Some(new_inc));
+        held2.open();
+        let _ = stale_read.await.expect("the stale read task");
+        let after_reregister = pair.cache().incarnation(owner_id);
+
+        assert!(
+            after_unregister.is_none() && after_reregister == Some(new_inc),
+            "after_unregister={after_unregister:?} (expected None), \
+             after_reregister={after_reregister:?} (expected Some({new_inc}))"
+        );
+    }
 }

@@ -793,7 +793,7 @@ impl Transfer {
             handle,
             rdma: self.offer.clone(),
             #[cfg(all(target_os = "linux", feature = "ucx"))]
-            cached_arena: self.rdma.as_ref().and_then(|rdma| rdma.cached(handle)),
+            cached_arena: self.rdma.as_ref().and_then(|rdma| rdma.cached()),
             #[cfg(not(all(target_os = "linux", feature = "ucx")))]
             cached_arena: None,
         };
