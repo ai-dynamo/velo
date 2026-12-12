@@ -133,6 +133,15 @@ Test: `rendezvous::owner_release_tests::the_owner_drop_and_the_last_done_togethe
 **Rule.** When two pieces of state must agree, change both in one critical
 section, and take each later step from what it recorded.
 
+- Number mux opens under the slot table lock. Keep that number with
+  each credit grant until admission. A fresh batcher can reuse the
+  entire slot id while the grant waits. The new stream inherited old
+  credit and a failed send could end it. Tickets can open in any order,
+  so comparing their session numbers cannot tell which stream is new. In
+  `a_late_credit_failure_leaves_the_replacement_stream_open`
+  (`lib/velo/src/streaming/messenger_mux/ingress/tests.rs`), collect the
+  grant, open the same slot in a new epoch, then fail the old send and
+  read the replacement's next item.
 - The per-stream transport's peer table follows the backend's routes. Change
   it, and tell the `PeerTableObserver`, under the peer's `primary_transport`
   entry, which is safe because an observer must not block or call back into
