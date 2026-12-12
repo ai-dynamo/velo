@@ -158,6 +158,37 @@ mod native {
     }
 
     #[tokio::test]
+    #[ignore = "needs libnixl_capi.so and the UCX plugin"]
+    async fn a_failed_ucx_backend_warns_how_to_enable_cuda() {
+        if !in_child(
+            "native::a_failed_ucx_backend_warns_how_to_enable_cuda",
+            |cmd| {
+                // Fail even on a CPU host, where NIXL skips its CUDA check.
+                cmd.env("UCX_TLS", "no_such_transport");
+            },
+        ) {
+            return;
+        }
+        let log = tempfile::NamedTempFile::new().unwrap();
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .init();
+        let node = Node::build(Some(ARENA)).await;
+        assert_eq!(node.velo.rdma_registered_bytes(), 0);
+        let logs = std::fs::read_to_string(log.path()).unwrap();
+        let warning = logs
+            .lines()
+            .find(|line| line.contains("nixl: create_backend(UCX) returned "))
+            .unwrap_or_else(|| panic!("missing backend warning in {logs}"));
+        assert!(
+            warning.contains("UCX_TLS") && warning.contains("cuda_copy"),
+            "{warning}"
+        );
+        node.stop().await;
+    }
+
+    #[tokio::test]
     async fn an_explicit_missing_prefix_disables_the_arena_even_with_a_system_install() {
         let empty = tempfile::tempdir().unwrap();
         if !in_child(

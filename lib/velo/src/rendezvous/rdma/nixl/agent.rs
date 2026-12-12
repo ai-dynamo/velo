@@ -25,6 +25,29 @@ fn check(operation: &str, status: c_int) -> Result<(), RdmaError> {
     }
 }
 
+fn with_tls_hint(mut error: RdmaError, tls: Option<&str>) -> RdmaError {
+    let (RdmaError::Backend(message), Some(tls)) = (&mut error, tls) else {
+        return error;
+    };
+    // Match NIXL 1.6.0's tlsEnablesCudaSupport. The status alone cannot
+    // tell us whether this host has a GPU or why the plugin failed.
+    let excluded = tls.strip_prefix('^');
+    let names_cuda = excluded
+        .unwrap_or(tls)
+        .split(',')
+        .any(|name| matches!(name, "cuda" | "cuda_copy" | r"\cuda_copy" | "all"));
+    match (excluded.is_some(), names_cuda) {
+        (false, false) => {
+            message.push_str(". On NVIDIA GPU hosts, add cuda_copy to UCX_TLS or unset UCX_TLS")
+        }
+        (true, true) => message.push_str(
+            ". On NVIDIA GPU hosts, remove CUDA exclusions from UCX_TLS or unset UCX_TLS",
+        ),
+        _ => {}
+    }
+    error
+}
+
 /// A descriptor list, parameter list or backend wrapper. The agent owns
 /// the backend itself.
 struct Handle {
@@ -143,7 +166,8 @@ impl Agent {
             )?;
             Handle::new("create_backend(UCX)", api.destroy_backend, |out| {
                 (api.create_backend)(raw, c"UCX".as_ptr(), params.raw, out)
-            })?;
+            })
+            .map_err(|error| with_tls_hint(error, std::env::var("UCX_TLS").ok().as_deref()))?;
         }
         Ok(agent)
     }
@@ -335,6 +359,38 @@ impl Drop for Agent {
                 std::mem::forget(reg.pages);
                 tracing::error!("nixl: teardown failed, keeping the registered arena mapped");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cuda_hint_follows_nixls_ucx_tls_check() {
+        let error = RdmaError::Backend("nixl: create_backend(UCX) returned -2".into());
+        for tls in [
+            None,
+            Some("all"),
+            Some("tcp,cuda"),
+            Some("rc,cuda_copy,self"),
+            Some(r"\cuda_copy,tcp"),
+            Some("^sm,self"),
+            Some("^cuda_ipc"),
+        ] {
+            assert_eq!(with_tls_hint(error.clone(), tls), error, "{tls:?}");
+        }
+        for tls in ["tcp", "rc_mlx5,ud_mlx5,self", "cuda_ipc", "cuda_copy_extra"] {
+            let hint = with_tls_hint(error.clone(), Some(tls)).to_string();
+            assert!(hint.contains("add cuda_copy to UCX_TLS"), "{tls}: {hint}");
+        }
+        for tls in ["^cuda", "^sm,cuda_copy", "^all"] {
+            let hint = with_tls_hint(error.clone(), Some(tls)).to_string();
+            assert!(
+                hint.contains("remove") && hint.contains("UCX_TLS"),
+                "{tls}: {hint}"
+            );
         }
     }
 }

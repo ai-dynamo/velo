@@ -45,10 +45,12 @@ If a library or a symbol is missing, the C API is a stub, or the plugin cannot r
 
 ## Set `UCX_TLS` on a GPU host
 
-NIXL 1.6.0 checks `UCX_TLS` when it creates its UCX backend. On a host with an NVIDIA GPU, it refuses a list that names neither `cuda_copy`, `cuda` nor `all`. It looks for the GPU on the PCI bus, so an empty `CUDA_VISIBLE_DEVICES` does not help. Velo then warns and serves chunks.
+NIXL 1.6.0 [checks `UCX_TLS`](https://github.com/ai-dynamo/nixl/blob/v1.6.0/src/plugins/ucx/config.cpp) when it creates its UCX backend. On a host with an NVIDIA GPU, an explicit list must include `cuda_copy`, `\cuda_copy`, `cuda` or `all`. NIXL looks for the GPU on the PCI bus, so an empty `CUDA_VISIBLE_DEVICES` does not help.
+
+If backend creation fails and `UCX_TLS` blocks CUDA, Velo includes a fix in the warning and serves chunks. The status code alone cannot tell Velo why the backend failed. Check the NIXL log for the cause.
 
 - Add `cuda_copy` to a list from the [UCX guide](ucx-rdma.md#set-the-runtime-environment), for example `rc_mlx5,ud_mlx5,self,cuda_copy`.
-- Or exclude transports with a list that starts with `^`, such as `^sm,self`. NIXL accepts it unless it excludes CUDA.
+- Or exclude transports with a list that starts with `^`, such as `^sm,self`. Keep all four names above out of that list.
 
 ## Build a host-only runtime when needed
 
