@@ -296,6 +296,7 @@ pub(crate) fn cancel_all_senders(
         };
         crate::streaming::control::request_sender_cancel(
             *handle,
+            None,
             local_worker,
             sender_registry,
             messenger,

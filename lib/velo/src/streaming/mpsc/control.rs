@@ -382,6 +382,7 @@ pub(crate) fn mpsc_anchor_attach_handler(manager: Weak<AnchorManager>) -> crate:
                     &req.supported_transport_keys,
                     sender,
                     req.lane_key,
+                    None,
                 );
                 let bound = match selection {
                     Ok(selection) => selection.bind(local_id, routing_session_id).await,

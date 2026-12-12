@@ -550,7 +550,7 @@ impl ByteBudget {
 
 /// A byte budget that several slot tables reserve from at once.
 ///
-/// One per peer on the receive side, held by every (peer, lane) table of that
+/// One per peer on the receive side, held by every (peer, route, lane) table of that
 /// peer, so the peer's bound is the configured `peer_byte_budget` whatever lane
 /// count either side keeps and whenever each table was made. A share per table
 /// sized from this node's lane count could not hold that bound: the sender

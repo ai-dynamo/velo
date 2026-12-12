@@ -170,7 +170,7 @@ impl Batcher {
             // record keeps its place in the peer's send order, then send it
             // alone and let the messenger stage it through rendezvous.
             self.flush().await;
-            self.send_singleton(index, bytes, terminal).await;
+            self.send_singleton(index, bytes, terminal, needed).await;
             return;
         }
         if !self.fits(needed, records) {
@@ -180,7 +180,7 @@ impl Batcher {
                 // The refreshed eager budget shrank. Refund the empty batch's
                 // sequence before the singleton reserves the next one.
                 self.flush().await;
-                self.send_singleton(index, bytes, terminal).await;
+                self.send_singleton(index, bytes, terminal, needed).await;
                 return;
             }
         }
@@ -242,7 +242,19 @@ impl Batcher {
 
     /// Send one record alone, over the eager budget and therefore through
     /// rendezvous, and fence its slot until the admission resolves.
-    async fn send_singleton(&mut self, index: u32, bytes: Vec<u8>, terminal: bool) {
+    async fn send_singleton(&mut self, index: u32, bytes: Vec<u8>, terminal: bool, needed: usize) {
+        // Refuse just this slot before reserving a batch sequence. A failed
+        // admission would otherwise end every stream sharing the batcher.
+        let (bytes, terminal) = if !terminal
+            && let Some(error) = self
+                .writer
+                .staged_refusal(BATCH_HEADER_LEN.saturating_add(needed))
+        {
+            let frame = crate::StreamFrame::<()>::TransportError(error.to_string());
+            (rmp_serde::to_vec(&frame).expect("string frame"), true)
+        } else {
+            (bytes, terminal)
+        };
         let class = if terminal {
             CreditClass::Terminal
         } else {

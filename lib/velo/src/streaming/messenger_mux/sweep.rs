@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The credit-return and eviction sweep task, and the per-(peer, lane) floor on
+//! The credit-return and eviction sweep task, and the per-(peer, route, lane) floor on
 //! the doorbell-driven visits it answers.
 //!
 //! Split out of the transport module because it reaches [`MuxCore`] through
@@ -27,19 +27,19 @@ use super::{MuxCore, PeerLane};
 /// is a poor way to answer a misconfiguration.
 const MAX_DRAIN_VISIT_FLOOR: Duration = Duration::from_secs(3600);
 
-/// One (peer, lane)'s doorbell state.
+/// One (peer, route, lane)'s doorbell state.
 struct PeerVisits {
-    /// When the doorbell last walked this (peer, lane).
+    /// When the doorbell last walked this (peer, route, lane).
     last: tokio::time::Instant,
     /// Whether a deferred walk for it is already queued.
     ///
-    /// Exactly one entry per (peer, lane) is ever in the queue, and this is what says
+    /// Exactly one entry per (peer, route, lane) is ever in the queue, and this is what says
     /// so. See [`DrainVisits`] for what a second one costs.
     queued: bool,
 }
 
-/// The per-(peer, lane) floor on doorbell-driven visits, and the queue it
-/// defers into. "Peer" below means one (peer, lane): each lane has its own
+/// The per-(peer, route, lane) floor on doorbell-driven visits, and the queue it
+/// defers into. "Peer" below means one (peer, route, lane): each lane has its own
 /// table, dirty set and wake, so each is floored on its own.
 ///
 /// Coalescing alone leaves the visit rate a property of the traffic: a visit
@@ -64,7 +64,7 @@ struct PeerVisits {
 /// saw 59 floor-spaced walks continue after the traffic had provably stopped.
 pub(super) struct DrainVisits {
     floor: Duration,
-    /// Keyed by (peer, lane): each lane has its own table, dirty set and wake.
+    /// Keyed by (peer, route, lane): each lane has its own table, dirty set and wake.
     peers: HashMap<PeerLane, PeerVisits>,
     /// Deferred walks, ordered by when they come due, at most one per key.
     deferred: BinaryHeap<Reverse<(tokio::time::Instant, PeerLane)>>,

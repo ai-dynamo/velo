@@ -47,7 +47,7 @@ impl MessengerMuxTransport {
 }
 
 impl MuxCore {
-    /// The batcher for one (peer, lane), created on first use.
+    /// The batcher for one (peer, route, lane), created on first use.
     pub(super) fn batcher(&self, key: PeerLane) -> Result<Arc<BatcherHandle>> {
         if self.tasks.is_stopped() {
             return Err(anyhow!("messenger mux shut down"));

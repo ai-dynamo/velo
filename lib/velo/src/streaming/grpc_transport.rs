@@ -558,7 +558,7 @@ impl GrpcFrameTransport {
             Ok(Connected {
                 tx: frame_tx,
                 retires_on,
-                item_limit: Some(MAX_ITEM_BYTES),
+                item_limit: Some(super::transport::ItemLimit::Frame(MAX_ITEM_BYTES)),
             })
         })
     }

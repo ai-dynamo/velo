@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The egress batcher — one task, one (peer, lane), every stream on it.
+//! The egress batcher — one task, one (peer, route, lane), every stream on it.
 //!
 //! A node talking to Y peers over one lane each holds Y of these however many
 //! streams it holds,
@@ -93,7 +93,7 @@ use crate::transports::AdmissionState;
 
 /// The batcher registry, keyed by the batching key from
 /// `docs/src/concepts/batched-streaming.md` § "Why bucketing by destination is free",
-/// one batcher per (peer, lane). Slot ids are unique only within one batcher.
+/// one batcher per (peer, route, lane). Slot ids are unique only within one batcher.
 pub(crate) type BatcherMap = DashMap<PeerLane, Arc<BatcherHandle>>;
 
 /// Attach requests queued for a batcher.
@@ -299,7 +299,7 @@ pub(crate) struct BatcherContext {
     pub(crate) hooks: Option<Arc<TestHooks>>,
 }
 
-/// Spawn the batcher for one (peer, lane) and return its registry handle.
+/// Spawn the batcher for one (peer, route, lane) and return its registry handle.
 pub(crate) fn spawn(key: PeerLane, ctx: BatcherContext) -> Arc<BatcherHandle> {
     let (opens, open_rx) = flume::bounded(OPEN_QUEUE_DEPTH);
     let control = Arc::new(ControlInbox::new(ctx.metrics.clone()));
@@ -405,7 +405,7 @@ enum FenceSkip {
 
 struct Batcher {
     tasks: crate::streaming::tasks::StreamTasks,
-    /// The (peer, lane) this batcher serves, and its key in the registry.
+    /// The (peer, route, lane) this batcher serves, and its key in the registry.
     key: PeerLane,
     metrics: Option<MuxMetricsHandle>,
     handle: Arc<BatcherHandle>,
@@ -654,7 +654,7 @@ impl Batcher {
     /// a singleton's resolution carries the `SlotId` it was sent under, and a
     /// close-then-reopen recycles that dense index under a new generation while
     /// the resolution is still in flight. Acting on a stale failure would fail
-    /// the epoch — every live slot on the (peer, lane) — over a stream that ended
+    /// the epoch — every live slot on the (peer, route, lane) — over a stream that ended
     /// cleanly before the answer arrived.
     async fn on_owned_control(&mut self, slot: SlotId, entry: OwnedControl) {
         if self.slots.get_mut_checked(slot).is_none() {
@@ -1098,8 +1098,15 @@ impl Batcher {
         // purpose: a re-post would be refused too, a retry and not a recovery.
         // `epoch_death` therefore finds nothing to hand back on this path, and
         // everything to hand back on its other two.
-        self.staged_credit.clear();
         let flushed = self.writer.flush().await;
+        if let Err(writer::FlushFailed(error)) = &flushed
+            && self.key.origin().is_some()
+            && !self.staged_credit.is_empty()
+        {
+            self.ingress
+                .fail_credit(self.key, &self.staged_credit, error, self.metrics.as_ref());
+        }
+        self.staged_credit.clear();
         // Admitted: the terminals in this batch have left behind every record
         // before them. Drained in place, so the vector keeps its capacity.
         // Refused: `epoch_death` below drops the guards, as discarded.

@@ -44,7 +44,7 @@ pub struct AutoFlush {
     /// `docs/src/concepts/batched-streaming.md` specifies: a batch forms for up to `w` and then goes,
     /// trading up to `w` of latency for packing. `None` is no timer at all.
     pub max_linger: Option<Duration>,
-    /// Also write once every live slot on this (peer, lane) has a record in
+    /// Also write once every live slot in this batcher has a record in
     /// the batch, but not sooner than `max_linger` after the last write that
     /// carried data.
     ///
@@ -288,16 +288,10 @@ pub struct MuxConfig {
     /// [`reply_linger`](Self::reply_linger), where `Duration::ZERO` is a
     /// valid "off".
     pub credit_sweep_interval: Duration,
-    /// Shortest gap between two doorbell-driven reconciles of the *same*
-    /// (peer, lane) — so a ceiling of `1 / drain_visit_floor` visits per second
-    /// per (peer, lane).
-    ///
-    /// Per lane, not per peer, because each lane has its own slot table, dirty
-    /// set and wake, and a visit walks and locks one lane's table only. The
-    /// contention the floor bounds is one table's mutex, so the bound is per
-    /// table too. A peer with N lanes can therefore take up to
-    /// `N / drain_visit_floor` visits per second in total, spread over N
-    /// mutexes.
+    /// Shortest gap between two doorbell-driven reconciles of the same
+    /// slot table. Each (peer, route, lane) has its own table, dirty set
+    /// and wake. A visit locks one table. A peer with N tables can take
+    /// up to `N / drain_visit_floor` visits per second across N mutexes.
     ///
     /// Coalescing alone does not bound this. A visit takes the peer's wake down
     /// before it walks, because a drain landing mid-walk must be able to post a

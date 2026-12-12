@@ -258,6 +258,7 @@ impl SenderRegistry {
 /// Route cancellation on the messenger runtime, including calls from plain threads.
 pub(crate) fn request_sender_cancel(
     handle: StreamCancelHandle,
+    route: Option<crate::TransportRoute>,
     local_worker: velo_ext::WorkerId,
     registry: &SenderRegistry,
     messenger: Option<&Arc<crate::messenger::Messenger>>,
@@ -268,22 +269,33 @@ pub(crate) fn request_sender_cancel(
         return;
     }
     if let Some(messenger) = messenger {
-        let rt = messenger.runtime().clone();
-        let payload =
-            serde_json::to_vec(&StreamCancelRequest { sender_stream_id }).expect("stream identity");
-        // Built here, so the task holds the client and not the Messenger. A
-        // send to a peer that stopped reading can wait on admission forever;
-        // holding the Messenger there would keep its final drop, and so its
-        // transport teardown, from ever happening.
-        let send = messenger
-            .am_send_streaming("_stream_cancel")
-            .expect("stream cancel handler")
-            .raw_payload(bytes::Bytes::from(payload))
-            .worker(worker);
-        rt.spawn(async move {
-            let _ = send.send().await;
-        });
+        send_control(messenger, "_stream_cancel", worker, sender_stream_id, route);
     }
+}
+
+fn send_control(
+    messenger: &crate::messenger::Messenger,
+    handler: &str,
+    worker: velo_ext::WorkerId,
+    sender_stream_id: u64,
+    route: Option<crate::TransportRoute>,
+) {
+    let payload =
+        serde_json::to_vec(&StreamCancelRequest { sender_stream_id }).expect("stream identity");
+    // A send can wait on admission forever. Build it here so the task holds
+    // only the client and cannot keep the messenger from tearing down.
+    let send = messenger
+        .am_send_streaming(handler)
+        .expect("stream control handler")
+        .raw_payload(bytes::Bytes::from(payload))
+        .worker(worker);
+    let send = match route {
+        Some(route) => send.route(route),
+        None => send,
+    };
+    messenger.runtime().spawn(async move {
+        let _ = send.send().await;
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -314,6 +326,7 @@ pub fn create_stream_cancel_handler(sender_registry: Arc<SenderRegistry>) -> cra
 /// and an active message to the local worker is not guaranteed to resolve.
 pub(crate) fn request_sender_stop(
     handle: StreamCancelHandle,
+    route: Option<crate::TransportRoute>,
     local_worker: velo_ext::WorkerId,
     registry: &SenderRegistry,
     messenger: Option<&Arc<crate::messenger::Messenger>>,
@@ -330,19 +343,7 @@ pub(crate) fn request_sender_stop(
         // On the messenger's runtime, not the caller's: `request_stop` is
         // synchronous and can run on a thread with no runtime, where the stop
         // would be dropped after the anchor had already recorded it.
-        let rt = messenger.runtime().clone();
-        let payload =
-            serde_json::to_vec(&StreamCancelRequest { sender_stream_id }).expect("stream identity");
-        // Built here, so the task holds the client and not the Messenger, for
-        // the reason `request_sender_cancel` gives.
-        let send = messenger
-            .am_send_streaming("_stream_stop")
-            .expect("stream stop handler")
-            .raw_payload(bytes::Bytes::from(payload))
-            .worker(worker);
-        rt.spawn(async move {
-            let _ = send.send().await;
-        });
+        send_control(messenger, "_stream_stop", worker, sender_stream_id, route);
     } else if let Some(entry) = registry.senders.get(&sender_stream_id) {
         entry.stop_token.cancel();
     }

@@ -69,7 +69,7 @@ pub struct MpscStreamSender<T> {
     closed: crate::streaming::control::SenderClosed,
     /// The largest encoded item the transport carries in one frame, if it
     /// has such a limit: refused at `send`, so it never reaches the wire.
-    item_limit: Option<usize>,
+    item_limit: Option<crate::streaming::transport::ItemLimit>,
     sender_stream_id: u64,
     sender_registry: Arc<crate::streaming::control::SenderRegistry>,
     metrics: Option<Arc<crate::observability::VeloMetrics>>,
@@ -195,13 +195,8 @@ impl<T: Serialize> MpscStreamSender<T> {
             .map_err(|e| SendError::SerializationError(e.to_string()))?;
         // The same refusal as the SPSC sender's: the producer learns at once,
         // and the stream stays open.
-        if let Some(limit) = self.item_limit
-            && bytes.len() > limit
-        {
-            return Err(SendError::ItemTooLarge {
-                len: bytes.len(),
-                limit,
-            });
+        if let Some(limit) = &self.item_limit {
+            limit.check(bytes.len())?;
         }
         // try_send first so producer-side backpressure ticks before the
         // awaited send. Mirrors SPSC StreamSender::send.

@@ -47,8 +47,8 @@ use std::time::Duration;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct StreamOpenTicket {
-    /// The transport the sender must open on, as
-    /// `AnchorAttachResponse::Ok::streaming_transport_key`.
+    /// The transport the sender must open on. A named mux stream appends
+    /// `@<transport>` to the mux key, as in `messenger-mux-v2@quic`.
     pub streaming_transport_key: velo_ext::TransportKey,
     /// The cadence the sender must beat at, as
     /// `AnchorAttachResponse::Ok::heartbeat_interval_ms`.

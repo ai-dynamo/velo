@@ -675,7 +675,16 @@ impl VeloBackend {
         let peer = self
             .route_of(target)
             .ok_or(VeloBackendError::InstanceNotRegistered(target))?;
-        Ok(self.by_index[origin_slot(peer.primary_origin)].lanes(target))
+        Ok(self.lanes_on(target, peer.primary_origin))
+    }
+
+    /// Lane count for a transport resolved on this node.
+    pub(crate) fn lanes_on(
+        &self,
+        target: InstanceId,
+        origin: TransportOrigin,
+    ) -> std::num::NonZeroU16 {
+        self.by_index[origin_slot(origin)].lanes(target)
     }
 
     /// The most lanes any installed transport keeps, for a choice made before

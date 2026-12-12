@@ -59,7 +59,7 @@ pub(crate) struct StreamSenderCancelInfo {
     pub retires_on: RetiresOn,
     /// The largest encoded item the stream's transport carries, when it has
     /// a limit the producer should meet before the frame leaves.
-    pub item_limit: Option<usize>,
+    pub item_limit: Option<super::transport::ItemLimit>,
     /// The manager's unattached deadlines, for a sender on the anchor's own
     /// worker. `detach` queues the re-armed deadline here. `None` for a
     /// sender with no local anchor to re-arm.
@@ -293,7 +293,7 @@ pub struct StreamSender<T> {
     retires_on: RetiresOn,
     /// The largest encoded item the transport carries in one frame, if it
     /// has such a limit: refused at `send`, so it never reaches the wire.
-    item_limit: Option<usize>,
+    item_limit: Option<super::transport::ItemLimit>,
     /// The runtime the sender was made on. A terminal that meets a full
     /// channel on a thread with no runtime waits in a task here.
     runtime: tokio::runtime::Handle,
@@ -383,8 +383,9 @@ impl<T: Serialize> StreamSender<T> {
     /// named it when it answered the attach.
     ///
     /// `Some(`[`MESSENGER_MUX_KEY`]`)` means the frames are multiplexed onto
-    /// the messenger alongside every other stream heading for the same worker;
-    /// any other key is a per-stream connection on that transport. `None` means
+    /// the messenger with streams to the same worker on the same route
+    /// and lane. This reports the mux key on every route. Any other key
+    /// is a per-stream connection on that transport. `None` means
     /// the attach was same-worker: the frames go straight into the anchor's
     /// channel and no transport was negotiated because none is involved.
     ///
@@ -438,6 +439,8 @@ impl<T: Serialize> StreamSender<T> {
     /// # Errors
     ///
     /// - [`SendError::SerializationError`] if `rmp_serde::to_vec` fails.
+    /// - [`SendError::TransportChoice`] if the peer cannot fetch a large
+    ///   item on the named route. Smaller items can still be sent.
     /// - [`SendError::ItemTooLarge`] if the encoded item is larger than the
     ///   stream's transport carries in one frame (per-stream TCP and gRPC:
     ///   16 MiB); nothing is sent, and the stream stays open.
@@ -462,6 +465,8 @@ impl<T: Serialize> StreamSender<T> {
     ///
     /// # Errors
     ///
+    /// - [`SendError::TransportChoice`] if the peer cannot fetch the
+    ///   encoded error on the named route.
     /// - [`SendError::ChannelClosed`] if the receiver has been dropped or the
     ///   stream has been cancelled, under the same rule as [`Self::send`].
     pub async fn send_err(&self, msg: impl ToString) -> Result<(), SendError> {
@@ -472,6 +477,9 @@ impl<T: Serialize> StreamSender<T> {
         // only a String and its msgpack encoding is identical for any T.
         let bytes = rmp_serde::to_vec(&StreamFrame::<()>::SenderError(msg.to_string()))
             .expect("SenderError serializes infallibly");
+        if let Some(limit @ super::transport::ItemLimit::Named(_)) = &self.item_limit {
+            limit.check(bytes.len())?;
+        }
         // The same shape as `send`, so the two agree on a cancel.
         match self.tx.try_send(bytes) {
             Ok(()) => Ok(()),
@@ -596,20 +604,14 @@ impl<T> StreamSender<T> {
         (self.retires_on == RetiresOn::Queue).then_some(&self.closed)
     }
 
-    /// Queue one encoded `Item` frame. [`send`](Self::send) and
-    /// [`send_bytes`](StreamSender::send_bytes) share it, so they agree on
-    /// backpressure, cancel, and a closed channel.
+    /// Queue one item. All item encodings share the same limits,
+    /// backpressure and cancellation checks.
     async fn send_item_frame(&self, bytes: Vec<u8>) -> Result<(), SendError> {
         // Refused here rather than by the transport's encoder, so the
         // producer learns at once and the stream stays open. One branch per
-        // item; `None` on the mux and on the same worker.
-        if let Some(limit) = self.item_limit
-            && bytes.len() > limit
-        {
-            return Err(SendError::ItemTooLarge {
-                len: bytes.len(),
-                limit,
-            });
+        // item. `None` on the default mux and on the same worker.
+        if let Some(limit) = &self.item_limit {
+            limit.check(bytes.len())?;
         }
         // Try non-blocking first so we can record producer-side backpressure
         // before falling through to the awaited send. The connect-side channel
@@ -896,7 +898,7 @@ mod tests {
                 sender_registry,
                 closed: Default::default(),
                 retires_on: crate::streaming::sender::RetiresOn::Queue,
-                item_limit,
+                item_limit: item_limit.map(crate::streaming::transport::ItemLimit::Frame),
                 deadline_queue: None,
                 heartbeats: None,
             },

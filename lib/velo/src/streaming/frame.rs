@@ -72,6 +72,10 @@ pub enum StreamError {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SendError {
+    /// A named stream cannot stage this item on its required transport.
+    /// Nothing was queued and the stream stays open.
+    #[error(transparent)]
+    TransportChoice(#[from] crate::TransportChoiceError),
     /// The underlying channel is closed (receiver dropped or anchor removed).
     #[error("channel closed")]
     ChannelClosed,

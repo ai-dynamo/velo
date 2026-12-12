@@ -6,8 +6,8 @@
 //!
 //! With a per-stream transport, one stream owns one connection: X concurrent streams to one peer means
 //! X sockets, X egress pumps, X heartbeat timers, and one `write` syscall per
-//! token. The mux collapses that to **one batcher per (peer, lane)** and packs every
-//! stream's records into `_stream_batch` active messages that ride the
+//! token. The mux keeps **one batcher per (peer, route, lane)** and packs
+//! its streams' records into `_stream_batch` active messages that ride the
 //! Messenger's existing connectivity. There is no dial, no listener, no
 //! acceptor and no connection lifecycle, because there is no connection: the
 //! sender's identity arrives in the AM envelope, so credit has somewhere to be
@@ -28,7 +28,7 @@
 //!   per-slot credit, with one reserved terminal credit, control records that
 //!   data exhaustion cannot block, and byte budgets standing in for the
 //!   per-stream socket limit the kernel used to enforce for free.
-//! - [`peer_batcher`] — egress. One task per (peer, lane), packing every slot's records
+//! - [`peer_batcher`] — egress. One task per (peer, route, lane), packing every slot's records
 //!   and parking on send admission when the peer is congested.
 //! - [`ingress`] — receive. The `_stream_batch` handler body, ordered per
 //!   sender and nonblocking by construction.
@@ -78,8 +78,8 @@
 //! something named; the third is the whole-table backstop. A draining
 //! consumer (the `StreamAnchor` reading its slot buffer directly, or an MPSC
 //! anchor's pump) counts the record on that slot's [`ingress::DrainSignal`],
-//! lists the slot in its (peer, lane)'s [`ingress::DirtySlots`], and posts
-//! that (peer, lane) if the listing is new. The
+//! lists the slot in its (peer, route, lane)'s [`ingress::DirtySlots`], and posts
+//! that (peer, route, lane) if the listing is new. The
 //! **arrival path** then reconciles, on every inbound batch, the slots that
 //! batch delivered into together with the slots in that set — so the credit a
 //! stream's tail waits on rides the peer's next batch, which arrives in tens of
@@ -132,11 +132,11 @@ use self::ingress::IngressRegistry;
 use self::lane_choice::LaneLoad;
 use self::peer_batcher::{BatcherHandle, BatcherMap, OpenRejected, OpenSlotRequest};
 use crate::messenger::Messenger;
+use crate::messenger::handlers::{OrderedConfig, am_handler_async_with_origin};
 use crate::messenger::large_payload::RefusedPayload;
 use crate::observability::{MuxMetricsHandle, VeloMetrics};
 use crate::streaming::deadline::DeadlineQueue;
 use crate::streaming::transport::{Bound, Connected, FrameTransport};
-use crate::{Context, Handler};
 
 pub use self::config::{AutoFlush, FlushPolicy, MuxConfig};
 pub(crate) use self::lane::{LaneIndex, PeerLane, is_batch_handler};
@@ -163,7 +163,7 @@ pub const MESSENGER_MUX_KEY: &str = "messenger-mux-v2";
 /// (`VeloBuilder::staged_payload_max`) or any other reason, never reads the
 /// record, so this is what lets it end that one stream. Without it the stream would keep a gap
 /// that never closes until its watchdog. The id is the sender's word, but it
-/// is looked up only in the table of the (peer, lane) the batch came from, so
+/// is looked up only in the table of the (peer, route, lane) the batch came from, so
 /// a sender can end only its own streams.
 ///
 /// A resolve can outlive its stream, so the header must name that stream's
@@ -213,7 +213,7 @@ fn singleton_record(
 /// eviction sweeps inside one attach.
 const CONNECT_ATTEMPTS: usize = 3;
 
-/// The lane drain signals post their (peer, lane) on and the sweep task
+/// The lane drain signals post their (peer, route, lane) on and the sweep task
 /// answers.
 ///
 /// Unbounded, because a refused wake strands credit. Only the drain that newly
@@ -403,23 +403,31 @@ impl MessengerMuxTransport {
 
         for lane in LaneIndex::all() {
             let handler_core = Arc::downgrade(&core);
-            let handler = Handler::am_handler_async(lane.handler_name(), move |ctx: Context| {
-                let handler_core = handler_core.clone();
-                async move {
-                    if let Some(core) = handler_core.upgrade() {
-                        // The lane is the handler's, never the header's: the
-                        // header only confirms it (see `handle_batch`).
-                        let key = PeerLane::new(ctx.sender_worker_id(), lane);
-                        core.deliver_batch(key, &ctx.payload);
+            let handler = am_handler_async_with_origin(
+                lane.handler_name(),
+                Some(OrderedConfig::by_sender()),
+                move |ctx, origin| {
+                    let handler_core = handler_core.clone();
+                    async move {
+                        if let Some(core) = handler_core.upgrade() {
+                            // Only the adapter can say which transport carried the batch.
+                            let Some(key) = PeerLane::from_batch(
+                                ctx.sender_worker_id(),
+                                lane,
+                                origin,
+                                &ctx.payload,
+                            ) else {
+                                tracing::warn!(
+                                    "messenger mux: named batch with no arrival transport"
+                                );
+                                return Ok(());
+                            };
+                            core.deliver_batch(key, &ctx.payload);
+                        }
+                        Ok(())
                     }
-                    Ok(())
-                }
-            })
-            // Ordered per sender. This is the whole reason the mux can drop the
-            // reorder window the deprecated AM transport needed: batches from
-            // one peer on one lane are handled by one task, in arrival order.
-            .ordered()
-            .build();
+                },
+            );
             // Records and credit of open streams: see
             // `register_drain_exempt_handler`.
             messenger.register_drain_exempt_handler(handler)?;
@@ -428,7 +436,11 @@ impl MessengerMuxTransport {
                 lane.handler_name(),
                 Arc::new(move |refused: &RefusedPayload<'_>| {
                     if let Some(core) = refusal_core.upgrade() {
-                        core.refuse_singleton(PeerLane::new(refused.sender, lane), refused);
+                        let key = PeerLane::new(refused.sender, lane);
+                        core.refuse_singleton(
+                            refused.route.map_or(key, |origin| key.on(origin)),
+                            refused,
+                        );
                     }
                 }),
             );
@@ -510,7 +522,7 @@ impl MuxCore {
         }
     }
 
-    /// Queue control records back to one (peer, lane), re-resolving while the
+    /// Queue control records back to one (peer, route, lane), re-resolving while the
     /// batcher in hand has stopped reading.
     ///
     /// Control is coalesced state rather than a queue, so nothing here can fail
@@ -544,7 +556,7 @@ impl MuxCore {
         }
     }
 
-    /// Reconcile every slot of one (peer, lane), on the periodic tick.
+    /// Reconcile every slot of one (peer, route, lane), on the periodic tick.
     ///
     /// The whole-table walk, and the only visitor of a slot nobody named — the
     /// one parked with nothing arriving and nothing being taken out.
@@ -556,7 +568,7 @@ impl MuxCore {
         self.return_credit(key, self.ingress.sweep_credit(key));
     }
 
-    /// One doorbell-driven visit: reconcile the slots of the (peer, lane) that
+    /// One doorbell-driven visit: reconcile the slots of the (peer, route, lane) that
     /// rang.
     ///
     /// Scoped to the slots listed in that peer's dirty set, because a
@@ -710,7 +722,7 @@ impl MuxCore {
                 continue;
             }
             // The claim is made under the registry's shard lock, so a `connect`
-            // resolving the same (peer, lane) either sees the entry gone and
+            // resolving the same (peer, route, lane) either sees the entry gone and
             // creates a fresh batcher, or gets this one and has its `OpenSlot`
             // refused.
             if let Some((_, handle)) = self
@@ -910,7 +922,7 @@ impl MessengerMuxTransport {
         self.core.ingress.bind_count()
     }
 
-    /// Live receive-side slots for one (peer, lane).
+    /// Live receive-side slots for one (peer, route, lane).
     #[cfg(test)]
     pub(crate) fn live_ingress_slots(&self, key: PeerLane) -> usize {
         self.core.ingress.live_slots(key)

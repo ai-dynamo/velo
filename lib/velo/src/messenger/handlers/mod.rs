@@ -1582,15 +1582,18 @@ where
     }
 }
 
-/// A spawned system handler that sends its own reply after the handler returns.
-#[cfg(feature = "services")]
-pub(super) fn am_handler_async_with_origin<F, Fut>(name: &str, f: F) -> Handler
+/// A system handler that needs the transport its message arrived on.
+pub(crate) fn am_handler_async_with_origin<F, Fut>(
+    name: &str,
+    ordered: Option<OrderedConfig>,
+    f: F,
+) -> Handler
 where
     F: Fn(Context, Option<TransportOrigin>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
     let executor = AsyncExecutor::new(move |(ctx, origin)| f(ctx, origin));
-    build_am_handler(executor, name.into(), None, |ctx, origin| (ctx, origin))
+    build_am_handler(executor, name.into(), ordered, |ctx, origin| (ctx, origin))
 }
 
 fn build_am_handler<E, F, C>(

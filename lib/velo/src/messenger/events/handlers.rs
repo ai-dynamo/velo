@@ -67,6 +67,7 @@ pub(crate) fn register_event_handlers(
     let events_clone = events.clone();
     register_drain_exempt(am_handler_async_with_origin(
         "_event_trigger_request",
+        None,
         move |ctx, origin| {
             let events = events_clone.clone();
             async move {

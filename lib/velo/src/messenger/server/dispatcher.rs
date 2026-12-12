@@ -95,6 +95,7 @@ impl InboundCall {
 /// handler's refusal hook.
 pub(crate) struct StagedRefusal {
     pub(crate) sender: WorkerId,
+    pub(crate) route: Option<velo_ext::TransportOrigin>,
     pub(crate) headers: Option<std::collections::HashMap<String, String>>,
     pub(crate) error: anyhow::Error,
     /// Held until the hook has run, so the drain waits for it.
@@ -700,6 +701,7 @@ impl DispatcherHub {
         let run: RefusalRun = Box::new(move || {
             hook(&RefusedPayload {
                 sender: refusal.sender,
+                route: refusal.route,
                 headers: refusal.headers.as_ref(),
                 error: &refusal.error,
             });
@@ -1070,6 +1072,7 @@ mod tests {
         assert_ne!(sender(first), sender(second));
         let refusal = |id: ResponseId, error: &str| StagedRefusal {
             sender: sender(id),
+            route: None,
             headers: None,
             error: anyhow::anyhow!("{error}"),
             in_flight: None,

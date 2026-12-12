@@ -620,7 +620,7 @@ async fn a_strict_refusal_is_answered_within_a_small_fallback() {
         .await;
 }
 
-fn active_slots(reg: &Registry) -> u64 {
+pub(super) fn active_slots(reg: &Registry) -> u64 {
     reg.gather()
         .into_iter()
         .find(|f| f.name() == "velo_rendezvous_active_slots")

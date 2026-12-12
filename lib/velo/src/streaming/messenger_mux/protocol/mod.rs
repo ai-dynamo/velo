@@ -14,7 +14,7 @@
 //!   [u8 mux_version = 2][u8 flags][u16 record_count][u64 peer_epoch][u32 batch_seq]
 //!
 //! flags:
-//!   low 4 bits: the mux lane the batch was sent on; high 4 bits: reserved, 0
+//!   low 4 bits: mux lane. Bit 4: named transport. Bits 5 to 7: reserved, 0.
 //!
 //! record:
 //!   [u8 record_type][u32 slot][u32 frame_seq][u32 len][len bytes body]
@@ -48,10 +48,16 @@ pub(crate) const BATCH_HEADER_LEN: usize = 16;
 
 /// The bits of the header's flags byte that carry the lane.
 ///
-/// Four bits hold every lane below `MAX_LANES`. The high four stay reserved,
-/// so a future flag there must not read as a different lane: the lane is
-/// always read through this mask.
+/// Four bits hold every lane below `MAX_LANES`.
 pub(crate) const LANE_FLAGS: u8 = 0x0F;
+
+/// Use the arrival transport for this batch and its replies.
+const ROUTED_FLAG: u8 = 0x10;
+
+/// Read only the routing bit before the normal header check in ingress.
+pub(super) fn is_routed(payload: &[u8]) -> bool {
+    payload.get(1).is_some_and(|flags| flags & ROUTED_FLAG != 0)
+}
 
 const _: () = assert!(MAX_LANES <= LANE_FLAGS as u16 + 1);
 
@@ -114,9 +120,9 @@ fn read_u64(src: &[u8], at: usize) -> Option<u64> {
 pub(crate) struct BatchHeader {
     /// Wire version; [`MUX_VERSION`] for anything this build produces.
     pub(crate) mux_version: u8,
-    /// The lane in the low four bits ([`LANE_FLAGS`]); the rest reserved.
+    /// The lane in the low four bits ([`LANE_FLAGS`]) and the route in bit 4.
     ///
-    /// A lane-0 batch writes `0`, the byte every sender wrote before lanes, and
+    /// An unnamed lane-0 batch writes `0`, the byte every sender wrote before lanes, and
     /// a receiver that predates lanes ignores the whole byte. A receiver with
     /// lanes checks the lane against the handler the batch arrived on.
     pub(crate) flags: u8,
@@ -130,11 +136,16 @@ pub(crate) struct BatchHeader {
 
 impl BatchHeader {
     /// A header for the current wire version, on `lane`, with no records yet.
-    pub(crate) const fn new(peer_epoch: u64, batch_seq: u32, lane: LaneIndex) -> Self {
+    pub(crate) const fn new(
+        peer_epoch: u64,
+        batch_seq: u32,
+        lane: LaneIndex,
+        routed: bool,
+    ) -> Self {
         Self {
             mux_version: MUX_VERSION,
             // Below `MAX_LANES`, so it fits in `LANE_FLAGS` (asserted above).
-            flags: lane.get() as u8,
+            flags: lane.get() as u8 | if routed { ROUTED_FLAG } else { 0 },
             record_count: 0,
             peer_epoch,
             batch_seq,
@@ -556,8 +567,9 @@ impl BatchEncoder {
     }
 
     /// Opens a batch on `lane` in a fresh buffer.
+    #[cfg(test)]
     pub(crate) fn new(peer_epoch: u64, batch_seq: u32, lane: LaneIndex) -> Self {
-        Self::with_buffer(BytesMut::new(), peer_epoch, batch_seq, lane)
+        Self::with_buffer(BytesMut::new(), peer_epoch, batch_seq, lane, false)
     }
 
     /// Opens a batch in a caller-supplied buffer, clearing it first.
@@ -569,9 +581,10 @@ impl BatchEncoder {
         peer_epoch: u64,
         batch_seq: u32,
         lane: LaneIndex,
+        routed: bool,
     ) -> Self {
         buf.clear();
-        BatchHeader::new(peer_epoch, batch_seq, lane).encode_into(&mut buf);
+        BatchHeader::new(peer_epoch, batch_seq, lane, routed).encode_into(&mut buf);
         Self {
             buf,
             record_count: 0,

@@ -4,7 +4,7 @@
 //! The key every piece of per-peer mux state is stored under.
 //!
 //! A mux lane is one ordered channel of batches between two nodes. Order holds
-//! per (peer, lane), not per peer, so everything that depends on order is kept
+//! per (peer, route, lane), so everything that depends on order is kept
 //! per lane: the egress batcher, and on the receive side the epoch,
 //! `batch_seq` and the slot table. Slot ids are unique only within one batcher,
 //! so a table shared by two lanes would let one lane retire the other's slots.
@@ -15,7 +15,7 @@
 
 use std::num::NonZeroU16;
 
-use velo_ext::WorkerId;
+use velo_ext::{TransportOrigin, WorkerId};
 
 /// Most mux lanes one node keeps to one peer.
 ///
@@ -116,22 +116,70 @@ impl std::fmt::Display for LaneIndex {
     }
 }
 
-/// One (peer, lane): the key of a batcher and of a receive-side slot table.
+/// The key of a batcher and of a receive-side slot table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct PeerLane {
     pub(crate) peer: WorkerId,
     pub(crate) lane: LaneIndex,
+    // A named route stays separate even when it names today's primary.
+    // The index is local to this node and never goes on the wire.
+    route: Option<u16>,
 }
 
 impl PeerLane {
     pub(crate) const fn new(peer: WorkerId, lane: LaneIndex) -> Self {
-        Self { peer, lane }
+        Self {
+            peer,
+            lane,
+            route: None,
+        }
+    }
+
+    pub(crate) fn on(mut self, origin: TransportOrigin) -> Self {
+        self.route = Some(origin.index());
+        self
+    }
+
+    pub(crate) fn origin(self) -> Option<TransportOrigin> {
+        self.route.map(TransportOrigin::new)
+    }
+
+    pub(crate) fn from_batch(
+        peer: WorkerId,
+        lane: LaneIndex,
+        origin: Option<TransportOrigin>,
+        payload: &[u8],
+    ) -> Option<Self> {
+        let key = Self::new(peer, lane);
+        if super::protocol::is_routed(payload) {
+            Some(key.on(origin?))
+        } else {
+            Some(key)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_batch_needs_the_local_arrival_transport() {
+        use crate::streaming::messenger_mux::protocol::BatchHeader;
+        let peer = WorkerId::from_u64(19);
+        let lane = LaneIndex::new(2);
+        let origin = TransportOrigin::new(0);
+        let read = |named, arrival| {
+            let mut payload = bytes::BytesMut::new();
+            BatchHeader::new(1, 0, lane, named).encode_into(&mut payload);
+            PeerLane::from_batch(peer, lane, arrival, &payload)
+        };
+        let primary = PeerLane::new(peer, lane);
+        assert_eq!(read(false, Some(origin)), Some(primary));
+        assert_eq!(read(false, None), Some(primary));
+        assert_eq!(read(true, Some(origin)), Some(primary.on(origin)));
+        assert_eq!(read(true, None), None);
+    }
 
     /// Lane 0 must keep the one name the mux has always used: a peer built
     /// before lanes registers only that handler and sends only to it.

@@ -23,7 +23,7 @@ use crate::observability::test_helpers::MetricSnapshot;
 use crate::streaming::sender::{cached_dropped, cached_finalized};
 use crate::streaming::{AnchorConfig, AnchorManager, AnchorManagerBuilder};
 use crate::transports::tcp::TcpTransportBuilder;
-use crate::{StreamAnchorHandle, StreamFrame};
+use crate::{Context, Handler, StreamAnchorHandle, StreamFrame};
 
 const RECV_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -35,7 +35,7 @@ fn test_config() -> MuxConfig {
     }
 }
 
-fn tcp_transport() -> Arc<crate::transports::tcp::TcpTransport> {
+pub(super) fn tcp_transport() -> Arc<crate::transports::tcp::TcpTransport> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     Arc::new(
         TcpTransportBuilder::new()
@@ -226,6 +226,7 @@ async fn a_stale_payload_refusal_spares_a_stream_in_a_new_epoch() {
     let headers = singleton_headers(1, id, 11);
     let refused = RefusedPayload {
         sender: key.peer,
+        route: key.origin(),
         headers: Some(&headers),
         error: &too_large(),
     };
@@ -264,6 +265,7 @@ async fn a_refusal_after_cancel_spares_a_reused_id_in_the_same_epoch() {
     let headers = singleton_headers(1, id, 11);
     let refused = RefusedPayload {
         sender: key.peer,
+        route: key.origin(),
         headers: Some(&headers),
         error: &too_large(),
     };
@@ -345,6 +347,7 @@ async fn a_payload_refusal_ends_an_anchor_with_a_terminal_in_the_hold() {
         key,
         &RefusedPayload {
             sender: key.peer,
+            route: key.origin(),
             headers: Some(&headers),
             error: &too_large(),
         },
@@ -423,6 +426,7 @@ async fn a_payload_refusal_ends_a_stream_whose_open_is_queued() {
         key.lane.handler_name(),
         crate::messenger::server::StagedRefusal {
             sender: key.peer,
+            route: key.origin(),
             headers: Some(headers),
             error: too_large(),
             in_flight: None,
@@ -1824,6 +1828,130 @@ async fn prebinding_node_with_window(
         mux,
         manager,
     }
+}
+
+async fn tcp_nodes() -> (crate::Velo, crate::Velo) {
+    let node = || {
+        crate::Velo::builder()
+            .mux_only()
+            .add_transport(tcp_transport())
+            .build()
+    };
+    let (a, b) = tokio::try_join!(node(), node()).unwrap();
+    a.register_peer(b.peer_info()).unwrap();
+    b.register_peer(a.peer_info()).unwrap();
+    (a, b)
+}
+
+#[tokio::test]
+async fn naming_the_primary_keeps_its_own_batcher_and_slot_table() {
+    let (a, b) = tcp_nodes().await;
+    let mut named = b.create_anchor_with_config::<u32>(AnchorConfig {
+        route: Some(b.transport_route("tcp").unwrap()),
+        ..Default::default()
+    });
+    let mut ordinary = b.create_anchor::<u32>();
+    let open = async |handle| {
+        let ticket = b.prebind_anchor(handle).unwrap();
+        a.open_anchor_stream::<u32>(handle, ticket).await.unwrap()
+    };
+    let (s1, s2) = tokio::join!(open(named.handle()), open(ordinary.handle()));
+    s1.send(1).await.unwrap();
+    s2.send(2).await.unwrap();
+    assert!(matches!(named.next().await, Some(Ok(StreamFrame::Item(1)))));
+    assert!(matches!(
+        ordinary.next().await,
+        Some(Ok(StreamFrame::Item(2)))
+    ));
+
+    let mux = |node: &crate::Velo| {
+        node.inner
+            .anchor_manager
+            .mux_handle()
+            .unwrap()
+            .upgrade()
+            .unwrap()
+    };
+    let out = mux(&a);
+    let to_b = lane0(b.instance_id().worker_id());
+    assert!(out.core.batchers.contains_key(&to_b));
+    assert!(
+        out.core
+            .batchers
+            .contains_key(&to_b.on(a.transport_route("tcp").unwrap().origin))
+    );
+    let incoming = mux(&b);
+    let from_a = lane0(a.instance_id().worker_id());
+    assert_eq!(incoming.core.ingress.live_slots(from_a), 1);
+    assert_eq!(
+        incoming
+            .core
+            .ingress
+            .live_slots(from_a.on(b.transport_route("tcp").unwrap().origin)),
+        1
+    );
+}
+
+/// A sender may already have queued the record when the peer registration
+/// changes. Only its slot should fail, even if another slot shares the batcher.
+#[tokio::test]
+async fn losing_routed_fetch_after_queueing_ends_only_the_large_stream() {
+    use bytes::Bytes;
+    let (a, b) = tcp_nodes().await;
+    let mux = a
+        .inner
+        .anchor_manager
+        .mux_handle()
+        .unwrap()
+        .upgrade()
+        .unwrap();
+    let hooks = Arc::new(TestHooks::default());
+    assert!(mux.core.hooks.set(hooks.clone()).is_ok());
+    let open = async || {
+        let anchor = b.create_anchor_with_config::<Bytes>(AnchorConfig {
+            route: Some(b.transport_route("tcp").unwrap()),
+            ..Default::default()
+        });
+        let ticket = b.prebind_anchor(anchor.handle()).unwrap();
+        let sender = a
+            .open_anchor_stream::<Bytes>(anchor.handle(), ticket)
+            .await
+            .unwrap();
+        (sender, anchor)
+    };
+    let (large, mut first) = open().await;
+    let (small, mut second) = open().await;
+    // Observe delivery on both slots before holding the writer.
+    large.send_bytes(b"first").await.unwrap();
+    small.send_bytes(b"second").await.unwrap();
+    assert!(matches!(
+        first.next_bytes().await,
+        Some(Ok(StreamFrame::Item(_)))
+    ));
+    assert!(matches!(
+        second.next_bytes().await,
+        Some(Ok(StreamFrame::Item(_)))
+    ));
+    hooks.pause();
+    a.flush_batch();
+    hooks.wait_until_parked().await;
+    large.send_bytes(vec![7; 300 * 1024]).await.unwrap();
+    a.unregister_peer(b.instance_id());
+    a.register_peer(velo_ext::PeerInfo::new(
+        b.instance_id(),
+        b.peer_info().worker_address().clone(),
+    ))
+    .unwrap();
+    hooks.release();
+    small.send_bytes(b"still alive").await.unwrap();
+    assert!(
+        matches!(second.next_bytes().await, Some(Ok(StreamFrame::Item(b))) if b == "still alive")
+    );
+    let end = first.next_bytes().await;
+    assert!(
+        matches!(end, Some(Err(crate::StreamError::TransportError(ref why))) if why.contains("tcp")),
+        "{end:?}"
+    );
 }
 
 /// A bind nobody claimed goes back when its anchor dies, not when the accept

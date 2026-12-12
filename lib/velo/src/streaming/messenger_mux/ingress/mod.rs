@@ -55,7 +55,7 @@ use super::protocol::{BatchDecoder, BatchHeader, CloseReason, Record, RecordBody
 use super::{LaneIndex, MuxConfig, PeerLane};
 use crate::observability::{MuxDirection, MuxDropReason, MuxMetricsHandle};
 
-/// Ceiling on the dense slot table one (peer, lane) may make this node
+/// Ceiling on the dense slot table one (peer, route, lane) may make this node
 /// allocate.
 ///
 /// A sender allocates from a free list starting at zero, so its indices stay
@@ -93,15 +93,14 @@ struct BindEntry {
     lane: LaneReservation,
     /// Size refusals naming this stream that arrived before its `OpenSlot`
     /// was applied ([`IngressRegistry::refuse_record`]), at most one per
-    /// (peer, lane). `open_slot` applies only the one from its own (peer,
-    /// lane): a session is not secret, so a refusal from another peer must
-    /// neither replace nor block it.
+    /// (peer, route, lane). `open_slot` applies only the one with a matching key. A refusal
+    /// from another peer or route must neither replace nor block it.
     refused: Vec<PendingRefusal>,
 }
 
 /// A size refusal parked on a bind until the stream's `OpenSlot` claims it.
 ///
-/// It names the (peer, lane), epoch and slot id its singleton came with, so
+/// It names the (peer, route, lane), epoch and slot id its singleton came with, so
 /// it ends only that stream: an `OpenSlot` from elsewhere that claims the
 /// bind does not match it.
 struct PendingRefusal {
@@ -114,8 +113,8 @@ struct PendingRefusal {
 
 impl Drop for BindEntry {
     /// A bind leaving the table unclaimed — released, expired, refused or
-    /// torn down — closes its buffer for good. A claimed one lives on as an
-    /// `IngressSlot`, which closes it when it retires.
+    /// torn down — closes its buffer for good. A claim hands this duty
+    /// to `open_slot` and, on success, the `IngressSlot` it installs.
     fn drop(&mut self) {
         if self.drain.claimed().is_none() {
             self.drain.close();
@@ -131,7 +130,7 @@ pub(crate) type ShutdownHook = Box<dyn Fn(&IngressRegistry) + Send + Sync>;
 pub(crate) struct IngressRegistry {
     /// `(anchor_id, session_id)` → the buffer a matching `OpenSlot` claims.
     binds: DashMap<(u64, u64), BindEntry>,
-    /// Slot tables, one per (peer, lane). One `Mutex` per table, uncontended
+    /// Slot tables, one per (peer, route, lane). One `Mutex` per table, uncontended
     /// in steady state because the lane's ordered handler is its only writer;
     /// the credit sweep is the sole other visitor.
     peers: DashMap<PeerLane, Mutex<PeerIngress>>,
@@ -146,8 +145,8 @@ pub(crate) struct IngressRegistry {
     /// by draining consumers without taking the table's mutex. See
     /// [`DrainSignal`].
     ///
-    /// **Grows with distinct (peer, lane)s and is never pruned**, which mirrors
-    /// `peers` above and costs a pointer and a bool per (peer, lane) this node
+    /// **Grows with distinct (peer, route, lane)s and is never pruned**, which mirrors
+    /// `peers` above and costs a pointer and a bool per (peer, route, lane) this node
     /// has ever received a slot on. Removing an entry is not a matter of picking a moment: a
     /// claimed [`DrainSignal`] holds its peer's flag as an `Arc` for the life of
     /// its stream, so a removal while any such stream lives leaves its consumer
@@ -164,7 +163,7 @@ pub(crate) struct IngressRegistry {
     /// batches arrive on: a sender with fewer lanes sends lane k on k modulo
     /// its own count. A pre-bind does not know its peer and reads this to
     /// place its stream; summing the tables instead would lock every
-    /// (peer, lane) table on a frontend's per-request path.
+    /// (peer, route, lane) table on a frontend's per-request path.
     live: LaneCounts,
     /// Live slots per (peer, lane placed on), held by each [`IngressSlot`]
     /// like `live`.
@@ -183,7 +182,7 @@ pub(crate) struct IngressRegistry {
     peer_bytes: DashMap<WorkerId, Arc<SharedByteBudget>>,
 }
 
-/// Receive-side state for one (peer, lane).
+/// Receive-side state for one (peer, route, lane).
 ///
 /// Per lane, not per peer, because everything here depends on order and order
 /// holds only within a lane: the epoch and `batch_seq` a lane's batcher
@@ -282,7 +281,7 @@ struct ApplyCtx<'a> {
     config: &'a MuxConfig,
     metrics: Option<&'a MuxMetricsHandle>,
     /// Whose batch this is, and on which lane. Carried so `open_slot` can
-    /// tell the bind's [`DrainSignal`] which (peer, lane) it turned out to
+    /// tell the bind's [`DrainSignal`] which (peer, route, lane) it turned out to
     /// belong to.
     key: PeerLane,
 }
@@ -338,6 +337,41 @@ impl IngressRegistry {
                 reason: CloseReason::UnknownSlot,
             },
         })
+    }
+
+    /// A named route has no other path back to the sender. If a credit
+    /// batch fails, end the slots whose window the sender can never recover.
+    pub(super) fn fail_credit(
+        &self,
+        key: PeerLane,
+        credit: &[(SlotId, u32)],
+        error: &anyhow::Error,
+        metrics: Option<&MuxMetricsHandle>,
+    ) {
+        let frame = crate::StreamFrame::<()>::TransportError(format!(
+            "could not return stream credit: {error:#}"
+        ));
+        let frame = rmp_serde::to_vec(&frame).expect("string frame");
+        let Some(entry) = self.peers.get(&key) else {
+            return;
+        };
+        let mut state = lock(entry.value());
+        let mut outcome = BatchOutcome::default();
+        for &(id, _) in credit {
+            if let Some(slot) = checked_slot(&mut state, None, id) {
+                slot.inject_error(frame.clone());
+                finish_close(
+                    &mut state,
+                    id,
+                    CloseReason::ProtocolError,
+                    metrics,
+                    &mut outcome,
+                );
+                if let Some(metrics) = metrics {
+                    metrics.slot_closed();
+                }
+            }
+        }
     }
 
     /// End the one stream whose staged record this node refused, unread,
@@ -431,7 +465,7 @@ impl IngressRegistry {
         None
     }
 
-    /// This (peer, lane)'s pending-wake flag, created on first use.
+    /// This (peer, route, lane)'s pending-wake flag, created on first use.
     ///
     /// Lives on the registry rather than in `PeerIngress` so a draining consumer
     /// can reach it without taking the table's mutex — taking that mutex per
@@ -527,7 +561,7 @@ impl IngressRegistry {
         )
     }
 
-    /// Live receive-side slots for one (peer, lane), counted by walking its
+    /// Live receive-side slots for one (peer, route, lane), counted by walking its
     /// table under the table's mutex. Exact, and it waits behind a batch in
     /// the ordered handler; [`live_count`](Self::live_count) does neither.
     pub(crate) fn live_slots(&self, key: PeerLane) -> usize {
@@ -561,7 +595,7 @@ impl IngressRegistry {
         LaneIndex::all().any(|lane| self.live.get(lane) > 0)
     }
 
-    /// Every (peer, lane) with receive-side state, for the credit sweep.
+    /// Every (peer, route, lane) with receive-side state, for the credit sweep.
     pub(crate) fn peers(&self) -> Vec<PeerLane> {
         self.peers.iter().map(|entry| *entry.key()).collect()
     }
@@ -597,7 +631,7 @@ impl IngressRegistry {
     /// runs under the same mutex the inbound batch path takes, at up to one
     /// visit per
     /// [`MuxConfig::drain_visit_floor`](super::MuxConfig::drain_visit_floor)
-    /// per (peer, lane).
+    /// per (peer, route, lane).
     pub(crate) fn sweep_drained(&self, key: PeerLane) -> Vec<ReplyRecord> {
         let Some(entry) = self.peers.get(&key) else {
             return Vec::new();
@@ -635,7 +669,7 @@ impl IngressRegistry {
     }
 }
 
-/// Handle one batch from one (peer, lane).
+/// Handle one batch from one (peer, route, lane).
 ///
 /// `key.lane` is the lane of the handler the batch arrived on. A batch whose
 /// header names another lane is dropped whole: a sender stamps the lane it
@@ -874,6 +908,28 @@ fn open_slot(
         return;
     };
 
+    // Claim even a misrouted open. Otherwise the watchdog reaps the
+    // unused bind and withdraws the error before a late reader sees it.
+    let lifecycle = bind.drain.claimed_by(
+        ctx.key,
+        id,
+        ctx.registry.pending_wake(ctx.key),
+        Arc::clone(&state.dirty),
+    );
+    if bind.lane.route != ctx.key.origin() {
+        let error = crate::StreamFrame::<()>::TransportError(
+            "the stream opened on a different transport than its anchor required".into(),
+        );
+        let frame = rmp_serde::to_vec(&error).expect("string frame");
+        let _ = bind.frame_tx.try_send(frame);
+        bind.drain.close();
+        outcome.replies.push(ReplyRecord::RejectSlot {
+            slot: id,
+            reason: CloseReason::ProtocolError,
+        });
+        return;
+    }
+
     if state.slots.len() <= index {
         state.slots.resize_with(index + 1, || None);
     }
@@ -894,16 +950,6 @@ fn open_slot(
     // again here would hand the sender `2C` against a `C + 1` buffer — the
     // reader stall the credit invariant exists to make impossible. Credit
     // returns from here on are the ordinary reconciliation ones.
-    // The bind now has an owner, so its drain signal can start counting and
-    // posting. Before this point it is inert: nothing has been delivered on
-    // this slot, so nothing can have drained.
-    let lifecycle = bind.drain.claimed_by(
-        ctx.key,
-        id,
-        ctx.registry.pending_wake(ctx.key),
-        Arc::clone(&state.dirty),
-    );
-
     // Counted before `bind` drops at the end of this function, so the stream
     // is counted twice for a moment rather than not at all. On the lane the
     // bind was placed on, not the arrival lane: a sender with fewer lanes
@@ -932,7 +978,7 @@ fn open_slot(
     outcome.opened += 1;
     // A size refusal that overtook this `OpenSlot` on its way here, parked on
     // the bind by `IngressRegistry::refuse_record`. It ends this stream only
-    // if it came with this (peer, lane), this epoch and this id.
+    // if it came with this (peer, route, lane), this epoch and this id.
     let mine = bind.refused.iter().position(|refusal| {
         refusal.key == ctx.key && refusal.slot == id && state.epoch == Some(refusal.epoch)
     });
