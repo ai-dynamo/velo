@@ -921,7 +921,8 @@ impl MessageBuilder {
                 if let Some(metrics) = self.client.observability.as_ref() {
                     metrics.record_client_resolution(ClientResolution::DirectSuccess);
                 }
-                let metadata = build_metadata(response_id, self.handler, self.headers, message_type);
+                let metadata =
+                    build_metadata(response_id, self.handler, self.headers, message_type);
                 let message = ActiveMessage {
                     metadata,
                     payload: self.payload.unwrap_or_default(),
