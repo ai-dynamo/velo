@@ -258,6 +258,30 @@ emulation can be turned back on. The test
 `software_get_aborts_an_owner_whose_puller_vanishes` in
 `lib/velo/src/transports/ucx/tests.rs` fails when that happens.
 
+## NIXL deregisters an owner's arena before its UCX worker stops
+
+**What happens.** A NIXL owner deregisters its arena while its UCX worker
+still runs. A peer's GET that reaches the owner in that window reads a
+deregistered range. Over InfiniBand that can abort the peer's process (see
+[A stale rkey aborts the process on InfiniBand](../development/rdma-design.md#a-stale-rkey-aborts-the-process-on-infiniband)).
+
+**When.** The owner shuts down or drops while a reader still has a GET in
+flight. Shutdown waits for the reads of the owner's data first, so this
+needs a read that the drain no longer waits for: one cut short by
+`ShutdownPolicy::Timeout`, or one whose reader gave up on it.
+
+**Why.** NIXL 1.6.0 removes the local registration before it destroys its
+backends (`nixlAgentData` member order), and its C API cannot stop the UCX
+worker first. Direct UCX destroys its worker before it deregisters (see
+[Regions outlive the worker](../development/rdma-design.md#regions-outlive-the-worker)).
+
+**Workaround.** Use direct UCX where a reader's process must not abort.
+`ShutdownPolicy::WaitForever` narrows the window: the owner then waits for
+each read until its done arrives or its attach times out.
+
+**Lifted by.** A NIXL release that stops its UCX worker before it
+deregisters memory, or a C API call that does.
+
 ## A payload larger than the arena's free room moves through bounce buffers
 
 **What happens.** `data_anchor` and a transparent send stage a payload on the

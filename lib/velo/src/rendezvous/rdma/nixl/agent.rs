@@ -13,6 +13,9 @@ use bytes::Bytes;
 use super::ffi::{self, Api, Raw, SUCCESS};
 use super::{Keepalive, RdmaError};
 
+/// The progress thread of the agent runs every millisecond.
+const DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+
 fn check(operation: &str, status: c_int) -> Result<(), RdmaError> {
     match status {
         SUCCESS => Ok(()),
@@ -64,6 +67,27 @@ pub(super) struct Agent {
     api: &'static Api,
     raw: Raw,
     registration: Option<Registration>,
+    #[cfg(test)]
+    pub(super) teardown: Arc<parking_lot::Mutex<Vec<TeardownStep>>>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum TeardownStep {
+    Release(c_int),
+    Invalidate,
+    Deregister,
+    Destroy,
+}
+
+/// The agent name in NIXL 1.6.0 metadata, read without NIXL. The metadata
+/// starts with `nixlSerDes|`, the tag `Agent`, the name's length as a native
+/// `size_t`, the name and `|` (`nixlSerDes::addStr`).
+pub(super) fn agent_name(metadata: &[u8]) -> Option<&[u8]> {
+    let rest = metadata.strip_prefix(b"nixlSerDes|Agent")?;
+    let (len, rest) = rest.split_first_chunk::<{ size_of::<usize>() }>()?;
+    let (name, rest) = rest.split_at_checked(usize::from_ne_bytes(*len))?;
+    (rest.first() == Some(&b'|')).then_some(name)
 }
 
 /// The C wrapper and the inner request have separate destructors.
@@ -99,6 +123,8 @@ impl Agent {
             api,
             raw,
             registration: None,
+            #[cfg(test)]
+            teardown: Arc::default(),
         };
 
         // SAFETY: The C API copies the strings and borrows the parameter
@@ -192,6 +218,8 @@ impl Agent {
     }
 
     pub(super) fn invalidate(&self, name: &CStr) -> Result<(), RdmaError> {
+        #[cfg(test)]
+        self.teardown.lock().push(TeardownStep::Invalidate);
         // SAFETY: The worker retires metadata only after its last request.
         check("invalidate_remote_md", unsafe {
             (self.api.invalidate_remote_md)(self.raw, name.as_ptr())
@@ -260,20 +288,23 @@ impl Agent {
         }
     }
 
+    /// Wait for the READ to end, then release it. NIXL 1.6.0 cannot abort
+    /// a READ: its release cancels the UCX request and reports success
+    /// while the NIC can still write the destination. A deregistration
+    /// after that could meet the write. The worker's loop releases only
+    /// ended READs, so only teardown waits here.
     pub(super) fn release(&self, request: &mut Request) -> Result<(), RdmaError> {
+        while self.poll(request).is_none() {
+            // The agent's progress thread moves the READ.
+            std::thread::sleep(DRAIN_POLL);
+        }
+        #[cfg(test)]
+        self.teardown
+            .lock()
+            .push(TeardownStep::Release(request.status));
         // SAFETY: release_xfer_req deletes the inner request and clears
         // the pointer in the wrapper. Only then can we free the wrapper.
-        let mut status = unsafe { (self.api.release_xfer_req)(self.raw, request.raw) };
-        if status != SUCCESS && request.status == ffi::IN_PROGRESS {
-            // NIXL leaves the request live if it cannot abort a transfer.
-            // It must finish before we can deregister the arena.
-            tracing::warn!(status, "nixl: cancellation refused, draining the READ");
-            while self.poll(request).is_none() {
-                std::thread::yield_now();
-            }
-            // SAFETY: The previous release failed. The request is now terminal.
-            status = unsafe { (self.api.release_xfer_req)(self.raw, request.raw) };
-        }
+        let status = unsafe { (self.api.release_xfer_req)(self.raw, request.raw) };
         check("release_xfer_req", status)?;
         // SAFETY: Only the wrapper remains after successful release.
         unsafe { check("destroy_xfer_req", (self.api.destroy_xfer_req)(request.raw)) }
@@ -283,13 +314,20 @@ impl Agent {
 impl Drop for Agent {
     fn drop(&mut self) {
         let registration = self.registration.take();
-        // SAFETY: The worker has retired all requests. Both the descriptor
-        // list and the pages survive deregistration and agent destruction.
+        #[cfg(test)]
+        if registration.is_some() {
+            self.teardown.lock().push(TeardownStep::Deregister);
+        }
+        // SAFETY: The worker has released every request after it ended,
+        // and closed every connection. Both the descriptor list and the
+        // pages survive deregistration and agent destruction.
         let clean = registration.as_ref().is_none_or(|reg| unsafe {
             (self.api.deregister_mem)(self.raw, reg.descriptors.raw, null_mut()) == SUCCESS
         });
         // SAFETY: No other thread holds a handle to this agent.
         let destroyed = unsafe { (self.api.destroy_agent)(self.raw) == SUCCESS };
+        #[cfg(test)]
+        self.teardown.lock().push(TeardownStep::Destroy);
         if let Some(reg) = registration {
             if clean && destroyed {
                 reg.live.fetch_sub(1, Ordering::Release);

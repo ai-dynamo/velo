@@ -69,6 +69,7 @@ pub(crate) struct MockBackend {
     answer_before_quiet: AtomicBool,
     /// Holds of the GETs answered early.
     unquiet: parking_lot::Mutex<Vec<Keepalive>>,
+    stopped: parking_lot::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 impl MockBackend {
@@ -82,6 +83,7 @@ impl MockBackend {
             last_keepalive: parking_lot::Mutex::new(None),
             answer_before_quiet: AtomicBool::new(false),
             unquiet: parking_lot::Mutex::new(Vec::new()),
+            stopped: parking_lot::Mutex::new(None),
         })
     }
 
@@ -153,6 +155,15 @@ impl RdmaBackend for MockBackend {
 
     fn live_registrations(&self) -> Option<usize> {
         Some(self.live())
+    }
+
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        let stopped = self.stopped.lock().take();
+        Box::pin(async move {
+            if let Some(stopped) = stopped {
+                stopped.await.unwrap();
+            }
+        })
     }
 
     fn incarnation(&self) -> u64 {
@@ -578,6 +589,31 @@ async fn a_refused_map_leaves_no_arena_and_frees_the_pages() {
         keepalive.upgrade().is_none(),
         "the pages of a refused map must be unmapped"
     );
+}
+
+/// Model a native READ that does not complete before the close deadline.
+/// Returning from shutdown must leave the arena unavailable but charged.
+#[tokio::test(start_paused = true)]
+async fn a_slow_provider_keeps_the_charge_until_it_confirms_teardown() {
+    let (backend, registry) = mock_registry(SMALL_ARENA).await;
+    let registry = Arc::new(registry);
+    let (finish, stopped) = tokio::sync::oneshot::channel();
+    *backend.stopped.lock() = Some(stopped);
+    tokio::time::timeout(T, registry.shutdown())
+        .await
+        .expect("worker completion must not hold shutdown forever");
+    assert!(!registry.has_arena());
+    assert_eq!(registry.registered_bytes(), SMALL_ARENA);
+    assert_eq!(backend.live(), 1);
+    backend.teardown();
+    finish.send(()).expect("the worker still has a waiter");
+    tokio::time::timeout(T, async {
+        while registry.registered_bytes() != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the charge survived deregistration");
 }
 
 /// The arena is charged against the budget at build, and the charge comes

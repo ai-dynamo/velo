@@ -60,6 +60,13 @@ again after the call that can change it.
   take every slot, start the send, register the peer again, then free the
   slots
   (`transports::choice::messenger_tests::a_queued_named_send_uses_the_current_routed_fetch_capability`).
+- A flag set after the change it reports is stale until it is set. The
+  NIXL observer puts a new registration in the peer table, then sets
+  `changed` and wakes the worker. A GET for the new registration could
+  reach the worker first and meet the old connection, and the read moved
+  by chunks. The GET now retires the old connection itself when no READ
+  uses it. To test it, change the table and leave the flag unset
+  (`rendezvous::rdma::nixl::worker::tests::a_get_for_a_new_registration_retires_the_old_connection`).
 - Two timers due at the same instant fire in either order. A read and its
   pull ran out at the read's limit together. When the pull's task ran first,
   it skipped the done because the limit left no time, and answered
@@ -296,6 +303,13 @@ and end work that cannot finish while what it needs exists.
   it let go of its destination, not once it answered:
   `a_fill_waits_until_the_get_before_it_lets_go_of_its_buffer`
   (`lib/velo/src/rendezvous/reader/tests/over_ucx/owner_bounce.rs`).
+- A release that returns success may not have stopped the work. NIXL
+  1.6.0's `release_xfer_req` cancels the UCX request of a READ in flight
+  and returns success while the NIC can still write the destination. A
+  teardown that released, then deregistered, could meet that write. The
+  NIXL worker waits for each READ to end, closes its connections, then
+  deregisters. A test-only seam records the steps
+  (`rendezvous::rdma::nixl::worker::tests::shutdown_drains_a_posted_read_before_disconnect_and_deregistration`).
 - Wait for work in flight with the count's own wake, not with samples of the
   count. A sample misses the short zeros between the calls of a busy
   handler. The rendezvous drain sampled the in-flight count every 100 ms, and

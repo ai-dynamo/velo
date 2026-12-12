@@ -3,6 +3,7 @@
 
 //! A bounded queue feeds one thread per agent. It sleeps when idle and
 //! polls every active READ, even after the caller drops the answer.
+//! A full queue makes a GET wait for room, as the UCX ring does.
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -14,7 +15,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use velo_ext::InstanceId;
 
-use super::agent::{Agent, Request};
+use super::agent::{Agent, Request, agent_name};
 use super::{BackendGet, Keepalive, NixlBackend, Peer, Peers, RdmaError, xxh3_64};
 
 const WINDOW: usize = 128;
@@ -30,10 +31,18 @@ enum Command {
     Wake,
 }
 
+#[derive(Default)]
+struct Flags {
+    stopping: AtomicBool,
+    /// A Wake is in the queue. At most one is, so peer changes never take
+    /// the slots of GETs.
+    woken: AtomicBool,
+}
+
 pub(super) struct Handle {
     pub incarnation: u64,
     tx: flume::Sender<Command>,
-    stopping: Arc<AtomicBool>,
+    flags: Arc<Flags>,
     stopped: CancellationToken,
 }
 
@@ -47,10 +56,10 @@ impl Handle {
         let name = CString::new(format!("velo-{}-{}", backend.id, uuid::Uuid::new_v4())).unwrap();
         let (ready, started) = oneshot::channel();
         let (tx, rx) = flume::bounded(WINDOW);
-        let stopping = Arc::new(AtomicBool::new(false));
+        let flags = Arc::new(Flags::default());
         let stopped = CancellationToken::new();
         let guard = stopped.clone().drop_guard();
-        let stop = Arc::clone(&stopping);
+        let worker_flags = Arc::clone(&flags);
         let live = Arc::clone(&backend.live);
         let peers = Arc::clone(&backend.peers);
         std::thread::Builder::new()
@@ -67,7 +76,7 @@ impl Handle {
                     }
                     Ok((agent, key)) => {
                         if ready.send(Ok(key)).is_ok() {
-                            Worker::new(agent, peers, base, len).run(rx, &stop);
+                            Worker::new(agent, peers, base, len).run(rx, &worker_flags);
                         }
                     }
                 }
@@ -77,33 +86,39 @@ impl Handle {
         let handle = Self {
             incarnation: xxh3_64(&key),
             tx,
-            stopping,
+            flags,
             stopped,
         };
         Ok((handle, key))
     }
 
     pub async fn get(&self, req: BackendGet, hold: Keepalive) -> Result<(), RdmaError> {
-        if self.stopping.load(Ordering::Acquire) {
+        if self.flags.stopping.load(Ordering::Acquire) {
             return Err(RdmaError::ShuttingDown);
         }
         let (reply, answer) = oneshot::channel();
+        // A GET refused for a full queue would read by chunks. The worker
+        // drops the queue when it stops, which ends this wait.
         self.tx
-            .try_send(Command::Get(Read { req, hold, reply }))
-            .map_err(|e| match e {
-                flume::TrySendError::Full(_) => RdmaError::Backend("nixl: GET queue full".into()),
-                flume::TrySendError::Disconnected(_) => RdmaError::ShuttingDown,
-            })?;
+            .send_async(Command::Get(Read { req, hold, reply }))
+            .await
+            .map_err(|_| RdmaError::ShuttingDown)?;
         answer.await.unwrap_or(Err(RdmaError::ShuttingDown))
     }
 
+    /// Never waits: the peer observer calls this under a route entry.
     pub fn wake(&self) {
-        // A full queue already wakes the worker.
-        let _ = self.tx.try_send(Command::Wake);
+        // A Wake already queued reaches the worker before its next check
+        // of the flags, and so does any command in a full queue.
+        if !self.flags.woken.swap(true, Ordering::AcqRel)
+            && self.tx.try_send(Command::Wake).is_err()
+        {
+            self.flags.woken.store(false, Ordering::Release);
+        }
     }
 
     pub async fn shutdown(&self) {
-        self.stopping.store(true, Ordering::Release);
+        self.flags.stopping.store(true, Ordering::Release);
         self.wake();
         self.stopped.cancelled().await;
     }
@@ -111,7 +126,7 @@ impl Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
+        self.flags.stopping.store(true, Ordering::Release);
         self.wake();
     }
 }
@@ -128,8 +143,8 @@ struct Pending {
 }
 
 struct Worker {
-    // Fields drop in declaration order. Drop cancels outstanding requests,
-    // then the agent dies before pending can give back any destination.
+    // Fields drop in declaration order. Drop waits for the outstanding
+    // READs, then the agent dies before pending gives back any destination.
     agent: Agent,
     peers: Arc<Peers>,
     remotes: HashMap<InstanceId, Remote>,
@@ -150,9 +165,9 @@ impl Worker {
         }
     }
 
-    fn run(mut self, rx: flume::Receiver<Command>, stopping: &AtomicBool) {
+    fn run(mut self, rx: flume::Receiver<Command>, flags: &Flags) {
         let mut retired = false;
-        while !stopping.load(Ordering::Acquire) {
+        while !flags.stopping.load(Ordering::Acquire) {
             if self.peers.changed.swap(false, Ordering::AcqRel) {
                 retired = self.prune();
             }
@@ -164,17 +179,25 @@ impl Worker {
             } else {
                 None
             };
-            if let Some(Command::Get(read)) = command {
-                if stopping.load(Ordering::Acquire) {
-                    break;
-                }
-                match self.post(&read.req) {
-                    Ok(request) => self.pending.push(Pending { request, read }),
-                    Err(e) => {
-                        drop(read.hold);
-                        let _ = read.reply.send(Err(e));
+            match command {
+                Some(Command::Get(read)) => {
+                    if flags.stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match self.post(&read.req) {
+                        Ok(request) => self.pending.push(Pending { request, read }),
+                        Err(e) => {
+                            drop(read.hold);
+                            let _ = read.reply.send(Err(e));
+                        }
                     }
                 }
+                // AcqRel: a wake skipped while this one was queued set
+                // `changed` or `stopping` first. The next pass must see it.
+                Some(Command::Wake) => {
+                    let _ = flags.woken.swap(false, Ordering::AcqRel);
+                }
+                None => {}
             }
             let mut completed = false;
             for index in (0..self.pending.len()).rev() {
@@ -194,6 +217,9 @@ impl Worker {
                 std::thread::yield_now();
             }
         }
+        // A sender waiting for room hears ShuttingDown now, not after the
+        // drain in Drop. Queued reads drop their holds unposted.
+        drop(rx);
     }
 
     /// No new GET can use a retired connection. Invalidation must wait
@@ -212,7 +238,8 @@ impl Worker {
                 waiting = true;
                 true
             } else {
-                self.agent.invalidate(&remote.name).is_err()
+                retire(&self.agent, remote);
+                false
             }
         });
         waiting
@@ -228,6 +255,19 @@ impl Worker {
             return Err(RdmaError::Backend(
                 "nixl: endpoint changed during read".into(),
             ));
+        }
+
+        // The observer changes the table before it sets `changed`, so a GET
+        // can name a new registration before prune has run. Retire the old
+        // connection here once no READ uses it.
+        if self
+            .remotes
+            .get(&req.peer)
+            .is_some_and(|remote| remote.peer != peer)
+            && !self.pending.iter().any(|p| p.read.req.peer == req.peer)
+            && let Some(stale) = self.remotes.remove(&req.peer)
+        {
+            retire(&self.agent, &stale);
         }
 
         let entry = self.remotes.entry(req.peer);
@@ -250,11 +290,17 @@ impl Worker {
                 if req.packed_key.is_empty() || xxh3_64(&req.packed_key) != req.incarnation {
                     return Err(RdmaError::InvalidKey);
                 }
-                let name = self.agent.load(&req.packed_key)?;
-                if !name
-                    .as_bytes()
-                    .starts_with(format!("velo-{}-", req.peer).as_bytes())
+                // So does only this peer's own agent. When the rest of the
+                // metadata fails to load, NIXL drops the named agent's
+                // connection, which could be another peer's.
+                let prefix = format!("velo-{}-", req.peer);
+                if !agent_name(&req.packed_key)
+                    .is_some_and(|name| name.starts_with(prefix.as_bytes()))
                 {
+                    return Err(RdmaError::InvalidKey);
+                }
+                let name = self.agent.load(&req.packed_key)?;
+                if !name.as_bytes().starts_with(prefix.as_bytes()) {
                     // Never invalidate an existing connection's metadata
                     // on the strength of a different peer's bad key.
                     if !self.remotes.values().any(|r| r.name == name) {
@@ -282,14 +328,27 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        // Also runs on unwind. Losing the reply sender gives the caller
-        // ShuttingDown. Holds live through agent destruction even if the
-        // UCX plugin is still progressing a cancellation.
+        // Also runs on unwind. Release waits for each READ to end, then
+        // every connection closes before the agent deregisters the arena.
+        // Losing the reply sender gives the caller ShuttingDown. Holds live
+        // through agent destruction.
         for pending in &mut self.pending {
             if let Err(error) = self.agent.release(&mut pending.request) {
                 tracing::error!(%error, "nixl: failed to release a READ at shutdown");
             }
         }
+        for remote in self.remotes.values() {
+            retire(&self.agent, remote);
+        }
+    }
+}
+
+/// NIXL 1.6.0 forgets the agent's metadata and connection whatever status
+/// it returns, so the caller forgets the remote too. Keeping it would
+/// refuse every later GET from the peer.
+fn retire(agent: &Agent, remote: &Remote) {
+    if let Err(error) = agent.invalidate(&remote.name) {
+        tracing::warn!(%error, "nixl: invalidating a retired peer failed");
     }
 }
 

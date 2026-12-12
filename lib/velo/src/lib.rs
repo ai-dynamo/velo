@@ -1155,8 +1155,7 @@ impl Velo {
         // Give back the charge only after it confirms deregistration.
         #[cfg(velo_rdma)]
         if let Some(rdma) = &self.inner.rdma {
-            rdma.backend().shutdown().await;
-            rdma.note_teardown();
+            rdma.shutdown().await;
         }
 
         self.inner
@@ -1253,9 +1252,15 @@ impl Velo {
     /// destroyed worker serves no GET. This order was checked over
     /// `UCX_TLS=tcp`.
     ///
-    /// NIXL keeps the same drain order. After the messenger stops, its
-    /// worker releases outstanding reads, deregisters the arena and
-    /// destroys the agent before giving back the destination holds.
+    /// NIXL keeps the same drain. After the messenger stops, its worker
+    /// waits for each READ it posted to end, because NIXL 1.6.0 cannot
+    /// abort one. Then it closes its connections, deregisters the arena,
+    /// destroys the agent and gives back the destination holds. Shutdown
+    /// waits up to 5 s for this. After that the arena closes, its budget
+    /// charge stays until the worker finishes, and shutdown goes on. NIXL
+    /// itself deregisters the arena before it stops its UCX worker. See
+    /// the book's Limitations appendix for what that means for a peer's
+    /// late GET.
     ///
     /// A draining owner answers new attaches with chunks. The pages stay
     /// mapped until the last [`PinnedBuf`](crate::rendezvous::rdma::PinnedBuf)
@@ -1285,7 +1290,8 @@ impl Velo {
     /// by each transport's own [`Transport::closed`] (QUIC: 2.5 s; TCP and
     /// UDS: their teardown grace, 1 s unless the builder set it, plus 1.5 s),
     /// not by the policy, because cutting it short would discard frames
-    /// already written.
+    /// already written. With NIXL, the wait for its worker comes on top
+    /// too, at most 5 s.
     ///
     /// # Panics
     ///
