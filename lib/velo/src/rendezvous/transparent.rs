@@ -31,7 +31,7 @@ use crate::rendezvous::RendezvousManager;
 use crate::rendezvous::anchor::OwnedHandle;
 use crate::rendezvous::handle::DataHandle;
 use crate::rendezvous::reader::TransferRoute;
-use crate::rendezvous::reader::{self, Destination, ReadError, ReadSpec};
+use crate::rendezvous::reader::{self, Prepared, ReadError, ReadSpec};
 use crate::rendezvous::store::holds::HoldId;
 
 /// Default threshold for auto-staging large payloads (256 KiB).
@@ -249,7 +249,7 @@ async fn take(
             timeout,
             max_len: limit,
         };
-        let failure = match reader::read(manager, spec, Destination::Heap).await {
+        let failure = match reader::read(manager, spec, Prepared::heap()).await {
             Ok(output) => {
                 give_up.armed = false;
                 return output.into_heap().ok_or_else(|| {

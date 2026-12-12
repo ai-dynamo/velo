@@ -46,6 +46,17 @@ fn pattern(len: usize) -> Bytes {
     Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<u8>>())
 }
 
+/// [`read`] with `dest` cut or checked first, as a `get` does before its
+/// lookup.
+async fn read_into(
+    manager: &RendezvousManager,
+    spec: ReadSpec,
+    dest: Destination,
+) -> Result<ReadOutput, ReadFailure> {
+    let dest = prepare(manager, spec.handle, dest)?;
+    read(manager, spec, dest).await
+}
+
 /// Poll `cond` until it holds or `budget` runs out. The last check starts
 /// at or after the deadline, so a thread that runs late cannot leave
 /// without one: a test that waits for an event that must not happen
@@ -161,7 +172,7 @@ impl Pair {
         spec: ReadSpec,
         dest: Destination,
     ) -> Result<ReadOutput, ReadFailure> {
-        read(&self.reader.inner.rendezvous_manager, spec, dest).await
+        read_into(&self.reader.inner.rendezvous_manager, spec, dest).await
     }
 
     async fn read(&self, handle: DataHandle, dest: Destination) -> Result<ReadOutput, ReadFailure> {
@@ -186,7 +197,7 @@ impl Pair {
         dest: Destination,
     ) -> tokio::task::JoinHandle<Result<ReadOutput, ReadFailure>> {
         let reader = self.reader.clone();
-        tokio::spawn(async move { read(&reader.inner.rendezvous_manager, spec, dest).await })
+        tokio::spawn(async move { read_into(&reader.inner.rendezvous_manager, spec, dest).await })
     }
 
     /// A `take` of `ref_id`: a read of `handle`, with no time limit, that
@@ -708,7 +719,7 @@ async fn a_renewal_that_says_ended_stops_the_next_chunk_pull() {
     let spec = pair.spec(handle).await;
     let reader = pair.reader.clone();
     let read = tokio::spawn(async move {
-        read(&reader.inner.rendezvous_manager, spec, Destination::Heap).await
+        read_into(&reader.inner.rendezvous_manager, spec, Destination::Heap).await
     });
     assert!(
         wait_until(T, || store.chunk_requests() == 1).await,
@@ -1986,6 +1997,98 @@ mod over_ucx {
             assert!(failure.writer.is_some(), "the writer did not come back");
         }
         assert_eq!(pair.store().attach_requests(), 0);
+    }
+
+    /// A `get` cuts or checks its destination before it looks up the owner,
+    /// so each refusal that `pinned` and `write_into` promise "before any
+    /// call" comes before a call to discovery too. The discovery here fails
+    /// every lookup, and no node knows the owner: a read that looked the
+    /// owner up first would end with that failure instead. The refusals are
+    /// a pinned read with no arena, a pinned read with no room, and a writer
+    /// from another instance or shorter than the handle. Each writer comes
+    /// back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_get_refuses_its_destination_before_it_looks_up_the_owner() {
+        struct FailingDiscovery;
+        impl crate::discovery::PeerDiscovery for FailingDiscovery {
+            fn discover_by_worker_id(
+                &self,
+                _: velo_ext::WorkerId,
+            ) -> BoxFuture<'_, anyhow::Result<velo_ext::PeerInfo>> {
+                Box::pin(async { Err(anyhow::anyhow!("discovery was asked")) })
+            }
+            fn discover_by_instance_id(
+                &self,
+                _: InstanceId,
+            ) -> BoxFuture<'_, anyhow::Result<velo_ext::PeerInfo>> {
+                Box::pin(async { Err(anyhow::anyhow!("discovery was asked")) })
+            }
+        }
+
+        let no_arena = crate::Velo::builder()
+            .add_transport(tcp_transport())
+            .discovery(Arc::new(FailingDiscovery) as _)
+            .build()
+            .await
+            .expect("build velo");
+        let reader = crate::Velo::builder()
+            .add_ucx_transport(ucx_transport())
+            .rdma_arena_bytes(ARENA)
+            .discovery(Arc::new(FailingDiscovery) as _)
+            .build()
+            .await
+            .expect("build velo");
+        let other = ucx_node(None, RdmaConfig::default()).await;
+        let len = 64 << 10;
+        let unknown = || DataHandle::new(InstanceId::new_v4(), new_anchor_id(), len as u64);
+
+        let error = tokio::time::timeout(T, no_arena.get(unknown()).pinned())
+            .await
+            .expect("the read ended")
+            .expect_err("no arena");
+        assert!(
+            matches!(
+                error,
+                ReadError::Destination {
+                    reason: "this instance has no arena",
+                    ..
+                }
+            ),
+            "{error:#}"
+        );
+
+        // Cut the two writers first, then take the rest of the arena.
+        let foreign = registry_of(&other).alloc_pinned(len).unwrap();
+        let short = registry_of(&reader).alloc_pinned(len - 1).unwrap();
+        let mut taken = Vec::new();
+        while let Ok(buf) = registry_of(&reader).alloc_pinned(len) {
+            taken.push(buf);
+        }
+        let error = tokio::time::timeout(T, reader.get(unknown()).pinned())
+            .await
+            .expect("the read ended")
+            .expect_err("no room");
+        assert!(
+            matches!(error, ReadError::ArenaFull { requested } if requested == len as u64),
+            "{error:#}"
+        );
+
+        for (buf, reason) in [
+            (foreign, "the writer is not from this instance's arena"),
+            (short, "the writer is shorter than the handle"),
+        ] {
+            let write = reader.get(unknown()).write_into(PinnedWriter::new(buf));
+            let failure = tokio::time::timeout(T, write)
+                .await
+                .expect("the read ended")
+                .expect_err("refused");
+            assert!(
+                matches!(failure.error, ReadError::Destination { reason: r, .. } if r == reason),
+                "{:#}",
+                failure.error
+            );
+            assert!(failure.writer.is_some(), "the writer did not come back");
+        }
     }
 
     /// A read by chunks fills a writer longer than the handle and leaves the
@@ -3438,7 +3541,7 @@ mod over_ucx {
         );
         async fn decision(node: &crate::Velo, handle: DataHandle) -> Decision {
             let writer = node.alloc_pinned_writer(4096).await.unwrap();
-            let buffer = prepare(
+            let Prepared(buffer) = prepare(
                 &node.inner.rendezvous_manager,
                 handle,
                 Destination::Writer(writer),

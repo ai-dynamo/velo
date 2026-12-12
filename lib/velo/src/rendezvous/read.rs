@@ -466,6 +466,9 @@ async fn read_remote(
     max_len: u64,
     dest: Destination,
 ) -> Result<ReadOutput, ReadFailure> {
+    // A destination that cannot take the bytes is refused before the
+    // lookup, which can ask discovery.
+    let dest = reader::prepare(manager, handle, dest)?;
     let deadline = options.timeout.and_then(|t| Instant::now().checked_add(t));
     let lookup = manager.transfer_route(handle.owner().worker_id(), options.transport.as_deref());
     let route = match deadline {
