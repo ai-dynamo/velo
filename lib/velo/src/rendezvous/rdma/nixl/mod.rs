@@ -13,6 +13,7 @@ mod agent;
 mod ffi;
 mod worker;
 
+use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -27,6 +28,33 @@ use crate::transports::PeerTableObserver;
 use crate::transports::address::WorkerAddressBuilder;
 
 const KEY: &str = "nixl";
+
+// NIXL 1.6 splits device_list on ", " and appends ":1" to each name.
+pub(crate) fn device_list(devices: Option<&str>) -> anyhow::Result<Option<CString>> {
+    let devices = match devices.map(str::trim) {
+        None | Some("all") => return Ok(None),
+        Some(devices) => devices,
+    };
+    let mut names = Vec::new();
+    for device in devices.split(',').map(str::trim) {
+        let name = device.strip_suffix(":1").unwrap_or(device);
+        anyhow::ensure!(
+            !name.contains(':'),
+            "nixl_net_devices supports only port 1. Set UCX_NET_DEVICES for other ports"
+        );
+        anyhow::ensure!(
+            !name.is_empty()
+                && name != "all"
+                && !name.starts_with('^')
+                && !name.contains(char::is_whitespace),
+            "nixl_net_devices expects comma-separated device names such as mlx5_0,mlx5_1"
+        );
+        names.push(name);
+    }
+    CString::new(names.join(", "))
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("nixl_net_devices contains a NUL byte"))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Peer {
@@ -55,15 +83,17 @@ impl Peers {
 
 pub(crate) struct NixlBackend {
     id: InstanceId,
+    device_list: Option<CString>,
     peers: Arc<Peers>,
     live: Arc<AtomicUsize>,
     worker: OnceLock<worker::Handle>,
 }
 
 impl NixlBackend {
-    pub(crate) fn new(id: InstanceId) -> Arc<Self> {
+    pub(crate) fn new(id: InstanceId, device_list: Option<CString>) -> Arc<Self> {
         Arc::new(Self {
             id,
+            device_list,
             peers: Arc::default(),
             live: Arc::default(),
             worker: OnceLock::new(),
@@ -210,6 +240,35 @@ impl RdmaBackend for NixlBackend {
 mod tests {
     use super::*;
 
+    #[test]
+    fn device_list_keeps_the_order_and_leaves_port_one_to_nixl() {
+        assert_eq!(device_list(None).unwrap(), None);
+        assert_eq!(device_list(Some("all")).unwrap(), None);
+        let list = device_list(Some("mlx5_3:1, mlx5_0,mlx5_1:1")).unwrap();
+        assert_eq!(list.as_deref(), Some(c"mlx5_3, mlx5_0, mlx5_1"));
+    }
+
+    #[test]
+    fn a_bad_device_cannot_silently_change_the_pin() {
+        for devices in [
+            "",
+            "mlx5_0,",
+            ":1",
+            "mlx5_0:2",
+            "mlx5_0:1:1",
+            "mlx5_0,all",
+            "^mlx5_0",
+            "mlx5_0 mlx5_1",
+            "mlx5_0\0,mlx5_1",
+        ] {
+            let error = device_list(Some(devices)).unwrap_err();
+            assert!(
+                error.to_string().contains("nixl_net_devices"),
+                "{devices:?}: {error}"
+            );
+        }
+    }
+
     fn peer(id: InstanceId, bytes: &[u8]) -> PeerInfo {
         let mut address = WorkerAddressBuilder::new();
         address
@@ -220,7 +279,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_endpoint_survives_a_duplicate_hello_but_not_a_gap_or_a_restart() {
-        let backend = NixlBackend::new(InstanceId::new_v4());
+        let backend = NixlBackend::new(InstanceId::new_v4(), None);
         let id = InstanceId::new_v4();
         let owner = peer(id, &17u64.to_le_bytes());
         assert!(backend.endpoint(id, 17).await.is_err());

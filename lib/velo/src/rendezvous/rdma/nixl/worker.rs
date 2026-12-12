@@ -60,13 +60,14 @@ impl Handle {
         let stopped = CancellationToken::new();
         let guard = stopped.clone().drop_guard();
         let worker_flags = Arc::clone(&flags);
+        let device_list = backend.device_list.clone();
         let live = Arc::clone(&backend.live);
         let peers = Arc::clone(&backend.peers);
         std::thread::Builder::new()
             .name("velo-nixl".into())
             .spawn(move || {
                 let _guard = guard;
-                let started = Agent::new(&name).and_then(|mut agent| {
+                let started = Agent::new(&name, device_list.as_deref()).and_then(|mut agent| {
                     let key = agent.register(base, len, pages, live)?;
                     Ok((agent, key))
                 });

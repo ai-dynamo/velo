@@ -29,6 +29,14 @@ assert!(node.rdma_registered_bytes() > 0);
 
 Use the same provider on both ends for RDMA. A reader and owner with different providers can still read by chunks over a common messenger transport. A send that names a transport keeps its bytes on that transport. NIXL serves only unnamed reads.
 
+## Pin devices per instance
+
+To use port 1 on two RDMA devices, add `.nixl_net_devices("mlx5_0:1,mlx5_1:1")` to the builder above. You can omit `:1` on either name. Omit the setting or pass `"all"` to let UCX choose.
+
+As with [direct UCX](ucx-rdma.md#set-the-runtime-environment), `UCX_NET_DEVICES` takes precedence. Unset it to give each instance its own list. Without `nixl_rdma()`, Velo ignores the setting.
+
+NIXL 1.6.0 [adds `:1` to each name](https://github.com/ai-dynamo/nixl/blob/v1.6.0/src/plugins/ucx/ucx_utils.cpp#L557-L566) in `device_list`. Velo rejects other ports and empty names before it starts transports. For a different port or a TCP interface such as `lo`, set `UCX_NET_DEVICES` for the process.
+
 ## Use an existing installation
 
 Cargo needs neither NIXL headers nor a native NIXL build. The first arena registration selects `libnixl_capi.so` once for the process. Velo checks the following locations in order.
@@ -45,7 +53,7 @@ If a library or a symbol is missing, the C API is a stub, or the plugin cannot r
 
 ## Set `UCX_TLS` on a GPU host
 
-NIXL 1.6.0 [checks `UCX_TLS`](https://github.com/ai-dynamo/nixl/blob/v1.6.0/src/plugins/ucx/config.cpp) when it creates its UCX backend. On a host with an NVIDIA GPU, an explicit list must include `cuda_copy`, `\cuda_copy`, `cuda` or `all`. NIXL looks for the GPU on the PCI bus, so an empty `CUDA_VISIBLE_DEVICES` does not help.
+NIXL 1.6.0 [checks `UCX_TLS`](https://github.com/ai-dynamo/nixl/blob/v1.6.0/src/plugins/ucx/config.cpp) when it creates its UCX backend. On a host with an NVIDIA GPU, an allowlist must include `cuda_copy`, `\cuda_copy`, `cuda` or `all`. NIXL looks for the GPU on the PCI bus, so an empty `CUDA_VISIBLE_DEVICES` does not help.
 
 If backend creation fails and `UCX_TLS` blocks CUDA, Velo includes a fix in the warning and serves chunks. The status code alone cannot tell Velo why the backend failed. Check the NIXL log for the cause.
 

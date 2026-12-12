@@ -159,7 +159,7 @@ struct Owner {
 
 impl Owner {
     async fn new(id: InstanceId, size: usize, fill: u8) -> Self {
-        let backend = NixlBackend::new(id);
+        let backend = NixlBackend::new(id, None);
         let src = pages(size);
         // SAFETY: No registration or other access yet.
         unsafe { src.as_ptr().write_bytes(fill, src.len()) };
@@ -193,7 +193,7 @@ impl Owner {
 fn reader(size: usize, peers: &Arc<Peers>) -> (Worker, Arc<ArenaMemory>, u64) {
     let dst = pages(size);
     let name = CString::new(format!("velo-test-reader-{}", uuid::Uuid::new_v4())).unwrap();
-    let mut agent = Agent::new(&name).unwrap();
+    let mut agent = Agent::new(&name, None).unwrap();
     let key = agent
         .register(dst.addr(), dst.len(), dst.clone(), Arc::default())
         .unwrap();
@@ -248,7 +248,7 @@ async fn shutdown_drains_a_posted_read_before_disconnect_and_deregistration() {
 async fn finish_pending(stopping: bool, size: usize) {
     let mut req = read();
     req.len = size as u64;
-    let owner = NixlBackend::new(req.peer);
+    let owner = NixlBackend::new(req.peer, None);
     let src = pages(size);
     // SAFETY: No registration or other access yet.
     unsafe { src.as_ptr().write_bytes(0x5a, src.len()) };
@@ -258,7 +258,7 @@ async fn finish_pending(stopping: bool, size: usize) {
 
     let dst = pages(size);
     let name = CString::new(format!("velo-test-reader-{}", req.peer)).unwrap();
-    let mut agent = Agent::new(&name).unwrap();
+    let mut agent = Agent::new(&name, None).unwrap();
     let teardown = Arc::clone(&agent.teardown);
     let live = Arc::default();
     let key = agent
@@ -440,7 +440,7 @@ async fn a_burst_larger_than_the_queue_reads_every_get() {
         ))
         .unwrap();
 
-    let reader = NixlBackend::new(InstanceId::new_v4());
+    let reader = NixlBackend::new(InstanceId::new_v4(), None);
     let count = 2 * WINDOW + 16;
     let dst = pages(count * 4096);
     let region = reader

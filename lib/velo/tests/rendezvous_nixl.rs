@@ -11,17 +11,31 @@ use std::sync::Arc;
 use velo::Velo;
 use velo::transports::tcp::TcpTransportBuilder;
 
-#[cfg(feature = "ucx")]
-#[tokio::test]
-async fn a_build_linked_to_ucx_cannot_load_a_second_ucx_through_nixl() {
-    // Even a TCP-only builder can share a process with a direct UCX node.
+fn tcp_builder() -> velo::VeloBuilder {
     let tcp = TcpTransportBuilder::new()
         .from_listener(TcpListener::bind("127.0.0.1:0").unwrap())
         .unwrap()
         .build()
         .unwrap();
-    let error = Velo::builder()
-        .add_transport(Arc::new(tcp))
+    Velo::builder().add_transport(Arc::new(tcp))
+}
+
+#[tokio::test]
+async fn a_device_pin_alone_does_not_enable_nixl() {
+    let node = tcp_builder()
+        .nixl_net_devices("mlx5_0:2")
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(node.rdma_registered_bytes(), 0);
+    node.shutdown(velo::ShutdownPolicy::WaitForever).await;
+}
+
+#[cfg(feature = "ucx")]
+#[tokio::test]
+async fn a_build_linked_to_ucx_cannot_load_a_second_ucx_through_nixl() {
+    // Even a TCP-only builder can share a process with a direct UCX node.
+    let error = tcp_builder()
         .nixl_rdma()
         .build()
         .await
@@ -59,16 +73,9 @@ mod native {
         }
 
         async fn build(arena: Option<u64>) -> Self {
-            let tcp = TcpTransportBuilder::new()
-                .from_listener(TcpListener::bind("127.0.0.1:0").unwrap())
-                .unwrap()
-                .build()
-                .unwrap();
             let registry = Registry::new();
             let metrics = VeloMetrics::register(&registry).unwrap();
-            let builder = Velo::builder()
-                .add_transport(Arc::new(tcp))
-                .metrics(Arc::new(metrics));
+            let builder = tcp_builder().metrics(Arc::new(metrics));
             let builder = match arena {
                 Some(size) => builder
                     .nixl_rdma()
@@ -141,6 +148,72 @@ mod native {
             "{test}\n{stdout}\n{stderr}"
         );
         false
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_nixl_port_fails_build() {
+        if !in_child("native::an_unsupported_nixl_port_fails_build", |cmd| {
+            cmd.env_remove("UCX_NET_DEVICES");
+        }) {
+            return;
+        }
+        let error = tcp_builder()
+            .nixl_net_devices("mlx5_0:2")
+            .nixl_rdma()
+            .build()
+            .await
+            .err()
+            .expect("NIXL would append :1 to the requested port");
+        assert!(error.to_string().contains("port 1"), "{error}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs libnixl_capi.so and the UCX plugin"]
+    async fn a_device_pin_only_affects_its_nixl_instance() {
+        if !in_child(
+            "native::a_device_pin_only_affects_its_nixl_instance",
+            |cmd| {
+                // Leave only TCP so an absent NIC prevents registration even on a GPU host.
+                cmd.env_remove("UCX_NET_DEVICES")
+                    .env("UCX_TLS", "tcp,cuda_copy")
+                    .env("UCX_ACC_DEVICES", "");
+            },
+        ) {
+            return;
+        }
+        let pinned = tcp_builder()
+            .nixl_rdma()
+            .nixl_net_devices("no_such_nic0:1,no_such_nic1")
+            .rdma_arena_bytes(ARENA)
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(pinned.rdma_registered_bytes(), 0);
+        assert!(std::env::var_os("UCX_NET_DEVICES").is_none());
+        let unpinned = Node::new(ARENA).await;
+        unpinned.stop().await;
+        pinned.shutdown(ShutdownPolicy::Timeout(TIMEOUT)).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs libnixl_capi.so and the UCX plugin"]
+    async fn ucx_net_devices_overrides_the_nixl_pin() {
+        if !in_child("native::ucx_net_devices_overrides_the_nixl_pin", |cmd| {
+            cmd.env("UCX_NET_DEVICES", "lo")
+                .env("UCX_TLS", "tcp,cuda_copy")
+                .env("UCX_ACC_DEVICES", "");
+        }) {
+            return;
+        }
+        let node = tcp_builder()
+            .nixl_net_devices("no_such_nic0")
+            .nixl_rdma()
+            .rdma_arena_bytes(ARENA)
+            .build()
+            .await
+            .unwrap();
+        assert!(node.rdma_registered_bytes() > 0);
+        node.shutdown(ShutdownPolicy::Timeout(TIMEOUT)).await;
     }
 
     #[tokio::test]

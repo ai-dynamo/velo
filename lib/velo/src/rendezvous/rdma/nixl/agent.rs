@@ -120,7 +120,7 @@ pub(super) struct Request {
 }
 
 impl Agent {
-    pub(super) fn new(name: &CStr) -> Result<Self, RdmaError> {
+    pub(super) fn new(name: &CStr, device_list: Option<&CStr>) -> Result<Self, RdmaError> {
         let api = ffi::api()?;
         let config = ffi::Config {
             // An idle owner must still progress a reader's connection.
@@ -164,6 +164,12 @@ impl Agent {
                     c"PROTO_EMULATION_ENABLE=n,RCACHE_ENABLE=n,MEM_EVENTS=n".as_ptr(),
                 ),
             )?;
+            if let Some(devices) = device_list {
+                check(
+                    "params_add(device_list)",
+                    (api.params_add)(params.raw, c"device_list".as_ptr(), devices.as_ptr()),
+                )?;
+            }
             Handle::new("create_backend(UCX)", api.destroy_backend, |out| {
                 (api.create_backend)(raw, c"UCX".as_ptr(), params.raw, out)
             })
