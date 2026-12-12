@@ -100,6 +100,16 @@ async fn a_ticket_stream_and_its_credit_ride_the_named_transport() {
         ticket.streaming_transport_key.as_str(),
         format!("{MESSENGER_MUX_KEY}@uds")
     );
+    for decoded in [
+        serde_json::from_slice::<StreamOpenTicket>(&serde_json::to_vec(&ticket).unwrap()).unwrap(),
+        rmp_serde::from_slice(&rmp_serde::to_vec_named(&ticket).unwrap()).unwrap(),
+    ] {
+        assert_eq!(
+            decoded.streaming_transport_key,
+            ticket.streaming_transport_key
+        );
+        assert_eq!(decoded.lane, 0);
+    }
     let wire = rmp_serde::to_vec(&ticket).unwrap();
     let seen = traffic(&a.reg, &b.reg, async {
         let sender = a
@@ -496,6 +506,39 @@ async fn a_staged_record_of_a_named_stream_is_fetched_on_its_transport() {
     })
     .await;
     assert!(seen.b_to_a.keys().any(|(_, kind)| kind == "message"));
+    assert_eq!(seen.transports(), ["uds"]);
+    shutdown([&a, &b]).await;
+}
+
+/// Hold the first chunk reply so cancellation happens with a live fetch.
+/// Once the reply can finish, the producer must release the staged batch
+/// even though the anchor will never read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_stream_cancelled_during_a_staged_fetch_leaves_no_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let uds = super::capped_fetch::CappedUds::new(super::transport(Kind::Uds, &dir), 512 * 1024);
+    let builder = velo::Velo::builder()
+        .add_transport(super::transport(Kind::Tcp, &dir))
+        .add_transport(uds.clone());
+    let a = super::node_with_builder(&dir, &[], builder).await;
+    let b = super::node(&dir, BOTH).await;
+    a.velo.register_peer(b.velo.peer_info()).unwrap();
+    b.velo.register_peer(a.velo.peer_info()).unwrap();
+    let (anchor, ticket) = prebind::<Bytes>(&b);
+    let seen = traffic(&a.reg, &b.reg, async {
+        let sender = open(&a, &anchor, ticket).await;
+        let (started, resume) = super::staged::hold_first_chunk(&uds);
+        sender.send_bytes(vec![7; 1024 * 1024]).await.unwrap();
+        started.await.unwrap();
+        assert_eq!(super::staged::active_slots(&a.reg), 1);
+        anchor.controller().cancel();
+        resume.send(()).unwrap();
+        sender.cancellation_token().cancelled().await;
+        while super::staged::active_slots(&a.reg) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     assert_eq!(seen.transports(), ["uds"]);
     shutdown([&a, &b]).await;
 }
