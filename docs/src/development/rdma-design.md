@@ -4,12 +4,12 @@ This chapter records why the RDMA stack has its current shape. It covers the dec
 
 ## The decision: vendored UCX, not raw ibverbs
 
-Velo reaches RDMA through UCX, built from a vendored release tarball and linked statically by the `ucx-rs` crate. A pure-ibverbs messaging transport was designed in full and kept as the fallback (see [The raw ibverbs design](#the-raw-ibverbs-design)).
+The direct UCX transport uses UCX built from a vendored release tarball and linked statically by the `ucx-rs` crate. A pure-ibverbs messaging transport was designed in full and kept as the fallback (see [The raw ibverbs design](#the-raw-ibverbs-design)).
 
 Round one of the research favored raw ibverbs. Two facts changed the result:
 
 - **The requirement grew.** Rendezvous needed an RDMA GET path. The messenger stages every payload above 256 KiB through rendezvous, so one RMA substrate serves both subsystems.
-- **The UCX unknowns resolved in its favor.** The vendored static build worked as a prototype. Two UCX copies in one process measured safe. The wrapper that velo owns priced out smaller than the like-for-like ibverbs scope.
+- **The UCX unknowns resolved in its favor.** The vendored static build worked as a prototype. An early test loaded two UCX copies without symbol collisions. The wrapper that velo owns priced out smaller than the like-for-like ibverbs scope.
 
 | Axis | Raw ibverbs | Vendored UCX |
 |---|---|---|
@@ -48,6 +48,12 @@ Each entry below was tried or studied and failed. They are here so that nobody t
 - Delivery is poll-only, under an exclusive lock, with no file descriptor or callback. The default Rust `Agent::new()` spins a progress thread at `poll(fds, n, 0)`, one core at 100%.
 
 Notifications arrived byte-exact up to 8 MiB, so NIXL works. It has the wrong shape for messaging. A claim that NIXL "validates every address" and needs an unsafe bypass was false. `nixlMemSection::populate()` resolves addresses to rkeys, which is necessary work. `prepXferDlist()` amortizes it once per buffer set. One idea was kept: loading a peer's opaque metadata blob creates endpoints eagerly, which matches `address()` and `register(PeerInfo)`.
+
+### NIXL as a rendezvous provider
+
+The [NIXL provider](../guides/nixl-rdma.md) registers the same host arena as direct UCX. It uses the existing offer, attach and done protocol. Each Velo instance gives its NIXL agent a fresh name. The worker address carries a fingerprint of the agent metadata under `nixl`. An attach carries the metadata as the opaque arena key. An unnamed reader offers NIXL only while the owner advertises it.
+
+The observer assigns a connection token for each continuous registration. The worker checks the token and fingerprint before it loads the remote agent on the first GET. A repeated hello keeps the token. A gap or a new incarnation invalidates it. The worker waits for pending reads before it removes old metadata. Dropping the caller leaves the worker holding the destination until the read settles. Teardown releases outstanding requests, deregisters the arena and destroys the agent before returning those holds.
 
 ### A NIXL-based rendezvous prototype
 
@@ -291,7 +297,9 @@ Other build facts:
 
 ### Symbols and a second UCX in one process
 
-NIXL loads its own `libucp` in Dynamo, so two UCX copies in one process was the top operational risk. It measured safe:
+Velo chooses one provider per build. When the `ucx` feature links UCX directly, Velo excludes the NIXL loader and rejects requests to start it. In a NIXL build only the NIXL UCX plugin supplies UCX. This keeps library selection independent of the order in which Velo instances start.
+
+An earlier experiment checked symbol isolation. It covered specific library versions and load orders and gives no guarantee for another pair.
 
 - A Rust cdylib that links static UCX exports zero UCX symbols with no extra flags. rustc emits a version script that makes all UCX symbols (about 3,700) local, and the constructors still run. A second version script from the consumer is a link error: `anonymous version tag cannot be combined with other version tags`.
 - Eight of eight coexistence cells passed: a static 1.22 cdylib and a `dlopen`ed system 1.20, both load orders, `RTLD_LOCAL` and `RTLD_GLOBAL`, UCM hooks on and off. Both `ucp_init` calls succeeded, with no cross-binding and no crash.

@@ -24,7 +24,7 @@
 
 use std::sync::Arc;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ucx"))]
 use bytes::Bytes;
 
 use super::{DataStore, HoldId};
@@ -69,7 +69,7 @@ impl OwnerBounce {
 
     /// The bytes buffer `index` holds now, or `None` while a copy writes
     /// it.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "ucx"))]
     pub(crate) fn bytes(&self, index: usize) -> Option<Bytes> {
         let slot = self.slots.get(index)?.try_lock().ok()?;
         Some(Bytes::copy_from_slice(&slot.buf))
@@ -214,7 +214,7 @@ impl DataStore {
 
     /// The bytes bounce buffer `buffer` of an attach holds, or `None` when
     /// the attach has no such buffer or a copy writes it now.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "ucx"))]
     pub(crate) fn bounce_bytes(
         &self,
         handle: &DataHandle,
@@ -231,7 +231,7 @@ impl DataStore {
     }
 
     /// Copies the fills made.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "ucx"))]
     pub(crate) fn fill_copies(&self) -> u64 {
         self.fill_seams
             .copies
@@ -240,7 +240,7 @@ impl DataStore {
 
     /// Run `hook` on the copy's thread before each fill copies, with the
     /// chunk's index. Set once.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "ucx"))]
     pub(crate) fn on_fill_copy(&self, hook: impl Fn(u32) + Send + Sync + 'static) {
         assert!(
             self.fill_seams.before_copy.set(Box::new(hook)).is_ok(),

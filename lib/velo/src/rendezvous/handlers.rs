@@ -7,7 +7,7 @@
 //! room a reply has on its route, and the checks an owner runs before it
 //! grants an arena place.
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 use crate::rendezvous::store::DataStore;
 
 pub(crate) mod holds;
@@ -62,7 +62,7 @@ fn reply_room(
 ///    unservable.
 /// 7. This owner is draining (`draining`). The drain gate lets the read
 ///    through so that a payload staged before the drain can still be read.
-///    Teardown destroys this owner's UCX worker, and a GET still running then
+///    Teardown destroys this owner's RDMA worker, and a GET still running then
 ///    fails, so a draining owner serves chunks. It comes after the facts
 ///    above so that it counts only the reads the drain changed: a
 ///    heap-staged payload on a draining owner is still `not_pinned`, and one
@@ -70,7 +70,7 @@ fn reply_room(
 ///    is read without ordering: a read that races `begin_drain` can still get
 ///    the arena, which is the same straggler case as a read admitted before
 ///    the gate.
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 fn rdma_gate<'a>(
     store: &'a DataStore,
     offer: Option<&crate::rendezvous::protocol::RdmaOffer>,
@@ -81,7 +81,7 @@ fn rdma_gate<'a>(
     use crate::observability::RdmaPathReason;
 
     let offer = offer.ok_or(RdmaPathReason::NoOffer)?;
-    // No arena: no `add_ucx_transport`, a zero arena size, or an arena that
+    // No arena: no RDMA provider, a zero arena size, or an arena that
     // failed to map. That is a configuration fact, not a staging one, and
     // `NotPinned` below means the payload exists on the heap. The reader
     // records `NotConfigured` for this same condition, so any other label

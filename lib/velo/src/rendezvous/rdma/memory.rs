@@ -26,7 +26,7 @@
 //! pages, and the kernel does not collapse pinned pages.
 //!
 //! The mapping is unmapped when the last [`Arc`](std::sync::Arc) to it drops.
-//! The UCX worker holds one until it has deregistered the range, so the pages
+//! The backend holds one until it has deregistered the range, so the pages
 //! outlive their registration.
 
 use std::ffi::c_void;

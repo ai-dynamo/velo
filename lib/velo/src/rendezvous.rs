@@ -50,7 +50,7 @@
 #[cfg(test)]
 mod active_slots_tests;
 pub(crate) mod anchor;
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 pub(crate) mod descriptor;
 pub(crate) mod handle;
 pub(crate) mod handlers;
@@ -59,21 +59,21 @@ mod owner_release_tests;
 /// Slot bodies staged in RDMA-registered memory. Gated with the registration
 /// layer it depends on, and runtime-internal: a `PinnedSlot` is how the store
 /// holds staged memory, not something a caller names.
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 pub(crate) mod pinned;
 pub(crate) mod protocol;
 #[cfg(test)]
 mod shutdown_tests;
 #[cfg(test)]
 mod ttl_tests;
-// The RDMA registration layer, gated exactly as `transports::ucx` is.
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+// The RDMA registration layer is shared by the Linux providers.
+#[cfg(velo_rdma)]
 pub mod rdma;
 pub(crate) mod read;
 pub(crate) mod reader;
 pub(crate) mod store;
 pub(crate) mod transparent;
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 pub(crate) mod write;
 
 // Their public path is the crate root (`velo::DataHandle`, ...).
@@ -107,10 +107,10 @@ pub(crate) struct RendezvousManager {
     metrics: Option<Arc<VeloMetrics>>,
     /// One armed fault for the next RDMA transfer. See
     /// [`arm_rdma_hook`](Self::arm_rdma_hook).
-    #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+    #[cfg(all(velo_rdma, feature = "test-helpers"))]
     test_hook: Arc<parking_lot::Mutex<Option<RdmaTestHook>>>,
     /// The arena metadata of the owners this instance reads from.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     arena_cache: Arc<reader::ArenaCache>,
     /// Keeps this instance's attaches alive while their reads run.
     renewer: Arc<reader::Renewer>,
@@ -149,7 +149,7 @@ struct MessengerLink {
 /// Behind `test-helpers`, so it is not part of a release build's surface,
 /// and hidden, so that `cargo semver-checks`, which builds with every
 /// feature, does not count it either.
-#[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+#[cfg(all(velo_rdma, feature = "test-helpers"))]
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -174,7 +174,7 @@ pub enum RdmaTestHook {
 }
 
 /// Take the fault armed in `slot`.
-#[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+#[cfg(all(velo_rdma, feature = "test-helpers"))]
 pub(crate) fn take_get_fault(
     slot: &parking_lot::Mutex<Option<RdmaTestHook>>,
 ) -> Option<RdmaTestHook> {
@@ -182,12 +182,12 @@ pub(crate) fn take_get_fault(
 }
 
 /// The gate of [`RdmaTestHook::HoldGet`]. A clone is the same gate.
-#[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+#[cfg(all(velo_rdma, feature = "test-helpers"))]
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct RdmaGetGate(Arc<tokio::sync::Semaphore>);
 
-#[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+#[cfg(all(velo_rdma, feature = "test-helpers"))]
 impl RdmaGetGate {
     /// Let the held transfer run. The gate stays open.
     pub fn open(&self) {
@@ -203,7 +203,7 @@ impl RdmaGetGate {
 }
 
 /// A closed gate.
-#[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+#[cfg(all(velo_rdma, feature = "test-helpers"))]
 impl Default for RdmaGetGate {
     fn default() -> Self {
         Self(Arc::new(tokio::sync::Semaphore::new(0)))
@@ -211,14 +211,14 @@ impl Default for RdmaGetGate {
 }
 
 /// Two gates are equal when they are one gate.
-#[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+#[cfg(all(velo_rdma, feature = "test-helpers"))]
 impl PartialEq for RdmaGetGate {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+#[cfg(all(velo_rdma, feature = "test-helpers"))]
 impl Eq for RdmaGetGate {}
 
 /// The RDMA registry and the policy the rendezvous protocol applies to it.
@@ -228,7 +228,7 @@ impl Eq for RdmaGetGate {}
 /// is the one thing the `_rv_attach` handler closure already has an `Arc` to.
 /// See the field's own docs for why capturing the manager instead would be a
 /// reference cycle.
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 pub(crate) struct RdmaContext {
     /// The registration layer: the arena pool, the external regions, the GET.
     pub(crate) registry: Arc<rdma::RdmaRegistry>,
@@ -237,8 +237,8 @@ pub(crate) struct RdmaContext {
     /// The wire discriminator for `registry`'s backend, resolved once at bind
     /// time rather than re-parsed from a string on every attach.
     pub(crate) backend: descriptor::DescriptorBackend,
-    /// The key of the UCX transport whose endpoint owns `registry`.
-    pub(crate) transport: velo_ext::TransportKey,
+    /// A provider without a messenger transport cannot serve a named read.
+    pub(crate) transport: Option<velo_ext::TransportKey>,
 }
 
 impl RendezvousManager {
@@ -268,9 +268,9 @@ impl RendezvousManager {
             ),
             messenger_lock: OnceLock::new(),
             metrics,
-            #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+            #[cfg(all(velo_rdma, feature = "test-helpers"))]
             test_hook: Arc::default(),
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             arena_cache: Arc::default(),
             renewer: Arc::default(),
             #[cfg(all(test, target_os = "linux", feature = "ucx"))]
@@ -301,7 +301,7 @@ impl RendezvousManager {
     /// The arena metadata of the owners this instance reads from. `build`
     /// gives it to the backend's peer table, which drops an owner's entry
     /// when the owner registers again.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn arena_cache(&self) -> &Arc<reader::ArenaCache> {
         &self.arena_cache
     }
@@ -314,9 +314,9 @@ impl RendezvousManager {
 
     /// What the reader posts its GETs through, and into how many segments
     /// it splits a read.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     fn reader_gets(&self, registry: &rdma::RdmaRegistry) -> (Arc<dyn rdma::RdmaBackend>, u64) {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "ucx"))]
         {
             let seam = self.reader_seam.lock().clone();
             (
@@ -324,7 +324,7 @@ impl RendezvousManager {
                 seam.segments.unwrap_or(1),
             )
         }
-        #[cfg(not(test))]
+        #[cfg(not(all(test, feature = "ucx")))]
         (registry.backend(), 1)
     }
 
@@ -413,7 +413,7 @@ impl RendezvousManager {
     /// Backs [`Velo::data_anchor`](crate::Velo::data_anchor), whose docs
     /// carry the contract.
     pub(crate) fn data_anchor(&self, data: Bytes) -> anchor::DataAnchor {
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         if let Some(mut buf) = self.arena_buf(data.len()) {
             buf.copy_from_slice(&data);
             return buf.seal();
@@ -425,7 +425,7 @@ impl RendezvousManager {
     /// Backs [`Velo::data_anchor_buf`](crate::Velo::data_anchor_buf), whose
     /// docs carry the contract.
     pub(crate) fn data_anchor_buf(&self, len: usize) -> anchor::AnchorBuf {
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         if let Some(buf) = self.arena_buf(len) {
             return buf;
         }
@@ -435,7 +435,7 @@ impl RendezvousManager {
     /// A buffer of `len` bytes cut from this instance's arena, when it has
     /// one with RDMA on and room. Otherwise `None`, and the path metric
     /// counts why.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     fn arena_buf(&self, len: usize) -> Option<anchor::AnchorBuf> {
         use crate::observability::RdmaPathReason;
         if len == 0 {
@@ -679,12 +679,12 @@ impl RendezvousManager {
     /// Called once, by `VeloBuilder::build`, after the transports have started
     /// and the registry exists. Mirrors `messenger_lock`: the manager is
     /// constructed before the thing it needs, and the binding is a set-once.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn set_rdma_context(
         &self,
         registry: Arc<rdma::RdmaRegistry>,
         config: rdma::RdmaRendezvousConfig,
-        transport: velo_ext::TransportKey,
+        transport: Option<velo_ext::TransportKey>,
     ) -> Result<()> {
         let key = registry.backend_key().to_string();
         let backend = descriptor::DescriptorBackend::from_key(&key)
@@ -810,7 +810,7 @@ impl RendezvousManager {
     /// today only because the fallback reads by chunks and posts no second
     /// GET, a property of the code under test, which is not something a test
     /// should quietly rely on.
-    #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+    #[cfg(all(velo_rdma, feature = "test-helpers"))]
     #[doc(hidden)]
     pub fn arm_rdma_hook(&self, hook: RdmaTestHook) {
         if matches!(hook, RdmaTestHook::AnswerWithoutOffer) {
@@ -822,7 +822,7 @@ impl RendezvousManager {
 
     /// Where an armed fault waits. The reader takes a transfer fault only
     /// when it posts its GETs, so a read by chunks leaves it armed.
-    #[cfg(all(target_os = "linux", feature = "ucx", feature = "test-helpers"))]
+    #[cfg(all(velo_rdma, feature = "test-helpers"))]
     pub(crate) fn fault_slot(&self) -> Arc<parking_lot::Mutex<Option<RdmaTestHook>>> {
         Arc::clone(&self.test_hook)
     }
@@ -890,7 +890,7 @@ impl RendezvousManager {
     /// transfer into it that is still outstanding holds a claim of its own, so
     /// the space comes back when the *later* of the two lets go, and never
     /// while a NIC write is still landing.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub async fn alloc_pinned_writer(
         &self,
         len: usize,
@@ -900,11 +900,7 @@ impl RendezvousManager {
     }
 
     /// Get direct access to the data store (for transparent mode integration).
-    #[cfg(any(
-        test,
-        feature = "test-helpers",
-        all(target_os = "linux", feature = "ucx")
-    ))]
+    #[cfg(any(test, feature = "test-helpers", velo_rdma))]
     #[doc(hidden)]
     pub fn data_store(&self) -> &Arc<store::DataStore> {
         &self.store

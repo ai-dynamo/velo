@@ -906,9 +906,9 @@ impl DataStore {
         if anchor.len != handle.len() {
             return None;
         }
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         let in_arena = matches!(*anchor.body, SlotBody::Pinned(_));
-        #[cfg(not(all(target_os = "linux", feature = "ucx")))]
+        #[cfg(not(velo_rdma))]
         let in_arena = false;
         Some(StagedHolds {
             len: anchor.len,
@@ -955,16 +955,16 @@ impl DataStore {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 mod bounce;
-#[cfg(all(test, target_os = "linux", feature = "ucx"))]
+#[cfg(all(test, velo_rdma))]
 pub(crate) use bounce::FillSeams;
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 pub(crate) use bounce::{FillRefusal, OwnerBounce};
 
 /// No build without the RDMA path has bounce buffers, so no attach owns
 /// any.
-#[cfg(not(all(target_os = "linux", feature = "ucx")))]
+#[cfg(not(velo_rdma))]
 pub(crate) enum OwnerBounce {}
 
 #[cfg(test)]

@@ -23,9 +23,9 @@ use crate::rendezvous::handle::{DataHandle, HandleRefusal};
 use crate::rendezvous::reader::{self, Destination, ReadError, ReadFailure, ReadOutput, ReadSpec};
 use crate::rendezvous::store::holds::HoldId;
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 use crate::rendezvous::rdma::PinnedBuf;
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 use crate::rendezvous::write::PinnedWriter;
 
 /// The options of one read.
@@ -149,7 +149,7 @@ impl Get {
     /// [`ReadError::ArenaFull`] when the arena has no room, and
     /// [`ReadError::Destination`] when this instance has no arena, both
     /// before any call. Otherwise see [`ReadError`].
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub async fn pinned(self) -> Result<PinnedBuf, ReadError> {
         let output = run(
             &self.manager,
@@ -172,7 +172,7 @@ impl Get {
     /// come back set to zero. A writer from another instance, or one shorter
     /// than the handle, is refused with [`ReadError::Destination`] before
     /// any call.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub async fn write_into(self, writer: PinnedWriter) -> Result<PinnedWriter, WriteIntoError> {
         let dest = Destination::Writer(writer);
         match run(&self.manager, self.handle, None, &self.options, dest).await {
@@ -230,7 +230,7 @@ impl Take {
     /// # Errors
     ///
     /// See [`TakeError`].
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub async fn pinned(self) -> Result<PinnedBuf, TakeError> {
         let (handle, result) = self.run(Destination::Arena).await;
         result.and_then(|(output, _spent)| arena(handle, output).map_err(TakeError::after))
@@ -242,7 +242,7 @@ impl Take {
     ///
     /// See [`TakeError`]. The writer comes back in [`TakeError::writer`]
     /// once no transfer can write it, as for [`Get::write_into`].
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub async fn write_into(self, writer: PinnedWriter) -> Result<PinnedWriter, TakeError> {
         let (handle, result) = self.run(Destination::Writer(writer)).await;
         result.and_then(|(output, _spent)| written(handle, output).map_err(TakeError::after))
@@ -299,7 +299,7 @@ pub struct TakeError {
     /// The writer of [`Take::write_into`], once no transfer can write it.
     /// If the read wrote it, its first bytes, as many as the handle is long,
     /// are set to zero.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub writer: Option<PinnedWriter>,
 }
 
@@ -312,7 +312,7 @@ impl TakeError {
         Self {
             error: failure.error,
             owned,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             writer: failure.writer,
         }
     }
@@ -322,7 +322,7 @@ impl TakeError {
         Self {
             error,
             owned: None,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             writer: None,
         }
     }
@@ -341,7 +341,7 @@ impl std::error::Error for TakeError {
 }
 
 /// Why [`Get::write_into`] failed, and the writer.
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct WriteIntoError {
@@ -354,14 +354,14 @@ pub struct WriteIntoError {
     pub writer: Option<PinnedWriter>,
 }
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 impl fmt::Display for WriteIntoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.error, f)
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 impl std::error::Error for WriteIntoError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         std::error::Error::source(&self.error)
@@ -423,7 +423,7 @@ fn read_local(
             Some(bytes) => ReadOutput::Heap(bytes),
             None => return Err(unreadable(handle).into()),
         },
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         Destination::Arena => {
             let mut buf = reader::alloc_arena(manager, handle)?;
             if !view.body.copy_into(&mut buf) {
@@ -431,7 +431,7 @@ fn read_local(
             }
             ReadOutput::Arena(buf)
         }
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         Destination::Writer(writer) => {
             if let Some(reason) = reader::writer_refusal(manager, handle, &writer) {
                 return Err(ReadFailure {
@@ -524,12 +524,12 @@ fn heap(handle: DataHandle, output: ReadOutput) -> Result<Bytes, ReadError> {
     output.into_heap().ok_or_else(|| wrong_output(handle))
 }
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 fn arena(handle: DataHandle, output: ReadOutput) -> Result<PinnedBuf, ReadError> {
     output.into_arena().ok_or_else(|| wrong_output(handle))
 }
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 fn written(handle: DataHandle, output: ReadOutput) -> Result<PinnedWriter, ReadError> {
     output.into_writer().ok_or_else(|| wrong_output(handle))
 }

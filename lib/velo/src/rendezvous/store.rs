@@ -19,7 +19,7 @@
 //!
 //! Every read path here serves both bodies. A pinned anchor is host memory
 //! that a peer *may* read with an RDMA GET, not memory that only an RDMA
-//! reader can reach: a reader without the UCX transport, one whose GET
+//! reader can reach: a reader without a matching RDMA provider, one whose GET
 //! failed, and one below the RDMA size threshold all read it by chunks.
 //! Bifurcating the two, a pinned body that refuses other readers, was an
 //! earlier version's worst property, and this store never reintroduces it.
@@ -105,7 +105,7 @@ pub(crate) enum StageMode {
     InMemory,
     /// RDMA-registered memory: served by an RDMA GET to a reader that can do
     /// one, and by chunks to everybody else.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     Pinned,
 }
 
@@ -125,7 +125,7 @@ pub(crate) enum SlotBody {
     /// Plain heap bytes.
     InMemory(Bytes),
     /// Registered memory a peer may read directly.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     Pinned(super::pinned::PinnedSlot),
 }
 
@@ -135,7 +135,7 @@ impl SlotBody {
     pub(crate) fn stage_mode(&self) -> StageMode {
         match self {
             Self::InMemory(_) => StageMode::InMemory,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             Self::Pinned(slot) => slot.stage_mode(),
         }
     }
@@ -144,7 +144,7 @@ impl SlotBody {
     pub(crate) fn total_len(&self) -> u64 {
         match self {
             Self::InMemory(data) => data.len() as u64,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             Self::Pinned(slot) => slot.len(),
         }
     }
@@ -164,7 +164,7 @@ impl SlotBody {
                 // Cheap: a `Bytes` slice is a refcount bump, not a copy.
                 Some(data.slice(start..end))
             }
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             Self::Pinned(slot) => slot.read_at(offset, len),
         }
     }
@@ -174,14 +174,14 @@ impl SlotBody {
     pub(crate) fn to_bytes(&self) -> Option<Bytes> {
         match self {
             Self::InMemory(data) => Some(data.clone()),
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             Self::Pinned(slot) => slot.to_bytes(),
         }
     }
 
     /// Copy the whole body into the front of `dest`. False, and nothing
     /// copied, when `dest` is shorter than the body.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn copy_into(&self, dest: &mut [u8]) -> bool {
         match self {
             Self::InMemory(data) => match dest.get_mut(..data.len()) {
@@ -380,7 +380,7 @@ pub struct DataStore {
     #[cfg(test)]
     fill_requests: parking_lot::Mutex<Vec<(u32, u32)>>,
     /// The fills' copies, and the hook a test runs in them.
-    #[cfg(all(test, target_os = "linux", feature = "ucx"))]
+    #[cfg(all(test, velo_rdma))]
     fill_seams: Arc<holds::FillSeams>,
     /// Runs after the `_rv_chunk` handler took its chunk, before it copies,
     /// so a test can act while the copy waits.
@@ -404,13 +404,9 @@ pub struct DataStore {
     /// The store is the one thing the handler already holds an `Arc` to, and it
     /// is per-instance, so it is where the late-bound context goes. Set once,
     /// by `RendezvousManager::set_rdma_context`.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     rdma: std::sync::OnceLock<super::RdmaContext>,
-    #[cfg(all(
-        target_os = "linux",
-        feature = "ucx",
-        any(test, feature = "test-helpers")
-    ))]
+    #[cfg(all(velo_rdma, any(test, feature = "test-helpers")))]
     answer_without_offer: std::sync::atomic::AtomicBool,
 }
 
@@ -468,18 +464,14 @@ impl DataStore {
             chunk_requests: AtomicU64::new(0),
             #[cfg(test)]
             fill_requests: parking_lot::Mutex::default(),
-            #[cfg(all(test, target_os = "linux", feature = "ucx"))]
+            #[cfg(all(test, velo_rdma))]
             fill_seams: Arc::default(),
             #[cfg(test)]
             chunk_taken: std::sync::OnceLock::new(),
             metrics: None,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             rdma: std::sync::OnceLock::new(),
-            #[cfg(all(
-                target_os = "linux",
-                feature = "ucx",
-                any(test, feature = "test-helpers")
-            ))]
+            #[cfg(all(velo_rdma, any(test, feature = "test-helpers")))]
             answer_without_offer: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -492,20 +484,12 @@ impl DataStore {
         self
     }
 
-    #[cfg(all(
-        target_os = "linux",
-        feature = "ucx",
-        any(test, feature = "test-helpers")
-    ))]
+    #[cfg(all(velo_rdma, any(all(test, feature = "ucx"), feature = "test-helpers")))]
     pub(crate) fn arm_answer_without_offer(&self) {
         self.answer_without_offer.store(true, Ordering::SeqCst);
     }
 
-    #[cfg(all(
-        target_os = "linux",
-        feature = "ucx",
-        any(test, feature = "test-helpers")
-    ))]
+    #[cfg(all(velo_rdma, any(test, feature = "test-helpers")))]
     pub(crate) fn take_answer_without_offer(&self) -> bool {
         self.answer_without_offer.swap(false, Ordering::SeqCst)
     }
@@ -523,7 +507,7 @@ impl DataStore {
     }
 
     /// The metrics handle, if this instance was built with one.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn metrics(&self) -> Option<&Arc<VeloMetrics>> {
         self.metrics.as_ref()
     }
@@ -546,19 +530,19 @@ impl DataStore {
 
     /// Bind the RDMA registry and policy. Called once, from
     /// `RendezvousManager::set_rdma_context`.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn set_rdma(&self, ctx: super::RdmaContext) -> Result<(), super::RdmaContext> {
         self.rdma.set(ctx)
     }
 
     /// The RDMA registry and policy, if this instance has them.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn rdma(&self) -> Option<&super::RdmaContext> {
         self.rdma.get()
     }
 
     /// Count one path decision. A no-op without metrics.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn record_path(&self, reason: crate::observability::RdmaPathReason) {
         if let Some(m) = &self.metrics {
             m.record_rendezvous_rdma_path(reason);

@@ -9,7 +9,7 @@
 //!   holds each keepalive until [`MockBackend::teardown`], as the UCX worker
 //!   does. The arena and the budget are velo logic, so they are tested
 //!   against it, fast and with failures UCX will not produce on demand.
-//! * A real [`UcxTransport`](crate::transports::ucx::UcxTransport) over
+//! * A real `UcxTransport` over
 //!   `UCX_TLS=tcp`, the lane CI runs without RDMA hardware. These check the
 //!   wiring and the teardown order against the progress thread's own counts.
 
@@ -19,12 +19,18 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
+#[cfg(feature = "ucx")]
 use velo_ext::{ShutdownPolicy, Transport};
 
+#[cfg(feature = "ucx")]
+use super::RdmaConfig;
 use super::arena::{Budget, GRANULE, RdmaPoolConfig};
-use super::backend::{BackendGet, BackendRegion, Keepalive, RdmaBackend, RdmaError, UcxBackend};
+#[cfg(feature = "ucx")]
+use super::backend::UcxBackend;
+use super::backend::{BackendGet, BackendRegion, Keepalive, RdmaBackend, RdmaError};
 use super::memory::ArenaMemory;
-use super::{BounceConfig, BounceSettings, RdmaConfig, RdmaRegistry};
+use super::{BounceConfig, BounceSettings, RdmaRegistry};
+#[cfg(feature = "ucx")]
 use crate::transports::ucx::TeardownStep;
 
 /// Generous ceiling for anything that should resolve promptly.
@@ -34,6 +40,7 @@ const T: Duration = Duration::from_secs(10);
 const SMALL_ARENA: u64 = 64 * GRANULE as u64;
 
 /// What the end of a UCX teardown must look like.
+#[cfg(feature = "ucx")]
 const TEARDOWN_ORDER: [TeardownStep; 3] = [
     TeardownStep::WorkerDestroyed,
     TeardownStep::RegionUnmapped,
@@ -740,6 +747,7 @@ async fn a_backend_that_pins_more_than_estimated_tops_up_the_claim() {
 // ---------------------------------------------------------------------------
 
 /// A UCX transport over tcp. Software RMA lets a GET run over tcp.
+#[cfg(feature = "ucx")]
 fn ucx_transport() -> Arc<crate::transports::ucx::UcxTransport> {
     Arc::new(
         crate::transports::ucx::UcxTransportBuilder::new()
@@ -751,10 +759,12 @@ fn ucx_transport() -> Arc<crate::transports::ucx::UcxTransport> {
 }
 
 /// A velo instance whose only transport is `transport`, with a small arena.
+#[cfg(feature = "ucx")]
 async fn ucx_velo(transport: &Arc<crate::transports::ucx::UcxTransport>) -> crate::Velo {
     ucx_velo_with(transport, None).await
 }
 
+#[cfg(feature = "ucx")]
 async fn ucx_velo_with(
     transport: &Arc<crate::transports::ucx::UcxTransport>,
     metrics: Option<Arc<crate::observability::VeloMetrics>>,
@@ -764,6 +774,7 @@ async fn ucx_velo_with(
 
 /// With bounce buffers off, so the mapping is the arena alone: these tests
 /// count its bytes and its pages.
+#[cfg(feature = "ucx")]
 async fn ucx_velo_sized(
     transport: &Arc<crate::transports::ucx::UcxTransport>,
     metrics: Option<Arc<crate::observability::VeloMetrics>>,
@@ -823,6 +834,7 @@ fn arena_bytes(registry: &prometheus::Registry) -> f64 {
 /// The gauge was set at build and never cleared. A scrape after shutdown,
 /// or from a later instance on the same `VeloMetrics`, reported an arena
 /// that no longer existed.
+#[cfg(feature = "ucx")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_arena_gauge_reads_zero_after_shutdown() {
     let registry = prometheus::Registry::new();
@@ -852,6 +864,7 @@ async fn the_arena_gauge_reads_zero_after_shutdown() {
 /// its huge page is above 2 MiB, the arenas stay small and that gauge
 /// reads zero throughout. `the_arena_gauges_add_and_remove_each_arena`
 /// checks its sums on every host.
+#[cfg(feature = "ucx")]
 #[tokio::test(flavor = "multi_thread")]
 async fn closing_an_instance_keeps_the_live_arena_gauges() {
     let unit = super::memory::huge_page_size()
@@ -922,6 +935,7 @@ fn velo_pages(velo: &crate::Velo) -> Weak<ArenaMemory> {
 
 /// The arena is one UCX registration, made at build, and allocations from it
 /// register nothing more. Checked against the progress thread's own count.
+#[cfg(feature = "ucx")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_ucx_arena_is_one_registration() {
     use velo_ext::InstanceId;
@@ -980,6 +994,7 @@ async fn the_ucx_arena_is_one_registration() {
 /// pages stayed mapped until the instance dropped, and a new writer could
 /// be cut from deregistered pages. The test once dropped the instance first,
 /// which hid that reference.
+#[cfg(feature = "ucx")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_buffer_held_across_shutdown_stays_readable_and_its_drop_unmaps_the_arena() {
     const LEN: usize = 16 * GRANULE;
@@ -1037,6 +1052,7 @@ async fn a_buffer_held_across_shutdown_stays_readable_and_its_drop_unmaps_the_ar
 /// keep the pages, 64 MiB per instance by default, mapped for the life of
 /// the process. The test fails when both stops are removed, and when the
 /// registry leaks one reference to the arena.
+#[cfg(feature = "ucx")]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_instance_dropped_without_shutdown_frees_its_arena() {
     for round in 0..4 {
@@ -1052,17 +1068,41 @@ async fn an_instance_dropped_without_shutdown_frees_its_arena() {
     }
 }
 
-/// Test 8, used: an owner whose arena served a GET and a reader whose arena
-/// took it, both dropped without `shutdown`, free both arenas.
+/// An owner whose arena served a GET and a reader whose arena took it,
+/// both dropped without `shutdown`, free both arenas.
+#[cfg_attr(
+    not(feature = "ucx"),
+    ignore = "needs libnixl_capi.so and the UCX plugin"
+)]
 #[tokio::test(flavor = "multi_thread")]
 async fn instances_dropped_without_shutdown_after_a_get_free_their_arenas() {
     const LEN: usize = 32 * GRANULE;
-    let owner_ucx = ucx_transport();
-    let reader_ucx = ucx_transport();
     let registry = prometheus::Registry::new();
     let metrics = crate::observability::VeloMetrics::register(&registry).expect("metrics");
-    let owner = ucx_velo(&owner_ucx).await;
-    let reader = ucx_velo_with(&reader_ucx, Some(Arc::new(metrics))).await;
+    #[cfg(feature = "ucx")]
+    let (owner, reader) = (
+        ucx_velo(&ucx_transport()).await,
+        ucx_velo_with(&ucx_transport(), Some(Arc::new(metrics))).await,
+    );
+    #[cfg(not(feature = "ucx"))]
+    let (owner, reader) = {
+        let node = || {
+            let tcp = crate::transports::tcp::TcpTransportBuilder::new()
+                .from_listener(std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+                .unwrap()
+                .build()
+                .unwrap();
+            crate::Velo::builder()
+                .add_transport(Arc::new(tcp))
+                .nixl_rdma()
+                .rdma_arena_bytes(SMALL_ARENA)
+                .rdma_bounce_buffers(0)
+        };
+        (
+            node().build().await.unwrap(),
+            node().metrics(Arc::new(metrics)).build().await.unwrap(),
+        )
+    };
     reader.register_peer(owner.peer_info()).unwrap();
     owner.register_peer(reader.peer_info()).unwrap();
     reader
@@ -1084,8 +1124,6 @@ async fn instances_dropped_without_shutdown_after_a_get_free_their_arenas() {
     let probes = [velo_pages(&owner), velo_pages(&reader)];
     drop(owner);
     drop(reader);
-    drop(owner_ucx);
-    drop(reader_ucx);
     for (who, probe) in ["owner", "reader"].iter().zip(&probes) {
         assert!(
             wait_until(T, || probe.upgrade().is_none()).await,
@@ -1096,6 +1134,7 @@ async fn instances_dropped_without_shutdown_after_a_get_free_their_arenas() {
 
 /// Concurrent shutdowns through clones are serialised: every caller returns,
 /// the arena is deregistered, and its charge comes back once.
+#[cfg(feature = "ucx")]
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_shutdowns_are_serialised() {
     const CALLERS: usize = 8;
@@ -1125,6 +1164,7 @@ async fn concurrent_shutdowns_are_serialised() {
 
 /// Without a UCX transport there is no arena, and the calls that must hand
 /// out registered memory say so.
+#[cfg(feature = "ucx")]
 #[tokio::test]
 async fn velo_without_a_ucx_transport_has_no_arena() {
     let velo = crate::Velo::builder()
@@ -1407,6 +1447,7 @@ fn bounce_settings_out_of_range_are_refused() {
 
 /// `build` refuses a bounce setting out of range before any transport
 /// starts.
+#[cfg(feature = "ucx")]
 #[tokio::test(flavor = "multi_thread")]
 async fn build_refuses_bounce_settings_out_of_range() {
     let refused = crate::Velo::builder()
@@ -1424,6 +1465,7 @@ async fn build_refuses_bounce_settings_out_of_range() {
 /// By default an instance maps a reserve of two 4 MiB bounce buffers with
 /// its arena, the anchors keep the bytes asked for, and the arena gauge
 /// counts the whole mapping.
+#[cfg(feature = "ucx")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_default_instance_maps_a_reserve_of_two_buffers() {
     let registry = prometheus::Registry::new();

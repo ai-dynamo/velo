@@ -154,15 +154,11 @@ impl RdmaReader {
 /// `room_for` is the length the GET's destination will take from the arena,
 /// or `None` when the caller brings its own destination.
 ///
-/// Built from facts this side already knows, so nothing is asked of the
-/// owner: this instance has an arena and its kill switch is off, the arena
-/// has room for `room_for` now, or a bounce buffer to read it through, the
-/// owner is registered on the transport
-/// that owns the arena (for a named read, the read names that transport),
-/// and no GET to the owner was refused before. UCX does not have to be the
-/// primary transport. The room check is a hint: another caller can take the
-/// space before the destination is cut, and the read then falls back to
-/// chunks.
+/// The reader checks the kill switch, arena space and route locally.
+/// Direct UCX needs a registration on its transport, even if another
+/// transport is primary. NIXL needs a peer advertisement and an unnamed
+/// read. Another caller can take the space before the destination is
+/// cut, and the read then falls back to chunks.
 ///
 /// Computed per read rather than cached: peer registration changes over a
 /// process's life, and an offer that outlived the endpoint it was based on
@@ -197,18 +193,17 @@ fn rdma_offer(
         store.record_path(RdmaPathReason::NoOffer);
         return None;
     };
-    // A named fetch uses RDMA only when it names the transport that owns the
-    // RDMA registry. An unnamed fetch keeps "registered is enough", checked
-    // against that same transport rather than the backend kind string.
-    let serves = if route.named {
-        backend.transport_key(route.route.origin) == ctx.transport
-    } else {
-        backend
-            .transport_route(&ctx.transport)
+    // A named fetch cannot move its bytes off the named transport.
+    // An independent provider has no messenger route of its own.
+    let serves = match &ctx.transport {
+        Some(key) if route.named => backend.transport_key(route.route.origin) == *key,
+        Some(key) => backend
+            .transport_route(key)
             .and_then(|r| {
                 backend.check_served(instance, crate::transports::choice::Route::Named(r.origin))
             })
-            .is_ok()
+            .is_ok(),
+        None => !route.named && ctx.registry.has_peer(instance),
     };
     if !serves {
         store.record_path(RdmaPathReason::NoOffer);

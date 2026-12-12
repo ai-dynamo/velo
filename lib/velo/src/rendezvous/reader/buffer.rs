@@ -3,14 +3,14 @@
 
 //! The destination of a read while its transfer owns it.
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 use bytes::Bytes;
 use bytes::BytesMut;
 
 use super::{ReadError, ReadFailure, ReadOutput};
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 use crate::rendezvous::rdma::PinnedBuf;
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 use crate::rendezvous::write::PinnedWriter;
 
 /// The destination while the transfer owns it.
@@ -19,10 +19,10 @@ pub(super) enum Buffer {
     Heap(BytesMut),
     /// A heap read that GETs into this instance's arena, and copies out
     /// once the owner confirms it.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     Landing(PinnedBuf),
     /// Cut before the attach, at least the handle's length.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     Pinned { buf: PinnedBuf, writer: bool },
 }
 
@@ -34,7 +34,7 @@ impl Buffer {
                 let len = usize::try_from(len)?;
                 *buf = BytesMut::zeroed(len);
             }
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             Self::Landing(_) | Self::Pinned { .. } => {}
         }
         Ok(())
@@ -44,7 +44,7 @@ impl Buffer {
     pub(super) fn write_at(&mut self, offset: u64, data: &[u8]) -> anyhow::Result<()> {
         let bytes: &mut [u8] = match self {
             Self::Heap(buf) => buf,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             Self::Landing(buf) | Self::Pinned { buf, .. } => buf,
         };
         let start = usize::try_from(offset)?;
@@ -66,11 +66,11 @@ impl Buffer {
         match self {
             Self::Heap(buf) => ReadOutput::Heap(buf.freeze()),
             // One copy out, so the arena space goes back at once.
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             Self::Landing(buf) => ReadOutput::Heap(Bytes::copy_from_slice(&buf)),
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             Self::Pinned { buf, writer: false } => ReadOutput::Arena(buf),
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             Self::Pinned { buf, writer: true } => ReadOutput::Writer(PinnedWriter::new(buf)),
         }
     }
@@ -78,7 +78,7 @@ impl Buffer {
     /// A failure that gives a writer back. Call it only once no transfer can
     /// write the buffer.
     pub(super) fn fail(self, error: ReadError) -> ReadFailure {
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         if let Self::Pinned { buf, writer: true } = self {
             return ReadFailure {
                 error,
@@ -92,7 +92,7 @@ impl Buffer {
     /// its first `len` bytes set to zero: they can hold bytes the owner did
     /// not confirm, or part of the payload.
     pub(super) async fn fail_written(self, error: ReadError, len: u64) -> ReadFailure {
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         if let Self::Pinned {
             mut buf,
             writer: true,
@@ -115,14 +115,14 @@ impl Buffer {
                 Err(_) => error.into(),
             };
         }
-        #[cfg(not(all(target_os = "linux", feature = "ucx")))]
+        #[cfg(not(velo_rdma))]
         let _ = len;
         self.fail(error)
     }
 
     /// The arena range a GET writes, and how to make the buffer again
     /// from it. A heap buffer has no range, and comes back as it was.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(super) fn into_pinned(self) -> Result<(PinnedBuf, Rebuild), BytesMut> {
         match self {
             Self::Heap(heap) => Err(heap),
@@ -138,5 +138,5 @@ impl Buffer {
 }
 
 /// Makes a buffer again from the arena range [`Buffer::into_pinned`] took.
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 pub(super) type Rebuild = fn(PinnedBuf) -> Buffer;

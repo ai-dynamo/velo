@@ -5,7 +5,7 @@
 //!
 //! A reader's offer names the providers it can GET with, and an owner gives
 //! an arena place only to a reader that names the provider of its arena. A
-//! later NIXL or libfabric provider is a new value here, not a new protocol.
+//! reader and owner with different providers use chunks.
 
 /// Which RDMA provider registered an arena.
 ///
@@ -16,6 +16,8 @@
 pub(crate) enum DescriptorBackend {
     /// UCX, via `ucp_rkey_pack` / `ucp_get_nbx`.
     Ucx,
+    /// NIXL agent metadata and a READ through its UCX plugin.
+    Nixl,
 }
 
 impl DescriptorBackend {
@@ -24,6 +26,7 @@ impl DescriptorBackend {
     pub(crate) fn key(self) -> &'static str {
         match self {
             Self::Ucx => "ucx",
+            Self::Nixl => "nixl",
         }
     }
 
@@ -31,6 +34,7 @@ impl DescriptorBackend {
     pub(crate) fn from_key(key: &str) -> Option<Self> {
         match key {
             "ucx" => Some(Self::Ucx),
+            "nixl" => Some(Self::Nixl),
             _ => None,
         }
     }
@@ -46,7 +50,12 @@ mod tests {
             DescriptorBackend::from_key("ucx"),
             Some(DescriptorBackend::Ucx)
         );
-        assert_eq!(DescriptorBackend::from_key("nixl"), None);
+        assert_eq!(
+            DescriptorBackend::from_key("nixl"),
+            Some(DescriptorBackend::Nixl)
+        );
+        assert_eq!(DescriptorBackend::Nixl.key(), "nixl");
+        assert_eq!(DescriptorBackend::from_key("unknown"), None);
         assert_eq!(DescriptorBackend::Ucx.key(), "ucx");
     }
 }

@@ -2,9 +2,9 @@
 
 Rendezvous moves a large payload by handle. One instance, the *owner*, stages the bytes in a `DataAnchor` and passes its `DataHandle` to readers by any means: a message field, an event, or a typed response. Each reader then reads the bytes from the owner. The reader drives every read. The owner only answers.
 
-The bytes move on one of two paths. The **chunked path** works everywhere and pulls the payload in messages of at most 512 KiB. The **RDMA path** lets the reader's NIC read the owner's memory with UCX GETs: one GET for an anchor in the owner's arena, and one GET per chunk through [bounce buffers](#bounce-buffers) for a payload that does not fit an arena. The owner decides the path for each read, and a caller writes the same code for both.
+The bytes move on one of two paths. The **chunked path** works everywhere and pulls the payload in messages of at most 512 KiB. The **RDMA path** lets the reader's NIC read the owner's memory through direct UCX or NIXL. The reader posts one GET for an anchor in the owner's arena, and one GET per chunk through [bounce buffers](#bounce-buffers) for a payload that does not fit an arena. The owner decides the path for each read, and a caller writes the same code for both.
 
-The RDMA path needs the `ucx` feature on Linux. See [Run rendezvous over RDMA](../guides/ucx-rdma.md) for the build and the runtime setup. See [RDMA performance](../operations/rdma-performance.md) for measured numbers, and [RDMA design](../development/rdma-design.md) for why the design has this shape.
+On Linux choose [direct UCX](../guides/ucx-rdma.md) or [NIXL](../guides/nixl-rdma.md) for the process. Each uses its own backend name. Peers with different providers read by chunks. See [RDMA performance](../operations/rdma-performance.md) for measured numbers, and [RDMA design](../development/rdma-design.md) for why the design has this shape.
 
 ## The API
 
@@ -65,11 +65,11 @@ That answer proves that the GET read this anchor's bytes when these rules hold:
 2. An ended hold never comes back.
 3. A GET that succeeds covers every byte at its offset, and the reader sends its done only after the GET completed.
 4. Nothing frees, moves or rewrites the bytes under a live hold.
-5. The GET goes to the UCX worker incarnation that granted the attach.
+5. The GET goes to the RDMA worker incarnation that granted the attach.
 
 The owner grants the attach before the reader posts the GET, and it answers `Alive` only while the attach is live. By rule 2 the attach was then live from the grant to the done, and by rule 3 the GET ran inside that span. By rule 5 it read the granting owner's memory, and by rule 4 that memory did not change. Rule 1 makes the attach the one this reader got for this anchor. The owner decides the answer, ends the attach, drops the reference of a `take`, and records the answer while it holds the anchor's entry.
 
-Rule 5 is needed because a peer's instance id can register again with a new UCX worker. The messenger can then still reach the old process while a GET goes to the new one, and software RMA reads the new process's bytes at the same address.
+Rule 5 is needed because a peer's instance id can register again with a new UCX worker or NIXL agent. The messenger can then still reach the old process while a GET goes to the new one, and software RMA reads the new process's bytes at the same address.
 
 A chunk needs no such answer. Each pull checks that the attach is live and holds the anchor's bytes until the chunk has its own copy, so a chunk never reads reused memory.
 
@@ -175,19 +175,19 @@ The owner answers with an arena place or a bounce place only if every check belo
 | # | Check | Reason label on refusal |
 |---|---|---|
 | 1 | The reader sent an RDMA offer. | `no_offer` |
-| 2 | This instance has an RDMA arena: UCX was added with `add_ucx_transport`, and the arena is mapped. | `not_configured` |
+| 2 | The selected provider registered its arena. | `not_configured` |
 | 3 | The RDMA path is on at this owner (the kill switch is off). | `kill_switch` |
 | 4 | The anchor is in the arena, or the offer says `bounce` and this owner has bounce buffers on. | `not_pinned` |
 | 5 | The payload is at least `rdma_min_bytes` (64 KiB by default). | `below_min` |
-| 6 | The offer names the backend this owner serves (`"ucx"`). | `no_offer` |
-| 7 | The owner is not draining. Teardown destroys its UCX worker, and a GET still running then fails. | `draining` |
+| 6 | The offer names the backend this owner serves (`"ucx"` or `"nixl"`). | `no_offer` |
+| 7 | The owner is not draining. Teardown stops its RDMA worker, and a GET still running then fails. | `draining` |
 | 8 | An anchor in the arena is in the arena of that backend. | `not_pinned` |
 | 9 | An anchor on the heap gets one of the owner's bounce buffers or more. | `pool_exhausted` |
 | 10 | The answer, with the place and the arena's key, fits the route that it goes back on. | `route_too_small` |
 
 Check 7 comes after the facts about the configuration and the anchor, so `draining` counts only the attaches that the drain changed. A heap-staged anchor on a draining owner still counts as `not_pinned` when its reader offered no bounce buffers.
 
-An arena place names the offset of the anchor in the owner's arena and the incarnation of the owner's UCX worker. The first answer to a reader also carries the arena's base, length and packed key. The reader keeps them by owner and incarnation, and names the incarnation it holds in later attaches, so the owner leaves them out. An answer that names an incarnation the reader does not hold sends the read to chunks under the same attach (`decode_error`). A bounce place carries the same incarnation and metadata (see [Bounce buffers](#bounce-buffers)).
+An arena place names the offset of the anchor in the owner's arena and the incarnation of the owner's RDMA worker. The first answer to a reader also carries the arena's base, length and packed key. The reader keeps them by owner and incarnation, and names the incarnation it holds in later attaches, so the owner leaves them out. An answer that names an incarnation the reader does not hold sends the read to chunks under the same attach (`decode_error`). A bounce place carries the same incarnation and metadata (see [Bounce buffers](#bounce-buffers)).
 
 The owner sizes the answer before it makes the attach. An answer over the route's limit would be replaced by an error that names no attach, and no reader could end that attach. So an arena answer that does not fit becomes a chunked one, and a chunked answer that does not fit is refused.
 
@@ -198,20 +198,21 @@ The reader builds its offer from local facts. It asks the owner nothing.
 - This instance has an RDMA arena, and the arena has room for the payload now, or a bounce buffer is free. Otherwise the reader counts `pool_exhausted`. A `write_into` skips the room check, because the GET lands in the writer's own arena space.
 - The kill switch on this instance is off.
 - The offer says `bounce` when this instance has bounce buffers on. Only then can the owner answer with a bounce place.
-- For an unnamed read, the owner is registered on the transport that owns the RDMA registry. For a named read, the named transport is that exact transport. Any other named transport records `no_offer` and pulls chunks over the named transport.
-- No GET to this owner was refused before because UCX has no native GET to it, as over a TCP-only lane (`no_native_get`). See [No RDMA rendezvous over a TCP-only lane](../appendix/limitations.md#no-rdma-rendezvous-over-a-tcp-only-lane).
+- With direct UCX, an unnamed read requires the owner to be registered on the transport that owns the RDMA registry. For a named read, the named transport is that exact transport. Any other named transport records `no_offer` and pulls chunks over the named transport.
+- With NIXL, the read is unnamed and the owner advertises a NIXL agent. NIXL has no messenger route that a caller can name.
+- With direct UCX, no GET to this owner was refused before because UCX has no native GET to it, as over a TCP-only lane (`no_native_get`). See [No RDMA rendezvous over a TCP-only lane](../appendix/limitations.md#no-rdma-rendezvous-over-a-tcp-only-lane).
 
-The GET uses this reader's own UCX endpoint to the owner. Comparing against the transport that owns the RDMA registry, rather than the literal `"ucx"` backend key, keeps a plain messaging UCX transport apart from an `add_ucx_transport` instance under a custom key. For unnamed reads, that transport does not have to be the primary transport. The expected deployment is a TCP control plane with UCX beside it. The owner checks the backend kind of an offer (check 6 above), not the transport that the attach came in on. So on nodes with more than one UCX transport, both peers must give the RDMA registry to the transport with the same key: an arena key is valid only on an endpoint to the UCX worker that made it.
+Direct UCX uses this reader's own endpoint to the owner. Comparing against the transport that owns the RDMA registry, rather than the literal `"ucx"` backend key, keeps a plain messaging UCX transport apart from an `add_ucx_transport` instance under a custom key. For unnamed reads, that transport does not have to be the primary transport. The expected deployment is a TCP control plane with UCX beside it. The owner checks the backend kind of an offer (check 6 above), not the transport that the attach came in on. So on nodes with more than one UCX transport, both peers must give the RDMA registry to the transport with the same key: an arena key is valid only on an endpoint to the UCX worker that made it.
 
 An unnamed read looks up an owner it does not know through discovery before it builds its offer, so the first `get` can take the RDMA path. Without discovery, a `get` to an unknown owner fails, as any send to it does.
 
 ### Which transport carries the chunks
 
-Every remote read pins its transport route once, before `_rv_attach`. The reader sends the attach and each pull on that route and on no other. An RDMA GET is not a messenger frame. It runs on the UCX transport that owns the RDMA registry. For a named read that is the pinned route. For an unnamed read it need not be: a read pinned to TCP still runs its GET over UCX (see [What the reader offers](#what-the-reader-offers)). Replies to the attach and the pulls are strict only for named reads, marked with `_rv_strict=1`: they go back on the arrival transport, or the owner tries a short error reply in their place, over its fallback transport and cut to fit it. If that reply cannot be sent either, nothing reaches the reader, and the call ends at its deadline. Replies for unnamed reads follow `Route::Reply` and may fall back to the owner's primary.
+Every remote read pins its transport route once, before `_rv_attach`. The reader sends the attach and each pull on that route and on no other. An RDMA GET is not a messenger frame. For a named read it can run only on a matching direct UCX route. An unnamed read pinned to TCP can use either provider for the GET (see [What the reader offers](#what-the-reader-offers)). Replies to the attach and the pulls are strict only for named reads, marked with `_rv_strict=1`: they go back on the arrival transport, or the owner tries a short error reply in their place, over its fallback transport and cut to fit it. If that reply cannot be sent either, nothing reaches the reader, and the call ends at its deadline. Replies for unnamed reads follow `Route::Reply` and may fall back to the owner's primary.
 
 A done, a renewal and a reference drop carry no payload bytes, so they can leave the route. Each goes on the pinned route first. When this node no longer has the owner on that route (`NotServedByPeer`), it goes once more with no route, over the owner's primary. A hold must not depend on one route: the GET of an unnamed read can outlast its pinned route. Any other failure keeps the route. A done that gets no answer is sent again the same way, because the owner answers the same request the same way. The test `a_renewal_leaves_a_pinned_route_that_the_owner_lost` pins the move off a lost route, and `a_lost_release_is_sent_again_and_drops_only_its_reference` pins the second send of a lost done.
 
-- **Unnamed read.** The reader pins its current primary transport for the owner, and discovers the worker first when discovery is configured. A registration change during the read does not move later pulls onto another transport. A node with QUIC alone reads, and is read from, over QUIC, and no RDMA offer is made to or by it. Two nodes beside it that each add TCP before QUIC use TCP between them, and RDMA if both have UCX. Each node uses its own order, so both must add TCP first. The test `a_quic_only_node_stages_over_quic_while_its_peers_use_rdma_between_them` in `lib/velo/tests/rendezvous_long_haul.rs` pins this.
+- **Unnamed read.** The reader pins its current primary transport for the owner, and discovers the worker first when discovery is configured. A registration change during the read does not move later pulls onto another transport. A node with QUIC alone reads, and is read from, over QUIC, and no RDMA offer is made to or by it. Two nodes beside it that each add TCP before QUIC use TCP between them, and RDMA if they have the same provider. Each node uses its own order, so both must add TCP first. The test `a_quic_only_node_stages_over_quic_while_its_peers_use_rdma_between_them` in `lib/velo/tests/rendezvous_long_haul.rs` pins this.
 - **Named staged read.** When a named send stages its payload, the sender encodes the transport key in `_rv` as `<token>@<key>`. The receiver parses that key, resolves it locally, and sends every call of the read on it. If the receiver lacks that transport, or does not have the owner registered on it, the read fails without falling back to the primary. A receiver advertises support by listing `velo.routed-fetch/1` in `PeerInfo.capabilities`, not in `WorkerAddress`: transports read address entries as endpoints, so a transport that accepts opaque endpoint bytes took an address marker as an endpoint and changed primary selection. A registered peer keeps the capability when a later record of it does not list it. An instance id is one running process, and the capabilities of a process are fixed in its build. So a record without the capability is an incomplete record, not a peer that lost it. A sender talking to a peer without that capability refuses with `WouldStage` before it stages anything. See [Transports](transports.md).
 
 ## A failed GET reads by chunks
@@ -226,7 +227,7 @@ When the reader cannot GET, it reads every byte again by chunks, under the same 
 
 The done still reports `Read` when a GET was posted, so the reader waits for the owner's answer. This always works, because an anchor in the arena also serves chunks.
 
-**An anchor in the arena is never RDMA-only.** Readers without UCX, readers below the threshold, and readers whose GET failed all read the same anchor by chunks. The owner does not need to know in advance which kind of reader it talks to.
+**An anchor in the arena is never RDMA-only.** Readers without a matching provider, readers below the threshold, and readers whose GET failed all read the same anchor by chunks. The owner does not need to know in advance which kind of reader it talks to.
 
 ## Bounce buffers
 
@@ -267,7 +268,7 @@ Rejected: a mapping of its own for the bounce buffers. It needs a second registr
 `data_anchor(bytes)` copies the bytes into the RDMA arena when the arena can take them. It returns a `DataAnchor`, not a `Result`. If the arena cannot take the bytes, the anchor keeps the `Bytes` with no copy, and the owner records why:
 
 - The arena has no room: `pool_exhausted`.
-- The instance has no arena: `not_configured`. An instance with no UCX transport records nothing.
+- The instance has no arena: `not_configured`. A build without RDMA support records no RDMA metrics.
 - The kill switch is on: `kill_switch`.
 
 `data_anchor_buf(len)` gives a buffer to write into: arena space when the arena has room, and heap memory otherwise. Its bytes start unset, and arena space can hold what an earlier buffer wrote, so write every byte. `seal` makes it an anchor with no copy. Sealing moves the buffer into the store, so no `&mut` to the bytes survives it. Zero-length data always goes to plain memory, because a GET has nothing to transfer.
@@ -364,11 +365,13 @@ Velo sets `UCX_RCACHE_ENABLE=n` and `UCX_MEM_EVENTS=n` by default, so UCX instal
 - The suballocator node pool is sized to the granule count, about 32 bytes per granule (0.8% of the arena). A smaller node pool makes a fragmented arena report "full" while it still has room.
 - The free token (the private `Allocation` inside a `PinnedBuf`) and an arena place are different values. A peer that knows a range and the arena's key can read it. It cannot free it, and knowing it does not keep it alive.
 
-A stable registration keeps the arena's key valid while the UCX worker runs. A late GET then reads mapped memory, not a deregistered range, which on InfiniBand aborts the process (see [RDMA design](../development/rdma-design.md#a-stale-rkey-aborts-the-process-on-infiniband)). The owner's answer to the done tells the reader whether that memory was still its anchor's. Rejected: a pool that grows by arenas and unmaps empty ones after an idle time. Each unmap could come under a late GET.
+A stable registration keeps the arena's key valid while the RDMA worker runs. A late GET then reads mapped memory, not a deregistered range, which on InfiniBand aborts the process (see [RDMA design](../development/rdma-design.md#a-stale-rkey-aborts-the-process-on-infiniband)). The owner's answer to the done tells the reader whether that memory was still its anchor's. Rejected: a pool that grows by arenas and unmaps empty ones after an idle time. Each unmap could come under a late GET.
 
-The reader keeps the owner's packed key by owner and worker incarnation, and drops the entry when the owner is registered again or unregistered. An answer that arrives after such a change keeps nothing: the reader keeps an answer only if the entry still holds the incarnation its attach named, and it reads the owner's registration again after the insert. Each GET unpacks the key on its endpoint and destroys it when the GET completes, so no unpacked key outlives its operation. The UCX backend bounds a packed key at 1024 bytes, at map time and again before unpack. Before any pointer reaches `ucp_ep_rkey_unpack`, which has no length parameter, the backend also walks the two stages of the UCX 1.22 packed-key format. It refuses a blob unless UCX's own parse ends inside the blob, and it refuses an out-of-range `mem_type`. This pre-parse checks framing only. A stale key with perfect framing passes it.
+The reader keeps the owner's packed key by owner and worker incarnation, and drops the entry when the owner is registered again or unregistered. An answer that arrives after such a change keeps nothing: the reader keeps an answer only if the entry still holds the incarnation its attach named, and it reads the owner's registration again after the insert. With direct UCX, each GET unpacks the key on its endpoint and destroys it when the GET completes, so no unpacked key outlives its operation. The UCX backend bounds a packed key at 1024 bytes, at map time and again before unpack. Before any pointer reaches `ucp_ep_rkey_unpack`, which has no length parameter, the backend also walks the two stages of the UCX 1.22 packed-key format. It refuses a blob unless UCX's own parse ends inside the blob, and it refuses an out-of-range `mem_type`. This pre-parse checks framing only. A stale key with perfect framing passes it.
 
-`registered_bytes_budget` (1 GiB by default) caps registered bytes. The arena is charged against it at build, at the size that UCX reports it pinned. An arena larger than the budget is not mapped: velo warns, and the instance stages on the heap. The reserve of bounce buffers is part of the arena's mapping, so it is charged with the arena. A budget that holds the arena but not the reserve maps the arena alone, and bounce buffers then come only from its free room.
+With NIXL, the key is the agent metadata for the whole arena. The NIXL worker checks the fingerprint from the peer address, loads the metadata once on first use and retires it after a peer change and the last outstanding read.
+
+`registered_bytes_budget` (1 GiB by default) caps registered bytes. The arena is charged against it at build, using the size that the provider reports. An arena larger than the budget is not mapped: velo warns, and the instance stages on the heap. The reserve of bounce buffers is part of the arena's mapping, so it is charged with the arena. A budget that holds the arena but not the reserve maps the arena alone, and bounce buffers then come only from its free room.
 
 ### Huge pages
 
@@ -387,7 +390,7 @@ Velo does not use explicit hugetlb pages. It runs inside apps that reserve them 
 
 ### Pages outlive their registration
 
-Teardown owns the deregistration. The UCX worker holds a reference to the arena's pages from the map, and lets it go only after a confirmed unmap. Each `PinnedBuf` cut from the arena holds one too. So the pages are unmapped after the registration ends and after the last buffer drops, whichever comes last. A local reader can keep a `PinnedBuf` across shutdown and read it.
+Teardown owns the deregistration. The provider holds a reference to the arena's pages from the map, and lets it go only after a confirmed unmap. Each `PinnedBuf` cut from the arena holds one too. So the pages are unmapped after the registration ends and after the last buffer drops, whichever comes last. A local reader can keep a `PinnedBuf` across shutdown and read it.
 
 ### Registered means remotely writable
 

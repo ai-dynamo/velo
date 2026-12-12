@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! cargo run --features ucx --example rendezvous_rdma_two_proc
+//! cargo run --features nixl --example rendezvous_rdma_two_proc
 //! ```
 //!
 //! That launches both roles as children and waits for them. To drive them by
@@ -17,11 +18,10 @@
 //!
 //! # What it demonstrates
 //!
-//! * **UCX is not the control plane.** Both instances register a TCP transport
-//!   *and* a UCX one. The attach and the done are ordinary messages. Only the
-//!   payload moves over UCX. That is the deployment the
-//!   eligibility rule was written for — a consumer offers the RDMA path because
-//!   UCX is *registered* for the owner, not because it is primary.
+//! * **Choosing a provider.** Both roles register a TCP transport. With
+//!   `ucx` they also register a UCX transport. With `nixl` alone they use
+//!   TCP for control messages and the NIXL UCX plugin for reads. A build
+//!   with both features uses direct UCX.
 //! * **Which path was actually taken.** Both sides print
 //!   `velo_rendezvous_rdma_path_total` at the end. "It worked" is true on the
 //!   chunked path too, so the metric is the only honest answer, and the
@@ -56,7 +56,7 @@ use velo::observability::VeloMetrics;
 use velo::transports::tcp::TcpTransportBuilder;
 use velo::{DataHandle, PeerInfo, ShutdownPolicy, Velo};
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(all(target_os = "linux", any(feature = "ucx", feature = "nixl")))]
 use velo::rendezvous::rdma::{RdmaConfig, RdmaPoolConfig};
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 use velo::transports::ucx::UcxTransportBuilder;
@@ -109,8 +109,7 @@ struct ConsumerCard {
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -280,13 +279,6 @@ async fn consumer(args: Args) -> Result<()> {
 // Wiring
 // ---------------------------------------------------------------------------
 
-/// A velo instance with a TCP control plane and a UCX transport beside it.
-///
-/// Both are registered. The messenger picks whichever it prefers for control
-/// messages; the RDMA path only needs UCX to be *registered* for the peer,
-/// which is what makes "control plane on TCP" a supported deployment rather
-/// than a compromise.
-///
 /// Each side sizes its RDMA arena for the one payload, so a payload larger than
 /// the default arena still takes the fast path.
 async fn build(size: usize) -> Result<(Velo, Registry)> {
@@ -299,38 +291,30 @@ async fn build(size: usize) -> Result<(Velo, Registry)> {
             .build()?,
     );
 
+    let builder = Velo::builder().metrics(metrics).add_transport(tcp);
     #[cfg(all(target_os = "linux", feature = "ucx"))]
-    let velo = {
-        let ucx = Arc::new(UcxTransportBuilder::new().build()?);
+    let builder = builder.add_ucx_transport(Arc::new(UcxTransportBuilder::new().build()?));
+    #[cfg(all(target_os = "linux", feature = "nixl", not(feature = "ucx")))]
+    let builder = builder.nixl_rdma();
+
+    #[cfg(all(target_os = "linux", any(feature = "ucx", feature = "nixl")))]
+    let builder = {
         let arena = arena_for(size);
         let pool = RdmaPoolConfig {
             arena_bytes: arena,
             registered_bytes_budget: arena.max(RdmaPoolConfig::default().registered_bytes_budget),
         };
-        Velo::builder()
-            .metrics(metrics)
-            .add_transport(tcp)
-            .add_ucx_transport(ucx)
-            .rdma_config(RdmaConfig {
-                pool,
-                ..RdmaConfig::default()
-            })
-            .build()
-            .await?
+        builder.rdma_config(RdmaConfig {
+            pool,
+            ..RdmaConfig::default()
+        })
     };
-    #[cfg(not(all(target_os = "linux", feature = "ucx")))]
-    let _ = size;
-    #[cfg(not(all(target_os = "linux", feature = "ucx")))]
-    let velo = {
-        // Without the feature there is no RDMA path to demonstrate; the example
-        // still runs and shows the chunked transfer it falls back to.
-        eprintln!("note: built without the `ucx` feature — the chunked path is the only one here");
-        Velo::builder()
-            .metrics(metrics)
-            .add_transport(tcp)
-            .build()
-            .await?
-    };
+    #[cfg(not(all(target_os = "linux", any(feature = "ucx", feature = "nixl"))))]
+    {
+        let _ = size;
+        eprintln!("Only the chunked path is available. Use the ucx or nixl feature on Linux.");
+    }
+    let velo = builder.build().await?;
 
     Ok((velo, registry))
 }
@@ -338,7 +322,7 @@ async fn build(size: usize) -> Result<(Velo, Registry)> {
 /// An arena for one payload of `size` bytes: at least the default 64 MiB, and a
 /// power of two. The suballocator rounds a request up to a size class, so an
 /// arena of exactly `size` bytes can be too small for a payload of that size.
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(all(target_os = "linux", any(feature = "ucx", feature = "nixl")))]
 fn arena_for(size: usize) -> u64 {
     (size as u64)
         .next_power_of_two()

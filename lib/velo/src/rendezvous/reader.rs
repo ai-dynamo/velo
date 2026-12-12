@@ -70,27 +70,27 @@ use crate::rendezvous::protocol::{
 use crate::rendezvous::store::holds::HoldId;
 use crate::transports::choice::TransportRoute;
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 use crate::rendezvous::rdma::PinnedBuf;
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 use crate::rendezvous::write::PinnedWriter;
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 mod arena_cache;
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 mod bounce;
 mod buffer;
 mod chunks;
 mod renewer;
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 mod segments;
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 pub(crate) use arena_cache::ArenaCache;
 use buffer::Buffer;
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 use buffer::Rebuild;
 pub(crate) use renewer::Renewer;
 
@@ -236,18 +236,18 @@ pub(crate) enum Destination {
     /// A new `Bytes`.
     Heap,
     /// A buffer cut from this instance's arena before the attach.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     Arena,
     /// The caller's buffer from this instance's arena. It comes back when
     /// the read ends.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     Writer(PinnedWriter),
 }
 
 impl Destination {
     /// A failure before the read made its buffer, which gives a writer back.
     pub(crate) fn refuse(self, error: ReadError) -> ReadFailure {
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         if let Self::Writer(writer) = self {
             return ReadFailure {
                 error,
@@ -262,9 +262,9 @@ impl Destination {
 #[derive(Debug)]
 pub(crate) enum ReadOutput {
     Heap(Bytes),
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     Arena(PinnedBuf),
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     Writer(PinnedWriter),
 }
 
@@ -273,13 +273,13 @@ impl ReadOutput {
     pub(crate) fn into_heap(self) -> Option<Bytes> {
         match self {
             Self::Heap(bytes) => Some(bytes),
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             Self::Arena(_) | Self::Writer(_) => None,
         }
     }
 
     /// The buffer of a read into [`Destination::Arena`].
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn into_arena(self) -> Option<PinnedBuf> {
         match self {
             Self::Arena(buf) => Some(buf),
@@ -288,7 +288,7 @@ impl ReadOutput {
     }
 
     /// The writer of a read into [`Destination::Writer`].
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) fn into_writer(self) -> Option<PinnedWriter> {
         match self {
             Self::Writer(writer) => Some(writer),
@@ -302,7 +302,7 @@ impl ReadOutput {
 #[derive(Debug)]
 pub(crate) struct ReadFailure {
     pub(crate) error: ReadError,
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     pub(crate) writer: Option<PinnedWriter>,
 }
 
@@ -310,7 +310,7 @@ impl From<ReadError> for ReadFailure {
     fn from(error: ReadError) -> Self {
         Self {
             error,
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             writer: None,
         }
     }
@@ -414,9 +414,9 @@ pub(crate) async fn read(
         }));
     }
     let Prepared(buffer) = dest;
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     let (offer, rdma) = segments::RdmaReader::for_read(manager, &spec, &buffer);
-    #[cfg(not(all(target_os = "linux", feature = "ucx")))]
+    #[cfg(not(velo_rdma))]
     let offer = None;
     let (client, runtime) = match (manager.client(), manager.runtime()) {
         (Ok(client), Ok(runtime)) => (client, runtime),
@@ -433,7 +433,7 @@ pub(crate) async fn read(
         deadline,
         decision: Arc::clone(&decision),
         offer,
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         rdma,
         renewer: Arc::clone(manager.renewer()),
         renewal: None,
@@ -488,12 +488,12 @@ pub(crate) fn prepare(
             let _ = (manager, handle);
             Ok(Prepared::heap())
         }
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         Destination::Arena => Ok(Prepared(Buffer::Pinned {
             buf: alloc_arena(manager, handle)?,
             writer: false,
         })),
-        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        #[cfg(velo_rdma)]
         Destination::Writer(writer) => match writer_refusal(manager, handle, &writer) {
             Some(reason) => Err(ReadFailure {
                 error: ReadError::Destination { handle, reason },
@@ -508,7 +508,7 @@ pub(crate) fn prepare(
 }
 
 /// A buffer for the bytes of `handle`, cut from this instance's arena.
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 pub(crate) fn alloc_arena(
     manager: &RendezvousManager,
     handle: DataHandle,
@@ -537,7 +537,7 @@ pub(crate) fn alloc_arena(
 }
 
 /// Why `writer` cannot take the bytes of `handle`, or `None` when it can.
-#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[cfg(velo_rdma)]
 pub(crate) fn writer_refusal(
     manager: &RendezvousManager,
     handle: DataHandle,
@@ -570,7 +570,7 @@ struct Transfer {
     /// The RDMA the attach offers. None asks for chunks.
     offer: Option<RdmaOffer>,
     /// What reads an arena place. Set whenever `offer` is.
-    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    #[cfg(velo_rdma)]
     rdma: Option<segments::RdmaReader>,
     renewer: Arc<Renewer>,
     /// The attach's place in the renewals, from its grant until its done.
@@ -627,7 +627,7 @@ impl Transfer {
                 );
                 self.read_chunks(&grant, &plan, buffer, reply).await;
             }
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             Place::Arena {
                 offset,
                 incarnation,
@@ -640,7 +640,7 @@ impl Transfer {
                 };
                 self.read_arena(&grant, &plan, place, buffer, reply).await;
             }
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             Place::Bounce {
                 buffers,
                 buffer_bytes,
@@ -656,7 +656,7 @@ impl Transfer {
                 self.read_owner_bounce(&grant, &plan, place, buffer, reply)
                     .await;
             }
-            #[cfg(not(all(target_os = "linux", feature = "ucx")))]
+            #[cfg(not(velo_rdma))]
             Place::Arena { .. } | Place::Bounce { .. } => {
                 self.read_chunks(&grant, &plan, buffer, reply).await
             }
@@ -738,9 +738,9 @@ impl Transfer {
         let request = RvAttachRequest {
             handle,
             rdma: self.offer.clone(),
-            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            #[cfg(velo_rdma)]
             cached_arena: self.rdma.as_ref().and_then(|rdma| rdma.cached()),
-            #[cfg(not(all(target_os = "linux", feature = "ucx")))]
+            #[cfg(not(velo_rdma))]
             cached_arena: None,
         };
         match self
