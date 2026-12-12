@@ -36,8 +36,8 @@ mod slot;
 mod tests;
 
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -49,7 +49,7 @@ use self::epoch::{accept_epoch, note_batch_seq, retire_epoch};
 use self::reconcile::{collect_grants, collect_touched_grants, list_drained_slots};
 use self::slot::{Applied, IngressSlot, LiveCounts, heartbeat_frame};
 use super::flow_control::SharedByteBudget;
-use super::lane_choice::{LaneCounts, LaneReservation, PeerLaneCounts};
+use super::lane_choice::{LaneCounts, LaneLoad, LaneReservation, PeerLaneCounts};
 use super::peer_batcher::ReplyRecord;
 use super::protocol::{BatchDecoder, BatchHeader, CloseReason, Record, RecordBody, SlotId};
 use super::{LaneIndex, MuxConfig, PeerLane};
@@ -156,6 +156,23 @@ pub(crate) struct IngressRegistry {
     /// only be removed under the same visibility that retires slots and binds,
     /// and until that is worth building, unbounded-but-tiny is the honest trade.
     drain_pending: DashMap<PeerLane, Arc<AtomicBool>>,
+    /// Unnamed streams share a placement policy even if the primary
+    /// changes. Allocate named counters only for routes an anchor uses.
+    primary: Placement,
+    named: OnceLock<Box<[OnceLock<Placement>; crate::transports::choice::MAX_TRANSPORTS]>>,
+    /// One byte budget per peer, shared by all of that peer's lane tables.
+    ///
+    /// Shared rather than split, so the peer's bound is `peer_byte_budget`
+    /// whatever lane count either side keeps and whenever each table was
+    /// made. Grows with distinct peers and is never pruned, like `peers`.
+    peer_bytes: DashMap<WorkerId, Arc<SharedByteBudget>>,
+}
+
+/// One route's pending binds and live slots, counted by the lane chosen
+/// on the consumer. An idle lane on QUIC stays idle however busy TCP is.
+#[derive(Default)]
+pub(super) struct Placement {
+    pub(super) binds: LaneLoad,
     /// Live slots per lane, summed over every peer.
     ///
     /// Each [`IngressSlot`] holds one count on the lane the consumer placed
@@ -170,16 +187,23 @@ pub(crate) struct IngressRegistry {
     ///
     /// What an unkeyed attach reads to place its stream. Reading the tables
     /// instead would wait on the mutex the ordered batch handler holds through
-    /// a whole batch. [`live_slots`](Self::live_slots) stays the exact answer,
+    /// a whole batch. [`IngressRegistry::live_slots`] stays the exact answer,
     /// by the lane batches arrive on, for the one reader that needs it,
     /// batcher eviction.
     live_per_peer: PeerLaneCounts,
-    /// One byte budget per peer, shared by all of that peer's lane tables.
-    ///
-    /// Shared rather than split, so the peer's bound is `peer_byte_budget`
-    /// whatever lane count either side keeps and whenever each table was
-    /// made. Grows with distinct peers and is never pruned, like `peers`.
-    peer_bytes: DashMap<WorkerId, Arc<SharedByteBudget>>,
+}
+
+impl Placement {
+    pub(super) fn live(&self, peer: Option<WorkerId>, lane: LaneIndex) -> usize {
+        match peer {
+            Some(peer) => self.live_per_peer.get(PeerLane::new(peer, lane)),
+            None => self.live.get(lane),
+        }
+    }
+
+    fn has_live_slots(&self) -> bool {
+        LaneIndex::all().any(|lane| self.live.get(lane) > 0)
+    }
 }
 
 /// Receive-side state for one (peer, route, lane).
@@ -563,36 +587,34 @@ impl IngressRegistry {
 
     /// Live receive-side slots for one (peer, route, lane), counted by walking its
     /// table under the table's mutex. Exact, and it waits behind a batch in
-    /// the ordered handler; [`live_count`](Self::live_count) does neither.
+    /// the ordered handler. Placement reads only the counters.
     pub(crate) fn live_slots(&self, key: PeerLane) -> usize {
         self.peers
             .get(&key)
             .map_or(0, |entry| lock(entry.value()).live())
     }
 
-    /// Live receive-side slots placed on `lane`, from every peer.
-    pub(crate) fn live_on_lane(&self, lane: LaneIndex) -> usize {
-        self.live.get(lane)
-    }
-
-    /// Live receive-side slots from one peer placed on one lane, read from an
-    /// atomic and taking no table's mutex.
-    ///
-    /// A slot counts from the moment its `OpenSlot` is applied until it
-    /// drops, so a reader racing a batch may see it a moment early or late.
-    /// It counts on the lane the consumer placed it on, which is not always
-    /// the table [`live_slots`](Self::live_slots) finds it in.
-    pub(crate) fn live_count(&self, key: PeerLane) -> usize {
-        self.live_per_peer.get(key)
+    pub(super) fn placement(&self, route: Option<velo_ext::TransportOrigin>) -> &Placement {
+        match route {
+            None => &self.primary,
+            Some(origin) => self.named.get_or_init(Default::default)[usize::from(origin.index())]
+                .get_or_init(Placement::default),
+        }
     }
 
     /// Whether any receive-side slot is live, from any peer on any lane.
     ///
-    /// Reads one atomic per lane and takes no lock. A slot holds its count
+    /// Reads one atomic per lane of each route in use and takes no lock. A slot holds its count
     /// for as long as it sits in a table, so `false` means no table has a slot
     /// to reconcile.
     pub(crate) fn has_live_slots(&self) -> bool {
-        LaneIndex::all().any(|lane| self.live.get(lane) > 0)
+        self.primary.has_live_slots()
+            || self.named.get().is_some_and(|routes| {
+                routes
+                    .iter()
+                    .filter_map(OnceLock::get)
+                    .any(Placement::has_live_slots)
+            })
     }
 
     /// Every (peer, route, lane) with receive-side state, for the credit sweep.
@@ -959,11 +981,12 @@ fn open_slot(
     // takes a map shard under this table's mutex, which cannot deadlock:
     // nothing holds that shard while it takes a table's mutex.
     let placed = bind.lane.lane();
+    let placement = ctx.registry.placement(bind.lane.route);
     let mut slot = IngressSlot::new(
         id,
         LiveCounts::new(
-            ctx.registry.live.take(placed),
-            ctx.registry
+            placement.live.take(placed),
+            placement
                 .live_per_peer
                 .take(PeerLane::new(ctx.key.peer, placed)),
         ),

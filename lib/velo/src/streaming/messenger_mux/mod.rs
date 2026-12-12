@@ -129,7 +129,6 @@ use velo_ext::{TransportKey, WorkerAddress, WorkerId};
 
 use self::flow_control::NegotiatedLimits;
 use self::ingress::IngressRegistry;
-use self::lane_choice::LaneLoad;
 use self::peer_batcher::{BatcherHandle, BatcherMap, OpenRejected, OpenSlotRequest};
 use crate::messenger::Messenger;
 use crate::messenger::handlers::{OrderedConfig, am_handler_async_with_origin};
@@ -302,9 +301,6 @@ struct MuxCore {
     /// immediate tick before it sets up state that tick would disturb.
     #[cfg(test)]
     ticks: AtomicU64,
-    /// Binds per lane that no `OpenSlot` has claimed yet, read when the next
-    /// stream is placed ([`MessengerMuxTransport::choose_lane`]).
-    lane_load: LaneLoad,
 }
 
 impl MessengerMuxTransport {
@@ -398,7 +394,6 @@ impl MessengerMuxTransport {
             bind_hook: std::sync::OnceLock::new(),
             #[cfg(test)]
             ticks: AtomicU64::new(0),
-            lane_load: LaneLoad::default(),
         });
 
         for lane in LaneIndex::all() {
@@ -799,7 +794,11 @@ impl FrameTransport for MessengerMuxTransport {
         let core = Arc::clone(&self.core);
         // Lane 0, as `connect` below: the bare trait names no peer and carries
         // no lane to the sender. Counted, so the next choice sees it.
-        let lane = core.lane_load.reserve_on(None, LaneIndex::ZERO);
+        let lane = core
+            .ingress
+            .placement(None)
+            .binds
+            .reserve_on(None, LaneIndex::ZERO);
         Box::pin(async move {
             let (rx, drain) = open_bind(&core, anchor_id, session_id, lane)?;
             Ok(Bound {

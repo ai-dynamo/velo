@@ -2247,18 +2247,18 @@ fn the_live_count_per_lane_matches_the_slot_tables() {
         LaneIndex::all().take(7).for_each(|lane| {
             for peer in [a, b] {
                 assert_eq!(
-                    registry.live_count(PeerLane::new(peer, lane)),
+                    registry.primary.live(Some(peer), lane),
                     registry.live_placed_on(Some(peer), lane),
                     "{step}: the count of ({peer:?}, {lane:?}) must match the tables"
                 );
             }
             assert_eq!(
-                registry.live_on_lane(lane),
+                registry.primary.live(None, lane),
                 registry.live_placed_on(None, lane),
                 "{step}: the node's count on {lane:?} must match the tables"
             );
         });
-        std::array::from_fn(|lane| registry.live_on_lane(LaneIndex::new(lane as u16)))
+        std::array::from_fn(|lane| registry.primary.live(None, LaneIndex::new(lane as u16)))
     };
 
     open_on(a0, 1, 0, slot(0, 0), 1);

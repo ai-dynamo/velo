@@ -1674,7 +1674,7 @@ impl Velo {
     ///   AM send failed, remote error response)
     ///
     /// Over the mux, the consumer places the stream on the lane with the
-    /// fewest streams from this worker;
+    /// fewest streams from this worker on the chosen route.
     /// [`attach_anchor_keyed`](Self::attach_anchor_keyed) places
     /// it by a key instead.
     pub async fn attach_anchor<T: serde::Serialize>(
@@ -1741,10 +1741,10 @@ impl Velo {
     /// A named route must come from this node. A foreign route or a
     /// missing mux gives no ticket and ordinary remote attach will fail too.
     ///
-    /// The ticket names the mux lane with the least load on this node: its
-    /// live slots from every peer, plus its pre-binds not yet claimed,
-    /// released or expired. [`prebind_anchor_keyed`](Self::prebind_anchor_keyed)
-    /// places it by a key instead.
+    /// The ticket names the least loaded lane on the chosen route.
+    /// Load includes live slots from every peer and all pending pre-binds.
+    /// [`prebind_anchor_keyed`](Self::prebind_anchor_keyed) places it by a
+    /// key instead.
     pub fn prebind_anchor(
         &self,
         handle: StreamAnchorHandle,

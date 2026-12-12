@@ -5,7 +5,7 @@
 //!
 //! The consumer chooses, once, when it binds the slot: on attach, or when it
 //! pre-binds and mints a ticket. The sender then opens on that lane, clamped
-//! to the lanes it keeps itself.
+//! to the lanes it keeps itself. Each route counts its own load.
 //!
 //! - With a key from the caller, the lane is `stable_hash(key) % lanes`, so
 //!   one key gives one lane index on every node with the same lane count, in
@@ -144,8 +144,7 @@ impl LaneCounts {
     }
 }
 
-/// A count per (peer, lane), shared across routes and with the reservations
-/// taken on it. Placement counts streams on the lane the consumer chose.
+/// One route's count per (peer, lane), shared with the reservations taken on it.
 ///
 /// Grows with distinct (peer, lane)s and is never pruned, like the ingress
 /// registry's own tables. A reservation holds its counter, so
@@ -314,15 +313,12 @@ impl MessengerMuxTransport {
             );
             (lanes, self.key.clone())
         };
-        let ingress = &self.core.ingress;
-        let mut reservation =
-            self.core
-                .lane_load
-                .reserve(peer, key, lanes, |peer, lane| match peer {
-                    Some(peer) => ingress.live_count(PeerLane::new(peer, lane)),
-                    None => ingress.live_on_lane(lane),
-                });
-        reservation.route = route.map(|r| r.origin);
+        let origin = route.map(|r| r.origin);
+        let placement = self.core.ingress.placement(origin);
+        let mut reservation = placement
+            .binds
+            .reserve(peer, key, lanes, |peer, lane| placement.live(peer, lane));
+        reservation.route = origin;
         Ok((reservation, transport))
     }
 
@@ -330,7 +326,7 @@ impl MessengerMuxTransport {
     /// attaches, or with `None` from pre-binds.
     #[cfg(all(test, feature = "quic"))]
     pub(crate) fn pending_binds_on(&self, peer: Option<WorkerId>, lane: LaneIndex) -> usize {
-        self.core.lane_load.pending(peer, lane)
+        self.core.ingress.placement(None).binds.pending(peer, lane)
     }
 
     /// Close the accept window on every bind as if it had run out.
