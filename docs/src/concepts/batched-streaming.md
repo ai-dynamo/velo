@@ -1,8 +1,31 @@
 # Batched streaming
 
-The messenger mux carries every stream to one peer over the Messenger connection that already exists to that peer. It packs the records for that peer into `_stream_batch` active messages. Its transport key is `messenger-mux-v2`. The mux is on by default and is negotiated per attach. Senders do not change: `StreamSender::send` stages a record, and the layer below it decides when to write.
+The messenger mux packs records for streams to the same peer on the same route and lane into `_stream_batch` active messages. Its transport key is `messenger-mux-v2`. The mux is on by default and is negotiated per attach. Senders do not change: `StreamSender::send` stages a record, and the layer below it decides when to write.
 
 This chapter describes how the mux works. The [Tune batched streaming](../guides/tune-batched-streaming.md) guide tells you how to configure it. The [Batched streaming design](../development/batched-streaming-design.md) chapter records why it works this way and which alternatives were rejected.
+
+## Choose a stream's transport
+
+A single-producer stream uses each node's primary transport by default. To require one transport, resolve it on the consumer and set it on the anchor.
+
+```rust,ignore
+use velo::streaming::AnchorConfig;
+
+let anchor = consumer.create_anchor_with_config::<u32>(AnchorConfig {
+    route: Some(consumer.transport_route("quic")?),
+    ..Default::default()
+});
+let handle = anchor.handle();
+let ticket = consumer.prebind_anchor(handle).expect("a fresh mux anchor");
+// Carry the handle and ticket to the producer in the application request.
+let sender = producer.open_anchor_stream::<u32>(handle, ticket).await?;
+```
+
+The handle stays 128 bits. A ticket carries the transport name, so the two nodes can install their transports in different orders. With just the handle, call `producer.attach_anchor(handle)` as usual. The attach request and reply use the ordinary messenger path because the producer learns the route from the reply. The same rule applies when attach takes up an unused ticket.
+
+The mux sends the open, data, heartbeats, credit, close, cancel and stop on the required transport. A staged item is [fetched over that transport](rendezvous.md#which-transport-carries-the-chunks). If the producer lacks the transport or the peer does not serve it, the open fails with `AttachError::TransportChoice` before the first batch. A producer whose peer lacks routed fetch can still send small items. A large item returns `SendError::TransportChoice(TransportChoiceError::WouldStage { .. })` and leaves the stream open.
+
+Both nodes need the mux and the named transport. A route from another node cannot be used to bind an anchor. A named stream cannot fall back to another transport. [Rendezvous cleanup](rendezvous.md#which-transport-carries-the-chunks) retains its own rules for payload-free messages when a route goes away. Same-worker attaches still use a local channel. Many-producer anchors keep their existing routing.
 
 ## Why one connection per stream does not scale
 
@@ -53,7 +76,7 @@ flowchart LR
     subgraph Producer node
         S1[StreamSender] --> I1[slot inlet C+1]
         S2[StreamSender] --> I2[slot inlet C+1]
-        I1 --> B[PeerBatcher, one per peer]
+        I1 --> B[PeerBatcher per peer, route and lane]
         I2 --> B
     end
     B -->|_stream_batch active message| M[Messenger transport]
@@ -74,7 +97,7 @@ flowchart LR
 
 `MessengerMuxTransport` implements the streaming `FrameTransport` contract. It has no dial, no listener, no acceptor and no connection manager. The sender's identity arrives in the active-message envelope, so credit has a return route without a handshake.
 
-Egress is one `PeerBatcher` per remote instance and [lane](#lanes). The batcher is created on the first send to that peer on that lane, and evicted when it is idle with no live slots. A node that talks to Y peers on one lane holds Y batchers, whatever its stream count. The per-stream design is O(X) in tasks and sockets. With the mux, sockets and batchers are O(Y). Each stream still has its own stream watchdog on the consumer, so consumer tasks stay O(X). On the producer, one task per `AnchorManager` sends the heartbeats of all streams. The watchdog wakes once per heartbeat window, not once per record.
+Egress is one `PeerBatcher` per remote instance, route and [lane](#lanes). The batcher is created on the first send to that peer on that lane, and evicted when it is idle with no live slots. A node that talks to Y peers on one route and lane holds Y batchers, whatever its stream count. The per-stream design is O(X) in tasks and sockets. With the mux, sockets and batchers are O(Y). Each stream still has its own stream watchdog on the consumer, so consumer tasks stay O(X). On the producer, one task per `AnchorManager` sends the heartbeats of all streams. The watchdog wakes once per heartbeat window, not once per record.
 
 The cost of this design is that streaming no longer owns its wire. It shares queues, framing and backpressure with control traffic. Stream order is no longer a TCP guarantee. It is a protocol obligation, and every record carries a per-slot sequence number for this reason.
 
@@ -95,7 +118,7 @@ record:
 record_type: 0 = Data, 1 = OpenSlot, 2 = CloseSlot, 3 = CreditUpdate, 4 = SlotHeartbeat, 5 = LifecycleSlot
 ```
 
-Every multi-byte field is big-endian, in the header and in each record. The low four bits of `flags` carry the [lane](#lanes) of the batch. The high four bits are reserved and are zero. A lane-0 batch writes `flags` as zero, as senders did before lanes, and a receiver from before lanes ignores the byte.
+Every multi-byte field is big-endian, in the header and in each record. The low four bits of `flags` carry the [lane](#lanes) of the batch. Bit 4 marks a named route. The receiver uses the transport that delivered the batch for replies. Transport indices are local and never cross the wire. Bits 5 to 7 stay zero. An ordinary lane-0 batch still writes zero.
 
 The sender bumps `peer_epoch` each time it re-establishes its view of the peer. `batch_seq` advances within an epoch and is compared modulo 2^32. Together they let ingress discard a stale epoch's batches by header inspection, and they meter gaps. `frame_seq` is per slot and is the authority on stream order.
 
@@ -114,13 +137,13 @@ Record bodies:
 
 ### Lanes
 
-A lane is one ordered channel of batches from a sender to a peer. Order holds per (peer, lane), not per peer. Each slot stays on one lane for its whole life, so the order of each stream holds.
+A lane is one ordered channel of batches from a sender to a peer. Order holds within one peer, route and lane. Each slot stays on one lane for its whole life, so the order of each stream holds.
 
 The mux keeps up to 16 lanes to a peer, and mux lane k rides transport lane k. The count follows the transport: `Transport::lanes(peer)`, capped at 16. A QUIC or TCP transport built with `lanes(8)` gives 8 mux lanes. The default of one lane is the behavior from before lanes.
 
 Each lane has its own batch handler, ordered per sender. Lane 0 keeps the name `_stream_batch`, so a peer from before lanes sends and receives on it. Lanes 1 to 15 use `_stream_batch.1` to `_stream_batch.15`. Every node registers all 16 handlers when it is built. At that time the lane counts of its peers are not known, and they can be different for each peer and each transport.
 
-Everything that depends on order is kept per (peer, lane): the batcher on the sender, and the epoch, `batch_seq` and slot table on the receiver. Slot ids are unique only within one batcher, so a table shared by two lanes would let one lane retire the slots of the other. Replies (credit, closes, stops) go back on the lane that the batch arrived on.
+The sender keeps a batcher and the receiver keeps an epoch, `batch_seq` and slot table per (peer, route, lane). Naming the primary explicitly creates a separate batcher because the peer's primary can change. Slot ids are unique only within one batcher, so a table shared by two lanes would let one lane retire the slots of the other. Replies (credit, closes, stops) go back on the lane that the batch arrived on.
 
 The receiver of a stream names its lane, in the attach response or in the `StreamOpenTicket`. The sender uses that lane modulo the lanes its own transport keeps to the receiver. A sender with one lane always uses lane 0. Any lane is correct for any stream, because every node takes batches on every lane. Only the spread changes.
 
@@ -130,7 +153,7 @@ The receiver chooses the lane once, when it binds the slot:
 - **Without a key, on attach.** `attach_anchor` and `attach_mpsc_anchor` put the stream on the lane with the least load from that sender. The load of a lane is its live slots plus the binds that the receiver answered and no `OpenSlot` has claimed yet. The unclaimed binds count because an `OpenSlot` arrives only with the first batch of the sender. Without them, attaches answered at the same time all go to lane 0.
 - **Without a key, on pre-bind.** `prebind_anchor` does not know the sender. It puts the stream on the lane with the least load on this node. The load of a lane is its live slots from every peer, plus the pre-binds on it that are not yet claimed, released or expired. The live slots count because a frontend's tickets are claimed within milliseconds and the streams then live for seconds. If only unclaimed pre-binds counted, almost every choice would see all lanes empty, and almost every stream would go to lane 0.
 
-Ties go to the lowest lane. `lanes` is the mux lane count of the transport to the sender. A pre-bind has no sender, so it uses the most lanes that any installed transport keeps. This is correct while `Transport::lanes()` gives one count for all peers, as every transport in velo does.
+Ties go to the lowest lane. `lanes` is the mux lane count of the transport to the sender. A pre-bind uses the named transport's lane count when given a route. Otherwise it uses the most lanes that any installed transport keeps. Load counts across routes. This is correct while `Transport::lanes()` gives one count for all peers, as every transport in velo does.
 
 A stream counts on the lane that the receiver chose, from the bind until its slot closes. That is not always the lane that its batches arrive on. A sender with fewer lanes sends lane k on lane k modulo its own count. If the load counted on the arrival lane, the lanes above the count of the sender would never get load, and every unkeyed stream would go to the first of them.
 
@@ -142,19 +165,16 @@ The batch header repeats the lane. Ingress drops a batch whose header lane is no
 
 Across two nodes over QUIC, 64 streams of 16 KiB items moved about 750 MiB/s on 1 lane and 5,300 MiB/s on 8 lanes. The setup and the full table are in [QUIC performance](../operations/quic-performance.md#streams-over-lanes).
 
-Each (peer, lane) table takes the whole range of 65,536 slot indices. The sender picks the lane that a stream rides, so one table can hold every stream of a peer: a sender with one lane puts all its streams on lane 0. All the tables of one peer share one byte budget, `peer_byte_budget`. The bound for each peer is therefore the same at any lane count on either side, and it does not depend on when each table was made.
+Each (peer, route, lane) table takes the whole range of 65,536 slot indices. The sender picks the lane that a stream rides, so one table can hold every stream of a peer: a sender with one lane puts all its streams on lane 0. All the tables of one peer share one byte budget, `peer_byte_budget`. The bound for each peer is therefore the same at any lane count on either side, and it does not depend on when each table was made.
 
 ### The batch size cap
 
-Three numbers clamp a batch, and the smallest one binds:
+The mux uses the smaller of two limits.
 
 - `MuxConfig::max_batch_bytes`, 60 KiB by default.
-- The effective eager budget. This is the smaller of `Transport::max_message_size(target)` (where the transport reports one) and the rendezvous staging threshold, less the envelope overhead. It is the largest payload the Messenger carries inline to that peer.
-- `COALESCE_THRESHOLD`, 64 KiB. The coalescing writer packs a frame into its buffered `write_all` only if the frame fits under this threshold. A larger frame is written in segments, which gives back the syscall saving.
+- The effective eager budget of the batcher's transport. This is the smaller of `Transport::max_message_size(target)` (where the transport reports one) and the rendezvous staging threshold, less the envelope overhead. It is the largest payload the Messenger carries inline to that peer.
 
-A batch over the eager budget does not fail. It becomes a rendezvous transfer and pays a round trip for every slot packed into it. The cap exists to keep batches eager.
-
-A single record larger than the eager budget goes through rendezvous alone, in its own batch. Other slots continue in eager batches while that transfer is in flight. [Ordering](#ordering-is-per-slot) describes how the slot stays in order.
+The cap keeps a packed batch eager. An individual record above the cap goes in a batch of its own. Above the staging threshold it takes the rendezvous path while other slots continue in eager batches. An inline record that exceeds the transport's frame limit fails admission. [Ordering](#ordering-is-per-slot) describes how the slot stays in order.
 
 ### Slots
 
@@ -189,11 +209,11 @@ Two other designs were rejected. The sender could keep an index until the receiv
 
 ### A record refused for its size
 
-A receiver built with `VeloBuilder::staged_payload_max` refuses a staged batch that states more bytes than that, before it allocates them ([Rendezvous](rendezvous.md#the-receivers-limit)). It never reads the batch, so it cannot learn from the batch which slot the record was for. Each singleton batch that the messenger stages therefore names its stream in a header, `_mux_slot`: the sender's epoch, the slot's full id, and the routing session the slot was opened with, as `<epoch>:<slot>:<session>`. An inline singleton cannot be refused, so it carries no header: it may already be at the transport's frame limit. On a refusal, ingress finds that slot in the table of the (peer, lane) the batch came from, gives its consumer a `TransportError` that names both sizes as the terminal, retires the slot, and tells the sender to cancel that stream with `LifecycleSlot`, which names the session. A `CloseSlot` would name only the slot id, and a late one could end a later stream that reuses the id. The producer's next send fails. Other slots are not touched.
+A receiver built with `VeloBuilder::staged_payload_max` refuses a staged batch that states more bytes than that, before it allocates them ([Rendezvous](rendezvous.md#the-receivers-limit)). It never reads the batch, so it cannot learn from the batch which slot the record was for. Each singleton batch that the messenger stages therefore names its stream in a header, `_mux_slot`: the sender's epoch, the slot's full id, and the routing session the slot was opened with, as `<epoch>:<slot>:<session>`. An inline singleton cannot be refused, so it carries no header: it may already be at the transport's frame limit. On a refusal, ingress finds that slot in the table for the peer, route and lane the batch came from, gives its consumer a `TransportError` that names both sizes as the terminal, retires the slot, and tells the sender to cancel that stream with `LifecycleSlot`, which names the session. A `CloseSlot` would name only the slot id, and a late one could end a later stream that reuses the id. The producer's next send fails. Other slots are not touched.
 
 The slot ends at once. It does not wait for records ahead of the refused one that are still on their way, because the stream has already failed. A terminal that overtook the refused record waits in the hold and is dropped with the slot, so the error is delivered even when that terminal has already spent the slot's terminal reserve: the consumer always ends with the error, never with nothing. All three are checked under the table's lock. A resolve can outlive its stream, and a slot id alone does not name one lifetime: a replaced batcher reuses ids, and within one epoch a cancelled slot's index is reused and its eight-bit generation wraps. The session is the receiver's own `u64`, unique on its node and never reused, so a stale refusal finds no slot and does nothing. Without the header, the slot would keep a gap that never closes, and its consumer would wait for the stream watchdog. The id is the sender's word, but it is looked up only among that sender's own slots, so a sender can end only its own streams.
 
-The refusal comes from the resolver, not along the ordered lane, so it can arrive while the stream's `OpenSlot` still waits on that lane. The slot is not open yet, but the stream's bind is waiting for it, so the refusal waits on the bind, and the `OpenSlot` that claims the bind ends the stream at once. It must match the (peer, lane), the epoch and the slot id that the refusal named. A session is not secret, so the bind keeps one waiting refusal for each (peer, lane): another peer that names the same session can neither replace nor block it. Both happen under the table's lock, so the claim cannot fall between the check and the mark. Without this, the refusal found no slot, the `OpenSlot` opened one, and its consumer waited for the stream watchdog.
+The refusal comes from the resolver, not along the ordered lane, so it can arrive while the stream's `OpenSlot` still waits on that lane. The slot is not open yet, but the stream's bind is waiting for it, so the refusal waits on the bind, and the `OpenSlot` that claims the bind ends the stream at once. The peer, route, lane, epoch and slot id must match. The bind keeps one waiting refusal per peer, route and lane. A refusal for the same session on a different route cannot replace or block it. Both happen under the table's lock, so the claim cannot fall between the check and the mark. Without this, the refusal found no slot, the `OpenSlot` opened one, and its consumer waited for the stream watchdog.
 
 Batches from one peer on one lane must not be reordered. The worker writes each `OpenSlot` in its own batch. A `Data` batch that overtakes it finds no slot and is dropped as `closed_slot`. The slot then opens with its sequence past the lost record, which silently truncates the head of the stream.
 
@@ -231,7 +251,7 @@ The rollout has the same asymmetry in reverse. The mux is on by default, so a co
 
 While a batcher has live slots, it checks the health of its peer every 5 s. A failed health check, peer eviction and batcher eviction end in epoch death. A failed admission of a batch is also epoch death. The transport refused the batch, so it never reached the wire and left a `frame_seq` gap in every slot that it carried. The mux does not retransmit, so those slots cannot make progress again.
 
-At epoch death the batcher closes every live slot of its (peer, lane) and starts a new epoch. The receiver retires the slots of the old epoch when the first batch of the new epoch arrives on that lane. Every retired slot that has not seen a terminal receives an injected `StreamFrame::Dropped`. The consumer sees `StreamError::SenderDropped`, the same as on the per-stream path. `TransportError` stays reserved for protocol violations. If no batch of the new epoch arrives, for example because the lane still refuses, the stream watchdog ends each slot.
+At epoch death the batcher closes every live slot of its (peer, route, lane) and starts a new epoch. The receiver retires the slots of the old epoch when the first batch of the new epoch arrives on that lane. Every retired slot that has not seen a terminal receives an injected `StreamFrame::Dropped`. The consumer sees `StreamError::SenderDropped`, the same as on the per-stream path. If a named credit batch fails admission, the consumer sees `StreamError::TransportError` on the slots that lost credit. There is no alternate return path to notify a producer waiting for credit. If no batch of the new epoch arrives, for example because the lane still refuses, the stream watchdog ends each slot.
 
 A connection that closes after the transport admitted a batch is not epoch death. The mux does not wait for a response to a batch: the send drops its response awaiter at admission. A later failure of the send goes only to the process-wide error handler of the Messenger, which logs it. QUIC and TCP dial the lane again on the next send, and the batcher keeps its epoch. A batch that still waits for admission when the connection closes is refused (`ChannelClosed` or `ConnectionReplaced`), and that refusal is epoch death. The receiver sees the lost batches as a gap in `batch_seq`, and as a gap in `frame_seq` in each slot that they carried.
 
@@ -241,7 +261,7 @@ Each lane has its own batcher, connection and epoch. A failure on one lane there
 
 ## Flow control
 
-The shared resource is the ordering lane of one (peer, lane). A batch handler that awaits holds that lane, and every slot from the peer on that lane stalls behind it. Lane channels are unbounded, so a blocking handler turns backpressure into unbounded memory growth. With a blocking handler, one saturated anchor stalls every stream from that peer on its lane and fires all of their heartbeat watchdogs at once. For inference, one slow HTTP client then throttles the GPU. Ingress is therefore bounded and nonblocking, on per-slot credit.
+All routes from one peer on a given lane share an ordered handler. A batch handler that awaits holds that lane, and every slot from the peer on that lane stalls behind it. Lane channels are unbounded, so a blocking handler turns backpressure into unbounded memory growth. With a blocking handler, one saturated anchor stalls every stream from that peer on its lane and fires all of their heartbeat watchdogs at once. For inference, one slow HTTP client then throttles the GPU. Ingress is therefore bounded and nonblocking, on per-slot credit.
 
 ### Credit against a mux-owned buffer
 
@@ -260,7 +280,7 @@ Each slot reserves one credit that only a terminal sentinel can spend. Data spen
 Frame credit alone bounds memory at slots × C × the maximum frame size, which is not a useful bound. The per-stream socket enforced about 1 MiB per stream for free. The mux shares one connection, so it enforces its own limits:
 
 - `MuxConfig::slot_byte_budget`, 1 MiB per slot by default.
-- `MuxConfig::peer_byte_budget`, 8 MiB per peer by default. All the lanes of a peer share it.
+- `MuxConfig::peer_byte_budget`, 8 MiB per peer by default. All the routes and lanes of a peer share it.
 
 Frame credit proves that no head-of-line blocking occurs. Byte credit bounds memory. The two grants can disagree, for example C records of 1 MiB each against a 1 MiB slot cap. The byte side wins by withholding the next grant while the slot is over its byte watermark. It does not refuse a record whose frame credit was already granted. The ingress hold is the one place where a byte reservation refuses a record, because the alternative is unbounded growth behind a gap.
 
@@ -284,7 +304,7 @@ Credit comes back from three paths. Two of them visit only slots that something 
 
 - **Drain signal.** When the consumer takes a record out of the slot buffer, it increments an exact count on the slot's `DrainSignal`. It then sets the slot's bit in the peer's dirty set, a lock-free bitmap. Only the drain that sets the bit posts the peer; a drain that finds the bit already set changes nothing shared. The consumer takes no lock.
 - **Arrival path.** On every inbound batch, `handle_batch` reconciles the slots that the batch delivered into and the slots in the dirty set. The credit that a stream's tail waits for rides the peer's next batch, which arrives in tens of microseconds.
-- **Doorbell.** The sweep task answers a peer wake by reconciling the slots in its dirty set. `MuxConfig::drain_visit_floor` (2 ms by default) limits it to one visit per (peer, lane) per floor. Each lane has its own table and lock, so a peer with N lanes can take up to N visits per floor, one on each lane. This path covers a peer that sends no further batches.
+- **Doorbell.** The sweep task answers a peer wake by reconciling the slots in its dirty set. `MuxConfig::drain_visit_floor` (2 ms by default) limits it to one visit per slot table per interval. Two routes with four lanes each have eight tables, each with its own lock. This path covers a peer that sends no further batches.
 - **Periodic tick.** Every `MuxConfig::credit_sweep_interval` (200 ms by default), the sweep walks every slot of every ingress peer. This covers a slot that nothing names: parked, with nothing arriving and nothing being taken out. The same tick evicts idle batchers. Each walk is skipped when it has nothing to visit: the slot walk while no slot is live, the eviction check while no batcher exists. So an idle node's tick allocates nothing.
 
 The dirty set carries an index and no quantity. The quantity is the count on the slot's own `DrainSignal`, and `IngressSlot::reconcile` swaps it to zero. A redundant visit therefore finds a count of zero and grants nothing. The three paths can run concurrently without double-counting. A stale listing costs a visit, never credit.
@@ -406,7 +426,7 @@ Senders stage records, and the peer batcher decides when to write. The policies 
 
 ### Ending the window early
 
-A linger window runs from the oldest record in the batch. A record that is alone on its lane therefore waits the whole window for records that will not come. Dynamo's response plane runs with a 2 ms window. With one request in flight, the time from the worker's first chunk to the frontend's first token was 3.13 ms longer ([3.12, 3.14] ms, over 278 requests) than over Dynamo's per-request TCP path: the window, plus about 1 ms of timer rounding. That was Qwen3.8 on SGLang, with the frontend and the worker on one VR200 node. The same 3 ms showed at every single-request point measured, on TRT-LLM, vLLM and SGLang. Two optional conditions end the wait when more waiting cannot help:
+A linger window runs from the oldest record in the batch. A record that is alone on its lane therefore waits the whole window for records that will not come. Dynamo's response plane runs with a 2 ms window. With one request in flight, the time from the worker's first chunk to the frontend's first token was 3.13 ms longer (\[3.12, 3.14\] ms, over 278 requests) than over Dynamo's per-request TCP path: the window, plus about 1 ms of timer rounding. That was Qwen3.8 on SGLang, with the frontend and the worker on one VR200 node. The same 3 ms showed at every single-request point measured, on TRT-LLM, vLLM and SGLang. Two optional conditions end the wait when more waiting cannot help:
 
 - **`on_complete`.** Every live slot on the lane already has a data record in the batch. More waiting could only add a second record from one of them, and for a token stream that is a forward pass away. The batch goes at the later of its oldest record and one window after the last write that carried data. The second bound keeps a stream that sends faster than the window at one write per window. A write without data does not count: an empty flush (such as `flush_batch()` with nothing staged), an `OpenSlot`, or a batch of credit replies. Counting every write was rejected. `flush_batch()` kicks every batcher on the node, so one empty call held the next lone record on every idle lane for up to a window, and the `OpenSlot` held a stream's first record until a window after its open. On a busy lane, some slots are always idle (in prefill, or between turns), so the batch is never complete and the window applies as before. Credit replies and closes do not make a batch complete.
 - **`at_bytes`.** The batch has reached about one transport segment. A longer wait then saves at most one partly filled packet per write, and adds latency. This is not `max_batch_bytes`: that cap is also the eager limit, and a record larger than it goes through rendezvous. `at_bytes` only ends the wait.
@@ -428,7 +448,7 @@ A slot with no credit also cuts a batch: it adds nothing, and its records wait i
 for (sender, token) in outputs {
     sender.send(token).await?;   // stage
 }
-velo.flush_batch();              // one write per peer
+velo.flush_batch();              // one write per active route and lane to each peer
 ```
 
 `flush_batch()` is synchronous and does not block. It kicks each batcher and returns. It is not a backpressure point: per-slot credit and transport admission slow a producer, the same as when nobody calls it. It takes no argument, because a producer holds `StreamSender`s and cannot know which batcher each one feeds. It is valid under every policy and never returns an error. Under `Manual` it is the write. Under `Auto` it forces a write before the batcher's own conditions. With no mux installed it does nothing.
@@ -471,15 +491,17 @@ At serving depth, `Manual` is both higher and repeatable. A batcher that writes 
 
 The attach selects the mux. No wire magic exists. `AnchorAttachRequest` and `MpscAnchorAttachRequest` carry `supported_transport_keys` (with `#[serde(default)]`, so an older sender deserializes as advertising nothing). The attach handler intersects the sender's keys with its installed transports. It picks `messenger-mux-v2` only when both sides name it. Otherwise it selects the per-stream default if the sender offers that key, or sends an attach error. An empty offer from an older sender retains the legacy default selection.
 
-The sender reads the answer:
+An anchor that requires a route refuses a peer that does not offer the mux. Its attach reply or ticket qualifies the mux key with the transport name, for example `messenger-mux-v2@quic`. Older producers cannot resolve that key. An optional field could be ignored by an older producer and silently send the stream on the primary. The consumer also rejects an open on a different route. Ordinary tickets and batches keep their previous encoding.
 
-- A key other than `messenger-mux-v2` is the per-stream path, and the credit fields do not apply. Every older receiver answers this way.
-- `messenger-mux-v2` with a window opens a slot that already holds that window.
+The sender reads the answer as follows.
+
+- A per-stream transport key selects that transport. The credit fields do not apply.
+- `messenger-mux-v2` with a window, with or without a named route, opens a slot that already holds that window.
 - `messenger-mux-v2` with no window (`initial_credit` zero) is refused. No shipped receiver answers this, and a node with a mux cannot advertise a zero window. A fallback to another transport reaches nothing that listens, and the stream hangs until the watchdog fires.
 
 A node built with `stream_config` or `stream_bind_addr` registers both `messenger-mux-v2` and its per-stream transport, so it still serves peers without the mux. A node built without one, the default, or with `.mux_only()`, installs no per-stream listener and refuses peers that need one. The refusal names `stream_config` and `stream_bind_addr`. `resolve_transport` fails on an unknown key in a non-empty registry, so a receiver that answers the mux on its own breaks every older sender. SPSC and MPSC anchors both negotiate the mux.
 
-`StreamSender::negotiated_transport()` returns the key that the attach settled on. It returns `None` for a same-worker attach, which uses no transport. Compare it with the public constant `MESSENGER_MUX_KEY`.
+`StreamSender::negotiated_transport()` reports `MESSENGER_MUX_KEY` for the mux on any route and the transport key for a per-stream connection. It returns `None` for a same-worker attach, which uses no transport. Compare it with the public constant `MESSENGER_MUX_KEY`.
 
 For a node with a per-stream listener, `MuxConfig::enabled = false`, or `VELO_MESSENGER_MUX_DISABLE=1` at startup, is the rollback. The node stops advertising `messenger-mux-v2`, and the next attach negotiates the per-stream path with no code or wire change. A node without a per-stream listener has nothing to roll back to, so either setting makes its startup fail. On a default node the error names `stream_config` and `stream_bind_addr`; on a `mux_only()` node it names `mux_only`. Add one of the two calls, and remove `.mux_only()`, before using this rollback. Its peers need the same per-stream transport: with the mux off, each node offers and accepts only its own key, `tcp-stream` or `grpc-stream`. See [Zero-RTT stream setup](#zero-rtt-stream-setup) for the order when tickets are in use.
 

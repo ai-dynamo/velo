@@ -137,7 +137,7 @@ Why separate methods: `next` cannot skip serde for `Bytes` alone. Rust has no sp
 Frames travel on one of two paths:
 
 - **A frame transport.** The builder installs it only when it calls `stream_config` or `stream_bind_addr`. `StreamConfig::Grpc` needs the `grpc` feature. Each stream sends its own frames. This path carries a stream when the peer does not offer the mux, or when the mux is off. Without it, a peer that does not offer the mux cannot attach, and the mux cannot be turned off.
-- **Batched streaming (the mux).** The builder installs it by default. `messenger_mux(MuxConfig)` changes its settings or turns it off. Records from many streams to the same peer share one messenger frame, with credit-based flow control for each stream. See [Batched streaming](batched-streaming.md).
+- **Batched streaming (the mux).** The builder installs it by default. `messenger_mux(MuxConfig)` changes its settings or turns it off. Streams to the same peer on the same route and lane share messenger frames, with credit-based flow control for each stream. A single-producer anchor can [require a messenger transport](batched-streaming.md#choose-a-streams-transport) with `AnchorConfig::route`. Both peers then need the mux.
 
 ```rust,ignore
 let node = Velo::builder()

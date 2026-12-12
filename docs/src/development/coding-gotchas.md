@@ -396,6 +396,17 @@ true once it holds, such as a counter that only grows, a set `OnceLock`, or a
 closed channel. Do not read state once, or wait for a state that the code
 ends by itself.
 
+- Take both nodes' frame counts before starting an attach. The first
+  `OpenSlot` can already be in flight when attach returns. Starting then
+  counted its arrival without its send and the counts never agreed.
+  `a_stream_opened_by_attach_rides_the_named_transport` in
+  `lib/velo/tests/transport_choice/streams.rs` warms the peers first and
+  accounts for the attach request and reply in the same interval.
+- Claim a matching bind before reporting a route mismatch. Closing an
+  unclaimed bind lets the watchdog withdraw its feed, so a late reader
+  saw `SenderDropped` instead of the transport error. In the same file,
+  `an_open_that_lost_the_route_is_rejected_even_for_a_late_reader` waits
+  for the producer to receive the rejection before it polls the anchor.
 - State set after a hand-off can trail what the test sees on the far side:
   wait with `eventually` or a test hook. `send_singleton` counts
   `velo_streaming_mux_rendezvous_singletons_total` after `fire_singleton` sends
