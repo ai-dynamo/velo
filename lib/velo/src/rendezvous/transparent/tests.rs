@@ -541,3 +541,50 @@ async fn a_take_whose_lookup_never_answers_ends_at_its_deadline() {
         assert!(error.is::<FetchTimedOut>(), "{route:?}: {error:#}");
     }
 }
+
+/// A take over `staged_payload_max` is refused with `PayloadTooLarge`
+/// before its route lookup, named or not, as a `get` over its `max_len` is.
+/// The token states the payload's length, so the refusal needs no lookup.
+/// The discovery here fails every lookup: a take that looked up the owner
+/// first would end with that failure, not with the error that names both
+/// sizes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_over_the_limit_is_refused_before_its_lookup() {
+    struct FailingDiscovery;
+    impl crate::discovery::PeerDiscovery for FailingDiscovery {
+        fn discover_by_worker_id(
+            &self,
+            _: velo_ext::WorkerId,
+        ) -> futures::future::BoxFuture<'_, anyhow::Result<velo_ext::PeerInfo>> {
+            Box::pin(async { Err(anyhow::anyhow!("discovery was asked")) })
+        }
+        fn discover_by_instance_id(
+            &self,
+            _: velo_ext::InstanceId,
+        ) -> futures::future::BoxFuture<'_, anyhow::Result<velo_ext::PeerInfo>> {
+            Box::pin(async { Err(anyhow::anyhow!("discovery was asked")) })
+        }
+    }
+
+    let reader = node(Velo::builder().discovery(Arc::new(FailingDiscovery) as _)).await;
+    // The limit `staged_payload_max` sets on the node's own resolver.
+    let resolver = resolver(&reader).with_limit(1024);
+    for route in [None, Some("tcp")] {
+        let handle = crate::DataHandle::new(
+            velo_ext::InstanceId::new_v4(),
+            crate::rendezvous::handle::new_anchor_id(),
+            STAGED as u64,
+        );
+        let owned = OwnedHandle::new(handle, crate::rendezvous::store::holds::new_hold_id());
+        let take = resolver.resolve(&owned.into_wire(), None, route);
+        let error = tokio::time::timeout(T, take)
+            .await
+            .expect("the take ended")
+            .expect_err("over staged_payload_max");
+        let refusal = error.downcast_ref::<crate::messenger::large_payload::PayloadTooLarge>();
+        assert!(
+            refusal.is_some_and(|r| r.len == STAGED as u64 && r.limit == 1024),
+            "{route:?}: {error:#}"
+        );
+    }
+}

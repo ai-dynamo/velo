@@ -854,11 +854,20 @@ impl RendezvousManager {
         // A named transfer to an owner nobody can find still goes: its
         // attach reports the miss, as it always has.
         if let Some(key) = named {
-            let route = backend.transport_route(&velo_ext::TransportKey::from(key))?;
-            return Ok(reader::TransferRoute::named(route));
+            return self.named_route(key);
         }
         let route = backend.primary_route(found?)?;
         Ok(reader::TransferRoute::primary(route))
+    }
+
+    /// The route of a transfer that names its transport. It needs no lookup
+    /// of the owner.
+    pub(crate) fn named_route(&self, key: &str) -> Result<reader::TransferRoute> {
+        let route = self
+            .messenger()?
+            .backend()
+            .transport_route(&velo_ext::TransportKey::from(key))?;
+        Ok(reader::TransferRoute::named(route))
     }
 
     /// Backs [`Velo::alloc_pinned_writer`](crate::Velo::alloc_pinned_writer).
