@@ -392,7 +392,7 @@ impl Drop for LeaveOnDrop {
 pub(crate) async fn read(
     manager: &RendezvousManager,
     spec: ReadSpec,
-    dest: Destination,
+    dest: Prepared,
 ) -> Result<ReadOutput, ReadFailure> {
     let handle = spec.handle;
     if handle.len() > spec.max_len {
@@ -402,7 +402,7 @@ pub(crate) async fn read(
             limit: spec.max_len,
         }));
     }
-    let buffer = prepare(manager, handle, dest)?;
+    let Prepared(buffer) = dest;
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     let (offer, rdma) = segments::RdmaReader::for_read(manager, &spec, &buffer);
     #[cfg(not(all(target_os = "linux", feature = "ucx")))]
@@ -450,32 +450,48 @@ pub(crate) async fn read(
     })
 }
 
-/// The destination, cut or checked before the attach.
-fn prepare(
+/// A destination cut or checked by [`prepare`].
+pub(crate) struct Prepared(Buffer);
+
+impl Prepared {
+    /// A heap destination. It has nothing to check.
+    pub(crate) fn heap() -> Self {
+        Self(Buffer::Heap(BytesMut::new()))
+    }
+
+    /// A failure before the transfer, which gives a writer back.
+    pub(crate) fn refuse(self, error: ReadError) -> ReadFailure {
+        self.0.fail(error)
+    }
+}
+
+/// Cut or check `dest` before the lookup of the owner, which can ask
+/// discovery: a destination that cannot take the bytes needs no call.
+pub(crate) fn prepare(
     manager: &RendezvousManager,
     handle: DataHandle,
     dest: Destination,
-) -> Result<Buffer, ReadFailure> {
+) -> Result<Prepared, ReadFailure> {
     match dest {
         Destination::Heap => {
             let _ = (manager, handle);
-            Ok(Buffer::Heap(BytesMut::new()))
+            Ok(Prepared::heap())
         }
         #[cfg(all(target_os = "linux", feature = "ucx"))]
-        Destination::Arena => Ok(Buffer::Pinned {
+        Destination::Arena => Ok(Prepared(Buffer::Pinned {
             buf: alloc_arena(manager, handle)?,
             writer: false,
-        }),
+        })),
         #[cfg(all(target_os = "linux", feature = "ucx"))]
         Destination::Writer(writer) => match writer_refusal(manager, handle, &writer) {
             Some(reason) => Err(ReadFailure {
                 error: ReadError::Destination { handle, reason },
                 writer: Some(writer),
             }),
-            None => Ok(Buffer::Pinned {
+            None => Ok(Prepared(Buffer::Pinned {
                 buf: writer.into_inner(),
                 writer: true,
-            }),
+            })),
         },
     }
 }
