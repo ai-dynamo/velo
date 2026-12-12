@@ -109,13 +109,12 @@ impl AmSendBuilder {
         self
     }
 
-    /// Send on transport lane `lane` instead of lane 0.
-    ///
-    /// Frames on one lane to one peer arrive in order; nothing is ordered
-    /// across lanes. Crate-private because only the stream mux, which keeps
-    /// each stream on one lane, may give up per-peer order.
-    pub(crate) fn lane(mut self, lane: u16) -> Self {
-        self.inner = self.inner.lane(lane);
+    /// The mux has already resolved this node's route. Set it with the
+    /// lane in one pass. Only the mux can give up order across lanes,
+    /// because it keeps each stream on one lane.
+    pub(crate) fn stream_lane(mut self, lane: u16, route: Route) -> Self {
+        self.inner.lane = lane;
+        self.inner.route = route;
         self
     }
 
@@ -759,12 +758,6 @@ impl MessageBuilder {
 
     pub fn headers(mut self, headers: HashMap<String, String>) -> Self {
         self.headers = Some(headers);
-        self
-    }
-
-    /// Send on transport lane `lane`. See [`AmSendBuilder::lane`].
-    pub(crate) fn lane(mut self, lane: u16) -> Self {
-        self.lane = lane;
         self
     }
 

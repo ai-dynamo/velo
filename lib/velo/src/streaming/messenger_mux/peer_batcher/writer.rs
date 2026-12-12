@@ -21,7 +21,6 @@ use velo_ext::InstanceId;
 use super::super::protocol::{BATCH_HEADER_LEN, BatchEncoder, EncodeError, MAX_RECORDS_PER_BATCH};
 use super::super::{MuxConfig, PeerLane};
 use crate::messenger::Messenger;
-use crate::messenger::client::builders::AmSendBuilder;
 use crate::observability::MuxMetricsHandle;
 use crate::transports::choice::Route;
 use crate::transports::tcp::framing::COALESCE_THRESHOLD;
@@ -73,7 +72,6 @@ pub(super) struct BatchWriter {
     /// on the transport lane of the same index. One handler on one ordered
     /// connection is what keeps the lane's batches in order.
     key: PeerLane,
-    route: Option<TransportRoute>,
     peer_instance: Option<InstanceId>,
     config: MuxConfig,
     metrics: Option<MuxMetricsHandle>,
@@ -93,10 +91,6 @@ impl BatchWriter {
         epoch: u64,
     ) -> Self {
         Self {
-            route: key.origin().map(|origin| TransportRoute {
-                owner: messenger.instance_id(),
-                origin,
-            }),
             messenger,
             key,
             peer_instance: None,
@@ -116,8 +110,14 @@ impl BatchWriter {
             .ok_or_else(|| anyhow::anyhow!("peer is not registered"))?;
         let backend = self.messenger.backend();
         let timeout = std::time::Duration::from_secs(5);
-        let health = match self.route {
-            Some(route) => backend.probe_peer(peer, route, timeout).await,
+        let health = match self.key.origin() {
+            Some(origin) => {
+                let route = TransportRoute {
+                    owner: self.messenger.instance_id(),
+                    origin,
+                };
+                backend.probe_peer(peer, route, timeout).await
+            }
             None => backend
                 .check_peer_health(peer, timeout)
                 .await
@@ -187,8 +187,7 @@ impl BatchWriter {
         let eager = self.peer_instance().map_or(COALESCE_THRESHOLD, |instance| {
             self.messenger.effective_eager_payload(
                 instance,
-                self.route
-                    .map_or(Route::Primary, |route| Route::Named(route.origin)),
+                self.route(),
                 self.key.lane.handler_name(),
                 None,
             )
@@ -210,13 +209,13 @@ impl BatchWriter {
     /// A peer forgotten and registered again while this item waited for
     /// credit may have lost routed fetch. It can still take an inline error.
     pub(super) fn staged_refusal(&mut self, len: usize) -> Option<crate::TransportChoiceError> {
-        let route = self.route?;
+        let origin = self.key.origin()?;
         let threshold = self.messenger.client().stager_for(len)?.threshold();
         let peer = self.peer_instance()?;
         match self
             .messenger
             .backend()
-            .check_named_stage(peer, route.origin, len, threshold)
+            .check_named_stage(peer, origin, len, threshold)
         {
             Err(error @ crate::TransportChoiceError::WouldStage { .. }) => Some(error),
             _ => None,
@@ -231,17 +230,17 @@ impl BatchWriter {
         } else {
             BytesMut::new()
         };
-        BatchEncoder::with_buffer(buffer, self.epoch, seq, self.key.lane, self.route.is_some())
+        BatchEncoder::with_buffer(
+            buffer,
+            self.epoch,
+            seq,
+            self.key.lane,
+            self.key.origin().is_some(),
+        )
     }
 
-    fn send_builder(&self) -> anyhow::Result<AmSendBuilder> {
-        let builder = self
-            .messenger
-            .am_send_streaming(self.key.lane.handler_name())?;
-        Ok(match self.route {
-            Some(route) => builder.route(route),
-            None => builder,
-        })
+    fn route(&self) -> Route {
+        self.key.origin().map_or(Route::Primary, Route::Named)
     }
 
     /// Write the staged batch, parking on admission until it is the transport's
@@ -313,7 +312,10 @@ impl BatchWriter {
         let payload = finished.split().freeze();
         self.buffer = finished;
 
-        match self.send_builder() {
+        match self
+            .messenger
+            .am_send_streaming(self.key.lane.handler_name())
+        {
             Ok(builder) => {
                 if let Some(metrics) = &self.metrics {
                     metrics.batch_sent(by_type);
@@ -335,7 +337,7 @@ impl BatchWriter {
                     builder
                         .raw_payload(payload)
                         .worker(self.key.peer)
-                        .lane(self.key.lane.get())
+                        .stream_lane(self.key.lane.get(), self.route())
                         .send(),
                 )
             }
@@ -361,10 +363,11 @@ impl BatchWriter {
     }
 
     async fn dispatch(&self, payload: Bytes) -> anyhow::Result<()> {
-        self.send_builder()?
+        self.messenger
+            .am_send_streaming(self.key.lane.handler_name())?
             .raw_payload(payload)
             .worker(self.key.peer)
-            .lane(self.key.lane.get())
+            .stream_lane(self.key.lane.get(), self.route())
             .send()
             .await
     }

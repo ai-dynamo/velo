@@ -117,13 +117,27 @@ impl std::fmt::Display for LaneIndex {
 }
 
 /// The key of a batcher and of a receive-side slot table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct PeerLane {
     pub(crate) peer: WorkerId,
     pub(crate) lane: LaneIndex,
     // A named route stays separate even when it names today's primary.
     // The index is local to this node and never goes on the wire.
     route: Option<u16>,
+}
+
+// One hash write per lookup. Derived Hash feeds the route tag and
+// index to SipHash separately, even on the hottest ingress lookup.
+impl std::hash::Hash for PeerLane {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // An installed transport index is below MAX_TRANSPORTS (32).
+        let route = self.route.unwrap_or(u16::MAX);
+        state.write_u128(
+            u128::from(self.peer.as_u64())
+                | (u128::from(self.lane.get()) << 64)
+                | (u128::from(route) << 80),
+        );
+    }
 }
 
 impl PeerLane {
@@ -162,6 +176,29 @@ impl PeerLane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ingress looks this up on every batch. Before routes it took two
+    /// writes, one for the worker and one for the lane.
+    #[test]
+    fn a_route_adds_no_hash_writes_to_a_lane_lookup() {
+        use std::hash::{Hash, Hasher};
+        #[derive(Default)]
+        struct Writes(usize);
+        impl Hasher for Writes {
+            fn write(&mut self, _: &[u8]) {
+                self.0 += 1;
+            }
+            fn finish(&self) -> u64 {
+                self.0 as u64
+            }
+        }
+        let key = PeerLane::new(WorkerId::from_u64(1), LaneIndex::ZERO);
+        for lane in [key, key.on(TransportOrigin::new(0))] {
+            let mut writes = Writes::default();
+            lane.hash(&mut writes);
+            assert!(writes.finish() <= 2, "{} hash writes", writes.finish());
+        }
+    }
 
     #[test]
     fn a_named_batch_needs_the_local_arrival_transport() {
