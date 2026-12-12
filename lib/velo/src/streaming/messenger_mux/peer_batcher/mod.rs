@@ -80,8 +80,8 @@ use self::slot_stream::{EgressSlots, SlotItem, SlotStream};
 use self::test_hooks::TestHooks;
 use self::writer::BatchWriter;
 use super::protocol::{
-    BATCH_HEADER_LEN, BatchEncoder, CloseReason, EncodeError, RecordType, SlotId,
-    record_encoded_len,
+    BATCH_HEADER_LEN, BatchEncoder, CloseReason, EncodeError, LIFECYCLE_BODY_LEN, OPEN_BODY_LEN,
+    RecordType, SlotId, record_encoded_len,
 };
 use super::{MuxConfig, PeerLane};
 use crate::messenger::Messenger;
@@ -779,6 +779,15 @@ impl Batcher {
         session_id: u64,
         ack: oneshot::Sender<Result<(), OpenRejected>>,
     ) {
+        // A manual or lingering batch may have no room for this open.
+        if !self.fits(record_encoded_len(OPEN_BODY_LEN).unwrap(), 1) {
+            self.flush().await;
+            // The cut can kill this epoch, just as in `open_detached`.
+            if self.slots.get_mut_checked(id).is_none() {
+                let _ = ack.send(Ok(()));
+                return;
+            }
+        }
         let seq = self.open_seq(id);
         self.ensure_batch();
         if let Some(encoder) = self.writer.encoder() {
@@ -1018,7 +1027,12 @@ impl Batcher {
         kind: RecordType,
         write: impl FnOnce(&mut BatchEncoder) -> Result<(), EncodeError>,
     ) -> bool {
-        let needed = record_encoded_len(4).unwrap_or(usize::MAX);
+        let body = match kind {
+            RecordType::LifecycleSlot => LIFECYCLE_BODY_LEN,
+            RecordType::CloseSlot => 1,
+            _ => 4, // CreditUpdate
+        };
+        let needed = record_encoded_len(body).unwrap_or(usize::MAX);
         self.ensure_batch();
         if !self.fits(needed, 1) {
             self.flush().await;

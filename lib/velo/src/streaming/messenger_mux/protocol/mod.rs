@@ -69,6 +69,10 @@ const _: () = assert!(MAX_LANES <= LANE_FLAGS as u16 + 1);
 /// `docs/src/concepts/batched-streaming.md` says it plainly — measure before shrinking them.
 pub(crate) const RECORD_HEADER_LEN: usize = 13;
 
+/// Anchor and session ids in an open, session id and action in a lifecycle reply.
+pub(super) const OPEN_BODY_LEN: usize = 16;
+pub(super) const LIFECYCLE_BODY_LEN: usize = 9;
+
 /// Records one batch can carry, the ceiling of the `u16` `record_count` field.
 pub(crate) const MAX_RECORDS_PER_BATCH: u16 = u16::MAX;
 
@@ -560,10 +564,16 @@ impl BatchEncoder {
         session_id: u64,
         cancel: bool,
     ) -> Result<(), EncodeError> {
-        self.push(RecordType::LifecycleSlot, slot, 0, 9, |body| {
-            body.extend_from_slice(&session_id.to_be_bytes());
-            body.extend_from_slice(&[u8::from(cancel)]);
-        })
+        self.push(
+            RecordType::LifecycleSlot,
+            slot,
+            0,
+            LIFECYCLE_BODY_LEN,
+            |body| {
+                body.extend_from_slice(&session_id.to_be_bytes());
+                body.extend_from_slice(&[u8::from(cancel)]);
+            },
+        )
     }
 
     /// Opens a batch on `lane` in a fresh buffer.
@@ -633,10 +643,16 @@ impl BatchEncoder {
         anchor_id: u64,
         session_id: u64,
     ) -> Result<(), EncodeError> {
-        self.push(RecordType::OpenSlot, slot, frame_seq, 16, |buf| {
-            buf.put_u64(anchor_id);
-            buf.put_u64(session_id);
-        })
+        self.push(
+            RecordType::OpenSlot,
+            slot,
+            frame_seq,
+            OPEN_BODY_LEN,
+            |buf| {
+                buf.put_u64(anchor_id);
+                buf.put_u64(session_id);
+            },
+        )
     }
 
     /// Appends a `CloseSlot` record.
