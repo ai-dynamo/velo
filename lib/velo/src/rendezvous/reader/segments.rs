@@ -26,6 +26,7 @@ use super::{
 };
 use crate::observability::RdmaPathReason;
 use crate::rendezvous::RendezvousManager;
+use crate::rendezvous::handle::DataHandle;
 use crate::rendezvous::protocol::{
     ArenaMeta, AttachGrant, MemType, RdmaOffer, ReadOutcome, Verdict,
 };
@@ -33,16 +34,17 @@ use crate::rendezvous::rdma::{
     BackendGet, Keepalive, PinnedBuf, RdmaBackend, RdmaError, RdmaRegistry, TransferHold,
 };
 use crate::rendezvous::store::DataStore;
+use crate::transports::VeloBackend;
 
 /// What reads an arena place: this instance's arena, the backend that posts
 /// the GETs, and the arena metadata of the owners.
 pub(super) struct RdmaReader {
-    registry: Arc<RdmaRegistry>,
-    backend: Arc<dyn RdmaBackend>,
+    pub(super) registry: Arc<RdmaRegistry>,
+    pub(super) backend: Arc<dyn RdmaBackend>,
     cache: Arc<ArenaCache>,
     /// The incarnation of the owner whose metadata the attach names.
     named: Option<u64>,
-    store: Arc<DataStore>,
+    pub(super) store: Arc<DataStore>,
     segments: u64,
     /// Where a test arms a fault for the next GETs.
     #[cfg(feature = "test-helpers")]
@@ -86,10 +88,49 @@ impl RdmaReader {
         self.named
     }
 
+    /// The arena metadata of `handle`'s owner at `incarnation`: the one its
+    /// answer sent, or the cached one. The cache keeps an answer's metadata
+    /// only while the entry the attach named is current, and only while
+    /// `peers` holds the owner. `None` when neither exists or the memory is
+    /// not host memory, and the read goes by chunks.
+    pub(super) fn owner_meta(
+        &self,
+        handle: DataHandle,
+        incarnation: u64,
+        sent: Option<ArenaMeta>,
+        peers: &VeloBackend,
+    ) -> Option<ArenaMeta> {
+        let owner = handle.owner();
+        let meta = match sent {
+            Some(meta) => {
+                self.cache
+                    .put_if(owner, self.named, incarnation, meta.clone());
+                // An unregister while the attach was out forgot the owner
+                // before this put. Read the registration again after it, so
+                // the entry goes with the peer.
+                if !peers.is_registered(owner) {
+                    self.cache.forget(owner);
+                }
+                Some(meta)
+            }
+            None => self.cache.get(owner, incarnation),
+        };
+        let meta = meta.filter(|meta| meta.mem_type == MemType::Dram);
+        if meta.is_none() {
+            tracing::debug!(
+                %handle,
+                incarnation,
+                "rendezvous: no usable arena metadata for the owner's incarnation; reading by \
+                 chunks under the same attach"
+            );
+        }
+        meta
+    }
+
     /// Apply a transfer fault a test armed: fail the GETs without posting
     /// them, or post them only once a delay or a gate ends.
     #[cfg(feature = "test-helpers")]
-    async fn fault(&self) -> Option<Posted> {
+    pub(super) async fn fault(&self) -> Option<Posted> {
         use crate::rendezvous::RdmaTestHook;
         match crate::rendezvous::take_get_fault(&self.faults)? {
             RdmaTestHook::FailGet => Some(Posted::Failed(RdmaError::Backend(
@@ -115,7 +156,8 @@ impl RdmaReader {
 ///
 /// Built from facts this side already knows, so nothing is asked of the
 /// owner: this instance has an arena and its kill switch is off, the arena
-/// has room for `room_for` now, the owner is registered on the transport
+/// has room for `room_for` now, or a bounce buffer to read it through, the
+/// owner is registered on the transport
 /// that owns the arena (for a named read, the read names that transport),
 /// and no GET to the owner was refused before. UCX does not have to be the
 /// primary transport. The room check is a hint: another caller can take the
@@ -142,6 +184,7 @@ fn rdma_offer(
     }
     if let Some(len) = room_for
         && !ctx.registry.could_fit(len)
+        && !ctx.registry.could_bounce(len)
     {
         store.record_path(RdmaPathReason::PoolExhausted);
         return None;
@@ -180,6 +223,7 @@ fn rdma_offer(
     }
     Some(RdmaOffer {
         backends: vec![ctx.backend.key().to_string()],
+        bounce: ctx.registry.bounce().enabled(),
     })
 }
 
@@ -192,14 +236,27 @@ pub(super) struct ArenaPlace {
 
 /// What the backend keeps for one GET. Dropping it gives the range back and
 /// tells the read that this GET can no longer write the destination.
-struct SegmentHold {
+pub(super) struct SegmentHold {
     _range: TransferHold,
     _settled: oneshot::Sender<()>,
 }
 
+impl SegmentHold {
+    /// The hold for one GET into `dest`, and what ends once the GET lets
+    /// go of it. An error on the receiver is that signal too.
+    pub(super) fn on(dest: &PinnedBuf) -> (Keepalive, oneshot::Receiver<()>) {
+        let (signal, settled) = oneshot::channel();
+        let hold: Keepalive = Arc::new(Self {
+            _range: dest.hold(),
+            _settled: signal,
+        });
+        (hold, settled)
+    }
+}
+
 /// How the GETs of a read ended. When this is known, every GET has let go
 /// of the destination.
-enum Posted {
+pub(super) enum Posted {
     Done,
     /// This instance's worker is shutting down. No chunk goes into the
     /// destination after this.
@@ -223,27 +280,9 @@ impl Transfer {
         };
         let handle = self.spec.handle;
         let owner = handle.owner();
-        let meta = match place.arena {
-            Some(meta) => {
-                rdma.cache
-                    .put_if(owner, rdma.named, place.incarnation, meta.clone());
-                // An unregister while the attach was out forgot the owner
-                // before this put. Read the registration again after it, so
-                // the entry goes with the peer.
-                if !self.client.backend.is_registered(owner) {
-                    rdma.cache.forget(owner);
-                }
-                Some(meta)
-            }
-            None => rdma.cache.get(owner, place.incarnation),
-        };
-        let Some(meta) = meta.filter(|meta| meta.mem_type == MemType::Dram) else {
-            tracing::debug!(
-                %handle,
-                incarnation = place.incarnation,
-                "rendezvous: no usable arena metadata for the owner's incarnation; reading by \
-                 chunks under the same attach"
-            );
+        let Some(meta) =
+            rdma.owner_meta(handle, place.incarnation, place.arena, &self.client.backend)
+        else {
             rdma.store.record_path(RdmaPathReason::DecodeError);
             return self.read_chunks(grant, chunks, buffer, reply).await;
         };
@@ -256,9 +295,19 @@ impl Transfer {
                 match cut {
                     Some(landing) => (landing, Buffer::Landing as Rebuild),
                     None => {
-                        rdma.store.record_path(RdmaPathReason::PoolExhausted);
-                        let heap = Buffer::Heap(heap);
-                        return self.read_chunks(grant, chunks, heap, reply).await;
+                        let buffers = rdma.registry.bounce_buffers(chunks.len);
+                        if buffers.is_empty() {
+                            rdma.store.record_path(RdmaPathReason::PoolExhausted);
+                            let heap = Buffer::Heap(heap);
+                            return self.read_chunks(grant, chunks, heap, reply).await;
+                        }
+                        let bounced = super::bounce::Bounced {
+                            meta,
+                            offset: place.offset,
+                            incarnation: place.incarnation,
+                            buffers,
+                        };
+                        return self.read_bounced(rdma, grant, chunks, bounced, reply).await;
                     }
                 }
             }
@@ -358,12 +407,8 @@ impl Transfer {
         let mut answers: FuturesUnordered<_> = gets
             .iter()
             .map(|get| {
-                let (signal, quiet) = oneshot::channel();
+                let (hold, quiet) = SegmentHold::on(target.dest);
                 settled.push(quiet);
-                let hold: Keepalive = Arc::new(SegmentHold {
-                    _range: target.dest.hold(),
-                    _settled: signal,
-                });
                 let request = BackendGet {
                     peer,
                     remote_addr: get.remote_addr,
@@ -399,7 +444,7 @@ impl Transfer {
     /// The GETs, or the chunks after a failed GET, filled the buffer. The
     /// bytes are good only if the owner answers that the attach was alive
     /// when the done arrived.
-    async fn confirm(&self, grant: &AttachGrant, buffer: Buffer, reply: Reply) {
+    pub(super) async fn confirm(&self, grant: &AttachGrant, buffer: Buffer, reply: Reply) {
         let handle = self.spec.handle;
         if !self.decision.submit() {
             self.end(grant, ReadOutcome::Abandoned, None, false).await;
@@ -487,6 +532,12 @@ pub(super) enum PlanError {
     Coverage { len: u64 },
     #[error("an address of the read wraps")]
     Wraps,
+    #[error("the owner named {count} bounce buffers")]
+    Buffers { count: usize },
+    #[error("the owner stated bounce chunks of 0 bytes")]
+    EmptyChunks,
+    #[error("the owner's bounce buffers overlap")]
+    Overlap,
 }
 
 /// Plan the GETs of `segments` for an anchor of `len` bytes at `offset` in

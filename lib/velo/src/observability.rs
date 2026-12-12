@@ -225,6 +225,16 @@ pub(crate) enum RdmaPathReason {
     /// The route the owner's answer takes cannot carry the arena's place
     /// and metadata after its header, so the owner offered chunks.
     RouteTooSmall,
+    /// The reader had no room for the payload, and read it by GETs through
+    /// its bounce buffers. A reason of `path="bounce"`.
+    BounceReader,
+    /// The owner's payload was on the heap, and the reader read it by GETs
+    /// from the owner's bounce buffers. A reason of `path="bounce"`.
+    BounceOwner,
+    /// As `BounceOwner`, and the reader had no room either, so each chunk
+    /// also went through the reader's bounce buffers. A reason of
+    /// `path="bounce"`. Only the reader records it.
+    BounceBoth,
 }
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -233,6 +243,7 @@ impl RdmaPathReason {
     pub(crate) fn path(self) -> &'static str {
         match self {
             Self::Ok => "rdma",
+            Self::BounceReader | Self::BounceOwner | Self::BounceBoth => "bounce",
             _ => "chunked",
         }
     }
@@ -253,6 +264,9 @@ impl RdmaPathReason {
             Self::NotConfigured => "not_configured",
             Self::Draining => "draining",
             Self::RouteTooSmall => "route_too_small",
+            Self::BounceReader => "bounce_reader",
+            Self::BounceOwner => "bounce_owner",
+            Self::BounceBoth => "bounce_both",
         }
     }
 }

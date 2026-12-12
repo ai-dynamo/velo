@@ -292,6 +292,10 @@ and end work that cannot finish while what it needs exists.
   the caller's hold on the destination with the operation. The completion
   callback lets it go, or teardown does after the destroy. A hold let go with
   the answer would give the range to the next allocation while UCX writes it.
+  A bounce read asks the owner to refill a buffer only once the GET that read
+  it let go of its destination, not once it answered:
+  `a_fill_waits_until_the_get_before_it_lets_go_of_its_buffer`
+  (`lib/velo/src/rendezvous/reader/tests/over_ucx/owner_bounce.rs`).
 - Wait for work in flight with the count's own wake, not with samples of the
   count. A sample misses the short zeros between the calls of a busy
   handler. The rendezvous drain sampled the in-flight count every 100 ms, and
@@ -474,6 +478,12 @@ work, a short timeout, or an arranged wake.
   `record_frame` left the sender's `stopped()` waiting for an acknowledgement.
 - Hold a watchdog with `DrainSignal::hold_watchdog` (test builds) until the
   records the test needs have arrived, or in a byte-budget test have been read.
+- Two requests in flight at once reach their handler in either order. A test
+  read the fills an owner took, `(0, 0), (1, 1), (0, 2), (1, 3)`, in the order
+  the reader sent them, and failed when the fill of chunk 1 came first. Sort
+  such a log before you compare it:
+  `a_heap_anchor_moves_through_the_owners_bounce_buffers`
+  (`lib/velo/src/rendezvous/reader/tests/over_ucx/owner_bounce.rs`).
 - A watch for an event that must not happen makes its last check at or
   after its deadline. A `while now < end` loop makes no check when the
   thread runs late after it set `end`. A test of a cancelled GET watched the

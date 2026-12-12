@@ -508,6 +508,7 @@ mod arena {
             handle,
             rdma: Some(RdmaOffer {
                 backends: vec![DescriptorBackend::Ucx.key().to_string()],
+                bounce: false,
             }),
             cached_arena,
         }

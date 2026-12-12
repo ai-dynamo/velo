@@ -32,7 +32,7 @@ use crate::observability::VeloMetrics;
 pub use arena::{PinnedBuf, RdmaPoolConfig};
 pub use backend::RdmaError;
 
-pub(crate) use arena::{Arena, Budget, TransferHold};
+pub(crate) use arena::{Arena, Budget, GRANULE, ReserveSpec, TransferHold};
 pub(crate) use backend::{BackendGet, Keepalive, RdmaBackend, UcxBackend};
 
 /// Tuning for the whole registration layer.
@@ -87,6 +87,123 @@ impl Default for RdmaRendezvousConfig {
     }
 }
 
+/// The builder's `rdma_bounce_*` settings, not yet checked. `None` takes
+/// the default.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BounceSettings {
+    pub(crate) buffer_bytes: Option<u64>,
+    pub(crate) buffers: Option<usize>,
+    pub(crate) reserve_bytes: Option<u64>,
+    pub(crate) temporary_bytes: Option<u64>,
+}
+
+/// Bounce buffers: the registered buffers that a payload too large for an
+/// arena passes through, one chunk at a time. See the arena's module docs
+/// for the reserve and the temporary buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BounceConfig {
+    /// The size of each bounce buffer, and so of each chunk a bounce read
+    /// moves.
+    pub(crate) buffer_bytes: u64,
+    /// Bounce buffers per transfer on each side. Zero turns them off.
+    pub(crate) buffers: usize,
+    /// Bytes of reserve buffers. The arena's mapping grows by this much.
+    pub(crate) reserve_bytes: u64,
+    /// The most bytes temporary buffers hold at one time. `None` is a
+    /// quarter of the arena.
+    pub(crate) temporary_bytes: Option<u64>,
+}
+
+impl BounceConfig {
+    /// 4 MiB. Inferred, not measured: the InfiniBand sweep decides it.
+    pub(crate) const DEFAULT_BUFFER_BYTES: u64 = 4 << 20;
+    pub(crate) const DEFAULT_BUFFERS: usize = 2;
+    pub(crate) const MAX_BUFFERS: usize = 3;
+
+    /// Bounce buffers off: no reserve and no temporary buffers.
+    pub(crate) const OFF: Self = Self {
+        buffer_bytes: Self::DEFAULT_BUFFER_BYTES,
+        buffers: 0,
+        reserve_bytes: 0,
+        temporary_bytes: Some(0),
+    };
+
+    /// Check a builder's settings. An unset one takes its default: two
+    /// buffers of 4 MiB, a reserve of one transfer's buffers, and temporary
+    /// buffers up to a quarter of the arena.
+    ///
+    /// # Errors
+    ///
+    /// A buffer size that is not a power of two of at least one 4 KiB
+    /// granule, more than [`MAX_BUFFERS`](Self::MAX_BUFFERS) buffers, or a
+    /// default reserve past `u64`.
+    pub(crate) fn from_settings(settings: BounceSettings) -> anyhow::Result<Self> {
+        let BounceSettings {
+            buffer_bytes,
+            buffers,
+            reserve_bytes,
+            temporary_bytes,
+        } = settings;
+        let buffer_bytes = buffer_bytes.unwrap_or(Self::DEFAULT_BUFFER_BYTES);
+        anyhow::ensure!(
+            buffer_bytes.is_power_of_two() && buffer_bytes >= GRANULE as u64,
+            "rdma_bounce_buffer_bytes({buffer_bytes}): a bounce buffer is a power of two of at \
+             least {GRANULE} bytes"
+        );
+        let buffers = buffers.unwrap_or(Self::DEFAULT_BUFFERS);
+        anyhow::ensure!(
+            buffers <= Self::MAX_BUFFERS,
+            "rdma_bounce_buffers({buffers}): a transfer uses at most {} bounce buffers",
+            Self::MAX_BUFFERS
+        );
+        if buffers == 0 {
+            return Ok(Self::OFF);
+        }
+        let reserve_bytes = match reserve_bytes {
+            Some(bytes) => bytes,
+            None => buffer_bytes.checked_mul(buffers as u64).ok_or_else(|| {
+                anyhow::anyhow!("{buffers} bounce buffers of {buffer_bytes} bytes pass u64")
+            })?,
+        };
+        Ok(Self {
+            buffer_bytes,
+            buffers,
+            reserve_bytes,
+            temporary_bytes,
+        })
+    }
+
+    /// Whether bounce buffers are on.
+    pub(crate) fn enabled(&self) -> bool {
+        self.buffers != 0
+    }
+
+    /// The reserve, in whole buffers.
+    pub(crate) fn reserve(&self) -> ReserveSpec {
+        ReserveSpec {
+            buffer_bytes: usize::try_from(self.buffer_bytes).unwrap_or(usize::MAX),
+            buffers: usize::try_from(self.reserve_bytes / self.buffer_bytes).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// The most bytes temporary buffers hold at one time, beside an arena
+    /// of `arena_bytes`.
+    pub(crate) fn temporary_limit(&self, arena_bytes: u64) -> u64 {
+        self.temporary_bytes.unwrap_or(arena_bytes / 4)
+    }
+}
+
+impl Default for BounceConfig {
+    fn default() -> Self {
+        Self {
+            buffer_bytes: Self::DEFAULT_BUFFER_BYTES,
+            buffers: Self::DEFAULT_BUFFERS,
+            reserve_bytes: Self::DEFAULT_BUFFER_BYTES * Self::DEFAULT_BUFFERS as u64,
+            temporary_bytes: None,
+        }
+    }
+}
+
 /// The path reason to count when [`RdmaRegistry::alloc_pinned`] refuses.
 pub(crate) fn refusal_reason(e: &RdmaError) -> crate::observability::RdmaPathReason {
     use crate::observability::RdmaPathReason;
@@ -109,6 +226,10 @@ pub(crate) struct RdmaRegistry {
     arena: parking_lot::RwLock<Option<Arc<Arena>>>,
     /// The arena's budget charge, given back once after teardown.
     charge: u64,
+    /// Bounce buffers, as built. Off when there is no arena.
+    bounce: BounceConfig,
+    /// The most bytes temporary bounce buffers hold at one time.
+    temporary_limit: usize,
     /// Set once the arena's budget charge has been given back after teardown.
     released: AtomicBool,
     /// Set while the arena is counted in `velo_rdma_live_regions`. A flag of
@@ -119,30 +240,21 @@ pub(crate) struct RdmaRegistry {
 }
 
 impl RdmaRegistry {
-    /// Build a registry over `backend`, and map and register its arena.
+    /// Build a registry over `backend`, and map and register its arena with
+    /// the reserve `bounce` asks for.
     ///
     /// Never fails. An arena that cannot be mapped or registered is left out
     /// with a warning, and the instance stages on the heap and reads chunked.
     pub(crate) async fn new(
         backend: Arc<dyn RdmaBackend>,
         cfg: &RdmaPoolConfig,
+        bounce: BounceConfig,
         metrics: Option<Arc<VeloMetrics>>,
     ) -> Self {
         let budget = Arc::new(Budget::new(cfg.registered_bytes_budget, metrics.clone()));
-        let arena = match cfg.arena_bytes {
-            0 => None,
-            bytes => match Arena::map(&backend, &budget, bytes).await {
-                Ok(arena) => Some(arena),
-                Err(e) => {
-                    tracing::warn!(
-                        bytes,
-                        error = %e,
-                        "rdma: the arena was not mapped; this instance stages on the heap and \
-                         reads chunked"
-                    );
-                    None
-                }
-            },
+        let (arena, bounce) = match cfg.arena_bytes {
+            0 => (None, BounceConfig::OFF),
+            bytes => Self::map_arena(&backend, &budget, bytes, bounce).await,
         };
         let mut region_counted = false;
         if let (Some(arena), Some(m)) = (&arena, &metrics) {
@@ -155,10 +267,56 @@ impl RdmaRegistry {
             backend,
             budget,
             charge: arena.as_ref().map_or(0, |arena| arena.charged()),
+            bounce,
+            temporary_limit: usize::try_from(bounce.temporary_limit(cfg.arena_bytes))
+                .unwrap_or(usize::MAX),
             arena: parking_lot::RwLock::new(arena),
             released: AtomicBool::new(false),
             region_counted: AtomicBool::new(region_counted),
             metrics,
+        }
+    }
+
+    /// Map the arena with the reserve `bounce` asks for, and return the
+    /// bounce buffers as built. A budget that holds the arena but not its
+    /// reserve maps the arena alone, because without it every read that
+    /// does not fit goes by chunks.
+    async fn map_arena(
+        backend: &Arc<dyn RdmaBackend>,
+        budget: &Arc<Budget>,
+        bytes: u64,
+        bounce: BounceConfig,
+    ) -> (Option<Arc<Arena>>, BounceConfig) {
+        let mapped = match Arena::map(backend, budget, bytes, bounce.reserve()).await {
+            Err(RdmaError::BudgetExceeded { .. }) if bounce.reserve().buffers > 0 => {
+                let alone = BounceConfig {
+                    reserve_bytes: 0,
+                    ..bounce
+                };
+                let mapped = Arena::map(backend, budget, bytes, alone.reserve()).await;
+                if mapped.is_ok() {
+                    tracing::warn!(
+                        bytes,
+                        reserve_bytes = bounce.reserve_bytes,
+                        "rdma: the registered-bytes budget holds the arena but not its bounce \
+                         reserve; bounce buffers come only from the arena's free room"
+                    );
+                }
+                mapped.map(|arena| (arena, alone))
+            }
+            mapped => mapped.map(|arena| (arena, bounce)),
+        };
+        match mapped {
+            Ok((arena, bounce)) => (Some(arena), bounce),
+            Err(e) => {
+                tracing::warn!(
+                    bytes,
+                    error = %e,
+                    "rdma: the arena was not mapped; this instance stages on the heap and \
+                     reads chunked"
+                );
+                (None, BounceConfig::OFF)
+            }
         }
     }
 
@@ -177,8 +335,46 @@ impl RdmaRegistry {
         }
         arena.try_alloc(len).ok_or(RdmaError::ArenaFull {
             requested: len as u64,
-            arena_bytes: arena.len() as u64,
+            arena_bytes: arena.anchor_bytes() as u64,
         })
+    }
+
+    /// Take a bounce buffer of `len` bytes: a reserve buffer when one is
+    /// free and large enough, or else a temporary one while temporary
+    /// buffers stay under their limit. `None` when bounce buffers are off or
+    /// neither has room.
+    pub(crate) fn alloc_bounce(&self, len: usize) -> Option<PinnedBuf> {
+        if !self.bounce.enabled() {
+            return None;
+        }
+        let arena = self.arena.read();
+        let arena = arena.as_ref()?;
+        arena
+            .try_alloc_reserve(len)
+            .or_else(|| arena.try_alloc_temporary(len, self.temporary_limit))
+    }
+
+    /// Bounce buffers, as built.
+    pub(crate) fn bounce(&self) -> BounceConfig {
+        self.bounce
+    }
+
+    /// Reserve buffers no transfer holds.
+    #[cfg(test)]
+    pub(crate) fn free_reserve(&self) -> usize {
+        self.arena
+            .read()
+            .as_ref()
+            .map_or(0, |arena| arena.free_reserve())
+    }
+
+    /// Bytes that temporary bounce buffers hold.
+    #[cfg(test)]
+    pub(crate) fn temporary_bytes(&self) -> usize {
+        self.arena
+            .read()
+            .as_ref()
+            .map_or(0, |arena| arena.temporary_bytes())
     }
 
     /// Whether this instance has an arena.
@@ -203,6 +399,42 @@ impl RdmaRegistry {
     /// [`Arena::could_fit`].
     pub(crate) fn could_fit(&self, len: u64) -> bool {
         self.arena.read().as_ref().is_some_and(|a| a.could_fit(len))
+    }
+
+    /// Whether a read of `len` bytes could cut at least one bounce buffer
+    /// now. A hint, as [`could_fit`](Self::could_fit) is.
+    pub(crate) fn could_bounce(&self, len: u64) -> bool {
+        if !self.bounce.enabled() {
+            return false;
+        }
+        let each = self.bounce.buffer_bytes.min(len);
+        self.arena
+            .read()
+            .as_ref()
+            .is_some_and(|arena| arena.could_bounce(each, self.temporary_limit))
+    }
+
+    /// Cut the bounce buffers of a read of `len` bytes: one for each
+    /// segment of the buffer size, up to the configured count, each as long
+    /// as a segment. Fewer, or none, when the reserve and the temporary
+    /// limit run out.
+    pub(crate) fn bounce_buffers(&self, len: u64) -> Vec<PinnedBuf> {
+        self.bounce_buffers_of(len, self.bounce.buffer_bytes, self.bounce.buffers)
+    }
+
+    /// As [`bounce_buffers`](Self::bounce_buffers), for segments of `size`
+    /// bytes and at most `most` buffers: a read through both sides' buffers
+    /// cuts its own at the owner's size. Never more buffers than this
+    /// instance's configured count.
+    pub(crate) fn bounce_buffers_of(&self, len: u64, size: u64, most: usize) -> Vec<PinnedBuf> {
+        if !self.bounce.enabled() || len == 0 || size == 0 {
+            return Vec::new();
+        }
+        let count = len.div_ceil(size).min(self.bounce.buffers.min(most) as u64);
+        let Ok(each) = usize::try_from(size.min(len)) else {
+            return Vec::new();
+        };
+        (0..count).map_while(|_| self.alloc_bounce(each)).collect()
     }
 
     /// The backend, for a reader that posts the GETs of one read itself.

@@ -183,7 +183,8 @@ mux harnesses install them, so these are T1 when metrics are on.
 | `DEFAULT_PEER_BYTE_BUDGET`, `DEFAULT_SLOT_BYTE_BUDGET` | `streaming/messenger_mux/flow_control/mod.rs` | guides/tune-batched-streaming.md, "Change the byte budgets" |
 | `GSO_SAFE_MAX_MTU` 6550, `DEFAULT_SERVER_ENDPOINTS`, UDP buffers | `transports/quic/transport/builder.rs` | operations/quic-performance.md |
 | `UcxConfig::spin_us` 20 | `transports/ucx/transport.rs` | operations/rdma-performance.md |
-| `RdmaPoolConfig::arena_bytes` 64 MiB | `rendezvous/rdma/arena.rs` | none. A transfer that does not fit goes chunked, and operations/rdma-performance.md times chunked against RDMA |
+| `RdmaPoolConfig::arena_bytes` 64 MiB | `rendezvous/rdma/arena.rs` | none. A transfer that does not fit goes through bounce buffers, or chunked when none is free. operations/rdma-performance.md times chunked against RDMA |
+| `BounceConfig`: `DEFAULT_BUFFER_BYTES` 4 MiB, `DEFAULT_BUFFERS` 2, a reserve of one transfer's buffers (8 MiB), temporaries up to a quarter of the arena | `rendezvous/rdma/mod.rs` | none. The code comment says an InfiniBand sweep decides them |
 | `DEFAULT_SENDER_CAPACITY` 1024 | `transports/nats/transport.rs` | none |
 
 ## Perf-sensitive dependencies

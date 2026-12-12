@@ -87,7 +87,7 @@ let handle = anchor.handle();
 
 A reader runs `velo.get(handle)` or `velo.take(owned)` with `.bytes()`, `.pinned()` or `.write_into(writer)`, as over any transport. Register the peers before the first read. A read from an owner that is not registered on UCX yet takes the chunked path.
 
-`build` maps and registers the arena, so transparent staging (large messenger payloads) uses the RDMA path from the first send. `VeloBuilder::rdma_arena_bytes` sets the arena's size. A payload that the arena has no room for is staged on the heap and read chunked.
+`build` maps and registers the arena, so transparent staging (large messenger payloads) uses the RDMA path from the first send. `VeloBuilder::rdma_arena_bytes` sets the arena's size. A payload that the arena has no room for is staged on the heap, and moves through bounce buffers. See [Bounce buffers](../concepts/rendezvous.md#bounce-buffers).
 
 ## Set the runtime environment
 
@@ -239,7 +239,7 @@ timeout 300 cargo test -p velo --features ucx,test-helpers --lib transports::ucx
 | Either side reports `kill_switch` | `VELO_RDMA_RENDEZVOUS_DISABLE` is set to an affirmative value, or `RdmaRendezvousConfig::enabled` is `false`. | Unset the variable and restart. |
 | `not_configured` | UCX was added with `add_transport`, the arena size is zero, or the arena did not map. | Use `add_ucx_transport`. Read the build's warning for the arena, and check the memlock limit and `registered_bytes_budget`. |
 | Owner reports `draining` | The owner is shutting down. It answers attaches chunked until its rendezvous drain refuses them. | Nothing to do. This is expected during a shutdown. |
-| `pool_exhausted` | The arena had no room. | Raise `VeloBuilder::rdma_arena_bytes`, or drop anchors and release references sooner. |
+| `pool_exhausted` | The arena had no room. At an attach or a read, no bounce buffer was free either. | Raise `VeloBuilder::rdma_arena_bytes` or `rdma_bounce_reserve_bytes`, or drop anchors and release references sooner. |
 | `ibv_reg_mr` fails at 32 MiB | The memlock limit is 8 MiB. | Set `ulimit -l unlimited`, or grant `IPC_LOCK` in a container. |
 | Process abort: `rc_verbs_impl.h:104 Fatal: receive completion ... with error` | A GET used an unusable or stale rkey on InfiniBand. | Report it. The single-use rkey rule was broken, or the TCP-only test above ran on InfiniBand. |
 | Process abort on the owner, over TCP: `ucp_request.inl:356 Fatal: unexpected error: Endpoint timeout`, or `stubs.c:107 Assertion '0' failed` | A puller with software RMA on went away (shut down or crashed) in the middle of a GET. UCX 1.22 aborts while it sends the reply, or while it discards the endpoint that still holds replies. | Find the puller that sets `UCX_PROTO_EMULATION_ENABLE=y`, or that runs an older velo, and turn the emulation off. See [A puller that goes away can abort the owner over TCP](../development/rdma-design.md#a-puller-that-goes-away-can-abort-the-owner-over-tcp). |

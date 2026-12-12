@@ -2,7 +2,7 @@
 
 Rendezvous moves a large payload by handle. One instance, the *owner*, stages the bytes in a `DataAnchor` and passes its `DataHandle` to readers by any means: a message field, an event, or a typed response. Each reader then reads the bytes from the owner. The reader drives every read. The owner only answers.
 
-The bytes move on one of two paths. The **chunked path** works everywhere and pulls the payload in messages of at most 512 KiB. The **RDMA path** lets the reader's NIC read the owner's memory with one UCX GET. The owner decides the path for each read, and a caller writes the same code for both.
+The bytes move on one of two paths. The **chunked path** works everywhere and pulls the payload in messages of at most 512 KiB. The **RDMA path** lets the reader's NIC read the owner's memory with UCX GETs: one GET for an anchor in the owner's arena, and one GET per chunk through [bounce buffers](#bounce-buffers) for a payload that does not fit an arena. The owner decides the path for each read, and a caller writes the same code for both.
 
 The RDMA path needs the `ucx` feature on Linux. See [Run rendezvous over RDMA](../guides/ucx-rdma.md) for the build and the runtime setup. See [RDMA performance](../operations/rdma-performance.md) for measured numbers, and [RDMA design](../development/rdma-design.md) for why the design has this shape.
 
@@ -41,7 +41,7 @@ An anchor's bytes stay while a hold keeps them. There are three kinds:
 |---|---|---|---|
 | The owner's reference | `velo.data_anchor`, held by the `DataAnchor` | None | Dropping the `DataAnchor` |
 | A handed-off reference | `anchor.hand_off(ttl)`, `velo.ref_handle(handle, ttl)`, or a [transparent send](#transparent-staging) | Its time to live, at most a year. `velo.renew` moves it. | A `take`, `velo.release`, or the deadline |
-| An attach | Each remote `get` or `take`, inside velo | The attach timeout, 30 s by default. Renewals and chunk pulls move it. | The read's `_rv_done`, or the deadline |
+| An attach | Each remote `get` or `take`, inside velo | The attach timeout, 30 s by default. Renewals, chunk pulls and fills move it. | The read's `_rv_done`, or the deadline |
 
 The rules:
 
@@ -101,7 +101,7 @@ The text form of an `OwnedHandle` adds the reference id. The `_rv` header of a [
 
 Rejected: decode both forms in 0.23.0 and serve 0.22 handles. That keeps the slot counter that a stale route can hit, for one more release.
 
-The owner registers seven handlers: `_rv_attach`, `_rv_renew`, `_rv_done`, `_rv_chunk`, `_rv_ref_add`, `_rv_ref_drop` and `_rv_ref_renew`. The control plane uses JSON over ordinary messenger calls, so any transport carries it.
+The owner registers eight handlers: `_rv_attach`, `_rv_renew`, `_rv_done`, `_rv_chunk`, `_rv_fill`, `_rv_ref_add`, `_rv_ref_drop` and `_rv_ref_renew`. The control plane uses JSON over ordinary messenger calls, so any transport carries it.
 
 ## One read, both paths
 
@@ -122,6 +122,14 @@ sequenceDiagram
         NIC->>O: one-sided read of the owner's arena
         alt the GET fails
             R->>O: _rv_chunk {attach_id, index}, for every chunk
+        end
+        R->>O: _rv_done {attach_id, Read, drop_ref}
+        O-->>R: Alive or Ended
+    else place is Bounce
+        loop for each chunk j, with c buffers
+            R->>O: _rv_fill {attach_id, buffer j mod c, chunk j}
+            O-->>R: Filled {len}
+            R->>NIC: ucp_get_nbx(base + buffer offset, len, arena key)
         end
         R->>O: _rv_done {attach_id, Read, drop_ref}
         O-->>R: Alive or Ended
@@ -152,7 +160,7 @@ Every call the reader waits on has a deadline: what is left of the read's timeou
 
 ### Renewals
 
-One task per instance renews every live attach, at 30% of the deadline that its grant states: 9 s of the default 30 s. So one renewal can be lost and the next still arrives in time. A chunk pull moves the deadline too.
+One task per instance renews every live attach, at 30% of the deadline that its grant states: 9 s of the default 30 s. So one renewal can be lost and the next still arrives in time. A chunk pull or a fill moves the deadline too.
 
 The task renews the attaches of one owner over one route in one round. A round splits them into calls that fit the route both ways. A request fits the route's eager budget, so it is never staged. A reply fits the room that the owner stated for the attach's answers, even when it names every attach ended. No call passes 64 KiB. Each call has a deadline of one interval, and the next round of a group starts once each call of the last one is answered or timed out. A stalled owner therefore holds up only its own group. When not even one attach fits a call, the round sends nothing, and the task warns once for the group. A read by chunks then keeps its attach alive with its pulls.
 
@@ -162,23 +170,24 @@ The task runs only while an attach is live or a call is out.
 
 ## When the owner answers RDMA
 
-The owner answers with an arena place only if every check below passes. The checks run in this order. Each refusal increments `velo_rendezvous_rdma_path_total{path="chunked", reason=...}` on the owner.
+The owner answers with an arena place or a bounce place only if every check below passes. The checks run in this order. Each refusal increments `velo_rendezvous_rdma_path_total{path="chunked", reason=...}` on the owner.
 
 | # | Check | Reason label on refusal |
 |---|---|---|
 | 1 | The reader sent an RDMA offer. | `no_offer` |
 | 2 | This instance has an RDMA arena: UCX was added with `add_ucx_transport`, and the arena is mapped. | `not_configured` |
 | 3 | The RDMA path is on at this owner (the kill switch is off). | `kill_switch` |
-| 4 | The anchor is in the arena. | `not_pinned` |
+| 4 | The anchor is in the arena, or the offer says `bounce` and this owner has bounce buffers on. | `not_pinned` |
 | 5 | The payload is at least `rdma_min_bytes` (64 KiB by default). | `below_min` |
 | 6 | The offer names the backend this owner serves (`"ucx"`). | `no_offer` |
 | 7 | The owner is not draining. Teardown destroys its UCX worker, and a GET still running then fails. | `draining` |
-| 8 | The anchor is in the arena of that backend. | `not_pinned` |
-| 9 | The answer, with the arena's place and key, fits the route that it goes back on. | `route_too_small` |
+| 8 | An anchor in the arena is in the arena of that backend. | `not_pinned` |
+| 9 | An anchor on the heap gets one of the owner's bounce buffers or more. | `pool_exhausted` |
+| 10 | The answer, with the place and the arena's key, fits the route that it goes back on. | `route_too_small` |
 
-Check 7 comes after the facts about the configuration and the anchor, so `draining` counts only the attaches that the drain changed. A heap-staged anchor on a draining owner still counts as `not_pinned`.
+Check 7 comes after the facts about the configuration and the anchor, so `draining` counts only the attaches that the drain changed. A heap-staged anchor on a draining owner still counts as `not_pinned` when its reader offered no bounce buffers.
 
-An arena place names the offset of the anchor in the owner's arena and the incarnation of the owner's UCX worker. The first answer to a reader also carries the arena's base, length and packed key. The reader keeps them by owner and incarnation, and names the incarnation it holds in later attaches, so the owner leaves them out. An answer that names an incarnation the reader does not hold sends the read to chunks under the same attach (`decode_error`).
+An arena place names the offset of the anchor in the owner's arena and the incarnation of the owner's UCX worker. The first answer to a reader also carries the arena's base, length and packed key. The reader keeps them by owner and incarnation, and names the incarnation it holds in later attaches, so the owner leaves them out. An answer that names an incarnation the reader does not hold sends the read to chunks under the same attach (`decode_error`). A bounce place carries the same incarnation and metadata (see [Bounce buffers](#bounce-buffers)).
 
 The owner sizes the answer before it makes the attach. An answer over the route's limit would be replaced by an error that names no attach, and no reader could end that attach. So an arena answer that does not fit becomes a chunked one, and a chunked answer that does not fit is refused.
 
@@ -186,8 +195,9 @@ The owner sizes the answer before it makes the attach. An answer over the route'
 
 The reader builds its offer from local facts. It asks the owner nothing.
 
-- This instance has an RDMA arena, and the arena has room for the payload now. Otherwise the reader counts `pool_exhausted`. A `write_into` skips the room check, because the GET lands in the writer's own arena space.
+- This instance has an RDMA arena, and the arena has room for the payload now, or a bounce buffer is free. Otherwise the reader counts `pool_exhausted`. A `write_into` skips the room check, because the GET lands in the writer's own arena space.
 - The kill switch on this instance is off.
+- The offer says `bounce` when this instance has bounce buffers on. Only then can the owner answer with a bounce place.
 - For an unnamed read, the owner is registered on the transport that owns the RDMA registry. For a named read, the named transport is that exact transport. Any other named transport records `no_offer` and pulls chunks over the named transport.
 - No GET to this owner was refused before because UCX has no native GET to it, as over a TCP-only lane (`no_native_get`). See [No RDMA rendezvous over a TCP-only lane](../appendix/limitations.md#no-rdma-rendezvous-over-a-tcp-only-lane).
 
@@ -210,13 +220,45 @@ When the reader cannot GET, it reads every byte again by chunks, under the same 
 
 | Failure | Reason label |
 |---|---|
-| The reader holds no arena key for the owner's incarnation, or the arena place does not fit the arena. | `decode_error` |
-| The reader cannot get a destination in its arena. | `pool_exhausted` |
-| The GET fails, no endpoint reaches the owner, or UCX refuses the GET because no native GET reaches the owner. | `get_failed` |
+| The reader holds no arena key for the owner's incarnation, or the place does not fit the arena. | `decode_error` |
+| The reader cannot get a destination in its arena, or a bounce buffer. | `pool_exhausted` |
+| A GET or a fill fails, no endpoint reaches the owner, or UCX refuses the GET because no native GET reaches the owner. | `get_failed` |
 
 The done still reports `Read` when a GET was posted, so the reader waits for the owner's answer. This always works, because an anchor in the arena also serves chunks.
 
 **An anchor in the arena is never RDMA-only.** Readers without UCX, readers below the threshold, and readers whose GET failed all read the same anchor by chunks. The owner does not need to know in advance which kind of reader it talks to.
+
+## Bounce buffers
+
+A payload that does not fit an arena still moves by GETs, through bounce buffers. A bounce buffer is a registered buffer in the arena's mapping, of `rdma_bounce_buffer_bytes` (4 MiB by default). A read moves one chunk of that size through a buffer at a time, with up to `rdma_bounce_buffers` buffers on each side (2 by default, 3 at most). Without them such a payload moves by chunks: on InfiniBand, 4 MiB took 2,816 µs by chunks and 566 µs by one GET (see [RDMA performance](../operations/rdma-performance.md#warm-pair-many-transfers-per-process-pair)).
+
+### The owner's bounce buffers
+
+An anchor on the heap has no address that a GET can read. When the reader's offer says `bounce` and this owner has bounce buffers on, the owner answers with a bounce place, not chunks. The place names the offsets of one buffer or more in the owner's arena, the size of each chunk, and the incarnation, and it carries the arena's metadata as an arena place does. The attach holds the buffers until it ends, so a done, the sweep and the anchor's free each give them back. The owner records `bounce_owner`. With no free bounce buffer, it answers chunks and records `pool_exhausted`.
+
+For chunk j, with c buffers, the reader sends `_rv_fill` for buffer j mod c. The owner copies the chunk into that buffer on a blocking thread, and answers `Filled`. The reader then GETs the chunk from the buffer. A fill moves the attach's deadline, as a chunk pull does.
+
+- The fill of chunk j goes only once the GET of chunk j - c let go of its destination. At teardown a GET can answer before it ends, so its answer is not enough.
+- The owner writes a buffer only for a chunk past every chunk that the buffer took. A fill for the chunk the buffer holds writes nothing, and a fill for an earlier chunk is refused. So a late fill never writes over a chunk that a GET can still read.
+
+These two rules keep rule 4 of [Why a GET waits for the owner's answer](#why-a-get-waits-for-the-owners-answer): a buffer holds chunk j from the answer to its fill until the next fill of that buffer, which comes after the GET of chunk j. The done reports `Read`, and the reader uses the bytes only after the owner answers `Alive`.
+
+A fill that fails or gets no answer makes the reader read every chunk under the same attach (`get_failed`), as a failed GET does. A lost fill is not sent again. A fill that answers that the attach ended stops the read, and the done's answer names the failure.
+
+### The reader's bounce buffers
+
+A reader whose arena has no room for the payload GETs chunk j into its own bounce buffer j mod c. A copy then appends each chunk to the result, in order and on a blocking thread, so the result is never set to zero first. The GET of chunk j goes only once the copy out of chunk j - c ended. The reader records `bounce_reader` for an arena place, and `bounce_both` for a bounce place. With no free bounce buffer, it reads by chunks and records `pool_exhausted`.
+
+### One mapping, one key
+
+The bounce buffers are cut from the arena's own suballocator, so a peer reads them with the arena's base and key.
+
+- **Reserve buffers** are cut when the arena is mapped, and kept for bounce buffers alone. The mapping grows by the reserve, `rdma_bounce_reserve_bytes`: one transfer's buffers, 8 MiB, by default. So anchors keep the room they asked for.
+- **Temporary buffers** are cut from the arena's free room while every reserve buffer is held, up to `rdma_bounce_temporary_bytes` at one time: a quarter of the arena by default. A released one goes back to the suballocator.
+
+Rejected: a mapping of its own for the bounce buffers. It needs a second registration, and a second key in each answer.
+
+`rdma_bounce_buffers(0)` turns bounce buffers off. The instance then keeps no reserve, offers none as a reader, and answers with none as an owner.
 
 ## Staging on the owner
 
@@ -238,7 +280,7 @@ The messenger stages any payload above 256 KiB through rendezvous and replaces i
 
 The sender stages the payload with `data_anchor`, hands off one reference, and drops the anchor, so the hand-off is the only hold. The reference ends at what is left of the call's timeout, or at the hand-off timeout, 60 s by default, when the call has none. A payload that no receiver reads is freed then. When the receiver's attach lapsed, it reads once more within the same bound, because a `take` keeps its reference after `AttachLapsed`.
 
-The stager runs inside the synchronous `send_message`. The arena is mapped and registered at build, so the stager cuts from it with no registration, from the first send. A send never maps memory, because mapping is an `ibv_reg_mr` whose cost is linear in size. When the arena has no room, the payload stays on the heap and is read by chunks.
+The stager runs inside the synchronous `send_message`. The arena is mapped and registered at build, so the stager cuts from it with no registration, from the first send. A send never maps memory, because mapping is an `ibv_reg_mr` whose cost is linear in size. When the arena has no room, the payload stays on the heap, and a reader reads it through the owner's [bounce buffers](#bounce-buffers), or by chunks when none is free.
 
 #### The fetch has a deadline
 
@@ -276,7 +318,7 @@ The limit does not bound a payload under the staging threshold. Such a payload t
 
 ## Reading on the reader
 
-- `.bytes()` GETs into an arena buffer on the reader, then copies into `Bytes`, so the arena space returns at once.
+- `.bytes()` GETs into an arena buffer on the reader, then copies into `Bytes`, so the arena space returns at once. When the arena has no room, it GETs through the reader's [bounce buffers](#the-readers-bounce-buffers).
 - `.pinned()` returns the arena buffer itself. On the chunked path it copies the chunks into an arena buffer, so the return type is the same on both paths. It cuts the buffer before any call: an instance with no arena refuses the read with `ReadError::Destination`, and an arena with no room refuses it with `ReadError::ArenaFull`.
 - `.write_into(writer)` GETs straight into the caller's `PinnedWriter`. It refuses, before any call, a writer from another instance's arena and a writer shorter than the payload.
 
@@ -305,6 +347,7 @@ Within 0.23, every field added to the wire types is `#[serde(default)]`, and its
 
 - `RvAttachRequest::rdma` (the offer). An attach without it is answered chunked.
 - `RvAttachRequest::cached_arena`. An attach without it gets the owner's arena metadata again.
+- `RdmaOffer::bounce`. An offer without it gets no bounce place.
 
 A default that means "the new behavior" makes an old peer's silence look like consent.
 
@@ -315,7 +358,7 @@ A default that means "the new behavior" makes an old peer's silence look like co
 Velo sets `UCX_RCACHE_ENABLE=n` and `UCX_MEM_EVENTS=n` by default, so UCX installs no malloc hooks in the process. With those settings, every `ucp_mem_map` is a fresh `ibv_reg_mr` whose cost is linear in size, and UCX caches nothing. Pre-registered memory is therefore required, not an optimization.
 
 - Each instance maps one arena at build, of `arena_bytes` (64 MiB by default), and registers it once: one `ucp_mem_map` and one packed key. `VeloBuilder::rdma_arena_bytes` sets the size. Zero maps no arena and turns RDMA staging off.
-- The arena does not grow, and nothing unmaps it before teardown. A request that it has no room for is refused with `RdmaError::ArenaFull`. Staging then goes to the heap, and the read goes chunked.
+- The arena does not grow, and nothing unmaps it before teardown. A request that it has no room for is refused with `RdmaError::ArenaFull`. Staging then goes to the heap, and the read goes through [bounce buffers](#bounce-buffers).
 - Inside the arena, `offset-allocator` hands out 4 KiB granules in O(1). It counts granules in a `u32`, so an arena can be at most 16 TiB.
 - The suballocator rounds a request up to a size class, and the classes are 7% to 12.5% apart. So one payload needs a free range up to 12.5% larger than itself. An arena whose size is a power of two, as the default is, holds one payload as large as the arena. A 100 MiB arena holds one payload of at most 96 MiB.
 - The suballocator node pool is sized to the granule count, about 32 bytes per granule (0.8% of the arena). A smaller node pool makes a fragmented arena report "full" while it still has room.
@@ -325,7 +368,7 @@ A stable registration keeps the arena's key valid while the UCX worker runs. A l
 
 The reader keeps the owner's packed key by owner and worker incarnation, and drops the entry when the owner is registered again or unregistered. An answer that arrives after such a change keeps nothing: the reader keeps an answer only if the entry still holds the incarnation its attach named, and it reads the owner's registration again after the insert. Each GET unpacks the key on its endpoint and destroys it when the GET completes, so no unpacked key outlives its operation. The UCX backend bounds a packed key at 1024 bytes, at map time and again before unpack. Before any pointer reaches `ucp_ep_rkey_unpack`, which has no length parameter, the backend also walks the two stages of the UCX 1.22 packed-key format. It refuses a blob unless UCX's own parse ends inside the blob, and it refuses an out-of-range `mem_type`. This pre-parse checks framing only. A stale key with perfect framing passes it.
 
-`registered_bytes_budget` (1 GiB by default) caps registered bytes. The arena is charged against it at build, at the size that UCX reports it pinned. An arena larger than the budget is not mapped: velo warns, and the instance stages on the heap.
+`registered_bytes_budget` (1 GiB by default) caps registered bytes. The arena is charged against it at build, at the size that UCX reports it pinned. An arena larger than the budget is not mapped: velo warns, and the instance stages on the heap. The reserve of bounce buffers is part of the arena's mapping, so it is charged with the arena. A budget that holds the arena but not the reserve maps the arena alone, and bounce buffers then come only from its free room.
 
 ### Huge pages
 
@@ -446,6 +489,10 @@ See [Shutdown and drain](shutdown.md) for the messenger half.
 | `enabled` | `RdmaRendezvousConfig` | `true` | The kill switch. |
 | `arena_bytes` | `RdmaPoolConfig`, or `VeloBuilder::rdma_arena_bytes` | 64 MiB | Size of the arena, mapped and registered at build. Zero maps none. |
 | `registered_bytes_budget` | `RdmaPoolConfig` | 1 GiB | Cap on registered bytes. An arena over it is not mapped. |
+| `rdma_bounce_buffer_bytes` | `VeloBuilder` | 4 MiB | Size of each bounce buffer, and of each chunk that a read through bounce buffers moves. A power of two of at least 4 KiB. |
+| `rdma_bounce_buffers` | `VeloBuilder` | 2 | Bounce buffers per transfer on each side, at most 3. Zero turns bounce buffers off. |
+| `rdma_bounce_reserve_bytes` | `VeloBuilder` | 8 MiB | Reserve bounce buffers, in whole buffers. The arena's mapping grows by this much. |
+| `rdma_bounce_temporary_bytes` | `VeloBuilder` | A quarter of the arena | The most bytes that temporary bounce buffers hold at one time. Zero keeps bounce buffers to the reserve. |
 | `eager_max` | `UcxTransportBuilder` | 1 MiB | Largest UCX Active Message. Not related to the RDMA path. |
 | `ep_idle_timeout` | `UcxTransportBuilder` | `None` | Endpoint idle reaper. Floor 500 ms. |
 | `eager_endpoints` | `UcxTransportBuilder` | `false` | Wire up endpoints at `register()`. |
@@ -458,7 +505,7 @@ The defaults keep the order `rdma_min_bytes <= DEFAULT_THRESHOLD < DEFAULT_CHUNK
 
 `VELO_RDMA_RENDEZVOUS_DISABLE=1` forces `RdmaRendezvousConfig::enabled` off. Velo reads it once, in `VeloBuilder::build`, so one process cannot answer half its attaches one way and half the other. Only `1`, `true`, `yes`, and `on` (any case) count. Any other value leaves the path on. A switch that fires on a typo silently costs performance, but a missed typo shows in the metric.
 
-The switch acts on both roles. An owner with it on never answers with an arena place and stages new anchors in plain memory. The arena stays mapped, so `.pinned()` and `alloc_pinned_writer` keep working. A reader with it on never sends an offer. Either side alone turns the path off, so a rollback works one node at a time. Anchors in the arena keep answering the chunked path, so no staged data becomes unreachable.
+The switch acts on both roles. An owner with it on never answers with an arena place or a bounce place, and stages new anchors in plain memory. The arena stays mapped, so `.pinned()` and `alloc_pinned_writer` keep working. A reader with it on never sends an offer. Either side alone turns the path off, so a rollback works one node at a time. Anchors in the arena keep answering the chunked path, so no staged data becomes unreachable.
 
 Neither the switch nor `enabled = false` gives the arena's memory back: the arena stays mapped and registered. To free it, build the instance with `VeloBuilder::rdma_arena_bytes(0)`. No arena is mapped then, and staging and reads go chunked.
 
@@ -466,7 +513,7 @@ Neither the switch nor `enabled = false` gives the arena's memory back: the aren
 
 | Series | Type | Meaning |
 |---|---|---|
-| `velo_rendezvous_rdma_path_total{path, reason}` | counter | Path decisions, with the reason. `reason="ok"` is the only `path="rdma"` label. |
+| `velo_rendezvous_rdma_path_total{path, reason}` | counter | Path decisions, with the reason. `reason="ok"` is the only `path="rdma"` label. `bounce_reader`, `bounce_owner` and `bounce_both` are the `path="bounce"` labels. |
 | `velo_rendezvous_rdma_get_duration_seconds` | histogram | GET time, without the attach round trip. |
 | `velo_rendezvous_attaches_expired_total` | counter | Attaches the owner's sweep ended at their deadline. Only the sweep counts: a lapsed attach that a late done or the anchor's free finds first is not counted, and neither is a reference that reaches its deadline. |
 | `velo_rdma_registered_bytes` | gauge | Registered bytes: the arena, from build until teardown. |
@@ -477,10 +524,10 @@ Neither the switch nor `enabled = false` gives the arena's memory back: the aren
 
 Both sides record into `path_total`, at different points:
 
-- The owner records at staging time, when `data_anchor` stages on the heap (`kill_switch`, `not_configured`, `pool_exhausted`). It also records at each attach (`no_offer`, `not_configured`, `kill_switch`, `not_pinned`, `below_min`, `draining`, `route_too_small`, `ok`).
-- The reader records when it builds its offer (`not_configured`, `kill_switch`, `pool_exhausted`, `no_offer`, `no_native_get`), after a failure (`decode_error`, `pool_exhausted`, `get_failed`), and when a GET completes (`ok`).
+- The owner records at staging time, when `data_anchor` stages on the heap (`kill_switch`, `not_configured`, `pool_exhausted`). It also records at each attach (`no_offer`, `not_configured`, `kill_switch`, `not_pinned`, `below_min`, `draining`, `pool_exhausted`, `route_too_small`, `ok`, `bounce_owner`).
+- The reader records when it builds its offer (`not_configured`, `kill_switch`, `pool_exhausted`, `no_offer`, `no_native_get`), after a failure (`decode_error`, `pool_exhausted`, `get_failed`), when a GET completes (`ok`), and when a read through bounce buffers completes (`bounce_reader`, `bounce_owner`, `bounce_both`).
 
-The series counts decisions, not reads. With the owner's kill switch on, one anchor adds `kill_switch` once at staging and again at each attach. The owner counts `ok` when it answers with an arena place, before the GET runs. The reader's `ok` is the proof that a GET completed.
+The series counts decisions, not reads. With the owner's kill switch on, one anchor adds `kill_switch` once at staging and again at each attach. The owner counts `ok` when it answers with an arena place, and `bounce_owner` when it answers with a bounce place, before any GET runs. The reader's `ok` is the proof that a GET completed.
 
 This series is the only honest answer to "did the RDMA path run", because the chunked path also returns correct bytes. See [Metrics reference](../appendix/metrics.md).
 

@@ -375,6 +375,13 @@ pub struct DataStore {
     /// `_rv_chunk` requests the handler took, served or not.
     #[cfg(test)]
     chunk_requests: AtomicU64,
+    /// The buffer and the chunk of each `_rv_fill` request the handler
+    /// took, served or not, in order.
+    #[cfg(test)]
+    fill_requests: parking_lot::Mutex<Vec<(u32, u32)>>,
+    /// The fills' copies, and the hook a test runs in them.
+    #[cfg(all(test, target_os = "linux", feature = "ucx"))]
+    fill_seams: Arc<holds::FillSeams>,
     /// Runs after the `_rv_chunk` handler took its chunk, before it copies,
     /// so a test can act while the copy waits.
     #[cfg(test)]
@@ -459,6 +466,10 @@ impl DataStore {
             done_requested: std::sync::OnceLock::new(),
             #[cfg(test)]
             chunk_requests: AtomicU64::new(0),
+            #[cfg(test)]
+            fill_requests: parking_lot::Mutex::default(),
+            #[cfg(all(test, target_os = "linux", feature = "ucx"))]
+            fill_seams: Arc::default(),
             #[cfg(test)]
             chunk_taken: std::sync::OnceLock::new(),
             metrics: None,
@@ -741,6 +752,19 @@ impl DataStore {
     #[cfg(test)]
     pub(crate) fn chunk_requests(&self) -> u64 {
         self.chunk_requests.load(Ordering::SeqCst)
+    }
+
+    /// Record a `_rv_fill` request the handler took.
+    #[cfg(test)]
+    pub(crate) fn note_fill_request(&self, buffer: u32, chunk: u32) {
+        self.fill_requests.lock().push((buffer, chunk));
+    }
+
+    /// The buffer and the chunk of each `_rv_fill` request the handler
+    /// took, served or not, in order.
+    #[cfg(all(test, target_os = "linux", feature = "ucx"))]
+    pub(crate) fn fill_requests(&self) -> Vec<(u32, u32)> {
+        self.fill_requests.lock().clone()
     }
 
     /// `_rv_attach` requests the handler served, granted or not.

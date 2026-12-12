@@ -335,6 +335,8 @@ mod over_ucx {
     /// The arena: room for one buffer of this size and nothing more.
     const CUT: usize = 1 << 20;
 
+    /// With bounce buffers off: a reserve would grow the mapping past a
+    /// huge page, and the rounding would give the anchors more than `CUT`.
     async fn node() -> (crate::Velo, Registry) {
         let registry = Registry::new();
         let metrics = Arc::new(VeloMetrics::register(&registry).expect("register metrics"));
@@ -348,6 +350,7 @@ mod over_ucx {
         let velo = crate::Velo::builder()
             .add_ucx_transport(transport)
             .rdma_arena_bytes(CUT as u64)
+            .rdma_bounce_buffers(0)
             .metrics(metrics)
             .build()
             .await
