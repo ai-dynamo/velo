@@ -1376,9 +1376,52 @@ fn credit_is_returned_as_the_consumer_drains() {
     let replies = registry.sweep_credit(peer());
     assert_eq!(
         replies,
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 4 }],
+        vec![ReplyRecord::credit(id, 4, 1)],
         "the sweep is what un-parks a sender whose peer has gone quiet"
     );
+}
+
+/// The other node can start a fresh batcher while an old credit batch
+/// is still waiting for admission here. Its first slot has the same id.
+#[test]
+fn a_late_credit_failure_leaves_the_replacement_stream_open() {
+    let registry = IngressRegistry::default();
+    let config = config();
+    let key = peer().on(velo_ext::TransportOrigin::new(0));
+    let id = slot(0, 0);
+    let open = |epoch, session| {
+        let consumer = register(&registry, &config, session);
+        registry
+            .binds
+            .get_mut(&(ANCHOR, session))
+            .unwrap()
+            .lane
+            .route = key.origin();
+        let payload = batch(epoch, 0, |encoder| {
+            encoder.push_open_slot(id, 0, ANCHOR, session).unwrap();
+            encoder.push_data(id, 1, &item(1)).unwrap();
+        });
+        assert_eq!(
+            handle_batch(&registry, &config, None, key, &payload).opened,
+            1
+        );
+        assert_eq!(consumer.pump(), vec![item(1)]);
+        consumer
+    };
+    let _first = open(1, SESSION + 1);
+    let grants = registry.sweep_credit(key);
+    let [ReplyRecord::CreditUpdate(grant)] = grants[..] else {
+        panic!("expected a credit grant, got {grants:?}");
+    };
+    // Tickets can open in the opposite order to their sessions.
+    let replacement = open(2, SESSION);
+    registry.fail_credit(key, &[grant], &anyhow::anyhow!("lost route"), None);
+    assert_eq!(registry.live_slots(key), 1);
+    let payload = batch(2, 1, |encoder| {
+        encoder.push_data(id, 2, &item(2)).unwrap();
+    });
+    handle_batch(&registry, &config, None, key, &payload);
+    assert_eq!(replacement.pump(), vec![item(2)]);
 }
 
 #[test]
@@ -1407,7 +1450,7 @@ fn credit_is_withheld_while_the_slot_is_over_its_byte_watermark() {
     // credit flows.
     assert_eq!(
         registry.sweep_credit(peer()),
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 2 }]
+        vec![ReplyRecord::credit(id, 2, 1)]
     );
 }
 
@@ -1533,7 +1576,7 @@ fn a_batch_returns_the_credit_of_every_slot_that_drained() {
     let outcome = handle_batch(&registry, &config, None, peer(), &payload);
     assert_eq!(
         outcome.replies,
-        vec![ReplyRecord::CreditUpdate { slot: b, delta: 2 }],
+        vec![ReplyRecord::credit(b, 2, 2)],
         "B's consumer counted two records out and listed B in the peer's dirty \
          set, so this batch must carry B's grant even though it delivered \
          only into A; without it B's sender waits for a doorbell visit"
@@ -1553,7 +1596,7 @@ fn a_batch_returns_the_credit_of_every_slot_that_drained() {
     let outcome = handle_batch(&registry, &config, None, peer(), &payload);
     assert_eq!(
         outcome.replies,
-        vec![ReplyRecord::CreditUpdate { slot: a, delta: 3 }],
+        vec![ReplyRecord::credit(a, 3, 1)],
         "the rule is symmetric: the batch into B returns A's credit"
     );
 }
@@ -1579,7 +1622,7 @@ fn a_doorbell_visit_reconciles_only_the_slots_that_drained() {
     let before = registry.reconcile_visits(peer());
     assert_eq!(
         registry.sweep_drained(peer()),
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 1 }],
+        vec![ReplyRecord::credit(id, 1, 8)],
         "the visit answers the drain that rang for it"
     );
     let visits = registry.reconcile_visits(peer()) - before;
@@ -1637,7 +1680,7 @@ fn the_grant_is_what_the_pump_counted_not_what_the_channel_holds() {
 
     assert_eq!(
         registry.sweep_credit(peer()),
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 2 }],
+        vec![ReplyRecord::credit(id, 2, 1)],
         "two records were counted out of the buffer, so two credits come back \
          however many records the buffer happens to hold"
     );
@@ -1654,7 +1697,7 @@ fn the_grant_is_what_the_pump_counted_not_what_the_channel_holds() {
     assert_eq!(consumer.pump().len(), 2);
     assert_eq!(
         registry.sweep_credit(peer()),
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 1 }],
+        vec![ReplyRecord::credit(id, 1, 1)],
         "the consumer counted 2 drains but `sizes` and the account both show only \
          1 record still outstanding, so the grant is 1, clamped by the \
          account rather than inflated by the count"
@@ -1685,7 +1728,7 @@ fn the_periodic_walk_takes_the_dirty_set_and_the_next_drain_lists_again() {
     let dirty = registry.dirty_slots(peer());
     assert_eq!(
         registry.sweep_credit(peer()),
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 2 }],
+        vec![ReplyRecord::credit(id, 2, 1)],
         "the whole-table walk returns what the consumer drained"
     );
     let mut left = Vec::new();
@@ -1739,12 +1782,12 @@ fn a_held_record_earns_its_credit_only_when_the_consumer_takes_it() {
     assert_eq!(consumer.pump_n(1), vec![item(1)]);
     assert_eq!(
         registry.sweep_credit(peer()),
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 1 }]
+        vec![ReplyRecord::credit(id, 1, 1)]
     );
     assert_eq!(consumer.pump_n(1), vec![item(2)]);
     assert_eq!(
         registry.sweep_credit(peer()),
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 1 }],
+        vec![ReplyRecord::credit(id, 1, 1)],
         "the held record is counted once, on its way out, and not again"
     );
 }
@@ -1780,7 +1823,7 @@ fn no_grant_is_lost_or_double_counted_when_a_batch_touches_one_of_two_slots() {
     let mut tally = |replies: Vec<ReplyRecord>| {
         for reply in replies {
             match reply {
-                ReplyRecord::CreditUpdate { slot, delta } => {
+                ReplyRecord::CreditUpdate(CreditGrant { slot, delta, .. }) => {
                     *granted.entry(slot).or_insert(0) += delta;
                 }
                 other => panic!("unexpected reply: {other:?}"),
@@ -1843,7 +1886,7 @@ fn a_held_record_marks_its_slot_and_its_release_is_reconciled_in_the_same_batch(
     let outcome = handle_batch(&registry, &config, None, peer(), &payload);
     assert_eq!(
         outcome.replies,
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 2 }],
+        vec![ReplyRecord::credit(id, 2, 1)],
         "the held record is accounted exactly once, when it drains"
     );
 }

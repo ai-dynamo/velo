@@ -133,9 +133,7 @@ async fn a_stalled_batcher_coalesces_control_instead_of_queueing_it() {
     let mut peak_pending = 0;
     for _ in 0..MERGED {
         harness.handle.grant(id, 1);
-        harness
-            .handle
-            .reply(&[ReplyRecord::CreditUpdate { slot: id, delta: 1 }]);
+        harness.handle.reply(&[ReplyRecord::credit(id, 1, 1)]);
         peak_pending = peak_pending.max(harness.handle.pending_control());
     }
     // The stall was real: a batcher keeping up would have packed some of those
@@ -542,9 +540,7 @@ async fn credit_refused_by_a_retiring_batcher_reaches_its_replacement() {
 
     // Both land in the drain that `close` takes: the credit is staged, and
     // the failed singleton behind it kills the epoch that was carrying it.
-    harness
-        .handle
-        .reply(&[ReplyRecord::CreditUpdate { slot, delta: 7 }]);
+    harness.handle.reply(&[ReplyRecord::credit(slot, 7, 1)]);
     harness.handle.control.singleton_resolved(slot, false);
     hooks.release();
 

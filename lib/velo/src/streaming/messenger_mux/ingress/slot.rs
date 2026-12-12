@@ -79,6 +79,7 @@ impl LiveCounts {
 /// One receive-side slot.
 pub(super) struct IngressSlot {
     pub(super) session_id: u64,
+    pub(super) open_order: u64,
     /// Index and generation this slot answers to.
     pub(super) id: SlotId,
     /// This slot's counts on its lane, for placing unkeyed streams.
@@ -159,6 +160,7 @@ impl IngressSlot {
     ) -> Self {
         Self {
             session_id: 0,
+            open_order: 0,
             id,
             _live: live,
             frame_tx,

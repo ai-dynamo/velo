@@ -149,11 +149,30 @@ pub(crate) enum ReplyRecord {
         cancel: bool,
     },
     /// Additional data credit for the peer's slot.
-    CreditUpdate { slot: SlotId, delta: u32 },
+    CreditUpdate(CreditGrant),
     /// Tell the peer to abandon a slot the ingress holds and is closing.
     CloseSlot { slot: SlotId, reason: CloseReason },
     /// Tell the peer to abandon an `OpenSlot` the ingress never admitted.
     RejectSlot { slot: SlotId, reason: CloseReason },
+}
+
+/// The open order stays local. A failed write can end only the
+/// stream that earned the grant, even if the slot id is in use again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CreditGrant {
+    pub(super) slot: SlotId,
+    pub(super) delta: u32,
+    pub(super) open_order: u64,
+}
+
+impl ReplyRecord {
+    pub(super) fn credit(slot: SlotId, delta: u32, open_order: u64) -> Self {
+        Self::CreditUpdate(CreditGrant {
+            slot,
+            delta,
+            open_order,
+        })
+    }
 }
 
 /// Why an `OpenSlot` command was refused.
@@ -435,7 +454,7 @@ struct Batcher {
     /// write the open batch holds the only copy of that credit. This is that
     /// copy, kept so a batch thrown away rather than written can hand it back
     /// — see [`Batcher::repost_staged_credit`].
-    staged_credit: Vec<(SlotId, u32)>,
+    staged_credit: Vec<CreditGrant>,
     /// One guard per stream whose terminal is in the batch the writer has
     /// open. The stream retires as sent once that batch is admitted; a batch
     /// thrown away instead (epoch death, teardown, a dropped task) drops the
@@ -1010,7 +1029,11 @@ impl Batcher {
             // Recorded after the await, so a `push_reply` that had to flush
             // the previous batch first attributes this credit to the batch it
             // actually landed in rather than to the one already gone.
-            self.staged_credit.push((slot, entry.credit));
+            self.staged_credit.push(CreditGrant {
+                slot,
+                delta: entry.credit,
+                open_order: entry.credit_open,
+            });
         }
         if let Some(reason) = entry.close {
             self.push_reply(RecordType::CloseSlot, |encoder| {
@@ -1234,16 +1257,17 @@ impl Batcher {
             return;
         }
         let staged = std::mem::take(&mut self.staged_credit);
-        let replies: Vec<ReplyRecord> = staged
+        let replies: Vec<_> = staged
             .iter()
-            .map(|&(slot, delta)| ReplyRecord::CreditUpdate { slot, delta })
+            .copied()
+            .map(ReplyRecord::CreditUpdate)
             .collect();
         let recovered = self.control.reply(&replies)
             || self
                 .replacement()
                 .is_some_and(|handle| handle.reply(&replies));
         if let Some(metrics) = &self.metrics {
-            for (_, delta) in staged {
+            for CreditGrant { delta, .. } in staged {
                 if recovered {
                     metrics.credit_reposted(delta);
                 } else {

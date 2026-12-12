@@ -50,7 +50,7 @@ use self::reconcile::{collect_grants, collect_touched_grants, list_drained_slots
 use self::slot::{Applied, IngressSlot, LiveCounts, heartbeat_frame};
 use super::flow_control::SharedByteBudget;
 use super::lane_choice::{LaneCounts, LaneLoad, LaneReservation, PeerLaneCounts};
-use super::peer_batcher::ReplyRecord;
+use super::peer_batcher::{CreditGrant, ReplyRecord};
 use super::protocol::{BatchDecoder, BatchHeader, CloseReason, Record, RecordBody, SlotId};
 use super::{LaneIndex, MuxConfig, PeerLane};
 use crate::observability::{MuxDirection, MuxDropReason, MuxMetricsHandle};
@@ -217,6 +217,10 @@ struct PeerIngress {
     /// The sender epoch this table belongs to. `None` until the first batch.
     epoch: Option<u64>,
     last_batch_seq: Option<u32>,
+    // Sessions can open in any order. Give each successful open a local
+    // number so even a delayed grant can be ordered against a reused id.
+    // Kept across peer epochs, like this table.
+    opens: u64,
     slots: Vec<Option<IngressSlot>>,
     /// Slots whose sender has closed them and reused their index, while this
     /// side still waits for a rendezvous record their close is deferred
@@ -270,6 +274,7 @@ impl PeerIngress {
         Self {
             epoch: None,
             last_batch_seq: None,
+            opens: 0,
             slots: Vec::new(),
             closing: Vec::new(),
             peer_bytes,
@@ -370,7 +375,7 @@ impl IngressRegistry {
     pub(super) fn fail_credit(
         &self,
         key: PeerLane,
-        credit: &[(SlotId, u32)],
+        credit: &[CreditGrant],
         error: &anyhow::Error,
         metrics: Option<&MuxMetricsHandle>,
     ) {
@@ -383,12 +388,14 @@ impl IngressRegistry {
         };
         let mut state = lock(entry.value());
         let mut outcome = BatchOutcome::default();
-        for &(id, _) in credit {
-            if let Some(slot) = checked_slot(&mut state, None, id) {
+        for grant in credit {
+            if let Some(slot) = checked_slot(&mut state, None, grant.slot)
+                && slot.open_order == grant.open_order
+            {
                 slot.inject_error(frame.clone());
                 finish_close(
                     &mut state,
-                    id,
+                    grant.slot,
                     CloseReason::ProtocolError,
                     metrics,
                     &mut outcome,
@@ -999,6 +1006,8 @@ fn open_slot(
         record.frame_seq.saturating_add(1),
     );
     slot.session_id = session_id;
+    state.opens += 1;
+    slot.open_order = state.opens;
     state.slots[index] = Some(slot);
     outcome.opened += 1;
     // A size refusal that overtook this `OpenSlot` on its way here, parked on

@@ -547,7 +547,7 @@ fn aborting_a_retiring_batchers_final_flush_stops_the_mux() {
             .unwrap();
         evicted.retire();
         hooks.wait_until_parked().await;
-        assert!(batcher.reply(&[peer_batcher::ReplyRecord::CreditUpdate { slot, delta: 1 }]));
+        assert!(batcher.reply(&[peer_batcher::ReplyRecord::credit(slot, 1, 1)]));
         hooks.release();
         eventually(|| batcher.is_closed() && transport.stalled() == 1).await;
         assert!(!mux.core.tasks.is_stopped());
