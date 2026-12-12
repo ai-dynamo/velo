@@ -405,6 +405,11 @@ true once it holds, such as a counter that only grows, a set `OnceLock`, or a
 closed channel. Do not read state once, or wait for a state that the code
 ends by itself.
 
+- An ordered lane frees capacity after the handler returns. Waiting
+  for the handler to record its item let the next admission race that
+  return. In `capacity_frees_as_the_lane_drains`
+  (`lib/velo/src/messenger/server/lanes.rs`), wait for the pending count
+  to reach zero. To reproduce the race, pause the handler after the push.
 - Take both nodes' frame counts before starting an attach. The first
   `OpenSlot` can already be in flight when attach returns. Starting then
   counted its arrival without its send and the counts never agreed.
