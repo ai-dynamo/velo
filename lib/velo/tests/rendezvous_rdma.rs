@@ -2057,3 +2057,70 @@ async fn a_take_leaves_another_readers_attach_to_complete() {
     taker.velo.shutdown(ShutdownPolicy::Timeout(T)).await;
     shutdown(pair).await;
 }
+
+/// A named read on the UCX transport, to an owner the reader has not
+/// registered yet, takes the RDMA path when discovery is configured, as an
+/// unnamed read does. The read discovers the owner before it builds its
+/// RDMA offer. Before, only the attach discovered it, so the offer found no
+/// owner, counted `no_offer`, and the first read went by chunks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_ucx_read_discovers_its_owner_before_the_rdma_offer() {
+    struct Lookup(PeerInfo);
+    impl velo::discovery::PeerDiscovery for Lookup {
+        fn discover_by_worker_id(
+            &self,
+            _: velo::WorkerId,
+        ) -> futures::future::BoxFuture<'_, anyhow::Result<PeerInfo>> {
+            let info = self.0.clone();
+            Box::pin(async move { Ok(info) })
+        }
+        fn discover_by_instance_id(
+            &self,
+            _: velo::InstanceId,
+        ) -> futures::future::BoxFuture<'_, anyhow::Result<PeerInfo>> {
+            let info = self.0.clone();
+            Box::pin(async move { Ok(info) })
+        }
+    }
+
+    let owner = Node::start_split().await;
+    let payload = pattern(512 * 1024);
+    let anchor = stage(&owner, &payload);
+    let handle = anchor.handle();
+
+    let unnamed = Node::start_split_on(
+        Velo::builder().discovery(Arc::new(Lookup(owner.velo.peer_info()))),
+        None,
+    )
+    .await;
+    owner.velo.register_peer(unnamed.velo.peer_info()).unwrap();
+    let got = unnamed.velo.get(handle).bytes().await.expect("unnamed get");
+    assert_pattern(&got, payload.len());
+    assert_eq!(unnamed.path_count("ok"), 1, "unnamed control must use RDMA");
+
+    let named = Node::start_split_on(
+        Velo::builder().discovery(Arc::new(Lookup(owner.velo.peer_info()))),
+        None,
+    )
+    .await;
+    owner.velo.register_peer(named.velo.peer_info()).unwrap();
+    let got = named
+        .velo
+        .get(handle)
+        .transport("ucx")
+        .bytes()
+        .await
+        .expect("named ucx get");
+    assert_pattern(&got, payload.len());
+    let (ok, no_offer) = (named.path_count("ok"), named.path_count("no_offer"));
+
+    drop(anchor);
+    unnamed.velo.shutdown(ShutdownPolicy::Timeout(T)).await;
+    named.velo.shutdown(ShutdownPolicy::Timeout(T)).await;
+    owner.velo.shutdown(ShutdownPolicy::Timeout(T)).await;
+    assert_eq!(
+        (ok, no_offer),
+        (1, 0),
+        "named UCX read missed RDMA on first contact: ok={ok}, no_offer={no_offer}"
+    );
+}

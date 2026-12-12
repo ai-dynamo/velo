@@ -212,9 +212,15 @@ async fn take(
         route: None,
         armed: true,
     };
-    let route = manager
-        .transfer_route(handle.owner().worker_id(), named)
-        .await?;
+    // The lookup can ask discovery, so it ends at the take's deadline, as a
+    // `get` does.
+    let lookup = manager.transfer_route(handle.owner().worker_id(), named);
+    let route = match deadline {
+        Some(at) => tokio::time::timeout_at(at, lookup)
+            .await
+            .map_err(|_| FetchTimedOut)??,
+        None => lookup.await?,
+    };
     give_up.route = Some(route);
     let mut lapsed = false;
     loop {
