@@ -532,26 +532,45 @@ async fn a_handler_in_flight_does_not_hold_a_bounded_drain_past_its_cutoff() {
 /// `WaitForever` waits for a read in progress, here one that outlives its
 /// attach timeout and stays live on its renewals.
 ///
-/// Each pull takes 1.2 s at the owner, longer than the 1 s attach timeout,
-/// so only the renewals keep the attach live between two pulls. The
-/// messenger's drain ended between the pulls, and teardown cut the read.
+/// Hold the first pull through a renewal during shutdown. Move the owner
+/// past the original deadline only after it has renewed the attach. On a
+/// stalled host a one-second deadline could pass before the renewer ran.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wait_forever_waits_for_a_read_that_outlives_its_attach_timeout() {
-    let (owner, reader) = pair(Some(Duration::from_secs(1))).await;
+    let (owner, reader) = pair(Some(Duration::from_secs(60))).await;
     let data = pattern(CHUNK * 2);
     let anchor = owner.data_anchor(data.clone());
     let handle = anchor.handle();
-    store(&owner).on_chunk(stall(1200));
+    let store = store(&owner);
+    let (pulling, renewed) = (Gate::default(), Gate::default());
+    store.on_chunk(pulling.hook());
+    store.on_renewed(renewed.hook());
 
     let read = tokio::spawn({
         let reader = reader.clone();
         async move { reader.get(handle).bytes().await }
     });
     assert!(
-        wait_until(T, || store(&owner).chunk_requests() >= 1).await,
+        wait_until(T, || pulling.reached()).await,
         "the read never pulled"
     );
     let shutdown = shut_down(&owner, ShutdownPolicy::WaitForever);
+    let state = owner.messenger().backend().shutdown_state();
+    assert!(wait_until(T, || state.is_draining()).await);
+
+    // The first step leaves time to renew. The second requires the new
+    // deadline. Counting a renewal request would race its application.
+    let step = store.attach_timeout() * 2 / 3;
+    store.clock().advance(step);
+    reader.inner.rendezvous_manager.renewer().advance(step);
+    assert!(
+        wait_until(T, || renewed.reached()).await,
+        "the owner never processed the renewal"
+    );
+    renewed.open();
+    store.clock().advance(step);
+    assert_eq!(store.drain_wait(store.clock().now()).attaches, 1);
+    pulling.open();
 
     let bytes = tokio::time::timeout(T, read)
         .await
@@ -559,7 +578,7 @@ async fn wait_forever_waits_for_a_read_that_outlives_its_attach_timeout() {
         .unwrap()
         .expect("the owner tore down under a read in progress");
     assert!(bytes == data, "the read's bytes differ");
-    assert_eq!(store(&owner).chunk_requests(), 2);
+    assert_eq!(store.chunk_requests(), 2);
     tokio::time::timeout(T, shutdown)
         .await
         .expect("the shutdown did not end after the read")

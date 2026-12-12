@@ -3109,13 +3109,23 @@ mod over_ucx {
     /// An owner with no receipt window still gets the done. Half of a zero
     /// window is no wait at all, and a first attempt of zero would skip the
     /// done, so the read would fail with no verdict.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test]
     async fn a_zero_receipt_window_still_sends_the_done() {
         let pair = ucx_pair_window(Duration::ZERO).await;
         let data = pattern(256 << 10);
         let handle = pair.stage_pinned(&data);
 
+        // A stall past MIN_FIRST_DONE permits a second done. Keep the
+        // first attempt on a paused clock. The blocking task keeps Tokio
+        // from advancing it while both nodes wait for the UCX thread.
+        tokio::time::pause();
+        let (finish, wait) = std::sync::mpsc::channel();
+        let guard = tokio::task::spawn_blocking(move || wait.recv_timeout(T));
         let result = pair.reader.get(handle).bytes().await;
+        finish.send(()).expect("the read outlasted the test");
+        guard.await.unwrap().unwrap();
+        tokio::time::resume();
+
         assert_eq!(pair.store().dones(), [(ReadOutcome::Read, Verdict::Alive)]);
         assert!(result.unwrap() == data);
     }
