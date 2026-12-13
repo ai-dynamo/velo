@@ -1745,11 +1745,11 @@ mod drain_visit_floor {
         let mut visits = DrainVisits::new(FLOOR);
         let start = Instant::now();
         assert_eq!(visits.admit(peer(1), start), Some(peer(1)));
-        assert_eq!(
-            visits.admit(peer(2), start),
-            Some(peer(2)),
-            "one peer's floor must not hold back another's — the walk is per peer"
-        );
+        assert_eq!(visits.admit(peer(2), start), Some(peer(2)));
+        // Naming the primary keeps its visit floor separate from the default route.
+        let named = peer(1).on(velo_ext::TransportOrigin::new(0));
+        assert_eq!(visits.admit(named, start), Some(named));
+        assert_eq!(visits.admit(named, start), None);
     }
 
     /// The map holds the peers currently draining, not every peer ever seen.

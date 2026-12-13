@@ -1916,13 +1916,10 @@ impl VeloMetrics {
             registry,
             Counter::with_opts(Opts::new(
                 "velo_streaming_mux_drain_visits_total",
-                "Credit reconciles the sweep task ran on one (peer, lane) because a \
-                 consumer drained, counted once per walk actually performed. \
-                 Wakes deferred by MuxConfig::drain_visit_floor are not counted \
-                 until the walk they coalesced into runs, and the periodic \
-                 sweep's own walks are not counted at all, so this divided by \
-                 elapsed time is the doorbell's real visit rate and is \
-                 bounded above by 1/drain_visit_floor per (peer, lane).",
+                "Visits to check credit after a consumer drains a slot. Each \
+                 (peer, route, lane) has its own slot table. MuxConfig::drain_visit_floor \
+                 sets the minimum time between visits to that table. Multiple wakes \
+                 count once when the visit runs. Periodic sweeps do not count.",
             ))?,
         )?;
         let streaming_mux_records_sent_total = register_collector(
