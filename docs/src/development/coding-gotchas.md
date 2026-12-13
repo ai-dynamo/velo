@@ -504,6 +504,12 @@ work, a short timeout, or an arranged wake.
   A GET-cancel test with a 1 ms timeout now holds the owner's progress thread,
   aborts the GET task, and asserts that the task was cancelled
   (`is_cancelled()`) and the GET is still in flight.
+- To cancel a request at a gate, poll the request until it reaches the gate,
+  then drop it. Bound the whole wait. A timeout on the request alone can
+  cancel it before it reaches the gate, leaving `join!` waiting forever.
+  Delay the request past that timeout to test this case
+  (`cancellation_fixture_handles_a_delayed_request` in
+  `lib/velo-hub/tests/client.rs`).
 - Another wake (a heartbeat, a credit reply, a timer) can reach a task while
   its poll runs: tokio marks it notified, and it runs on another worker. So
   on a multi-worker runtime, arranged wakes cannot force a stall behind the
