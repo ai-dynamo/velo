@@ -75,6 +75,7 @@ use tokio_util::sync::CancellationToken;
 use self::control::{ControlInbox, DrainedControl, OwnedControl, PeerControl};
 use self::flush_gate::{FlushContext, FlushGate};
 pub(crate) use self::slot_stream::AllocError;
+pub(crate) use self::slot_stream::SlotGenerations;
 use self::slot_stream::{EgressSlots, SlotItem, SlotStream};
 #[cfg(test)]
 use self::test_hooks::TestHooks;
@@ -312,6 +313,9 @@ pub(crate) struct BatcherContext {
     pub(crate) epochs: Arc<AtomicU64>,
     pub(crate) batchers: Arc<BatcherMap>,
     pub(crate) ingress: Arc<super::ingress::IngressRegistry>,
+    /// The slot generations of this batcher's (peer, route, lane), shared
+    /// with every batcher that served it before.
+    pub(crate) generations: Arc<SlotGenerations>,
     /// A barrier in the run loop, installed only by the tests that need to stop
     /// it mid-wake. See [`test_hooks`].
     #[cfg(test)]
@@ -364,7 +368,7 @@ pub(crate) fn spawn(key: PeerLane, ctx: BatcherContext) -> Arc<BatcherHandle> {
         control,
         gate,
         writer,
-        slots: EgressSlots::default(),
+        slots: EgressSlots::new(ctx.generations),
         streams: SelectAll::new(),
         stopping: false,
         teardown_complete: false,
@@ -1209,9 +1213,10 @@ impl Batcher {
     /// Fail every live slot and move to a fresh epoch.
     ///
     /// Slots do not survive an epoch. That is what makes "exactly one failure
-    /// per live slot" provable, and it is why generations only have to be unique
-    /// within an epoch. Dropping the `SelectAll` drops every slot's
-    /// `flume::Receiver`, which is the death signal a producer sees.
+    /// per live slot" provable. Generations do survive it, and the batcher too
+    /// (see [`SlotGenerations`]): the peer's replies name our slots with no
+    /// epoch. Dropping the `SelectAll` drops every slot's `flume::Receiver`,
+    /// which is the death signal a producer sees.
     fn epoch_death(&mut self) {
         // The staged batch dies with the epoch, and the terminals in it with
         // it: their streams retire as discarded.
@@ -1250,13 +1255,23 @@ impl Batcher {
     /// One attempt, not `send_replies`' loop: that loop terminates because it
     /// can spawn a batcher, and this side can only read the registry.
     ///
-    /// Safe to take the inbox lock here: all three callers reach this with the
-    /// drained control already released, never mid-`mutate`.
+    /// Only the credit whose stream still holds its slot goes back. The rest
+    /// is owed to nobody, and its slot id may name a new stream by now (see
+    /// `IngressRegistry::retain_live_credit`). That credit is counted neither
+    /// reposted nor lost.
+    ///
+    /// Safe to take the ingress and inbox locks here, one after the other:
+    /// all three callers reach this with the drained control already
+    /// released, never mid-`mutate`.
     fn repost_staged_credit(&mut self) {
         if self.staged_credit.is_empty() {
             return;
         }
-        let staged = std::mem::take(&mut self.staged_credit);
+        let mut staged = std::mem::take(&mut self.staged_credit);
+        self.ingress.retain_live_credit(self.key, &mut staged);
+        if staged.is_empty() {
+            return;
+        }
         let replies: Vec<_> = staged
             .iter()
             .copied()

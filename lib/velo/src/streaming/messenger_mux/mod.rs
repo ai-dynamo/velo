@@ -129,7 +129,9 @@ use velo_ext::{TransportKey, WorkerAddress, WorkerId};
 
 use self::flow_control::NegotiatedLimits;
 use self::ingress::IngressRegistry;
-use self::peer_batcher::{BatcherHandle, BatcherMap, OpenRejected, OpenSlotRequest};
+use self::peer_batcher::{
+    BatcherHandle, BatcherMap, OpenRejected, OpenSlotRequest, SlotGenerations,
+};
 use crate::messenger::Messenger;
 use crate::messenger::handlers::{OrderedConfig, am_handler_async_with_origin};
 use crate::messenger::large_payload::RefusedPayload;
@@ -274,6 +276,10 @@ struct MuxCore {
     /// lazily recreated must not restart its epoch, or the peer would read every
     /// batch of the new one as stale and discard it wholesale.
     epochs: Arc<AtomicU64>,
+    /// Slot generations per (peer, route, lane), for the same reason one
+    /// level down: a batcher evicted and lazily recreated must not restart its
+    /// slot ids. See [`SlotGenerations`].
+    slot_generations: DashMap<PeerLane, Arc<SlotGenerations>>,
     tasks: crate::streaming::tasks::StreamTasks,
     /// Peers with credit to return, posted by draining consumers. See
     /// [`ingress::DrainSignal`].
@@ -383,6 +389,7 @@ impl MessengerMuxTransport {
             // Epochs start at 1 so zero is never a live epoch, which keeps a
             // zeroed header from reading as a legitimate one.
             epochs: Arc::new(AtomicU64::new(1)),
+            slot_generations: DashMap::new(),
             tasks,
             drain_tx,
             drain_rx,

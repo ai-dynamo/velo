@@ -370,6 +370,25 @@ impl IngressRegistry {
         })
     }
 
+    /// Keep the grants whose stream still holds its slot, matched as
+    /// [`Self::fail_credit`] matches them: full slot id and open number.
+    ///
+    /// For credit a batcher reposts after epoch death. A stream that has left
+    /// its slot is owed nothing, and its slot id can name a new stream by
+    /// then: a peer whose new batcher starts its slots at generation 0 reuses
+    /// it. Reposted, the old grant would widen the new stream's window.
+    pub(super) fn retain_live_credit(&self, key: PeerLane, credit: &mut Vec<CreditGrant>) {
+        let Some(entry) = self.peers.get(&key) else {
+            credit.clear();
+            return;
+        };
+        let mut state = lock(entry.value());
+        credit.retain(|grant| {
+            checked_slot(&mut state, None, grant.slot)
+                .is_some_and(|slot| slot.open_order == grant.open_order)
+        });
+    }
+
     /// A named route has no other path back to the sender. If a credit
     /// batch fails, end the slots whose window the sender can never recover.
     pub(super) fn fail_credit(

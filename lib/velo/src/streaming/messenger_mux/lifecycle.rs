@@ -55,6 +55,8 @@ impl MuxCore {
         if let Some(existing) = self.batchers.get(&key) {
             return self.checked_batcher(key, existing.value());
         }
+        // Taken before the registry entry, so no shard lock nests in another.
+        let generations = Arc::clone(self.slot_generations.entry(key).or_default().value());
         let entry = self.batchers.entry(key).or_insert_with(|| {
             peer_batcher::spawn(
                 key,
@@ -66,6 +68,7 @@ impl MuxCore {
                     epochs: Arc::clone(&self.epochs),
                     batchers: Arc::clone(&self.batchers),
                     ingress: Arc::clone(&self.ingress),
+                    generations,
                     #[cfg(test)]
                     hooks: self.hooks.get().cloned(),
                 },

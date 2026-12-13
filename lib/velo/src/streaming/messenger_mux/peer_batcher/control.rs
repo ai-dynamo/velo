@@ -767,8 +767,9 @@ mod tests {
         assert!(inbox.take().is_none(), "the drain leaves nothing behind");
     }
 
-    /// A new peer epoch can start again at slot zero before we flush the
-    /// last grant. Its window must start with its own credit.
+    /// A peer can open a new stream under a whole slot id that a grant we
+    /// have not flushed still names: an older build restarts a new batcher
+    /// at slot zero. The new stream's window must start with its own credit.
     #[test]
     fn a_fresh_session_does_not_inherit_queued_credit() {
         let inbox = ControlInbox::default();

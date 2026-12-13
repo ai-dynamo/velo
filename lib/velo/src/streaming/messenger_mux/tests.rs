@@ -2236,6 +2236,108 @@ async fn a_close_refused_by_a_retired_batcher_reaches_the_producer_through_its_r
     );
 }
 
+/// A batcher recreated after eviction does not reuse the slot id of the
+/// batcher it replaces, so a late grant for the old stream cannot reach the
+/// new one.
+///
+/// A `CreditUpdate` names its slot by id alone. When a new batcher started
+/// every slot index at generation 0 again, its first stream had the id of
+/// the evicted batcher's first stream, and a late grant for the old stream
+/// gave the new stream credit the consumer never gave it. The id check below
+/// is what fails on that build. The grant is then sent by hand, after the new
+/// stream opens, and the new stream must still run to its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_grant_for_an_evicted_batchers_stream_does_not_reach_the_next_one() {
+    const CREDIT: u32 = 4;
+    let pair = mux_pair(MuxConfig {
+        initial_credit: CREDIT,
+        ..test_config()
+    })
+    .await;
+    let at_consumer = lane0(pair.producer_worker);
+    let at_producer = lane0(pair.consumer_worker);
+
+    // The first stream runs to its end.
+    let rx = pair.bind(1, 1).await;
+    let tx = pair
+        .producer
+        .connect(pair.consumer_worker, 1, 1, None)
+        .await
+        .expect("connect")
+        .tx;
+    eventually(|| pair.consumer.live_ingress_slots(at_consumer) == 1).await;
+    let old = pair.consumer.live_slot_ids(at_consumer)[0];
+    tx.send_async(cached_finalized().clone())
+        .await
+        .expect("send terminal");
+    assert_eq!(rx.recv().await, *cached_finalized());
+    eventually(|| pair.consumer.live_ingress_slots(at_consumer) == 0).await;
+
+    // The sweep's eviction, by hand, once the producer's batcher is idle.
+    let mut evicted = None;
+    eventually(|| {
+        evicted = pair
+            .producer
+            .core
+            .batchers
+            .remove_if(&at_producer, |_, handle| handle.try_retire(0))
+            .map(|(_, handle)| handle);
+        evicted.is_some()
+    })
+    .await;
+    let evicted = evicted.expect("evicted");
+    evicted.retire();
+    eventually(|| evicted.is_closed()).await;
+
+    // The next stream spawns a new batcher.
+    let rx = pair.bind(2, 2).await;
+    let tx = pair
+        .producer
+        .connect(pair.consumer_worker, 2, 2, None)
+        .await
+        .expect("connect")
+        .tx;
+    eventually(|| pair.consumer.live_ingress_slots(at_consumer) == 1).await;
+    let new = pair.consumer.live_slot_ids(at_consumer)[0];
+    assert!(
+        pair.producer
+            .core
+            .batchers
+            .get(&at_producer)
+            .is_some_and(|entry| !Arc::ptr_eq(entry.value(), &evicted)),
+        "the second stream runs on a new batcher"
+    );
+    assert_ne!(
+        new, old,
+        "the new batcher reused the evicted batcher's slot id"
+    );
+
+    // The consumer's late grant for the first stream.
+    let batcher = pair.consumer.core.batcher(at_consumer).unwrap();
+    pair.consumer.core.send_replies(
+        &batcher,
+        at_consumer,
+        &[peer_batcher::ReplyRecord::credit(old, CREDIT, 1)],
+    );
+
+    // Twice the window: the new stream still runs on the credit the consumer
+    // gave it, and every record arrives.
+    let producer = tokio::spawn(async move {
+        for n in 0..2 * CREDIT {
+            tx.send_async(item(n)).await.expect("send item");
+        }
+        tx.send_async(cached_finalized().clone())
+            .await
+            .expect("send terminal");
+    });
+    for n in 0..2 * CREDIT {
+        assert_eq!(rx.recv().await, item(n), "frame {n} of the new stream");
+    }
+    assert_eq!(rx.recv().await, *cached_finalized());
+    producer.await.expect("producer task");
+    pair.assert_no_reader_stall();
+}
+
 /// A `close_claimed_slot` from a thread with no runtime still closes the slot
 /// and tells the sender, through the runtime the mux was built on.
 ///

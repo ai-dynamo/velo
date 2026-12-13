@@ -131,8 +131,14 @@ async fn a_zero_window_writes_a_reply_at_once() {
 async fn epoch_death_returns_the_credit_its_discarded_batch_carried() {
     let harness = harness(with_reply_linger(Duration::from_secs(5))).await;
     let (_inlet, slot) = harness.open(1, 1).await;
+    // The peer's slot the credit is for. A repost carries credit only for a
+    // slot the ingress still holds.
+    let peer_slot = SlotId::new(9, 0).unwrap();
+    let (_peer_rx, open) = harness.ingress.admit_slot(harness.key, peer_slot, 1);
 
-    harness.handle.reply(&[ReplyRecord::credit(slot, 7, 1)]);
+    harness
+        .handle
+        .reply(&[ReplyRecord::credit(peer_slot, 7, open)]);
     harness.await_staged(1).await;
 
     harness.handle.control.singleton_resolved(slot, false);

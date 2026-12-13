@@ -133,15 +133,26 @@ Test: `rendezvous::owner_release_tests::the_owner_drop_and_the_last_done_togethe
 **Rule.** When two pieces of state must agree, change both in one critical
 section, and take each later step from what it recorded.
 
-- Number mux opens under the slot table lock. Keep that number with
-  each credit grant until admission. A fresh batcher can reuse the
-  entire slot id while the grant waits. The new stream inherited old
-  credit and a failed send could end it. Tickets can open in any order,
-  so comparing their session numbers cannot tell which stream is new. In
+- A mux slot id must not come back while a reply for its last stream
+  can still arrive. The peer names our slot by id alone in a
+  `CreditUpdate` or `CloseSlot`. A batcher recreated after eviction
+  started again at generation 0. A late grant for the old stream then
+  widened the new stream's window, and the consumer ended that stream
+  when the producer spent it. Every batcher for a (peer, route, lane)
+  now takes generations from one `SlotGenerations`, when a slot opens.
+  On the receive side, number opens under the slot table lock and keep
+  that number with each grant. A failed credit write then ends only the
+  stream that earned it, and epoch death reposts only credit whose
+  stream still holds its slot. Session numbers cannot order streams,
+  because tickets can open in any order. In
+  `a_late_grant_for_an_evicted_batchers_stream_does_not_reach_the_next_one`
+  (`lib/velo/src/streaming/messenger_mux/tests.rs`), evict the batcher,
+  open a new stream, then send the old grant. In
   `a_late_credit_failure_leaves_the_replacement_stream_open`
-  (`lib/velo/src/streaming/messenger_mux/ingress/tests.rs`), collect the
-  grant, open the same slot in a new epoch, then fail the old send and
-  read the replacement's next item.
+  (`ingress/tests.rs`) and
+  `epoch_death_reposts_no_credit_for_a_stream_that_left_its_slot`
+  (`peer_batcher/tests/control.rs`), open the same slot in a new epoch
+  before the failure or the repost.
 - The per-stream transport's peer table follows the backend's routes. Change
   it, and tell the `PeerTableObserver`, under the peer's `primary_transport`
   entry, which is safe because an observer must not block or call back into

@@ -188,7 +188,9 @@ The index sits in the high bits so that the raw `u32` sorts by index. A dense in
 
 The generation is a correctness requirement. Without it, a stale record for a reused index goes to the stream that now holds that index. Request A's tokens then appear in request B's response, silently. Ingress drops a record whose generation does not match the current occupant and meters it in `velo_streaming_mux_generation_mismatch_total`.
 
-The epoch scopes the whole table above the generation. A generation survives slot reuse within one sender's lifetime. The epoch survives the sender itself. Ingress therefore discards batches from an old epoch as a whole, and a `u8` generation is enough.
+The epoch scopes the whole table above the generation. Ingress discards batches from an old epoch as a whole, so a `u8` generation is enough for records.
+
+Replies have no such scope. A `CreditUpdate` or `CloseSlot` names the receiver's own slot by id alone, with no epoch. So a generation also outlives the sender. Every batcher for one (peer, route, lane) takes generations from one shared table, and a slot takes its generation when it opens. Without the table, a batcher that the sweep evicted and the next stream recreated starts again at generation 0. A late grant for the old stream then gives the new stream credit that the peer never gave. When the new stream spends it, the peer ends that stream with `ProtocolError`.
 
 ### Ordering is per slot
 
@@ -353,7 +355,7 @@ On the per-stream path, the egress pump writes a terminal, discards anything que
 
 1. Egress sees `is_terminal_sentinel(body)` for slot S, appends the record to the current batch, marks S draining and drops the inlet receiver of S. Frames queued behind the terminal for S are discarded. Other slots continue.
 2. Egress appends `CloseSlot{TerminalSent}` in the same batch, right after the terminal. Terminal and close are atomic.
-3. The batcher frees the slot, bumps its generation and releases its credit and byte budget. The peer batcher and the peer's ordering lane continue.
+3. The batcher frees the slot and releases its credit and byte budget. The next open of that index takes a new generation. The peer batcher and the peer's ordering lane continue.
 4. On the receive side, the terminal spends the reserved credit. Then `CloseSlot` drops the mux-side sender. The consumer reads the terminal and then sees the buffer close, the same as a receiver does when a socket closes, and the stream watchdog exits.
 5. A `CloseSlot` with any reason other than `TerminalSent`, and every epoch death, injects `Dropped` for a slot that has not delivered a terminal.
 

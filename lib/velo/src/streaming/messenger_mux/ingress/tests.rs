@@ -103,6 +103,45 @@ impl IngressRegistry {
         let entry = self.peers.get(&key).expect("peer has a slot table");
         Arc::clone(&lock(entry.value()).dirty)
     }
+
+    /// Admit slot `id` from `key` in `epoch` through the receive path. Returns
+    /// the slot's consumer end and its open number, which a grant minted for
+    /// the slot carries.
+    ///
+    /// For the batcher tests whose credit must name a slot this side holds:
+    /// a batcher reposts credit only for such a slot.
+    pub(crate) fn admit_slot(
+        &self,
+        key: PeerLane,
+        id: SlotId,
+        epoch: u64,
+    ) -> (flume::Receiver<Vec<u8>>, u64) {
+        static SESSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let session = SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let config = MuxConfig::default();
+        let (tx, rx) = flume::bounded(
+            crate::streaming::messenger_mux::flow_control::slot_buffer_depth(config.initial_credit),
+        );
+        self.register_bind(
+            ANCHOR,
+            session,
+            tx,
+            test_drain(),
+            LaneReservation::uncounted(key.lane),
+            tokio::time::Instant::now(),
+        );
+        let payload = batch_on(key.lane, epoch, 0, |encoder| {
+            encoder.push_open_slot(id, 0, ANCHOR, session).unwrap();
+        });
+        let outcome = handle_batch(self, &config, None, key, &payload);
+        assert_eq!(outcome.opened, 1, "slot {id:?} was not admitted");
+        let entry = self.peers.get(&key).expect("the open made a table");
+        let state = lock(entry.value());
+        let slot = state.slots[id.index() as usize]
+            .as_ref()
+            .expect("the admitted slot is in the table");
+        (rx, slot.open_order)
+    }
 }
 
 /// A drain signal whose wakes go nowhere, for tests that drive the registry
@@ -1381,8 +1420,9 @@ fn credit_is_returned_as_the_consumer_drains() {
     );
 }
 
-/// The other node can start a fresh batcher while an old credit batch
-/// is still waiting for admission here. Its first slot has the same id.
+/// The other node can open a new stream under the same slot id while an
+/// old credit batch still waits for admission here: an older build
+/// restarts a new batcher at slot zero.
 #[test]
 fn a_late_credit_failure_leaves_the_replacement_stream_open() {
     let registry = IngressRegistry::default();

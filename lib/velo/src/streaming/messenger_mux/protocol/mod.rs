@@ -214,7 +214,9 @@ impl BatchHeader {
 /// dense slot reuse without it delivers a stale record for a recycled index to
 /// whatever stream now occupies it, surfacing request A's tokens inside request
 /// B's response. The epoch scopes the table above the generation, which is what
-/// keeps a `u8` generation ample.
+/// keeps a `u8` generation ample for records. Replies name the receiver's slot
+/// with no epoch, so a sender's generations also outlive its batcher (see
+/// `peer_batcher::SlotGenerations`).
 ///
 /// Packing is index in the high 24 bits, generation in the low 8, so the raw
 /// `u32` sorts by index.

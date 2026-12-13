@@ -395,18 +395,49 @@ impl EgressSlot {
     }
 }
 
+/// The next generation of each slot index for one (peer, route, lane).
+///
+/// Shared by every batcher that serves the key, and kept after they exit. A
+/// new batcher used to start every index at generation 0, so its first stream
+/// got the id of an evicted batcher's first stream. The peer names our slot by
+/// id alone in a `CreditUpdate` or a `CloseSlot`, with no epoch, so a late one
+/// sent for the old stream reached the new one: credit the peer never gave it,
+/// or a close it never asked for. A slot takes its generation when it opens,
+/// not when it closes, so two batchers that run at once for one key (see
+/// `Batcher::on_retire`) never hold the same id either.
+///
+/// One byte per index the key has used. Like the ingress tables, it is never
+/// removed.
+#[derive(Debug, Default)]
+pub(crate) struct SlotGenerations(parking_lot::Mutex<Vec<u8>>);
+
+impl SlotGenerations {
+    /// Take the next generation of `index`. Once per slot open.
+    fn take(&self, index: u32) -> u8 {
+        let mut next = self.0.lock();
+        let index = index as usize;
+        if index >= next.len() {
+            next.resize(index + 1, 0);
+        }
+        let generation = next[index];
+        next[index] = generation.wrapping_add(1);
+        generation
+    }
+}
+
 /// The dense slot table for one peer epoch.
 ///
 /// Dense because ingress demuxes by `Vec` index rather than by hash — at 60 KiB
-/// batches that lookup runs roughly 1100 times per batch. The generation ride
-/// along the index is what makes reuse safe; it is bumped on free, so a record
-/// still in flight for a recycled index is rejected instead of being delivered
-/// into whichever stream now occupies it.
+/// batches that lookup runs roughly 1100 times per batch. The generation that
+/// rides along the index is what makes reuse safe: each open of an index takes
+/// a new one from [`SlotGenerations`], so a record still in flight for a
+/// recycled index is rejected instead of being delivered into whichever stream
+/// now occupies it.
 #[derive(Default)]
 pub(super) struct EgressSlots {
     entries: Vec<Option<EgressSlot>>,
-    /// Current generation per index. Outlives the entry — that is the point.
-    generations: Vec<u8>,
+    /// Outlives this table, and the batcher that owns it — that is the point.
+    generations: Arc<SlotGenerations>,
     free: Vec<u32>,
     live: usize,
 }
@@ -421,6 +452,16 @@ pub(crate) enum AllocError {
 }
 
 impl EgressSlots {
+    /// An empty table whose slots take their generations from `generations`.
+    pub(super) fn new(generations: Arc<SlotGenerations>) -> Self {
+        Self {
+            entries: Vec::new(),
+            generations,
+            free: Vec::new(),
+            live: 0,
+        }
+    }
+
     /// Slots currently allocated.
     pub(super) const fn live(&self) -> usize {
         self.live
@@ -449,12 +490,11 @@ impl EgressSlots {
                     return Err(AllocError::IndexSpaceExhausted);
                 }
                 self.entries.push(None);
-                self.generations.push(0);
                 index
             }
         };
 
-        let generation = self.generations[index as usize];
+        let generation = self.generations.take(index);
         let id = SlotId::new(index, generation).ok_or(AllocError::IndexSpaceExhausted)?;
         let gate = Arc::new(SlotGate::new());
         let stream = SlotStream {
@@ -492,7 +532,8 @@ impl EgressSlots {
         (slot.id == id).then_some(slot)
     }
 
-    /// Close the slot at `index`, ending its stream and bumping its generation.
+    /// Close the slot at `index`, ending its stream. The next open of `index`
+    /// takes a new generation.
     ///
     /// Returns how many withheld records the slot still held, which are
     /// discarded with it, or `None` when no slot was there. The caller keeps
@@ -504,7 +545,6 @@ impl EgressSlots {
             .get_mut(index as usize)
             .and_then(Option::take)?;
         slot.disconnect();
-        self.generations[index as usize] = slot.id.generation().wrapping_add(1);
         self.free.push(index);
         self.live -= 1;
         Some(slot.withheld.len())
