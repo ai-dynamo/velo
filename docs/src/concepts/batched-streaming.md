@@ -64,12 +64,12 @@ A forward pass puts one frame on each of X different streams. Each pump wakes wi
 
 The mux has four mechanisms:
 
-1. **Multiplexing.** Every stream to a peer becomes a slot on the Messenger connection to that peer. Streaming owns no sockets.
+1. **Multiplexing.** Each stream gets a slot on its chosen Messenger route and lane. Streaming owns no sockets.
 2. **Batching.** Many records go into one active message and one `write_all`.
 3. **Flow control.** Per-slot credit keeps one slow consumer from stalling the shared ordering lane of its peer.
 4. **Flush policy.** A policy decides when the batcher writes.
 
-Bucketing by destination costs nothing. `StreamAnchorHandle` packs a `WorkerId` into its upper 64 bits, and `WorkerId` is a 1:1 hash of `InstanceId`. `handle.unpack().0` is the batching key, with no map lookup and no discovery hop.
+The upper 64 bits of `StreamAnchorHandle` identify the destination worker. The producer combines that `WorkerId` with the route and lane from the ticket or attach reply to find the batcher.
 
 ```mermaid
 flowchart LR
@@ -118,7 +118,7 @@ record:
 record_type: 0 = Data, 1 = OpenSlot, 2 = CloseSlot, 3 = CreditUpdate, 4 = SlotHeartbeat, 5 = LifecycleSlot
 ```
 
-Every multi-byte field is big-endian, in the header and in each record. The low four bits of `flags` carry the [lane](#lanes) of the batch. Bit 4 marks a named route. The receiver uses the transport that delivered the batch for replies. Transport indices are local and never cross the wire. Bits 5 to 7 stay zero. An ordinary lane-0 batch still writes zero.
+Every multi-byte field is big-endian, in the header and in each record. The low four bits of `flags` carry the [lane](#lanes) of the batch. Bit 4 marks a named route. For a named route the receiver sends replies on the transport that delivered the batch. Otherwise it uses its own primary. Transport indices are local and never cross the wire. Bits 5 to 7 stay zero. An ordinary lane-0 batch still writes zero.
 
 The sender bumps `peer_epoch` each time it re-establishes its view of the peer. `batch_seq` advances within an epoch and is compared modulo 2^32. Together they let ingress discard a stale epoch's batches by header inspection, and they meter gaps. `frame_seq` is per slot and is the authority on stream order.
 
@@ -139,7 +139,7 @@ Record bodies:
 
 A lane is one ordered channel of batches from a sender to a peer. Order holds within one peer, route and lane. Each slot stays on one lane for its whole life, so the order of each stream holds.
 
-The mux keeps up to 16 lanes to a peer, and mux lane k rides transport lane k. The count follows the transport: `Transport::lanes(peer)`, capped at 16. A QUIC or TCP transport built with `lanes(8)` gives 8 mux lanes. The default of one lane is the behavior from before lanes.
+The mux keeps up to 16 lanes per route to a peer. Mux lane k rides transport lane k. The lane count comes from `Transport::lanes(peer)`, capped at 16. A QUIC or TCP transport built with `lanes(8)` gives 8 mux lanes. The default of one lane is the behavior from before lanes.
 
 Each lane has its own batch handler, ordered per sender. Lane 0 keeps the name `_stream_batch`, so a peer from before lanes sends and receives on it. Lanes 1 to 15 use `_stream_batch.1` to `_stream_batch.15`. Every node registers all 16 handlers when it is built. At that time the lane counts of its peers are not known, and they can be different for each peer and each transport.
 
@@ -149,7 +149,7 @@ The receiver of a stream names its lane, in the attach response or in the `Strea
 
 The receiver chooses the lane once, when it binds the slot:
 
-- **With a key.** `Velo::attach_anchor_keyed(handle, key)`, `Velo::attach_mpsc_anchor_keyed(handle, key)` and `Velo::prebind_anchor_keyed(handle, key)` take a `u64` key. The receiver puts the stream on lane `hash(key) % lanes`. The hash is splitmix64, fixed in the code, so one key gives one lane index in every build, on every receiver with the same lane count. The key is a placement hint, not an ordering guarantee. Streams with one key to one receiver share a lane, but the mux never orders the records of one stream against the records of another.
+- **With a key.** `Velo::attach_anchor_keyed(handle, key)`, `Velo::attach_mpsc_anchor_keyed(handle, key)` and `Velo::prebind_anchor_keyed(handle, key)` take a `u64` key. The receiver puts the stream on lane `hash(key) % lanes`. The hash is splitmix64, fixed in the code, so one key gives one lane index in every build, on every receiver with the same lane count. The key is a placement hint, not an ordering guarantee. Streams with one key on the same route to one receiver share a lane, but the mux never orders the records of one stream against the records of another.
 - **Without a key, on attach.** `attach_anchor` and `attach_mpsc_anchor` put the stream on the lane with the least load from that sender. The load of a lane is its live slots plus the binds that the receiver answered and no `OpenSlot` has claimed yet. The unclaimed binds count because an `OpenSlot` arrives only with the first batch of the sender. Without them, attaches answered at the same time all go to lane 0.
 - **Without a key, on pre-bind.** `prebind_anchor` does not know the sender. It puts the stream on the lane with the least load on this node. The load of a lane is its live slots from every peer, plus the pre-binds on it that are not yet claimed, released or expired. The live slots count because a frontend's tickets are claimed within milliseconds and the streams then live for seconds. If only unclaimed pre-binds counted, almost every choice would see all lanes empty, and almost every stream would go to lane 0.
 
@@ -257,7 +257,7 @@ A connection that closes after the transport admitted a batch is not epoch death
 
 A slot with a gap cannot make progress. Its stream watchdog ends it after `DETECTION_MULTIPLIER` heartbeat windows, 15 to 20 s at the defaults. A slot whose `OpenSlot` was lost never opens. If the slot was pre-bound, its consumer waits until the configured accept window (180 seconds by default) closes the bind; an attached slot is ended by its stream watchdog, like a slot with a gap. A lost reply batch loses the credit and the cancels that it carried. The consumer's account then shows that credit as out, so its watchdog ends a slot whose grant was lost. Slots that lost nothing continue.
 
-Each lane has its own batcher, connection and epoch. A failure on one lane therefore touches only the slots of that lane. Streams to the same peer on other lanes continue, unless the peer fails its health check.
+Each route and lane has its own batcher and epoch. A batch refused on one of them leaves the others running. A transport failure can affect every batcher that uses that transport.
 
 ## Flow control
 

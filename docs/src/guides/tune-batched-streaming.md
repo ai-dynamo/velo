@@ -6,7 +6,7 @@ The mux is on by default, and most deployments change nothing. Keep the defaults
 
 ## The mux is on by default
 
-A `Velo` builder installs the mux with `MuxConfig::default()`. With no stream config, the mux is the node's only stream transport, and a peer that does not offer the mux cannot attach. A builder that calls `stream_config` or `stream_bind_addr` also installs a per-stream transport. On that node, an attach uses the mux only when both sides advertise `messenger-mux-v2`. Every other pair uses the per-stream path.
+A `Velo` builder installs the mux with `MuxConfig::default()`. With no stream config, the mux is the node's only stream transport, and a peer that does not offer the mux cannot attach. A builder that calls `stream_config` or `stream_bind_addr` also installs a per-stream transport. On that node, an attach uses the mux only when both sides advertise `messenger-mux-v2`. With no required route, other pairs use the per-stream path. An anchor that [requires a transport](../concepts/batched-streaming.md#choose-a-streams-transport) needs the mux at both ends.
 
 To turn the mux off without a code change, set `VELO_MESSENGER_MUX_DISABLE=1` and restart the process. Only `1`, `true`, `yes` and `on` (any case) count. Velo reads the variable once, when it builds the node. The variable wins over `enabled: true` set in code, so a benchmark that must measure the mux must not inherit it.
 
@@ -75,7 +75,7 @@ loop {
     for (sender, token) in forward_pass() {
         sender.send(token).await?;   // stage
     }
-    velo.flush_batch();              // one write per peer
+    velo.flush_batch();              // flush all routes and lanes
 }
 ```
 
@@ -100,9 +100,9 @@ The settings below are fields of `MuxConfig`. Always build it with `..Default::d
 | `max_batch_bytes` | 60 KiB | The configured cap on one batch. The eager budget and the 64 KiB coalescing threshold also clamp it. |
 | `initial_credit` | 32 | Data credit C per slot. Each slot buffer holds C+1 records. Zero is refused at build time. |
 | `slot_byte_budget` | 1 MiB | Bytes one slot can hold in flight, and the cap on its withheld queue. Zero means the default. |
-| `peer_byte_budget` | 8 MiB | Bytes all slots of one peer, on all its lanes, can hold in flight on the receive side. |
+| `peer_byte_budget` | 8 MiB | Bytes all slots of one peer can hold in flight on the receive side, across all routes and lanes. |
 | `credit_sweep_interval` | 200 ms | Period of the whole-table credit walk, the batcher eviction check, and the check that closes expired accept windows. An unclaimed bind is reclaimed up to one interval after its accept window closes. Zero is refused at build time. |
-| `drain_visit_floor` | 2 ms | Shortest gap between two doorbell visits to the same (peer, lane). Zero turns the floor off. Values above 1 hour are clamped. |
+| `drain_visit_floor` | 2 ms | Shortest gap between two doorbell visits to the same (peer, route, lane) slot table. Zero turns the floor off. Values above 1 hour are clamped. |
 | `batcher_idle_ttl` | 60 s | How long a batcher with no slots stays alive before eviction. |
 | `flush_policy` | `Auto` with `on_admission: true` | When a batcher writes. See [Select a flush policy](#select-a-flush-policy). |
 | `async_open_ack` | `false` | Whether a slot open returns before the transport admits its `OpenSlot`. |
@@ -134,7 +134,7 @@ Read [Stream saturation](../operations/saturation.md) before you change either b
 `credit_sweep_interval`, `drain_visit_floor` and `reply_linger` interact. Keep the defaults unless a measurement shows a reason.
 
 - The arrival path returns most credit on the next inbound batch. The periodic sweep is a backstop. A shorter sweep interval costs CPU in proportion to peers × slots and gains little.
-- `drain_visit_floor` limits contention on the ingress lock of each (peer, lane). Setting it to zero lets a fast consumer drive back-to-back walks under that lock.
+- `drain_visit_floor` limits contention on each slot table’s ingress lock. Setting it to zero lets a fast consumer drive back-to-back walks under that lock.
 - `reply_linger` lets credit replies share batches. The measurement used a 512-worker rig at 8,192-way concurrency. The 1 ms default cut the frontend's outbound batches by 4.3 to 5.9 times against zero. It also cut the frontend's total write time from 13.5–14.3 s to 2.8–3.9 s per run.
 
 If you set `reply_linger` to zero, each credit reply writes its own batch again. Do this only to compare against the earlier behavior.
