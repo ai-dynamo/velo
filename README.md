@@ -138,7 +138,7 @@ bash scripts/check-semver.sh
 bash scripts/build-book.sh                # needs mdbook, mdbook-mermaid, mdbook-linkcheck
 ```
 
-On Linux, choose one RDMA provider per process. Use [direct UCX](docs/src/guides/ucx-rdma.md) with `add_ucx_transport` or [NIXL](docs/src/guides/nixl-rdma.md) with `nixl_rdma()` and a separate messenger transport. The `nixl` feature uses a NIXL installation or Python wheel at runtime. The optional `scripts/build-nixl.sh` builds a host-only runtime with the UCX plugin. Enabling `ucx` excludes the NIXL loader, including in all-features builds.
+On Linux, choose one RDMA provider per process. Use [direct UCX](docs/src/guides/ucx-rdma.md) with `add_ucx_transport` or [NIXL](docs/src/guides/nixl-rdma.md) with `nixl_rdma()` and a separate messenger transport. To [pin devices per instance](docs/src/guides/nixl-rdma.md#pin-devices-per-instance), add `nixl_net_devices("mlx5_0:1")`. The `nixl` feature uses a NIXL installation or Python wheel at runtime. The optional `scripts/build-nixl.sh` builds a host-only runtime with the UCX plugin. Enabling `ucx` excludes the NIXL loader, including in all-features builds.
 
 The `zmq` feature needs `cmake`. The `ucx` feature needs the `libibverbs-dev` and `librdmacm-dev` headers. See [Testing](docs/src/development/testing.md).
 

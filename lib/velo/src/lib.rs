@@ -341,6 +341,8 @@ pub struct VeloBuilder {
     ucx_transport: Option<Arc<crate::transports::ucx::UcxTransport>>,
     #[cfg(all(target_os = "linux", feature = "nixl"))]
     nixl_rdma: bool,
+    #[cfg(all(target_os = "linux", feature = "nixl"))]
+    nixl_net_devices: Option<String>,
     #[cfg(velo_rdma)]
     rdma_config: Option<crate::rendezvous::rdma::RdmaConfig>,
     #[cfg(velo_rdma)]
@@ -379,6 +381,8 @@ impl VeloBuilder {
             ucx_transport: None,
             #[cfg(all(target_os = "linux", feature = "nixl"))]
             nixl_rdma: false,
+            #[cfg(all(target_os = "linux", feature = "nixl"))]
+            nixl_net_devices: None,
             #[cfg(velo_rdma)]
             rdma_config: None,
             #[cfg(velo_rdma)]
@@ -441,6 +445,7 @@ impl VeloBuilder {
     /// A named send stays on its named transport. Only unnamed reads can use NIXL.
     /// Build without the `ucx` feature. Otherwise `build` fails before starting
     /// any transport, since the UCX transport already links its own UCX.
+    /// Use [`nixl_net_devices`](Self::nixl_net_devices) to pin RDMA devices per instance.
     ///
     /// The first arena registration loads `libnixl_capi.so` from `NIXL_PREFIX`,
     /// an active Python wheel or the system loader. A failed registration
@@ -449,6 +454,19 @@ impl VeloBuilder {
     #[cfg(all(target_os = "linux", feature = "nixl"))]
     pub fn nixl_rdma(mut self) -> Self {
         self.nixl_rdma = true;
+        self
+    }
+
+    /// Pin NIXL reads to the listed RDMA devices for this instance.
+    ///
+    /// Pass comma-separated names such as `mlx5_0,mlx5_1:1`. NIXL 1.6 uses
+    /// port 1 on each device. [`build`](Self::build) rejects other ports.
+    /// Pass `"all"` to let UCX choose. A process-wide `UCX_NET_DEVICES`
+    /// takes precedence. Without [`nixl_rdma`](Self::nixl_rdma), Velo
+    /// ignores this setting.
+    #[cfg(all(target_os = "linux", feature = "nixl"))]
+    pub fn nixl_net_devices(mut self, devices: impl Into<String>) -> Self {
+        self.nixl_net_devices = Some(devices.into());
         self
     }
 
@@ -761,6 +779,14 @@ impl VeloBuilder {
         // nothing running.
         #[cfg(velo_rdma)]
         let bounce = crate::rendezvous::rdma::BounceConfig::from_settings(self.rdma_bounce)?;
+        // NIXL's device_list overrides UCX_NET_DEVICES. Leave it out when
+        // the environment sets the devices, as the direct UCX builder does.
+        #[cfg(all(velo_rdma, not(feature = "ucx")))]
+        let nixl_devices = crate::rendezvous::rdma::nixl::device_list(
+            self.nixl_net_devices
+                .as_deref()
+                .filter(|_| self.nixl_rdma && std::env::var_os("UCX_NET_DEVICES").is_none()),
+        )?;
         let mode = if self.mux_only {
             StreamMode::MuxOnly
         } else if self.stream_config.is_some() {
@@ -853,9 +879,9 @@ impl VeloBuilder {
         // The transports are live now. An independent provider advertises
         // its incarnation only after its arena has registered.
         #[cfg(all(velo_rdma, not(feature = "ucx")))]
-        let nixl = self
-            .nixl_rdma
-            .then(|| crate::rendezvous::rdma::nixl::NixlBackend::new(messenger.instance_id()));
+        let nixl = self.nixl_rdma.then(|| {
+            crate::rendezvous::rdma::nixl::NixlBackend::new(messenger.instance_id(), nixl_devices)
+        });
         #[cfg(velo_rdma)]
         let rdma = {
             use crate::rendezvous::rdma::{RdmaBackend, RdmaRegistry};
