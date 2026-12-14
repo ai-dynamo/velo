@@ -4,6 +4,8 @@ Rendezvous moves a large payload by handle. One worker (the *owner*) stages the 
 
 The bytes move on one of two paths. The **chunked path** works everywhere and pulls the payload in 512 KiB messages. The **RDMA path** lets the consumer's NIC read the owner's memory with one UCX `ucp_get_nbx` call. The owner decides the path for each transfer, and a caller writes the same code for both.
 
+In velo 0.23 the RDMA path is off, and every transfer takes the chunked path. See [No rendezvous RDMA in velo 0.23](../appendix/limitations.md#no-rendezvous-rdma-in-velo-023).
+
 The RDMA path needs the `ucx` feature on Linux. See [Run rendezvous over RDMA](../guides/ucx-rdma.md) for the build and the runtime setup. See [RDMA performance](../operations/rdma-performance.md) for measured numbers, and [RDMA design](../development/rdma-design.md) for why the design has this shape.
 
 ## The handle API
@@ -386,7 +388,7 @@ See [Shutdown and drain](shutdown.md) for the messenger half.
 | `DEFAULT_CHUNK_SIZE` | constant | 512 KiB | Chunk size of the chunked path. |
 | `staged_payload_max` | `VeloBuilder` | `None` | The largest payload this node takes from a peer by rendezvous. Checked before anything of its size is allocated. |
 | `rdma_min_bytes` | `RdmaRendezvousConfig` | 64 KiB | Pinned slots below this answer chunked. |
-| `enabled` | `RdmaRendezvousConfig` | `true` | The kill switch. |
+| `enabled` | `RdmaRendezvousConfig` | `true` | The kill switch. `VeloBuilder::build` forces it off in velo 0.23. |
 | `lease_timeout` | `RdmaRendezvousConfig` | 30 s | RDMA lease deadline. Clamped to at least 1 ms. |
 | `initial_arena_bytes` | `RdmaPoolConfig` | 64 MiB | First pooled arena. |
 | `max_arena_bytes` | `RdmaPoolConfig` | 1 GiB | Largest pooled arena. |
@@ -406,7 +408,7 @@ The defaults keep the order `rdma_min_bytes <= DEFAULT_THRESHOLD < DEFAULT_CHUNK
 
 ### The kill switch
 
-`VELO_RDMA_RENDEZVOUS_DISABLE=1` forces `RdmaRendezvousConfig::enabled` off. Velo reads it once, in `VeloBuilder::build`, so one process cannot answer half its acquires one way and half the other. Only `1`, `true`, `yes`, and `on` (any case) count. Any other value leaves the path on. A switch that fires on a typo silently costs performance, but a missed typo shows in the metric.
+In velo 0.23, `VeloBuilder::build` sets `RdmaRendezvousConfig::enabled` to `false`, whatever the config says. No config field or environment variable turns it on. See [No rendezvous RDMA in velo 0.23](../appendix/limitations.md#no-rendezvous-rdma-in-velo-023).
 
 The switch acts on both roles. An owner with it on never answers `Rdma` and stages new pooled slots in plain memory. A consumer with it on never sends an offer. Either side alone turns the path off, so a rollback works one node at a time. Pinned slots keep answering the chunked path, so no staged data becomes unreachable.
 

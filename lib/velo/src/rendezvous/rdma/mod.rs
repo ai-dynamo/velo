@@ -98,9 +98,9 @@ pub struct RdmaRendezvousConfig {
     /// take the path out, which is what makes a rollout reversible one node at
     /// a time.
     ///
-    /// `VELO_RDMA_RENDEZVOUS_DISABLE=1` in the environment forces this off at
-    /// `VeloBuilder::build`, whatever the config says — production rollback
-    /// without a rebuild, which is the reason D6 asked for it.
+    /// On the 0.23 line `VeloBuilder::build` forces this off, whatever the
+    /// config says: an RDMA read that outlives its lease can return another
+    /// payload's bytes. RDMA reads return in 0.24.
     ///
     /// Switching it off changes *how* data moves and never *whether* it does:
     /// pinned slots keep answering the chunked path, so nothing staged before
