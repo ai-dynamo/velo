@@ -388,3 +388,42 @@ async fn an_old_peer_is_warned_about_once() {
 
     close(&[&local, &other]).await;
 }
+
+/// A backend that goes away counts its peers out of `velo_wire_peers`.
+///
+/// Nothing unregisters the peers left at shutdown, and the gauge can outlive
+/// the node: two nodes can share one `VeloMetrics`, and a process can build
+/// a new `Velo` on the old registry. Without the count-out, the gauge keeps
+/// peers no node holds.
+#[tokio::test]
+async fn a_dropped_node_counts_its_peers_out() {
+    let registry = prometheus::Registry::new();
+    let metrics = Arc::new(crate::observability::VeloMetrics::register(&registry).unwrap());
+    let build = || {
+        Velo::builder()
+            .metrics(Arc::clone(&metrics))
+            .add_transport(crate::learned_peer_tests::tcp_transport())
+            .build()
+    };
+    let leaving = build().await.unwrap();
+    let staying = build().await.unwrap();
+    let peer = node(None, false).await;
+    leaving.register_peer(peer.peer_info()).unwrap();
+    staying.register_peer(peer.peer_info()).unwrap();
+    let wire = WIRE.to_string();
+    assert_eq!(wire_peers(&registry, &wire), 2.0);
+
+    close(&[&leaving]).await;
+    drop(leaving);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while wire_peers(&registry, &wire) != 1.0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        wire_peers(&registry, &wire),
+        1.0,
+        "the dropped node's peer is still counted"
+    );
+
+    close(&[&staying, &peer]).await;
+}

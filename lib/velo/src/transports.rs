@@ -268,6 +268,18 @@ fn stop_transports(
     failure.map_or(Ok(()), Err)
 }
 
+impl Drop for VeloBackend {
+    fn drop(&mut self) {
+        // Nothing unregisters the peers left at shutdown, and the gauge can
+        // outlive this backend in a shared registry.
+        if let Some(metrics) = self.observability.as_ref() {
+            for entry in self.peer_wires.iter() {
+                metrics.remove_wire_peer(&entry.value().label());
+            }
+        }
+    }
+}
+
 impl Drop for StartupTransports {
     fn drop(&mut self) {
         let _ = self.stop();
