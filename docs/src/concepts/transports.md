@@ -58,6 +58,10 @@ Two calls let a caller check an edge before it sends:
 - `Velo::route_capacity(instance, route)` returns the largest frame that this node's transport says it carries to the peer, or `None` when the transport cannot say. It is this node's outbound limit on that route, not the limit at the peer's end. A unary reply is one frame and is never staged, so the peer's own limit on the same transport bounds the reply. A reply over that limit fails the call ([Replies follow the request](#replies-follow-the-request)).
 - `Velo::probe_peer(instance, route, timeout)` runs the transport's health check for the peer. A route that cannot be used for the peer fails with `PeerProbeError::Choice` before any probe runs, also for an instance that is not registered. A probe that fails gives `PeerProbeError::Health`.
 
+### Choose the transport for a stream
+
+The consumer can set `streaming::AnchorConfig::route` to a `TransportRoute` from its own node. A remote single-producer stream then requires that transport in both directions, including credit, cancel, stop and staged fetches. A missing route fails the open or ends the stream. With `None`, each side sends on its primary. See [Choose a stream's transport](batched-streaming.md#choose-a-streams-transport) for an example and the rules for older peers.
+
 ### Replies follow the request
 
 A reply goes back over the transport its request came in on: `Response`, `Ack`, and `Nack`, also the error replies of a failed or unknown handler. This holds for requests that name no transport too. Two nodes that added their transports in different orders therefore still keep each edge on one transport: the caller's primary carries the requests and the replies. Before velo 0.23.0, a reply went over the responder's own primary, so in that case requests and replies used different transports. The test `replies_follow_the_request_when_the_ends_disagree_on_the_primary` in `lib/velo/tests/transport_choice.rs` pins this.

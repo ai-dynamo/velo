@@ -333,7 +333,7 @@ fn a_reused_buffer_starts_a_clean_batch() {
         encoder.push_data(slot(), 0, b"stale").expect("push");
     });
 
-    let mut encoder = BatchEncoder::with_buffer(first, 2, 2, LaneIndex::ZERO);
+    let mut encoder = BatchEncoder::with_buffer(first, 2, 2, LaneIndex::ZERO, false);
     assert!(encoder.is_empty());
     assert_eq!(encoder.encoded_len(), BATCH_HEADER_LEN);
     encoder.push_heartbeat(slot(), 0).expect("push");
@@ -461,7 +461,7 @@ fn decodable_record_type_has_in_range_unique_count_index() {
 #[test]
 fn a_short_header_never_decodes() {
     let mut buf = BytesMut::new();
-    BatchHeader::new(1, 1, LaneIndex::ZERO).encode_into(&mut buf);
+    BatchHeader::new(1, 1, LaneIndex::ZERO, false).encode_into(&mut buf);
 
     for len in 0..BATCH_HEADER_LEN {
         assert_eq!(

@@ -237,10 +237,7 @@ async fn a_credit_reply_moves_under_manual() {
 
     harness
         .handle
-        .reply(&[super::super::ReplyRecord::CreditUpdate {
-            slot: peer_slot,
-            delta: 32,
-        }]);
+        .reply(&[super::super::ReplyRecord::credit(peer_slot, 32, 1)]);
     harness.await_staged(1).await;
     assert_nothing_written(&harness).await;
 
@@ -283,10 +280,7 @@ async fn a_credit_reply_moves_under_manual_behind_a_staged_record() {
     let peer_slot = SlotId::new(7, 0).expect("index fits u24");
     harness
         .handle
-        .reply(&[super::super::ReplyRecord::CreditUpdate {
-            slot: peer_slot,
-            delta: 32,
-        }]);
+        .reply(&[super::super::ReplyRecord::credit(peer_slot, 32, 1)]);
 
     let batch = tokio::time::timeout(RECV_TIMEOUT, harness.next_batch())
         .await

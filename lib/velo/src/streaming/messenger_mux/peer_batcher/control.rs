@@ -81,6 +81,8 @@ pub(super) struct OwnedControl {
 pub(super) struct PeerControl {
     /// Credit to advertise.
     pub(super) credit: u32,
+    /// Which open earned this credit. Never sent on the wire.
+    pub(super) credit_open: u64,
     /// A close to send.
     pub(super) close: Option<CloseReason>,
 }
@@ -592,9 +594,16 @@ impl ControlInbox {
                             .entry((slot.raw(), session_id))
                             .or_default() |= cancel;
                     }
-                    ReplyRecord::CreditUpdate { slot, delta } => {
-                        let entry = state.entry_peer(slot);
-                        entry.credit = entry.credit.saturating_add(delta);
+                    ReplyRecord::CreditUpdate(grant) => {
+                        let entry = state.entry_peer(grant.slot);
+                        // A sweep and the arrival path can post out of order.
+                        // Never carry a grant across reuse of the whole slot id.
+                        if grant.open_order > entry.credit_open {
+                            entry.credit_open = grant.open_order;
+                            entry.credit = grant.delta;
+                        } else if grant.open_order == entry.credit_open {
+                            entry.credit = entry.credit.saturating_add(grant.delta);
+                        }
                     }
                     ReplyRecord::CloseSlot { slot, reason } => {
                         state.entry_peer(slot).close.get_or_insert(reason);
@@ -758,6 +767,22 @@ mod tests {
         assert!(inbox.take().is_none(), "the drain leaves nothing behind");
     }
 
+    /// A peer can open a new stream under a whole slot id that a grant we
+    /// have not flushed still names: an older build restarts a new batcher
+    /// at slot zero. The new stream's window must start with its own credit.
+    #[test]
+    fn a_fresh_session_does_not_inherit_queued_credit() {
+        let inbox = ControlInbox::default();
+        let id = slot(0, 0);
+        inbox.reply(&[ReplyRecord::credit(id, 4, 12)]);
+        inbox.reply(&[ReplyRecord::credit(id, 2, 13)]);
+        // A delayed sweep for the old slot must not take it back.
+        inbox.reply(&[ReplyRecord::credit(id, 1, 12)]);
+        let drained = inbox.take().unwrap();
+        let grant = drained.peers[&id.raw()];
+        assert_eq!((grant.credit_open, grant.credit), (13, 2));
+    }
+
     /// Credit is a wire `u32`, so coalescing more than it can represent must
     /// preserve the largest valid window rather than wrap to a small grant.
     /// Pin both directions: `mine` is credit the peer grants our slot, while
@@ -771,14 +796,8 @@ mod tests {
         inbox.grant(owned, u32::MAX - 1);
         inbox.grant(owned, 2);
         assert!(inbox.reply(&[
-            ReplyRecord::CreditUpdate {
-                slot: peer,
-                delta: u32::MAX - 1,
-            },
-            ReplyRecord::CreditUpdate {
-                slot: peer,
-                delta: 2,
-            },
+            ReplyRecord::credit(peer, u32::MAX - 1, 1),
+            ReplyRecord::credit(peer, 2, 1),
         ]));
 
         let drained = inbox.take().expect("credit is pending");
@@ -939,10 +958,7 @@ mod tests {
     fn replies_for_held_slots_are_never_refused() {
         let inbox = ControlInbox::default();
         for index in 0..(OLD_CAP + 5_904) {
-            inbox.reply(&[ReplyRecord::CreditUpdate {
-                slot: slot(index, 0),
-                delta: 1,
-            }]);
+            inbox.reply(&[ReplyRecord::credit(slot(index, 0), 1, 1)]);
         }
         assert_eq!(inbox.refused(), 0);
         assert_eq!(inbox.pending_len(), (OLD_CAP + 5_904) as usize);
@@ -970,10 +986,7 @@ mod tests {
         let inbox = ControlInbox::default();
         let index = 0;
         for generation in 0..=u8::MAX {
-            inbox.reply(&[ReplyRecord::CreditUpdate {
-                slot: slot(index, generation),
-                delta: 1,
-            }]);
+            inbox.reply(&[ReplyRecord::credit(slot(index, generation), 1, 1)]);
         }
         assert_eq!(
             inbox.refused(),
@@ -1220,7 +1233,7 @@ mod tests {
         );
 
         assert!(
-            !inbox.reply(&[ReplyRecord::CreditUpdate { slot: id, delta: 1 }]),
+            !inbox.reply(&[ReplyRecord::credit(id, 1, 1)]),
             "after the last read, a reply is refused so its writer re-resolves"
         );
         assert!(inbox.take().is_none(), "and nothing was queued by it");

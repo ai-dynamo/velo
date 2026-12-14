@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The egress batcher — one task, one (peer, lane), every stream on it.
+//! The egress batcher — one task, one (peer, route, lane), every stream on it.
 //!
 //! A node talking to Y peers over one lane each holds Y of these however many
 //! streams it holds,
@@ -75,13 +75,14 @@ use tokio_util::sync::CancellationToken;
 use self::control::{ControlInbox, DrainedControl, OwnedControl, PeerControl};
 use self::flush_gate::{FlushContext, FlushGate};
 pub(crate) use self::slot_stream::AllocError;
+pub(crate) use self::slot_stream::SlotGenerations;
 use self::slot_stream::{EgressSlots, SlotItem, SlotStream};
 #[cfg(test)]
 use self::test_hooks::TestHooks;
 use self::writer::BatchWriter;
 use super::protocol::{
-    BATCH_HEADER_LEN, BatchEncoder, CloseReason, EncodeError, RecordType, SlotId,
-    record_encoded_len,
+    BATCH_HEADER_LEN, BatchEncoder, CloseReason, EncodeError, LIFECYCLE_BODY_LEN, OPEN_BODY_LEN,
+    RecordType, SlotId, record_encoded_len,
 };
 use super::{MuxConfig, PeerLane};
 use crate::messenger::Messenger;
@@ -93,7 +94,7 @@ use crate::transports::AdmissionState;
 
 /// The batcher registry, keyed by the batching key from
 /// `docs/src/concepts/batched-streaming.md` § "Why bucketing by destination is free",
-/// one batcher per (peer, lane). Slot ids are unique only within one batcher.
+/// one batcher per (peer, route, lane). Slot ids are unique only within one batcher.
 pub(crate) type BatcherMap = DashMap<PeerLane, Arc<BatcherHandle>>;
 
 /// Attach requests queued for a batcher.
@@ -149,11 +150,30 @@ pub(crate) enum ReplyRecord {
         cancel: bool,
     },
     /// Additional data credit for the peer's slot.
-    CreditUpdate { slot: SlotId, delta: u32 },
+    CreditUpdate(CreditGrant),
     /// Tell the peer to abandon a slot the ingress holds and is closing.
     CloseSlot { slot: SlotId, reason: CloseReason },
     /// Tell the peer to abandon an `OpenSlot` the ingress never admitted.
     RejectSlot { slot: SlotId, reason: CloseReason },
+}
+
+/// The open order stays local. A failed write can end only the
+/// stream that earned the grant, even if the slot id is in use again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CreditGrant {
+    pub(super) slot: SlotId,
+    pub(super) delta: u32,
+    pub(super) open_order: u64,
+}
+
+impl ReplyRecord {
+    pub(super) fn credit(slot: SlotId, delta: u32, open_order: u64) -> Self {
+        Self::CreditUpdate(CreditGrant {
+            slot,
+            delta,
+            open_order,
+        })
+    }
 }
 
 /// Why an `OpenSlot` command was refused.
@@ -293,13 +313,16 @@ pub(crate) struct BatcherContext {
     pub(crate) epochs: Arc<AtomicU64>,
     pub(crate) batchers: Arc<BatcherMap>,
     pub(crate) ingress: Arc<super::ingress::IngressRegistry>,
+    /// The slot generations of this batcher's (peer, route, lane), shared
+    /// with every batcher that served it before.
+    pub(crate) generations: Arc<SlotGenerations>,
     /// A barrier in the run loop, installed only by the tests that need to stop
     /// it mid-wake. See [`test_hooks`].
     #[cfg(test)]
     pub(crate) hooks: Option<Arc<TestHooks>>,
 }
 
-/// Spawn the batcher for one (peer, lane) and return its registry handle.
+/// Spawn the batcher for one (peer, route, lane) and return its registry handle.
 pub(crate) fn spawn(key: PeerLane, ctx: BatcherContext) -> Arc<BatcherHandle> {
     let (opens, open_rx) = flume::bounded(OPEN_QUEUE_DEPTH);
     let control = Arc::new(ControlInbox::new(ctx.metrics.clone()));
@@ -345,7 +368,7 @@ pub(crate) fn spawn(key: PeerLane, ctx: BatcherContext) -> Arc<BatcherHandle> {
         control,
         gate,
         writer,
-        slots: EgressSlots::default(),
+        slots: EgressSlots::new(ctx.generations),
         streams: SelectAll::new(),
         stopping: false,
         teardown_complete: false,
@@ -405,7 +428,7 @@ enum FenceSkip {
 
 struct Batcher {
     tasks: crate::streaming::tasks::StreamTasks,
-    /// The (peer, lane) this batcher serves, and its key in the registry.
+    /// The (peer, route, lane) this batcher serves, and its key in the registry.
     key: PeerLane,
     metrics: Option<MuxMetricsHandle>,
     handle: Arc<BatcherHandle>,
@@ -435,7 +458,7 @@ struct Batcher {
     /// write the open batch holds the only copy of that credit. This is that
     /// copy, kept so a batch thrown away rather than written can hand it back
     /// — see [`Batcher::repost_staged_credit`].
-    staged_credit: Vec<(SlotId, u32)>,
+    staged_credit: Vec<CreditGrant>,
     /// One guard per stream whose terminal is in the batch the writer has
     /// open. The stream retires as sent once that batch is admitted; a batch
     /// thrown away instead (epoch death, teardown, a dropped task) drops the
@@ -654,7 +677,7 @@ impl Batcher {
     /// a singleton's resolution carries the `SlotId` it was sent under, and a
     /// close-then-reopen recycles that dense index under a new generation while
     /// the resolution is still in flight. Acting on a stale failure would fail
-    /// the epoch — every live slot on the (peer, lane) — over a stream that ended
+    /// the epoch — every live slot on the (peer, route, lane) — over a stream that ended
     /// cleanly before the answer arrived.
     async fn on_owned_control(&mut self, slot: SlotId, entry: OwnedControl) {
         if self.slots.get_mut_checked(slot).is_none() {
@@ -779,6 +802,15 @@ impl Batcher {
         session_id: u64,
         ack: oneshot::Sender<Result<(), OpenRejected>>,
     ) {
+        // A manual or lingering batch may have no room for this open.
+        if !self.fits(record_encoded_len(OPEN_BODY_LEN).unwrap(), 1) {
+            self.flush().await;
+            // The cut can kill this epoch, just as in `open_detached`.
+            if self.slots.get_mut_checked(id).is_none() {
+                let _ = ack.send(Ok(()));
+                return;
+            }
+        }
         let seq = self.open_seq(id);
         self.ensure_batch();
         if let Some(encoder) = self.writer.encoder() {
@@ -1001,7 +1033,11 @@ impl Batcher {
             // Recorded after the await, so a `push_reply` that had to flush
             // the previous batch first attributes this credit to the batch it
             // actually landed in rather than to the one already gone.
-            self.staged_credit.push((slot, entry.credit));
+            self.staged_credit.push(CreditGrant {
+                slot,
+                delta: entry.credit,
+                open_order: entry.credit_open,
+            });
         }
         if let Some(reason) = entry.close {
             self.push_reply(RecordType::CloseSlot, |encoder| {
@@ -1018,7 +1054,12 @@ impl Batcher {
         kind: RecordType,
         write: impl FnOnce(&mut BatchEncoder) -> Result<(), EncodeError>,
     ) -> bool {
-        let needed = record_encoded_len(4).unwrap_or(usize::MAX);
+        let body = match kind {
+            RecordType::LifecycleSlot => LIFECYCLE_BODY_LEN,
+            RecordType::CloseSlot => 1,
+            _ => 4, // CreditUpdate
+        };
+        let needed = record_encoded_len(body).unwrap_or(usize::MAX);
         self.ensure_batch();
         if !self.fits(needed, 1) {
             self.flush().await;
@@ -1098,8 +1139,15 @@ impl Batcher {
         // purpose: a re-post would be refused too, a retry and not a recovery.
         // `epoch_death` therefore finds nothing to hand back on this path, and
         // everything to hand back on its other two.
-        self.staged_credit.clear();
         let flushed = self.writer.flush().await;
+        if let Err(writer::FlushFailed(error)) = &flushed
+            && self.key.origin().is_some()
+            && !self.staged_credit.is_empty()
+        {
+            self.ingress
+                .fail_credit(self.key, &self.staged_credit, error, self.metrics.as_ref());
+        }
+        self.staged_credit.clear();
         // Admitted: the terminals in this batch have left behind every record
         // before them. Drained in place, so the vector keeps its capacity.
         // Refused: `epoch_death` below drops the guards, as discarded.
@@ -1165,9 +1213,10 @@ impl Batcher {
     /// Fail every live slot and move to a fresh epoch.
     ///
     /// Slots do not survive an epoch. That is what makes "exactly one failure
-    /// per live slot" provable, and it is why generations only have to be unique
-    /// within an epoch. Dropping the `SelectAll` drops every slot's
-    /// `flume::Receiver`, which is the death signal a producer sees.
+    /// per live slot" provable. Generations do survive it, and the batcher too
+    /// (see [`SlotGenerations`]): the peer's replies name our slots with no
+    /// epoch. Dropping the `SelectAll` drops every slot's `flume::Receiver`,
+    /// which is the death signal a producer sees.
     fn epoch_death(&mut self) {
         // The staged batch dies with the epoch, and the terminals in it with
         // it: their streams retire as discarded.
@@ -1206,23 +1255,34 @@ impl Batcher {
     /// One attempt, not `send_replies`' loop: that loop terminates because it
     /// can spawn a batcher, and this side can only read the registry.
     ///
-    /// Safe to take the inbox lock here: all three callers reach this with the
-    /// drained control already released, never mid-`mutate`.
+    /// Only the credit whose stream still holds its slot goes back. The rest
+    /// is owed to nobody, and its slot id may name a new stream by now (see
+    /// `IngressRegistry::retain_live_credit`). That credit is counted neither
+    /// reposted nor lost.
+    ///
+    /// Safe to take the ingress and inbox locks here, one after the other:
+    /// all three callers reach this with the drained control already
+    /// released, never mid-`mutate`.
     fn repost_staged_credit(&mut self) {
         if self.staged_credit.is_empty() {
             return;
         }
-        let staged = std::mem::take(&mut self.staged_credit);
-        let replies: Vec<ReplyRecord> = staged
+        let mut staged = std::mem::take(&mut self.staged_credit);
+        self.ingress.retain_live_credit(self.key, &mut staged);
+        if staged.is_empty() {
+            return;
+        }
+        let replies: Vec<_> = staged
             .iter()
-            .map(|&(slot, delta)| ReplyRecord::CreditUpdate { slot, delta })
+            .copied()
+            .map(ReplyRecord::CreditUpdate)
             .collect();
         let recovered = self.control.reply(&replies)
             || self
                 .replacement()
                 .is_some_and(|handle| handle.reply(&replies));
         if let Some(metrics) = &self.metrics {
-            for (_, delta) in staged {
+            for CreditGrant { delta, .. } in staged {
                 if recovered {
                     metrics.credit_reposted(delta);
                 } else {

@@ -109,13 +109,12 @@ impl AmSendBuilder {
         self
     }
 
-    /// Send on transport lane `lane` instead of lane 0.
-    ///
-    /// Frames on one lane to one peer arrive in order; nothing is ordered
-    /// across lanes. Crate-private because only the stream mux, which keeps
-    /// each stream on one lane, may give up per-peer order.
-    pub(crate) fn lane(mut self, lane: u16) -> Self {
-        self.inner = self.inner.lane(lane);
+    /// The mux has already resolved this node's route. Set it with the
+    /// lane in one pass. Only the mux can give up order across lanes,
+    /// because it keeps each stream on one lane.
+    pub(crate) fn stream_lane(mut self, lane: u16, route: Route) -> Self {
+        self.inner.lane = lane;
+        self.inner.route = route;
         self
     }
 
@@ -762,12 +761,6 @@ impl MessageBuilder {
         self
     }
 
-    /// Send on transport lane `lane`. See [`AmSendBuilder::lane`].
-    pub(crate) fn lane(mut self, lane: u16) -> Self {
-        self.lane = lane;
-        self
-    }
-
     /// Send over this node's transport `key`. See [`UnaryBuilder::transport`].
     pub fn transport(mut self, key: TransportKey) -> Self {
         let backend = &self.client.backend;
@@ -843,15 +836,6 @@ impl MessageBuilder {
                 "Target not set. Call .instance() or .worker() before sending"
             ))),
         }
-    }
-
-    fn create_metadata(&self, response_id: ResponseId, message_type: MsgType) -> MessageMetadata {
-        build_metadata(
-            response_id,
-            self.handler.clone(),
-            self.headers.clone(),
-            message_type,
-        )
     }
 
     /// Acquire a response slot per the builder's capacity policy.
@@ -937,7 +921,8 @@ impl MessageBuilder {
                 if let Some(metrics) = self.client.observability.as_ref() {
                     metrics.record_client_resolution(ClientResolution::DirectSuccess);
                 }
-                let metadata = self.create_metadata(response_id, message_type);
+                let metadata =
+                    build_metadata(response_id, self.handler, self.headers, message_type);
                 let message = ActiveMessage {
                     metadata,
                     payload: self.payload.unwrap_or_default(),

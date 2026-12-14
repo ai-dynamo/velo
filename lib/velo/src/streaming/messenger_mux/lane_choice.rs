@@ -5,7 +5,7 @@
 //!
 //! The consumer chooses, once, when it binds the slot: on attach, or when it
 //! pre-binds and mints a ticket. The sender then opens on that lane, clamped
-//! to the lanes it keeps itself.
+//! to the lanes it keeps itself. Each route counts its own load.
 //!
 //! - With a key from the caller, the lane is `stable_hash(key) % lanes`, so
 //!   one key gives one lane index on every node with the same lane count, in
@@ -43,8 +43,11 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::streaming::transport::ItemLimit;
+use crate::transports::{LookupFor, PeerKey, choice::Route};
+use crate::{AttachError, TransportChoiceError, TransportRoute};
 use dashmap::DashMap;
-use velo_ext::WorkerId;
+use velo_ext::{TransportKey, TransportOrigin, WorkerId};
 
 use super::lane::{LaneIndex, MAX_LANES, PeerLane, mux_lanes};
 use super::{MessengerMuxTransport, MuxCore};
@@ -93,6 +96,8 @@ fn least_loaded(lanes: NonZeroU16, load: impl Fn(LaneIndex) -> usize) -> LaneInd
 pub(crate) struct LaneReservation {
     lane: LaneIndex,
     count: Arc<AtomicUsize>,
+    /// An open must arrive on the transport that the anchor required.
+    pub(super) route: Option<TransportOrigin>,
 }
 
 impl LaneReservation {
@@ -109,7 +114,11 @@ impl LaneReservation {
 
     pub(crate) fn take(lane: LaneIndex, count: Arc<AtomicUsize>) -> Self {
         count.fetch_add(1, Ordering::Relaxed);
-        Self { lane, count }
+        Self {
+            lane,
+            count,
+            route: None,
+        }
     }
 }
 
@@ -135,10 +144,10 @@ impl LaneCounts {
     }
 }
 
-/// A count per (peer, lane), shared with the reservations taken on it.
+/// One route's count per (peer, lane), shared with the reservations taken on it.
 ///
 /// Grows with distinct (peer, lane)s and is never pruned, like the ingress
-/// registry's own per-(peer, lane) state: a reservation holds its counter, so
+/// registry's own tables. A reservation holds its counter, so
 /// removing an entry while one is out would split the count in two.
 #[derive(Default)]
 pub(crate) struct PeerLaneCounts(DashMap<PeerLane, Arc<AtomicUsize>>);
@@ -271,33 +280,55 @@ impl MessengerMuxTransport {
     /// `None` for a pre-bind, whose sender is not known yet. `key` is the
     /// caller's lane key; the module docs say how each case is placed.
     ///
-    /// The lane count is the mux lanes of the transport to `peer`, or for a
-    /// pre-bind the most any transport here keeps. With one lane every stream
+    /// A named route supplies its own lane count. Otherwise use the
+    /// primary to `peer`, or the largest count here for a pre-bind.
+    /// With one lane every stream
     /// is on lane 0, which keeps a default deployment's attach answers and
     /// tickets the same bytes as before lanes: a ticket naming another lane
     /// cannot be read by a worker built before lanes.
     ///
     /// The returned reservation goes to [`Self::bind_on_lane`]; dropping it
     /// gives the count back.
-    pub(crate) fn choose_lane(&self, peer: Option<WorkerId>, key: Option<u64>) -> LaneReservation {
-        let lanes = peer.map_or_else(
-            || self.core.local_lanes(),
-            |peer| self.core.transport_lanes(peer),
-        );
-        let ingress = &self.core.ingress;
-        self.core
-            .lane_load
-            .reserve(peer, key, lanes, |peer, lane| match peer {
-                Some(peer) => ingress.live_count(PeerLane::new(peer, lane)),
-                None => ingress.live_on_lane(lane),
-            })
+    pub(crate) fn choose_lane(
+        &self,
+        peer: Option<WorkerId>,
+        key: Option<u64>,
+        route: Option<TransportRoute>,
+    ) -> Result<(LaneReservation, TransportKey), TransportChoiceError> {
+        let (lanes, transport, placement) = if let Some(route) = route {
+            let backend = self.core.messenger.backend();
+            backend.named_route(route)?;
+            let placement = self.core.ingress.placement(Some(route.origin));
+            let target = peer
+                .and_then(|p| backend.try_translate_worker_id(p).ok())
+                .unwrap_or_else(|| backend.instance_id());
+            let key = placement.ticket_key.get_or_init(|| {
+                crate::streaming::negotiation::mux_key(&backend.transport_key(route.origin))
+            });
+            (
+                backend.lanes_on(target, route.origin),
+                key.clone(),
+                placement,
+            )
+        } else {
+            let lanes = peer.map_or_else(
+                || self.core.local_lanes(),
+                |peer| self.core.transport_lanes(peer),
+            );
+            (lanes, self.key.clone(), self.core.ingress.placement(None))
+        };
+        let mut reservation = placement
+            .binds
+            .reserve(peer, key, lanes, |peer, lane| placement.live(peer, lane));
+        reservation.route = route.map(|r| r.origin);
+        Ok((reservation, transport))
     }
 
     /// Binds on `lane` not yet claimed, released or expired: from `peer`'s
     /// attaches, or with `None` from pre-binds.
     #[cfg(all(test, feature = "quic"))]
     pub(crate) fn pending_binds_on(&self, peer: Option<WorkerId>, lane: LaneIndex) -> usize {
-        self.core.lane_load.pending(peer, lane)
+        self.core.ingress.placement(None).binds.pending(peer, lane)
     }
 
     /// Close the accept window on every bind as if it had run out.
@@ -310,18 +341,35 @@ impl MessengerMuxTransport {
         );
     }
 
-    /// The (peer, lane) a stream that `peer` placed on `lane` is sent on from
-    /// this node.
+    /// Resolve the route and lane for a stream that `peer` placed on `lane`.
     ///
     /// `lane` modulo the lanes this node's transport keeps to `peer`. The peer
     /// chose the lane from its own transport's count, which may be larger;
     /// any lane is correct for any stream, because every node takes batches on
     /// every lane and replies on the lane a batch arrived on.
-    pub(crate) fn sender_lane(&self, peer: WorkerId, lane: u16) -> PeerLane {
-        PeerLane::new(
-            peer,
-            LaneIndex::clamped(lane, self.core.transport_lanes(peer)),
-        )
+    pub(crate) async fn sender_lane(
+        &self,
+        peer: WorkerId,
+        lane: u16,
+        transport: Option<&str>,
+    ) -> Result<(PeerLane, Option<ItemLimit>), AttachError> {
+        let Some(transport) = transport else {
+            let lane = LaneIndex::clamped(lane, self.core.transport_lanes(peer));
+            return Ok((PeerLane::new(peer, lane), None));
+        };
+        let backend = self.core.messenger.backend();
+        let route = backend.transport_route(transport)?;
+        let target = match backend.try_translate_worker_id(peer) {
+            Ok(target) => target,
+            // Keep the discovery future out of every ordinary stream open.
+            Err(_) => {
+                Box::pin(backend.resolve_peer(PeerKey::Worker(peer), None, LookupFor::Send)).await?
+            }
+        };
+        backend.check_served(target, Route::Named(route.origin))?;
+        let lane = LaneIndex::clamped(lane, backend.lanes_on(target, route.origin));
+        let limit = ItemLimit::named(&self.core.messenger, target, route.origin);
+        Ok((PeerLane::new(peer, lane).on(route.origin), limit))
     }
 }
 

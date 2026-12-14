@@ -611,7 +611,9 @@ impl TcpFrameTransport {
                 // The codec's frame limit. `EgressFrame` carries no header,
                 // so an item at this size is exactly what the codec still
                 // encodes.
-                item_limit: Some(crate::streaming::transport::MAX_ITEM_BYTES),
+                item_limit: Some(super::transport::ItemLimit::Frame(
+                    super::transport::MAX_ITEM_BYTES,
+                )),
             })
         })
     }

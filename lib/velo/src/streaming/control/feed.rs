@@ -423,6 +423,7 @@ mod tests {
 
     fn entry() -> crate::streaming::anchor::AnchorEntry {
         crate::streaming::anchor::AnchorEntry {
+            route: None,
             feed: Default::default(),
             frame_tx: flume::bounded(4).0,
             cancel_token: CancellationToken::new(),

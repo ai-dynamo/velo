@@ -865,10 +865,7 @@ impl RendezvousManager {
     /// The route of a transfer that names its transport. It needs no lookup
     /// of the owner.
     pub(crate) fn named_route(&self, key: &str) -> Result<reader::TransferRoute> {
-        let route = self
-            .messenger()?
-            .backend()
-            .transport_route(&velo_ext::TransportKey::from(key))?;
+        let route = self.messenger()?.backend().transport_route(key)?;
         Ok(reader::TransferRoute::named(route))
     }
 

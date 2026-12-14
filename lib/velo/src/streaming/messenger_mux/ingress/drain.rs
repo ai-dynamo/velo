@@ -88,7 +88,7 @@ pub(crate) struct DrainSignal {
 
 /// What an `OpenSlot` tells a bind's [`DrainSignal`] when it claims it.
 struct SlotClaim {
-    /// The (peer, lane) the `OpenSlot` arrived on. A stop, cancel or close of
+    /// The (peer, route, lane) the `OpenSlot` arrived on. A stop, cancel or close of
     /// this slot goes back through that lane's batcher and no other: slot ids
     /// are unique only within one lane.
     key: PeerLane,
@@ -142,7 +142,7 @@ impl DrainSignal {
         self.watchdog_windows.load(Ordering::Acquire)
     }
 
-    /// Name the (peer, lane) this bind turned out to belong to, its slot
+    /// Name the (peer, route, lane) this bind turned out to belong to, its slot
     /// index, that table's dirty-slot set and its pending-wake flag. Called
     /// once, when an `OpenSlot` claims the bind.
     pub(crate) fn claimed_by(
@@ -176,7 +176,7 @@ impl DrainSignal {
         self.claimed()
     }
 
-    /// The (peer, lane) and slot that claimed this bind, once one has.
+    /// The (peer, route, lane) and slot that claimed this bind, once one has.
     ///
     /// `None` is "no `OpenSlot` has arrived", which is what tells a pre-bind's
     /// owner that giving up means releasing a bind rather than closing a slot.

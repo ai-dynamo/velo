@@ -133,9 +133,7 @@ async fn a_stalled_batcher_coalesces_control_instead_of_queueing_it() {
     let mut peak_pending = 0;
     for _ in 0..MERGED {
         harness.handle.grant(id, 1);
-        harness
-            .handle
-            .reply(&[ReplyRecord::CreditUpdate { slot: id, delta: 1 }]);
+        harness.handle.reply(&[ReplyRecord::credit(id, 1, 1)]);
         peak_pending = peak_pending.max(harness.handle.pending_control());
     }
     // The stall was real: a batcher keeping up would have packed some of those
@@ -469,6 +467,7 @@ async fn a_cancelled_batcher_is_unregistered_before_it_refuses_a_reply() {
                 epochs: Arc::new(AtomicU64::new(1)),
                 batchers: Arc::clone(&batchers),
                 ingress: Arc::default(),
+                generations: Arc::default(),
                 hooks: None,
             },
         );
@@ -530,6 +529,10 @@ async fn credit_refused_by_a_retiring_batcher_reaches_its_replacement() {
     let hooks = Arc::new(TestHooks::default());
     let harness = harness_with_hooks(MuxConfig::default(), Some(Arc::clone(&hooks))).await;
     let (_inlet, slot) = harness.open(1, 1).await;
+    // The peer's slot the credit is for. A repost carries credit only for a
+    // slot the ingress still holds.
+    let peer_slot = SlotId::new(9, 0).unwrap();
+    let (_peer_rx, open) = harness.ingress.admit_slot(harness.key, peer_slot, 1);
 
     // The `connect()` that lost the race, already serving the peer.
     let replacement = harness.install_replacement();
@@ -544,7 +547,7 @@ async fn credit_refused_by_a_retiring_batcher_reaches_its_replacement() {
     // the failed singleton behind it kills the epoch that was carrying it.
     harness
         .handle
-        .reply(&[ReplyRecord::CreditUpdate { slot, delta: 7 }]);
+        .reply(&[ReplyRecord::credit(peer_slot, 7, open)]);
     harness.handle.control.singleton_resolved(slot, false);
     hooks.release();
 
@@ -588,6 +591,119 @@ async fn credit_refused_by_a_retiring_batcher_reaches_its_replacement() {
         .filter(|record| record.kind == RecordType::CreditUpdate)
         .collect();
     assert_eq!(recovered.len(), 1, "credit is handed off exactly once");
-    assert_eq!(recovered[0].slot, slot, "the hand-off preserves the slot");
+    assert_eq!(
+        recovered[0].slot, peer_slot,
+        "the hand-off preserves the slot"
+    );
     assert_eq!(recovered[0].credit, 7, "the hand-off preserves the delta");
+}
+
+/// Epoch death reposts only the credit whose stream still holds its slot.
+///
+/// Epoch death throws away the open batch and reposts the credit in it. By
+/// then the stream that earned a grant may have left its slot, and the peer
+/// may have opened a new stream under the same slot id: a peer whose new
+/// batcher starts its slots at generation 0 does that. The reposted grant
+/// then went out under that id, and the peer gave the new stream credit
+/// this side never gave it. Slot 5's first stream is replaced in the peer's
+/// next epoch, and its old grant must not go out. Slot 6's grant is live,
+/// and its arrival is the positive fact the test waits for.
+#[tokio::test(flavor = "multi_thread")]
+async fn epoch_death_reposts_no_credit_for_a_stream_that_left_its_slot() {
+    let hooks = Arc::new(TestHooks::default());
+    let harness = harness_with_hooks(MuxConfig::default(), Some(Arc::clone(&hooks))).await;
+    let (_inlet, own) = harness.open(1, 1).await;
+
+    let reused = SlotId::new(5, 0).unwrap();
+    let live = SlotId::new(6, 0).unwrap();
+    let (_old, old_open) = harness.ingress.admit_slot(harness.key, reused, 1);
+    let (_new, new_open) = harness.ingress.admit_slot(harness.key, reused, 2);
+    let (_live, live_open) = harness.ingress.admit_slot(harness.key, live, 2);
+    assert_ne!(old_open, new_open, "a new stream holds slot 5");
+
+    // Both grants and a failed singleton land in one drain. The grants are
+    // staged first, then the failed singleton ends the epoch that carries
+    // them.
+    hooks.pause();
+    harness.flush_batch();
+    hooks.wait_until_parked().await;
+    harness.handle.reply(&[
+        ReplyRecord::credit(reused, 7, old_open),
+        ReplyRecord::credit(live, 3, live_open),
+    ]);
+    harness.handle.control.singleton_resolved(own, false);
+    hooks.release();
+
+    let batch = harness.next_batch().await;
+    assert_eq!(
+        harness
+            .snapshot()
+            .counter("velo_streaming_mux_epoch_deaths_total", &[]),
+        1.0,
+        "the failed singleton must have ended the epoch, or nothing was reposted"
+    );
+    let mut credit: Vec<_> = batch
+        .records
+        .iter()
+        .filter(|record| record.kind == RecordType::CreditUpdate)
+        .map(|record| (record.slot, record.credit))
+        .collect();
+    credit.sort();
+    assert_eq!(
+        credit,
+        vec![(live, 3)],
+        "only the grant whose stream still holds its slot is reposted"
+    );
+    assert_eq!(
+        harness
+            .snapshot()
+            .counter("velo_streaming_mux_credit_reposted_total", &[]),
+        3.0
+    );
+}
+
+/// Two batchers that serve one key at once never hold the same slot id.
+///
+/// `on_retire`'s `Occupied` arm lets a retiring batcher keep its live slots
+/// while a new batcher for the same key opens slots of its own. A new batcher
+/// used to start every index at generation 0, so both could hold slot 0 at
+/// generation 0, and the peer's reply for one stream would reach the other.
+/// A slot now takes its generation from the key's shared table when it
+/// opens. A copy taken when the new batcher starts would not do: the old
+/// batcher can still open and close slots after that.
+#[test]
+fn batchers_that_share_a_key_never_hold_the_same_slot_id() {
+    use crate::streaming::messenger_mux::flow_control::SlotCredit;
+
+    let shared = Arc::<SlotGenerations>::default();
+    let mut old = EgressSlots::new(Arc::clone(&shared));
+    let mut new = EgressSlots::new(Arc::clone(&shared));
+    let open = |slots: &mut EgressSlots| {
+        let (_inlet, rx) = flume::bounded(1);
+        slots
+            .allocate(rx, SlotCredit::new(1), u32::MAX)
+            .expect("allocate")
+            .0
+    };
+
+    let first = open(&mut old);
+    let second = open(&mut new);
+    assert_eq!(first.index(), second.index(), "both tables use index 0");
+    assert_ne!(
+        first, second,
+        "the old slot is live, and the new one has its own id"
+    );
+
+    // Each table's reopen of index 0 still takes a generation no one used.
+    old.close(first.index());
+    let third = open(&mut old);
+    new.close(second.index());
+    let fourth = open(&mut new);
+    let ids = [first, second, third, fourth];
+    for (at, id) in ids.iter().enumerate() {
+        assert!(
+            !ids[..at].contains(id),
+            "slot id {id:?} was handed out twice: {ids:?}"
+        );
+    }
 }

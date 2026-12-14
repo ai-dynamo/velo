@@ -1348,7 +1348,10 @@ impl Velo {
         &self,
         key: impl Into<TransportKey>,
     ) -> Result<TransportRoute, TransportChoiceError> {
-        self.inner.messenger.backend().transport_route(&key.into())
+        self.inner
+            .messenger
+            .backend()
+            .transport_route(key.into().as_str())
     }
 
     /// The transports `instance` is registered on, its primary first and then
@@ -1608,10 +1611,21 @@ impl Velo {
         self.inner.anchor_manager.create_anchor::<T>()
     }
 
-    /// Create a new streaming anchor with per-anchor liveness settings.
+    /// Create a single-producer anchor with transport and liveness settings.
     ///
-    /// Each `Some` field of `config` overrides this node's default; `None`
-    /// inherits it.
+    /// For a remote stream, `route` requires both peers to use the mux on
+    /// that transport. Resolve it on the node that creates the anchor.
+    /// Leaving it unset keeps the usual transport negotiation.
+    ///
+    /// ```no_run
+    /// # fn example(consumer: &velo::Velo) -> anyhow::Result<()> {
+    /// let anchor = consumer.create_anchor_with_config::<u32>(velo::streaming::AnchorConfig {
+    ///     route: Some(consumer.transport_route("quic")?),
+    ///     ..Default::default()
+    /// });
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn create_anchor_with_config<T>(&self, config: streaming::AnchorConfig) -> StreamAnchor<T> {
         self.inner
             .anchor_manager
@@ -1657,11 +1671,13 @@ impl Velo {
     ///   handle (local path)
     /// - [`AttachError::AlreadyAttached`] if another sender is already connected, which
     ///   includes a pre-bound slot an `OpenSlot` has already claimed (local path)
-    /// - [`AttachError::TransportError`] for all remote path errors (messenger unavailable,
+    /// - [`AttachError::TransportChoice`] if the producer cannot use the
+    ///   messenger transport required by the anchor
+    /// - [`AttachError::TransportError`] for other remote path errors (messenger unavailable,
     ///   AM send failed, remote error response)
     ///
     /// Over the mux, the consumer places the stream on the lane with the
-    /// fewest streams from this worker;
+    /// fewest streams from this worker on the chosen route.
     /// [`attach_anchor_keyed`](Self::attach_anchor_keyed) places
     /// it by a key instead.
     pub async fn attach_anchor<T: serde::Serialize>(
@@ -1725,10 +1741,13 @@ impl Velo {
     /// unattached timeout stays paused while the reservation exists.
     /// Renewing a claimed, expired, cancelled, or replaced reservation is a no-op.
     ///
-    /// The ticket names the mux lane with the least load on this node: its
-    /// live slots from every peer, plus its pre-binds not yet claimed,
-    /// released or expired. [`prebind_anchor_keyed`](Self::prebind_anchor_keyed)
-    /// places it by a key instead.
+    /// A named route must come from this node. A foreign route or a
+    /// missing mux gives no ticket and ordinary remote attach will fail too.
+    ///
+    /// The ticket names the least loaded lane on the chosen route.
+    /// Load includes live slots from every peer and all pending pre-binds.
+    /// [`prebind_anchor_keyed`](Self::prebind_anchor_keyed) places it by a
+    /// key instead.
     pub fn prebind_anchor(
         &self,
         handle: StreamAnchorHandle,
@@ -1768,6 +1787,8 @@ impl Velo {
     /// Slot lifecycle signals reach the producer even before its first send.
     ///
     /// # Errors
+    /// - [`AttachError::TransportChoice`] if the ticket requires a messenger
+    ///   transport that this node lacks or the peer does not serve.
     /// - [`AttachError::TransportError`] if `handle` names this node's own
     ///   worker id (a ticket is for a *different* worker to open; a
     ///   same-worker sender should use
@@ -3898,6 +3919,7 @@ mod tests {
         for id in 1..=2 {
             crate::streaming::control::request_sender_cancel(
                 crate::streaming::control::StreamCancelHandle::pack(peer_instance.worker_id(), id),
+                None,
                 messenger.instance_id().worker_id(),
                 &registry,
                 Some(&messenger),

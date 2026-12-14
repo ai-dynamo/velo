@@ -37,6 +37,10 @@ struct Node {
 
 impl Node {
     async fn new(lanes: u16) -> Self {
+        Self::with_builder(lanes, Velo::builder()).await
+    }
+
+    async fn with_builder(lanes: u16, builder: crate::VeloBuilder) -> Self {
         let quic = Arc::new(
             QuicTransportBuilder::new()
                 .bind_addr("127.0.0.1:0".parse().expect("loopback"))
@@ -44,7 +48,7 @@ impl Node {
                 .build()
                 .expect("quic transport"),
         );
-        let velo = Velo::builder()
+        let velo = builder
             .add_transport(Arc::clone(&quic) as Arc<dyn crate::Transport>)
             .stream_bind_addr(std::net::Ipv4Addr::LOCALHOST.into())
             .build()
@@ -112,6 +116,80 @@ async fn connect(a: &Node, b: &Node) {
 
 fn transfer(handle: StreamAnchorHandle) -> StreamAnchorHandle {
     StreamAnchorHandle::from_u128(handle.as_u128())
+}
+
+/// The primary TCP transport has a single lane. Both the attach decision
+/// and the producer's clamp must use QUIC's lane count for this stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_stream_keeps_its_transports_lanes() {
+    let node = || {
+        Node::with_builder(
+            4,
+            Velo::builder().add_transport(super::tests::tcp_transport()),
+        )
+    };
+    let (consumer, producer) = tokio::join!(node(), node());
+    connect(&consumer, &producer).await;
+    let route = consumer.velo.transport_route("quic").unwrap();
+    let anchor = consumer
+        .velo
+        .create_anchor_with_config(crate::streaming::AnchorConfig {
+            route: Some(route),
+            ..Default::default()
+        });
+    let sender = producer
+        .velo
+        .attach_anchor_keyed(transfer(anchor.handle()), key_for(LANE, 4))
+        .await
+        .unwrap();
+    stream_through(sender, anchor).await;
+    assert!(
+        producer
+            .quic
+            .has_lane_connection(consumer.velo.instance_id(), LANE)
+    );
+    assert!(
+        consumer
+            .quic
+            .has_lane_connection(producer.velo.instance_id(), LANE)
+    );
+}
+
+/// TCP's only lane must not make QUIC's lane zero look busy. Keep
+/// both an unclaimed ticket and a live stream on TCP.
+#[tokio::test]
+async fn one_transport_cannot_steer_streams_off_another_transports_lanes() {
+    let node = || {
+        Node::with_builder(
+            2,
+            Velo::builder().add_transport(super::tests::tcp_transport()),
+        )
+    };
+    let (consumer, producer) = tokio::join!(node(), node());
+    connect(&consumer, &producer).await;
+    let bind = |name: &str| {
+        let anchor =
+            consumer
+                .velo
+                .create_anchor_with_config::<u32>(crate::streaming::AnchorConfig {
+                    route: Some(consumer.velo.transport_route(name).unwrap()),
+                    ..Default::default()
+                });
+        let ticket = consumer.velo.prebind_anchor(anchor.handle()).unwrap();
+        (anchor, ticket)
+    };
+    let _pending = bind("tcp");
+    let (mut live, ticket) = bind("tcp");
+    let sender = producer
+        .velo
+        .open_anchor_stream::<u32>(live.handle(), ticket)
+        .await
+        .unwrap();
+    sender.send(42).await.unwrap();
+    assert!(matches!(live.next().await, Some(Ok(StreamFrame::Item(42)))));
+    let (_first, first) = bind("quic");
+    let (_second, second) = bind("quic");
+    assert_eq!([first.lane, second.lane], [0, 1]);
 }
 
 async fn eventually(what: &str, mut predicate: impl FnMut() -> bool) {
@@ -770,7 +848,12 @@ async fn a_one_lane_producer_opens_past_a_sixteenth_of_the_slot_ceiling() {
     let mut receivers = Vec::new();
     for (session, index) in [(1u64, sixteenth), (2, last)] {
         let anchor_id = u64::MAX - session;
-        let lane = mux.core.lane_load.reserve_on(Some(peer), LaneIndex::ZERO);
+        let lane = mux
+            .core
+            .ingress
+            .placement(None)
+            .binds
+            .reserve_on(Some(peer), LaneIndex::ZERO);
         receivers.push(mux.bind_on_lane(anchor_id, session, lane).unwrap());
         let mut encoder = BatchEncoder::new(1, session as u32, LaneIndex::ZERO);
         encoder
@@ -838,7 +921,7 @@ async fn an_unkeyed_attach_choice_takes_no_ingress_table_lock() {
     let chooser = {
         let mux = Arc::clone(&mux);
         std::thread::spawn(move || {
-            let _ = chosen_tx.send(mux.choose_lane(Some(peer), None).lane());
+            let _ = chosen_tx.send(mux.choose_lane(Some(peer), None, None).unwrap().0.lane());
         })
     };
     let chosen = chosen_rx.recv_timeout(Duration::from_secs(2));

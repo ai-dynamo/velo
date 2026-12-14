@@ -122,9 +122,6 @@ pub(super) fn collect_touched_grants(state: &mut PeerIngress, replies: &mut Vec<
 fn reconcile_slot(slot: &mut IngressSlot, replies: &mut Vec<ReplyRecord>) {
     slot.reconcile();
     if let Some(delta) = slot.take_grant() {
-        replies.push(ReplyRecord::CreditUpdate {
-            slot: slot.id,
-            delta,
-        });
+        replies.push(ReplyRecord::credit(slot.id, delta, slot.open_order));
     }
 }

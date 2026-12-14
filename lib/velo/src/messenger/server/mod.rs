@@ -530,6 +530,7 @@ async fn resolve_and_dispatch(job: ResolveJob) {
                 &handler_name,
                 StagedRefusal {
                     sender: velo_ext::WorkerId::from_u64(message_id.worker_id()),
+                    route: route.and(origin),
                     headers,
                     error: e,
                     in_flight: in_flight.clone(),

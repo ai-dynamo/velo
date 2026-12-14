@@ -620,7 +620,7 @@ async fn a_strict_refusal_is_answered_within_a_small_fallback() {
         .await;
 }
 
-fn active_slots(reg: &Registry) -> u64 {
+pub(super) fn active_slots(reg: &Registry) -> u64 {
     reg.gather()
         .into_iter()
         .find(|f| f.name() == "velo_rendezvous_active_slots")
@@ -677,7 +677,9 @@ async fn a_peer_learned_by_hello_keeps_its_routed_fetch_support() {
 
 /// Holds the owner's first chunk answer until the returned sender lets it
 /// go. The receiver fires once the answer is held.
-fn hold_first_chunk(uds: &CappedUds) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+pub(super) fn hold_first_chunk(
+    uds: &CappedUds,
+) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
     let (reached, started) = oneshot::channel();
     let (resume, pause) = std::sync::mpsc::channel::<()>();
     *uds.hold_chunk.lock() = Some(Box::new(move || {

@@ -167,6 +167,7 @@ async fn the_mux_is_selected_only_when_both_sides_named_it() {
         &legacy(),
         peer(),
         None,
+        None,
     )
     .unwrap();
     assert_eq!(selected.terms.key.as_str(), MESSENGER_MUX_KEY);
@@ -177,7 +178,15 @@ async fn the_mux_is_selected_only_when_both_sides_named_it() {
 #[tokio::test]
 async fn a_sender_that_did_not_name_the_mux_gets_the_legacy_transport() {
     let mux = mux(MuxConfig::default()).await;
-    let selected = select(&keys(&["tcp-stream"]), Some(&mux), &legacy(), peer(), None).unwrap();
+    let selected = select(
+        &keys(&["tcp-stream"]),
+        Some(&mux),
+        &legacy(),
+        peer(),
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(selected.terms.key.as_str(), "tcp-stream");
     assert_eq!(selected.terms.initial_credit, 0);
 }
@@ -188,7 +197,7 @@ async fn a_sender_from_before_negotiation_gets_the_legacy_transport() {
     // field, `#[serde(default)]` makes that an empty list, and an empty list
     // cannot intersect.
     let mux = mux(MuxConfig::default()).await;
-    let selected = select(&[], Some(&mux), &legacy(), peer(), None).unwrap();
+    let selected = select(&[], Some(&mux), &legacy(), peer(), None, None).unwrap();
     assert_eq!(selected.terms.key.as_str(), "tcp-stream");
     assert_eq!(selected.terms.initial_credit, 0);
     assert_eq!(selected.terms.slot_byte_budget, 0);
@@ -202,6 +211,7 @@ fn a_receiver_without_a_mux_never_answers_with_one() {
         &legacy(),
         peer(),
         None,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -214,11 +224,30 @@ fn a_receiver_without_a_mux_never_answers_with_one() {
 }
 
 #[test]
+fn requiring_a_route_disallows_the_legacy_fallback() {
+    let route = TransportRoute {
+        owner: velo_ext::InstanceId::new_v4(),
+        origin: velo_ext::TransportOrigin::new(0),
+    };
+    let offered = keys(&["tcp-stream"]);
+    assert!(select(&offered, None, &legacy(), peer(), None, Some(route)).is_err());
+}
+
+#[test]
+fn a_qualified_mux_key_keeps_the_entire_transport_name() {
+    let key = mux_key(&"custom@1".into());
+    assert_eq!(scheme(&key), MESSENGER_MUX_KEY);
+    assert_eq!(mux_route(&key), Some("custom@1"));
+    assert_eq!(mux_route(&MESSENGER_MUX_KEY.into()), None);
+    assert_eq!(scheme(&"tcp-stream@1".into()), "tcp-stream@1");
+}
+
+#[test]
 fn a_nonempty_offer_must_include_the_selected_transport() {
     for offered in [keys(&[MESSENGER_MUX_KEY]), keys(&["grpc-stream"])] {
-        assert!(select(&offered, None, &legacy(), peer(), None).is_err());
+        assert!(select(&offered, None, &legacy(), peer(), None, None).is_err());
     }
-    assert!(select(&[], None, &legacy(), peer(), None).is_ok());
+    assert!(select(&[], None, &legacy(), peer(), None, None).is_ok());
 }
 
 /// A node whose stream transport is the mux, the default since the
@@ -230,7 +259,8 @@ async fn a_mux_default_refuses_a_sender_without_the_mux_and_names_the_opt_in() {
     let mux = mux(MuxConfig::default()).await;
     let default_transport = Arc::clone(&mux) as Arc<dyn FrameTransport>;
     for offered in [keys(&["tcp-stream"]), keys(&[])] {
-        let Err(error) = select(&offered, Some(&mux), &default_transport, peer(), None) else {
+        let Err(error) = select(&offered, Some(&mux), &default_transport, peer(), None, None)
+        else {
             panic!("{offered:?}: a sender without the mux was accepted");
         };
         let error = error.to_string();

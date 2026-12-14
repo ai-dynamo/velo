@@ -972,6 +972,7 @@ pub(crate) struct MuxMetricsHandle {
     withheld_records: Gauge,
     staged_records: Gauge,
     hold_overflow_total: Counter,
+    credit_overspend_total: Counter,
     control_refused_total: Counter,
     epoch_deaths_total: Counter,
     credit_reposted_total: Counter,
@@ -1107,9 +1108,15 @@ impl MuxMetricsHandle {
         self.control_refused_total.inc();
     }
 
-    /// A slot's ahead-of-sequence hold overflowed and the slot was closed.
+    /// A slot's ahead-of-sequence hold went past its byte budget and the slot
+    /// was closed.
     pub(crate) fn hold_overflow(&self) {
         self.hold_overflow_total.inc();
+    }
+
+    /// A peer sent a record its credit did not cover and the slot was closed.
+    pub(crate) fn credit_overspend(&self) {
+        self.credit_overspend_total.inc();
     }
 
     /// A peer epoch died and its live slots were failed.
@@ -1198,6 +1205,7 @@ pub struct VeloMetrics {
     streaming_mux_withheld_records: Gauge,
     streaming_mux_staged_records: Gauge,
     streaming_mux_hold_overflow_total: Counter,
+    streaming_mux_credit_overspend_total: Counter,
     streaming_mux_control_refused_total: Counter,
     streaming_mux_epoch_deaths_total: Counter,
     streaming_mux_credit_reposted_total: Counter,
@@ -1863,9 +1871,20 @@ impl VeloMetrics {
             registry,
             Counter::with_opts(Opts::new(
                 "velo_streaming_mux_hold_overflow_total",
-                "Slots closed because their ahead-of-sequence hold exceeded the \
-                 credit or byte budget backing it. Scoped to the one slot: the \
-                 peer's ordering lane and its other slots are untouched.",
+                "Slots closed because their ahead-of-sequence hold went past the \
+                 slot or peer byte budget. Scoped to the one slot: the peer's \
+                 ordering lane and its other slots are untouched.",
+            ))?,
+        )?;
+        let streaming_mux_credit_overspend_total = register_collector(
+            registry,
+            Counter::with_opts(Opts::new(
+                "velo_streaming_mux_credit_overspend_total",
+                "Slots closed because the peer sent a record its credit did not \
+                 cover: data past the window this side granted, or a second \
+                 terminal. A late credit grant for an old stream that lands on \
+                 a new stream with the same slot id ends this way. Scoped to the \
+                 one slot.",
             ))?,
         )?;
         let streaming_mux_epoch_deaths_total = register_collector(
@@ -1916,13 +1935,10 @@ impl VeloMetrics {
             registry,
             Counter::with_opts(Opts::new(
                 "velo_streaming_mux_drain_visits_total",
-                "Credit reconciles the sweep task ran on one (peer, lane) because a \
-                 consumer drained, counted once per walk actually performed. \
-                 Wakes deferred by MuxConfig::drain_visit_floor are not counted \
-                 until the walk they coalesced into runs, and the periodic \
-                 sweep's own walks are not counted at all, so this divided by \
-                 elapsed time is the doorbell's real visit rate and is \
-                 bounded above by 1/drain_visit_floor per (peer, lane).",
+                "Visits to check credit after a consumer drains a slot. Each \
+                 (peer, route, lane) has its own slot table. MuxConfig::drain_visit_floor \
+                 sets the minimum time between visits to that table. Multiple wakes \
+                 count once when the visit runs. Periodic sweeps do not count.",
             ))?,
         )?;
         let streaming_mux_records_sent_total = register_collector(
@@ -2130,6 +2146,7 @@ impl VeloMetrics {
             streaming_mux_withheld_records,
             streaming_mux_staged_records,
             streaming_mux_hold_overflow_total,
+            streaming_mux_credit_overspend_total,
             streaming_mux_control_refused_total,
             streaming_mux_epoch_deaths_total,
             streaming_mux_credit_reposted_total,
@@ -2354,6 +2371,7 @@ impl VeloMetrics {
             withheld_records: self.streaming_mux_withheld_records.clone(),
             staged_records: self.streaming_mux_staged_records.clone(),
             hold_overflow_total: self.streaming_mux_hold_overflow_total.clone(),
+            credit_overspend_total: self.streaming_mux_credit_overspend_total.clone(),
             control_refused_total: self.streaming_mux_control_refused_total.clone(),
             epoch_deaths_total: self.streaming_mux_epoch_deaths_total.clone(),
             credit_reposted_total: self.streaming_mux_credit_reposted_total.clone(),

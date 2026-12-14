@@ -133,6 +133,26 @@ Test: `rendezvous::owner_release_tests::the_owner_drop_and_the_last_done_togethe
 **Rule.** When two pieces of state must agree, change both in one critical
 section, and take each later step from what it recorded.
 
+- A mux slot id must not come back while a reply for its last stream
+  can still arrive. The peer names our slot by id alone in a
+  `CreditUpdate` or `CloseSlot`. A batcher recreated after eviction
+  started again at generation 0. A late grant for the old stream then
+  widened the new stream's window, and the consumer ended that stream
+  when the producer spent it. Every batcher for a (peer, route, lane)
+  now takes generations from one `SlotGenerations`, when a slot opens.
+  On the receive side, number opens under the slot table lock and keep
+  that number with each grant. A failed credit write then ends only the
+  stream that earned it, and epoch death reposts only credit whose
+  stream still holds its slot. Session numbers cannot order streams,
+  because tickets can open in any order. In
+  `a_late_grant_for_an_evicted_batchers_stream_does_not_reach_the_next_one`
+  (`lib/velo/src/streaming/messenger_mux/tests.rs`), evict the batcher,
+  open a new stream, then send the old grant. In
+  `a_late_credit_failure_leaves_the_replacement_stream_open`
+  (`ingress/tests.rs`) and
+  `epoch_death_reposts_no_credit_for_a_stream_that_left_its_slot`
+  (`peer_batcher/tests/control.rs`), open the same slot in a new epoch
+  before the failure or the repost.
 - The per-stream transport's peer table follows the backend's routes. Change
   it, and tell the `PeerTableObserver`, under the peer's `primary_transport`
   entry, which is safe because an observer must not block or call back into
@@ -396,6 +416,22 @@ true once it holds, such as a counter that only grows, a set `OnceLock`, or a
 closed channel. Do not read state once, or wait for a state that the code
 ends by itself.
 
+- An ordered lane frees capacity after the handler returns. Waiting
+  for the handler to record its item let the next admission race that
+  return. In `capacity_frees_as_the_lane_drains`
+  (`lib/velo/src/messenger/server/lanes.rs`), wait for the pending count
+  to reach zero. To reproduce the race, pause the handler after the push.
+- Take both nodes' frame counts before starting an attach. The first
+  `OpenSlot` can already be in flight when attach returns. Starting then
+  counted its arrival without its send and the counts never agreed.
+  `a_stream_opened_by_attach_rides_the_named_transport` in
+  `lib/velo/tests/transport_choice/streams.rs` warms the peers first and
+  accounts for the attach request and reply in the same interval.
+- Claim a matching bind before reporting a route mismatch. Closing an
+  unclaimed bind lets the watchdog withdraw its feed, so a late reader
+  saw `SenderDropped` instead of the transport error. In the same file,
+  `an_open_that_lost_the_route_is_rejected_even_for_a_late_reader` waits
+  for the producer to receive the rejection before it polls the anchor.
 - State set after a hand-off can trail what the test sees on the far side:
   wait with `eventually` or a test hook. `send_singleton` counts
   `velo_streaming_mux_rendezvous_singletons_total` after `fire_singleton` sends
@@ -479,6 +515,12 @@ work, a short timeout, or an arranged wake.
   A GET-cancel test with a 1 ms timeout now holds the owner's progress thread,
   aborts the GET task, and asserts that the task was cancelled
   (`is_cancelled()`) and the GET is still in flight.
+- To cancel a request at a gate, poll the request until it reaches the gate,
+  then drop it. Bound the whole wait. A timeout on the request alone can
+  cancel it before it reaches the gate, leaving `join!` waiting forever.
+  Delay the request past that timeout to test this case
+  (`cancellation_fixture_handles_a_delayed_request` in
+  `lib/velo-hub/tests/client.rs`).
 - Another wake (a heartbeat, a credit reply, a timer) can reach a task while
   its poll runs: tokio marks it notified, and it runs on another worker. So
   on a multi-worker runtime, arranged wakes cannot force a stall behind the

@@ -114,6 +114,52 @@ async fn the_configured_cap_bounds_every_batch() {
     assert_eq!(delivered, 12);
 }
 
+/// Leave 18 bytes in a batch. Credit fits, but neither an open (29 bytes)
+/// nor a lifecycle reply (22 bytes) fits the transport's remaining budget.
+async fn nearly_full_batch() -> (StalledHarness, flume::Sender<Vec<u8>>) {
+    let harness = stalled_harness(MuxConfig {
+        max_batch_bytes: 128,
+        flush_policy: crate::streaming::FlushPolicy::Manual,
+        ..MuxConfig::default()
+    })
+    .await;
+    let (inlet, ack) = harness.open(1, 1, 4).await;
+    ack.await.unwrap().unwrap();
+    harness.next_wire_batch().await;
+    inlet
+        .send(vec![0; 110 - BATCH_HEADER_LEN - RECORD_HEADER_LEN])
+        .unwrap();
+    eventually(|| harness.staged() == 1.0).await;
+    (harness, inlet)
+}
+
+#[tokio::test]
+async fn an_open_respects_the_batch_cap() {
+    let (harness, _first) = nearly_full_batch().await;
+    let (_second, ack) = harness.open(2, 2, 4).await;
+    assert_eq!(harness.next_wire_batch().await.encoded_len, 110);
+    ack.await.unwrap().unwrap();
+    assert_eq!(
+        harness.next_wire_batch().await.records[0].kind,
+        RecordType::OpenSlot
+    );
+}
+
+#[tokio::test]
+async fn a_lifecycle_reply_respects_the_batch_cap() {
+    let (harness, _first) = nearly_full_batch().await;
+    assert!(harness.handle.reply(&[ReplyRecord::LifecycleSlot {
+        slot: SlotId::from_raw(7),
+        session_id: 2,
+        cancel: true,
+    }]));
+    assert_eq!(harness.next_wire_batch().await.encoded_len, 110);
+    assert_eq!(
+        harness.next_wire_batch().await.records[0].kind,
+        RecordType::LifecycleSlot
+    );
+}
+
 /// A new eager budget can make a record oversized after a full batch was
 /// admitted. The empty retry batch must not leave a sequence gap before it.
 #[tokio::test(flavor = "current_thread")]

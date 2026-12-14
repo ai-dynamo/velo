@@ -34,6 +34,30 @@ use velo_ext::{TransportKey, WorkerId};
 use super::messenger_mux::flow_control::{NegotiatedLimits, NegotiationError};
 use super::messenger_mux::{LaneReservation, MESSENGER_MUX_KEY, MessengerMuxTransport};
 use super::transport::{Bound, FrameTransport};
+use crate::TransportRoute;
+
+/// Put the requirement in the key that every producer must resolve. An
+/// older producer could ignore a new field and send the data on its primary.
+pub(super) fn mux_key(transport: &TransportKey) -> TransportKey {
+    format!("{MESSENGER_MUX_KEY}@{transport}").into()
+}
+
+/// Only the first `@` separates the mux from the transport's own key.
+pub(super) fn mux_route(key: &TransportKey) -> Option<&str> {
+    key.as_str()
+        .strip_prefix(MESSENGER_MUX_KEY)?
+        .strip_prefix('@')
+}
+
+/// The stream transport is the mux on every messenger route. Keep the
+/// route out of metric labels and the set of advertised stream transports.
+pub(super) fn scheme(key: &TransportKey) -> &str {
+    if mux_route(key).is_some() {
+        MESSENGER_MUX_KEY
+    } else {
+        key.as_str()
+    }
+}
 
 /// The streaming-transport registry an [`AnchorManager`] resolves keys against.
 ///
@@ -138,15 +162,16 @@ pub(crate) fn select(
     default_transport: &Arc<dyn FrameTransport>,
     peer: WorkerId,
     lane_key: Option<u64>,
+    route: Option<TransportRoute>,
 ) -> anyhow::Result<Selection> {
     if let Some(mux) = mux
         && offered.iter().any(|key| key.as_str() == MESSENGER_MUX_KEY)
     {
         let limits = mux.advertised_limits();
-        let lane = mux.choose_lane(Some(peer), lane_key);
+        let (lane, key) = mux.choose_lane(Some(peer), lane_key, route)?;
         return Ok(Selection {
             terms: Terms {
-                key: TransportKey::new(MESSENGER_MUX_KEY),
+                key,
                 initial_credit: limits.initial_credit(),
                 slot_byte_budget: limits.slot_byte_budget(),
                 lane: lane.lane().get(),
@@ -154,6 +179,10 @@ pub(crate) fn select(
             target: Target::Mux(Arc::clone(mux), lane),
         });
     }
+    anyhow::ensure!(
+        route.is_none(),
+        "this anchor requires a named messenger transport but the peers do not share a stream mux"
+    );
     // Built here on the receiver but read on the sender, as its attach
     // error, so it names each node by its role rather than "this" or "peer".
     // The fix is on the receiver: the sender cannot make one.
@@ -207,7 +236,7 @@ pub(crate) fn choose(
     initial_credit: u32,
     slot_byte_budget: u32,
 ) -> Result<Connect, NegotiationError> {
-    if key.as_str() != MESSENGER_MUX_KEY {
+    if scheme(key) != MESSENGER_MUX_KEY {
         return Ok(Connect::Legacy);
     }
     NegotiatedLimits::from_wire(initial_credit, slot_byte_budget).map(Connect::Mux)

@@ -103,6 +103,45 @@ impl IngressRegistry {
         let entry = self.peers.get(&key).expect("peer has a slot table");
         Arc::clone(&lock(entry.value()).dirty)
     }
+
+    /// Admit slot `id` from `key` in `epoch` through the receive path. Returns
+    /// the slot's consumer end and its open number, which a grant minted for
+    /// the slot carries.
+    ///
+    /// For the batcher tests whose credit must name a slot this side holds:
+    /// a batcher reposts credit only for such a slot.
+    pub(crate) fn admit_slot(
+        &self,
+        key: PeerLane,
+        id: SlotId,
+        epoch: u64,
+    ) -> (flume::Receiver<Vec<u8>>, u64) {
+        static SESSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let session = SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let config = MuxConfig::default();
+        let (tx, rx) = flume::bounded(
+            crate::streaming::messenger_mux::flow_control::slot_buffer_depth(config.initial_credit),
+        );
+        self.register_bind(
+            ANCHOR,
+            session,
+            tx,
+            test_drain(),
+            LaneReservation::uncounted(key.lane),
+            tokio::time::Instant::now(),
+        );
+        let payload = batch_on(key.lane, epoch, 0, |encoder| {
+            encoder.push_open_slot(id, 0, ANCHOR, session).unwrap();
+        });
+        let outcome = handle_batch(self, &config, None, key, &payload);
+        assert_eq!(outcome.opened, 1, "slot {id:?} was not admitted");
+        let entry = self.peers.get(&key).expect("the open made a table");
+        let state = lock(entry.value());
+        let slot = state.slots[id.index() as usize]
+            .as_ref()
+            .expect("the admitted slot is in the table");
+        (rx, slot.open_order)
+    }
 }
 
 /// A drain signal whose wakes go nowhere, for tests that drive the registry
@@ -763,6 +802,88 @@ fn hold_overflow_closes_that_slot_and_leaves_the_others_alone() {
     assert_eq!(drain(&rx_b), vec![item(42)], "slot B is untouched");
 }
 
+/// The overspend and hold overflow counters of a registry, in that order.
+fn slot_faults(registry: &prometheus::Registry) -> (f64, f64) {
+    let snapshot = crate::observability::test_helpers::MetricSnapshot::from_registry(registry);
+    (
+        snapshot.counter("velo_streaming_mux_credit_overspend_total", &[]),
+        snapshot.counter("velo_streaming_mux_hold_overflow_total", &[]),
+    )
+}
+
+/// An overspend is counted as an overspend, whether the record that spent the
+/// missing credit arrived in order or ahead of its sequence.
+///
+/// An overspend is what a stale grant looks like from here. A `CreditUpdate`
+/// names its slot by id alone, so a late grant for an old stream can widen
+/// the window of a new stream with the same id, and that stream then sends
+/// past the window this side gave it. Both slots below were once counted as
+/// hold overflows, though the in-order one never used the hold.
+#[test]
+fn an_overspend_is_counted_apart_from_a_hold_overflow() {
+    let registry_metrics = prometheus::Registry::new();
+    let metrics = crate::observability::VeloMetrics::register(&registry_metrics).unwrap();
+    let mux_metrics = metrics.bind_mux();
+    let config = config();
+    let registry = IngressRegistry::default();
+    let _in_order_consumer = register(&registry, &config, SESSION);
+    let _ahead_consumer = register(&registry, &config, SESSION + 1);
+    let in_order = slot(0, 0);
+    let ahead = slot(1, 0);
+    let payload = batch(1, 0, |encoder| {
+        encoder
+            .push_open_slot(in_order, 0, ANCHOR, SESSION)
+            .unwrap();
+        encoder
+            .push_open_slot(ahead, 0, ANCHOR, SESSION + 1)
+            .unwrap();
+    });
+    handle_batch(&registry, &config, Some(&mux_metrics), peer(), &payload);
+
+    // Nothing is drained, so the fifth record of each slot spends a credit
+    // that the window of four never gave. Seq 1 of `ahead` never arrives, so
+    // its records wait in the hold.
+    let payload = batch(1, 1, |encoder| {
+        for seq in 1..=5u32 {
+            encoder.push_data(in_order, seq, &item(seq as u8)).unwrap();
+        }
+        for seq in 2..=6u32 {
+            encoder.push_data(ahead, seq, &item(seq as u8)).unwrap();
+        }
+    });
+    handle_batch(&registry, &config, Some(&mux_metrics), peer(), &payload);
+
+    assert_eq!(registry.live_slots(peer()), 0, "both slots overspent");
+    assert_eq!(slot_faults(&registry_metrics), (2.0, 0.0));
+}
+
+/// A hold that goes past its byte budget is counted as a hold overflow, not
+/// as an overspend: the peer stayed inside its credit.
+#[test]
+fn a_hold_past_its_byte_budget_is_counted_as_a_hold_overflow() {
+    let registry_metrics = prometheus::Registry::new();
+    let metrics = crate::observability::VeloMetrics::register(&registry_metrics).unwrap();
+    let mux_metrics = metrics.bind_mux();
+    let config = MuxConfig {
+        // One item is over this, so the first record that waits in the hold
+        // overflows it.
+        slot_byte_budget: 1,
+        ..config()
+    };
+    let registry = IngressRegistry::default();
+    let _consumer = register(&registry, &config, SESSION);
+    let id = slot(0, 0);
+    open(&registry, &config, id, 1);
+
+    let payload = batch(1, 1, |encoder| {
+        encoder.push_data(id, 2, &item(2)).unwrap();
+    });
+    handle_batch(&registry, &config, Some(&mux_metrics), peer(), &payload);
+
+    assert_eq!(registry.live_slots(peer()), 0);
+    assert_eq!(slot_faults(&registry_metrics), (0.0, 1.0));
+}
+
 // ---------------------------------------------------------------------------
 // Generations and epochs
 // ---------------------------------------------------------------------------
@@ -1376,9 +1497,53 @@ fn credit_is_returned_as_the_consumer_drains() {
     let replies = registry.sweep_credit(peer());
     assert_eq!(
         replies,
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 4 }],
+        vec![ReplyRecord::credit(id, 4, 1)],
         "the sweep is what un-parks a sender whose peer has gone quiet"
     );
+}
+
+/// The other node can open a new stream under the same slot id while an
+/// old credit batch still waits for admission here: an older build
+/// restarts a new batcher at slot zero.
+#[test]
+fn a_late_credit_failure_leaves_the_replacement_stream_open() {
+    let registry = IngressRegistry::default();
+    let config = config();
+    let key = peer().on(velo_ext::TransportOrigin::new(0));
+    let id = slot(0, 0);
+    let open = |epoch, session| {
+        let consumer = register(&registry, &config, session);
+        registry
+            .binds
+            .get_mut(&(ANCHOR, session))
+            .unwrap()
+            .lane
+            .route = key.origin();
+        let payload = batch(epoch, 0, |encoder| {
+            encoder.push_open_slot(id, 0, ANCHOR, session).unwrap();
+            encoder.push_data(id, 1, &item(1)).unwrap();
+        });
+        assert_eq!(
+            handle_batch(&registry, &config, None, key, &payload).opened,
+            1
+        );
+        assert_eq!(consumer.pump(), vec![item(1)]);
+        consumer
+    };
+    let _first = open(1, SESSION + 1);
+    let grants = registry.sweep_credit(key);
+    let [ReplyRecord::CreditUpdate(grant)] = grants[..] else {
+        panic!("expected a credit grant, got {grants:?}");
+    };
+    // Tickets can open in the opposite order to their sessions.
+    let replacement = open(2, SESSION);
+    registry.fail_credit(key, &[grant], &anyhow::anyhow!("lost route"), None);
+    assert_eq!(registry.live_slots(key), 1);
+    let payload = batch(2, 1, |encoder| {
+        encoder.push_data(id, 2, &item(2)).unwrap();
+    });
+    handle_batch(&registry, &config, None, key, &payload);
+    assert_eq!(replacement.pump(), vec![item(2)]);
 }
 
 #[test]
@@ -1407,7 +1572,7 @@ fn credit_is_withheld_while_the_slot_is_over_its_byte_watermark() {
     // credit flows.
     assert_eq!(
         registry.sweep_credit(peer()),
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 2 }]
+        vec![ReplyRecord::credit(id, 2, 1)]
     );
 }
 
@@ -1533,7 +1698,7 @@ fn a_batch_returns_the_credit_of_every_slot_that_drained() {
     let outcome = handle_batch(&registry, &config, None, peer(), &payload);
     assert_eq!(
         outcome.replies,
-        vec![ReplyRecord::CreditUpdate { slot: b, delta: 2 }],
+        vec![ReplyRecord::credit(b, 2, 2)],
         "B's consumer counted two records out and listed B in the peer's dirty \
          set, so this batch must carry B's grant even though it delivered \
          only into A; without it B's sender waits for a doorbell visit"
@@ -1553,7 +1718,7 @@ fn a_batch_returns_the_credit_of_every_slot_that_drained() {
     let outcome = handle_batch(&registry, &config, None, peer(), &payload);
     assert_eq!(
         outcome.replies,
-        vec![ReplyRecord::CreditUpdate { slot: a, delta: 3 }],
+        vec![ReplyRecord::credit(a, 3, 1)],
         "the rule is symmetric: the batch into B returns A's credit"
     );
 }
@@ -1579,7 +1744,7 @@ fn a_doorbell_visit_reconciles_only_the_slots_that_drained() {
     let before = registry.reconcile_visits(peer());
     assert_eq!(
         registry.sweep_drained(peer()),
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 1 }],
+        vec![ReplyRecord::credit(id, 1, 8)],
         "the visit answers the drain that rang for it"
     );
     let visits = registry.reconcile_visits(peer()) - before;
@@ -1637,7 +1802,7 @@ fn the_grant_is_what_the_pump_counted_not_what_the_channel_holds() {
 
     assert_eq!(
         registry.sweep_credit(peer()),
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 2 }],
+        vec![ReplyRecord::credit(id, 2, 1)],
         "two records were counted out of the buffer, so two credits come back \
          however many records the buffer happens to hold"
     );
@@ -1654,7 +1819,7 @@ fn the_grant_is_what_the_pump_counted_not_what_the_channel_holds() {
     assert_eq!(consumer.pump().len(), 2);
     assert_eq!(
         registry.sweep_credit(peer()),
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 1 }],
+        vec![ReplyRecord::credit(id, 1, 1)],
         "the consumer counted 2 drains but `sizes` and the account both show only \
          1 record still outstanding, so the grant is 1, clamped by the \
          account rather than inflated by the count"
@@ -1685,7 +1850,7 @@ fn the_periodic_walk_takes_the_dirty_set_and_the_next_drain_lists_again() {
     let dirty = registry.dirty_slots(peer());
     assert_eq!(
         registry.sweep_credit(peer()),
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 2 }],
+        vec![ReplyRecord::credit(id, 2, 1)],
         "the whole-table walk returns what the consumer drained"
     );
     let mut left = Vec::new();
@@ -1739,12 +1904,12 @@ fn a_held_record_earns_its_credit_only_when_the_consumer_takes_it() {
     assert_eq!(consumer.pump_n(1), vec![item(1)]);
     assert_eq!(
         registry.sweep_credit(peer()),
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 1 }]
+        vec![ReplyRecord::credit(id, 1, 1)]
     );
     assert_eq!(consumer.pump_n(1), vec![item(2)]);
     assert_eq!(
         registry.sweep_credit(peer()),
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 1 }],
+        vec![ReplyRecord::credit(id, 1, 1)],
         "the held record is counted once, on its way out, and not again"
     );
 }
@@ -1780,7 +1945,7 @@ fn no_grant_is_lost_or_double_counted_when_a_batch_touches_one_of_two_slots() {
     let mut tally = |replies: Vec<ReplyRecord>| {
         for reply in replies {
             match reply {
-                ReplyRecord::CreditUpdate { slot, delta } => {
+                ReplyRecord::CreditUpdate(CreditGrant { slot, delta, .. }) => {
                     *granted.entry(slot).or_insert(0) += delta;
                 }
                 other => panic!("unexpected reply: {other:?}"),
@@ -1843,7 +2008,7 @@ fn a_held_record_marks_its_slot_and_its_release_is_reconciled_in_the_same_batch(
     let outcome = handle_batch(&registry, &config, None, peer(), &payload);
     assert_eq!(
         outcome.replies,
-        vec![ReplyRecord::CreditUpdate { slot: id, delta: 2 }],
+        vec![ReplyRecord::credit(id, 2, 1)],
         "the held record is accounted exactly once, when it drains"
     );
 }
@@ -2247,18 +2412,18 @@ fn the_live_count_per_lane_matches_the_slot_tables() {
         LaneIndex::all().take(7).for_each(|lane| {
             for peer in [a, b] {
                 assert_eq!(
-                    registry.live_count(PeerLane::new(peer, lane)),
+                    registry.primary.live(Some(peer), lane),
                     registry.live_placed_on(Some(peer), lane),
                     "{step}: the count of ({peer:?}, {lane:?}) must match the tables"
                 );
             }
             assert_eq!(
-                registry.live_on_lane(lane),
+                registry.primary.live(None, lane),
                 registry.live_placed_on(None, lane),
                 "{step}: the node's count on {lane:?} must match the tables"
             );
         });
-        std::array::from_fn(|lane| registry.live_on_lane(LaneIndex::new(lane as u16)))
+        std::array::from_fn(|lane| registry.primary.live(None, LaneIndex::new(lane as u16)))
     };
 
     open_on(a0, 1, 0, slot(0, 0), 1);

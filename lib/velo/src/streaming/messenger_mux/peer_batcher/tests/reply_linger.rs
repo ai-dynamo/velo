@@ -47,9 +47,7 @@ async fn credit_replies_alone_form_one_batch_for_the_window() {
     // into one record with a merged delta before the batcher ever sees them
     // separately.
     for (staged, delta) in (1..=3u32).enumerate() {
-        harness
-            .handle
-            .reply(&[ReplyRecord::CreditUpdate { slot, delta }]);
+        harness.handle.reply(&[ReplyRecord::credit(slot, delta, 1)]);
         harness.await_staged(staged + 1).await;
     }
     assert!(
@@ -85,9 +83,7 @@ async fn a_close_reply_does_not_wait_and_carries_the_replies_before_it() {
     let (harness, _clock) = harness_with_clock(with_reply_linger(WINDOW)).await;
     let (_inlet, slot) = harness.open_credited(1, 1, CREDIT).await;
 
-    harness
-        .handle
-        .reply(&[ReplyRecord::CreditUpdate { slot, delta: 7 }]);
+    harness.handle.reply(&[ReplyRecord::credit(slot, 7, 1)]);
     harness.await_staged(1).await;
     harness.handle.reply(&[ReplyRecord::CloseSlot {
         slot,
@@ -110,9 +106,7 @@ async fn a_zero_window_writes_a_reply_at_once() {
     let harness = harness(with_reply_linger(Duration::ZERO)).await;
     let (_inlet, slot) = harness.open_credited(1, 1, CREDIT).await;
 
-    harness
-        .handle
-        .reply(&[ReplyRecord::CreditUpdate { slot, delta: 7 }]);
+    harness.handle.reply(&[ReplyRecord::credit(slot, 7, 1)]);
     let batch = tokio::time::timeout(SOON, harness.next_batch())
         .await
         .expect("with the window off a reply is urgent, as before");
@@ -137,10 +131,14 @@ async fn a_zero_window_writes_a_reply_at_once() {
 async fn epoch_death_returns_the_credit_its_discarded_batch_carried() {
     let harness = harness(with_reply_linger(Duration::from_secs(5))).await;
     let (_inlet, slot) = harness.open(1, 1).await;
+    // The peer's slot the credit is for. A repost carries credit only for a
+    // slot the ingress still holds.
+    let peer_slot = SlotId::new(9, 0).unwrap();
+    let (_peer_rx, open) = harness.ingress.admit_slot(harness.key, peer_slot, 1);
 
     harness
         .handle
-        .reply(&[ReplyRecord::CreditUpdate { slot, delta: 7 }]);
+        .reply(&[ReplyRecord::credit(peer_slot, 7, open)]);
     harness.await_staged(1).await;
 
     harness.handle.control.singleton_resolved(slot, false);

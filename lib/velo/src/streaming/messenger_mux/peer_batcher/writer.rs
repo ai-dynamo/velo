@@ -20,10 +20,11 @@ use velo_ext::InstanceId;
 
 use super::super::protocol::{BATCH_HEADER_LEN, BatchEncoder, EncodeError, MAX_RECORDS_PER_BATCH};
 use super::super::{MuxConfig, PeerLane};
-use crate::FireResult;
 use crate::messenger::Messenger;
 use crate::observability::MuxMetricsHandle;
+use crate::transports::choice::Route;
 use crate::transports::tcp::framing::COALESCE_THRESHOLD;
+use crate::{FireResult, PeerProbeError, TransportRoute};
 
 /// Smallest batch a clamp may produce: the header plus one empty record.
 ///
@@ -64,7 +65,7 @@ pub(super) const fn batch_cap(configured: usize, eager: usize) -> usize {
 #[derive(Debug)]
 pub(super) struct FlushFailed(pub(super) anyhow::Error);
 
-/// Staging and dispatch for one (peer, lane)'s batches.
+/// Staging and dispatch for one (peer, route, lane)'s batches.
 pub(super) struct BatchWriter {
     messenger: Arc<Messenger>,
     /// Where batches go: to `key.peer`, through the lane's own batch handler,
@@ -107,13 +108,26 @@ impl BatchWriter {
         let peer = self
             .peer_instance()
             .ok_or_else(|| anyhow::anyhow!("peer is not registered"))?;
-        match self
-            .messenger
-            .backend()
-            .check_peer_health(peer, std::time::Duration::from_secs(5))
-            .await
-        {
-            Ok(()) | Err(crate::transports::HealthCheckError::NeverConnected) => Ok(()),
+        let backend = self.messenger.backend();
+        let timeout = std::time::Duration::from_secs(5);
+        let health = match self.key.origin() {
+            Some(origin) => {
+                let route = TransportRoute {
+                    owner: self.messenger.instance_id(),
+                    origin,
+                };
+                backend.probe_peer(peer, route, timeout).await
+            }
+            None => backend
+                .check_peer_health(peer, timeout)
+                .await
+                .map_err(PeerProbeError::Health),
+        };
+        match health {
+            Ok(())
+            | Err(PeerProbeError::Health(crate::transports::HealthCheckError::NeverConnected)) => {
+                Ok(())
+            }
             Err(error) => Err(error.into()),
         }
     }
@@ -138,14 +152,7 @@ impl BatchWriter {
     pub(super) fn ensure_batch(&mut self) -> usize {
         if self.encoder.is_none() {
             self.cap = self.compute_cap();
-            let batch_seq = self.take_batch_seq();
-            let buffer = std::mem::take(&mut self.buffer);
-            self.encoder = Some(BatchEncoder::with_buffer(
-                buffer,
-                self.epoch,
-                batch_seq,
-                self.key.lane,
-            ));
+            self.encoder = Some(self.open_batch());
         }
         self.cap
     }
@@ -180,7 +187,7 @@ impl BatchWriter {
         let eager = self.peer_instance().map_or(COALESCE_THRESHOLD, |instance| {
             self.messenger.effective_eager_payload(
                 instance,
-                crate::transports::choice::Route::Primary,
+                self.route(),
                 self.key.lane.handler_name(),
                 None,
             )
@@ -199,10 +206,41 @@ impl BatchWriter {
         self.peer_instance
     }
 
-    fn take_batch_seq(&mut self) -> u32 {
+    /// A peer forgotten and registered again while this item waited for
+    /// credit may have lost routed fetch. It can still take an inline error.
+    pub(super) fn staged_refusal(&mut self, len: usize) -> Option<crate::TransportChoiceError> {
+        let origin = self.key.origin()?;
+        let threshold = self.messenger.client().stager_for(len)?.threshold();
+        let peer = self.peer_instance()?;
+        match self
+            .messenger
+            .backend()
+            .check_named_stage(peer, origin, len, threshold)
+        {
+            Err(error @ crate::TransportChoiceError::WouldStage { .. }) => Some(error),
+            _ => None,
+        }
+    }
+
+    fn open_batch(&mut self) -> BatchEncoder {
         let seq = self.next_batch_seq;
         self.next_batch_seq = self.next_batch_seq.wrapping_add(1);
-        seq
+        let buffer = if self.encoder.is_none() {
+            std::mem::take(&mut self.buffer)
+        } else {
+            BytesMut::new()
+        };
+        BatchEncoder::with_buffer(
+            buffer,
+            self.epoch,
+            seq,
+            self.key.lane,
+            self.key.origin().is_some(),
+        )
+    }
+
+    fn route(&self) -> Route {
+        self.key.origin().map_or(Route::Primary, Route::Named)
     }
 
     /// Write the staged batch, parking on admission until it is the transport's
@@ -258,17 +296,7 @@ impl BatchWriter {
         write: impl FnOnce(&mut BatchEncoder) -> Result<(), EncodeError>,
         stream: Option<(super::super::protocol::SlotId, u64)>,
     ) -> Option<FireResult> {
-        let batch_seq = self.take_batch_seq();
-        let mut encoder = if self.encoder.is_none() {
-            BatchEncoder::with_buffer(
-                std::mem::take(&mut self.buffer),
-                self.epoch,
-                batch_seq,
-                self.key.lane,
-            )
-        } else {
-            BatchEncoder::new(self.epoch, batch_seq, self.key.lane)
-        };
+        let mut encoder = self.open_batch();
         if let Err(error) = write(&mut encoder) {
             tracing::error!(%error, "messenger mux: dropping unencodable singleton");
             self.refund_batch_seq();
@@ -309,7 +337,7 @@ impl BatchWriter {
                     builder
                         .raw_payload(payload)
                         .worker(self.key.peer)
-                        .lane(self.key.lane.get())
+                        .stream_lane(self.key.lane.get(), self.route())
                         .send(),
                 )
             }
@@ -339,7 +367,7 @@ impl BatchWriter {
             .am_send_streaming(self.key.lane.handler_name())?
             .raw_payload(payload)
             .worker(self.key.peer)
-            .lane(self.key.lane.get())
+            .stream_lane(self.key.lane.get(), self.route())
             .send()
             .await
     }

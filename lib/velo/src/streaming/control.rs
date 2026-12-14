@@ -183,12 +183,9 @@ pub(crate) fn is_zero_lane(lane: &u16) -> bool {
 pub enum AnchorAttachResponse {
     /// Attach succeeded.
     ///
-    /// `streaming_transport_key` tells the client which `FrameTransport` it
-    /// should call `connect()` on (looked up in the local
-    /// anchor manager's transport registry). Endpoint
-    /// resolution is no longer string-based — the chosen transport extracts
-    /// the peer's listener address from the cached WorkerAddress entry it
-    /// stored on `register()`.
+    /// `streaming_transport_key` names the mux or a per-stream transport.
+    /// A mux key qualified with `@<transport>` requires that messenger
+    /// transport. The producer resolves its name on its own node.
     ///
     /// `heartbeat_interval_ms` tells the sender how often it must emit a
     /// [`crate::streaming::frame::StreamFrame::Heartbeat`] when no data frames are flowing.
@@ -357,7 +354,7 @@ pub(crate) fn anchor_attach_handler(manager: Weak<AnchorManager>) -> crate::Hand
                         manager.record_streaming_operation(
                             StreamingOp::Attach,
                             HandlerOutcome::Success,
-                            ticket.streaming_transport_key.as_str(),
+                            super::negotiation::scheme(&ticket.streaming_transport_key),
                             started,
                         );
                         return Ok(AnchorAttachResponse::Ok {
@@ -384,7 +381,7 @@ pub(crate) fn anchor_attach_handler(manager: Weak<AnchorManager>) -> crate::Hand
                 }
 
                 // Step 1: Quick check -- anchor exists and is unattached (drop lock)
-                {
+                let route = {
                     let entry = manager.registry.get(&local_id);
                     match entry {
                         None => {
@@ -409,9 +406,9 @@ pub(crate) fn anchor_attach_handler(manager: Weak<AnchorManager>) -> crate::Hand
                                 reason: format!("anchor {} already attached", req.handle),
                             });
                         }
-                        _ => {} // looks good, proceed
+                        Some(entry) => entry.route,
                     }
-                } // DashMap ref dropped here
+                }; // DashMap ref dropped here
 
                 // Step 2: Async bind OUTSIDE shard lock.
                 //
@@ -434,6 +431,7 @@ pub(crate) fn anchor_attach_handler(manager: Weak<AnchorManager>) -> crate::Hand
                     &req.supported_transport_keys,
                     sender,
                     req.lane_key,
+                    route,
                 );
                 let bound = match selection {
                     Ok(selection) => selection.bind(local_id, routing_session_id).await,
@@ -542,6 +540,7 @@ pub(crate) fn anchor_attach_handler(manager: Weak<AnchorManager>) -> crate::Hand
                             if entry.stop_requested {
                                 request_sender_stop(
                                     req.stream_cancel_handle,
+                                    entry.route,
                                     // The anchor's worker is this worker.
                                     req.handle.unpack().0,
                                     &manager.sender_registry,
@@ -611,7 +610,7 @@ pub(crate) fn anchor_attach_handler(manager: Weak<AnchorManager>) -> crate::Hand
                             manager.record_streaming_operation(
                                 StreamingOp::Attach,
                                 HandlerOutcome::Success,
-                                streaming_transport_key.as_str(),
+                                super::negotiation::scheme(&streaming_transport_key),
                                 started,
                             );
 

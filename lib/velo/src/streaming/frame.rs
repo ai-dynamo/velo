@@ -72,6 +72,10 @@ pub enum StreamError {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SendError {
+    /// A named stream cannot stage this item on its required transport.
+    /// Nothing was queued and the stream stays open.
+    #[error(transparent)]
+    TransportChoice(Box<crate::TransportChoiceError>),
     /// The underlying channel is closed (receiver dropped or anchor removed).
     #[error("channel closed")]
     ChannelClosed,
@@ -83,6 +87,12 @@ pub enum SendError {
     /// was sent; the stream stays open.
     #[error("item of {len} bytes is over the transport's limit of {limit} bytes")]
     ItemTooLarge { len: usize, limit: usize },
+}
+
+impl From<crate::TransportChoiceError> for SendError {
+    fn from(error: crate::TransportChoiceError) -> Self {
+        Self::TransportChoice(Box::new(error))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -561,6 +571,13 @@ mod tests {
             StreamError::DeserializationError("msg".to_string()).to_string(),
             "deserialization error: msg"
         );
+    }
+
+    /// Every successful send returns this type. A rare route error should
+    /// fit within the space already needed for a serialization error.
+    #[test]
+    fn a_stream_send_result_still_fits_in_three_words() {
+        assert_eq!(size_of::<Result<(), SendError>>(), size_of::<String>());
     }
 
     #[test]

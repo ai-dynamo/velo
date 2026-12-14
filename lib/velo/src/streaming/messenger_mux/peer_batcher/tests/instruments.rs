@@ -101,9 +101,7 @@ async fn sent_records_are_counted_by_type() {
     assert_eq!(sent(&harness, "close_slot"), 1.0, "the terminal's close");
 
     // A reply names a slot the peer owns; it is control this side sends back.
-    harness
-        .handle
-        .reply(&[ReplyRecord::CreditUpdate { slot, delta: 5 }]);
+    harness.handle.reply(&[ReplyRecord::credit(slot, 5, 1)]);
     let batch = harness.next_batch().await;
     wire_total += batch.records.len() as u64;
     assert_eq!(batch.records[0].kind, RecordType::CreditUpdate);

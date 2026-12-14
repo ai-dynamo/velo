@@ -17,6 +17,7 @@ use super::super::*;
 use crate::observability::VeloMetrics;
 use crate::streaming::messenger_mux::LaneIndex;
 use crate::streaming::messenger_mux::flow_control::SlotCredit;
+use crate::streaming::messenger_mux::ingress::IngressRegistry;
 use crate::streaming::messenger_mux::protocol::{
     BatchDecoder, BatchHeader, RecordBody, RecordType,
 };
@@ -104,7 +105,12 @@ pub(super) struct Harness {
     /// replacement batcher for the same peer in it — the shape `on_retire`
     /// meets when a `connect()` loses the race with the sweep.
     batchers: Arc<BatcherMap>,
-    key: PeerLane,
+    pub(super) key: PeerLane,
+    /// The receive side the batcher checks credit against, so a test can
+    /// admit the peer slot a grant names.
+    pub(super) ingress: Arc<IngressRegistry>,
+    /// The key's slot generations, which a replacement batcher shares.
+    generations: Arc<SlotGenerations>,
     metrics: Arc<VeloMetrics>,
     epochs: Arc<AtomicU64>,
     // Held so the messengers outlive the batcher.
@@ -204,6 +210,8 @@ pub(super) async fn harness_with_hooks(
     let key = PeerLane::new(capture.instance_id().worker_id(), LaneIndex::ZERO);
     let batchers: Arc<BatcherMap> = Arc::new(DashMap::new());
     let epochs = Arc::new(AtomicU64::new(1));
+    let ingress = Arc::<IngressRegistry>::default();
+    let generations = Arc::<SlotGenerations>::default();
     let handle = spawn(
         key,
         BatcherContext {
@@ -213,7 +221,8 @@ pub(super) async fn harness_with_hooks(
             metrics: Some(metrics.bind_mux()),
             epochs: Arc::clone(&epochs),
             batchers: Arc::clone(&batchers),
-            ingress: Arc::default(),
+            ingress: Arc::clone(&ingress),
+            generations: Arc::clone(&generations),
             hooks,
         },
     );
@@ -227,6 +236,8 @@ pub(super) async fn harness_with_hooks(
         tasks,
         batchers,
         key,
+        ingress,
+        generations,
         metrics,
         epochs,
         _sender: sender,
@@ -440,7 +451,8 @@ impl Harness {
                 metrics: Some(self.metrics.bind_mux()),
                 epochs: Arc::clone(&self.epochs),
                 batchers: Arc::clone(&self.batchers),
-                ingress: Arc::default(),
+                ingress: Arc::clone(&self.ingress),
+                generations: Arc::clone(&self.generations),
                 hooks: None,
             },
         );
@@ -568,6 +580,7 @@ pub(super) async fn stalled_harness_with_hooks(
             epochs: Arc::new(AtomicU64::new(1)),
             batchers: Arc::new(DashMap::new()),
             ingress: Arc::default(),
+            generations: Arc::default(),
             hooks,
         },
     );

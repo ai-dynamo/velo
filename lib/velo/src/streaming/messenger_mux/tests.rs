@@ -23,7 +23,7 @@ use crate::observability::test_helpers::MetricSnapshot;
 use crate::streaming::sender::{cached_dropped, cached_finalized};
 use crate::streaming::{AnchorConfig, AnchorManager, AnchorManagerBuilder};
 use crate::transports::tcp::TcpTransportBuilder;
-use crate::{StreamAnchorHandle, StreamFrame};
+use crate::{Context, Handler, StreamAnchorHandle, StreamFrame};
 
 const RECV_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -35,7 +35,7 @@ fn test_config() -> MuxConfig {
     }
 }
 
-fn tcp_transport() -> Arc<crate::transports::tcp::TcpTransport> {
+pub(super) fn tcp_transport() -> Arc<crate::transports::tcp::TcpTransport> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     Arc::new(
         TcpTransportBuilder::new()
@@ -226,6 +226,7 @@ async fn a_stale_payload_refusal_spares_a_stream_in_a_new_epoch() {
     let headers = singleton_headers(1, id, 11);
     let refused = RefusedPayload {
         sender: key.peer,
+        route: key.origin(),
         headers: Some(&headers),
         error: &too_large(),
     };
@@ -264,6 +265,7 @@ async fn a_refusal_after_cancel_spares_a_reused_id_in_the_same_epoch() {
     let headers = singleton_headers(1, id, 11);
     let refused = RefusedPayload {
         sender: key.peer,
+        route: key.origin(),
         headers: Some(&headers),
         error: &too_large(),
     };
@@ -345,6 +347,7 @@ async fn a_payload_refusal_ends_an_anchor_with_a_terminal_in_the_hold() {
         key,
         &RefusedPayload {
             sender: key.peer,
+            route: key.origin(),
             headers: Some(&headers),
             error: &too_large(),
         },
@@ -423,6 +426,7 @@ async fn a_payload_refusal_ends_a_stream_whose_open_is_queued() {
         key.lane.handler_name(),
         crate::messenger::server::StagedRefusal {
             sender: key.peer,
+            route: key.origin(),
             headers: Some(headers),
             error: too_large(),
             in_flight: None,
@@ -543,7 +547,7 @@ fn aborting_a_retiring_batchers_final_flush_stops_the_mux() {
             .unwrap();
         evicted.retire();
         hooks.wait_until_parked().await;
-        assert!(batcher.reply(&[peer_batcher::ReplyRecord::CreditUpdate { slot, delta: 1 }]));
+        assert!(batcher.reply(&[peer_batcher::ReplyRecord::credit(slot, 1, 1)]));
         hooks.release();
         eventually(|| batcher.is_closed() && transport.stalled() == 1).await;
         assert!(!mux.core.tasks.is_stopped());
@@ -1741,11 +1745,11 @@ mod drain_visit_floor {
         let mut visits = DrainVisits::new(FLOOR);
         let start = Instant::now();
         assert_eq!(visits.admit(peer(1), start), Some(peer(1)));
-        assert_eq!(
-            visits.admit(peer(2), start),
-            Some(peer(2)),
-            "one peer's floor must not hold back another's — the walk is per peer"
-        );
+        assert_eq!(visits.admit(peer(2), start), Some(peer(2)));
+        // Naming the primary keeps its visit floor separate from the default route.
+        let named = peer(1).on(velo_ext::TransportOrigin::new(0));
+        assert_eq!(visits.admit(named, start), Some(named));
+        assert_eq!(visits.admit(named, start), None);
     }
 
     /// The map holds the peers currently draining, not every peer ever seen.
@@ -1824,6 +1828,161 @@ async fn prebinding_node_with_window(
         mux,
         manager,
     }
+}
+
+async fn tcp_nodes() -> (crate::Velo, crate::Velo) {
+    let node = || {
+        crate::Velo::builder()
+            .mux_only()
+            .add_transport(tcp_transport())
+            .build()
+    };
+    let (a, b) = tokio::try_join!(node(), node()).unwrap();
+    a.register_peer(b.peer_info()).unwrap();
+    b.register_peer(a.peer_info()).unwrap();
+    (a, b)
+}
+
+/// Repeated stream opens can share the ticket key. Resolving that name
+/// on a known peer should allocate only the sender's staging guard.
+#[tokio::test]
+async fn repeated_route_selection_reuses_the_transport_names() {
+    use crate::test_alloc::allocations_in;
+    use futures::FutureExt;
+
+    let (a, b) = tcp_nodes().await;
+    let mux = a
+        .inner
+        .anchor_manager
+        .mux_handle()
+        .unwrap()
+        .upgrade()
+        .unwrap();
+    let route = a.transport_route("tcp").unwrap();
+    let choose = || mux.choose_lane(None, None, Some(route)).unwrap();
+    let (_, key) = choose();
+    let name = crate::streaming::negotiation::mux_route(&key);
+    let resolve = || {
+        mux.sender_lane(b.instance_id().worker_id(), 0, name)
+            .now_or_never()
+            .unwrap()
+            .unwrap()
+    };
+    resolve();
+    let (_, bind_allocs) = allocations_in(choose);
+    let ((_, guard), open_allocs) = allocations_in(resolve);
+    assert_eq!((bind_allocs, open_allocs), (0, u64::from(guard.is_some())));
+}
+
+#[tokio::test]
+async fn naming_the_primary_keeps_its_own_batcher_and_slot_table() {
+    let (a, b) = tcp_nodes().await;
+    let mut named = b.create_anchor_with_config::<u32>(AnchorConfig {
+        route: Some(b.transport_route("tcp").unwrap()),
+        ..Default::default()
+    });
+    let mut ordinary = b.create_anchor::<u32>();
+    let open = async |handle| {
+        let ticket = b.prebind_anchor(handle).unwrap();
+        a.open_anchor_stream::<u32>(handle, ticket).await.unwrap()
+    };
+    let (s1, s2) = tokio::join!(open(named.handle()), open(ordinary.handle()));
+    s1.send(1).await.unwrap();
+    s2.send(2).await.unwrap();
+    assert!(matches!(named.next().await, Some(Ok(StreamFrame::Item(1)))));
+    assert!(matches!(
+        ordinary.next().await,
+        Some(Ok(StreamFrame::Item(2)))
+    ));
+
+    let mux = |node: &crate::Velo| {
+        node.inner
+            .anchor_manager
+            .mux_handle()
+            .unwrap()
+            .upgrade()
+            .unwrap()
+    };
+    let out = mux(&a);
+    let to_b = lane0(b.instance_id().worker_id());
+    assert!(out.core.batchers.contains_key(&to_b));
+    assert!(
+        out.core
+            .batchers
+            .contains_key(&to_b.on(a.transport_route("tcp").unwrap().origin))
+    );
+    let incoming = mux(&b);
+    let from_a = lane0(a.instance_id().worker_id());
+    assert_eq!(incoming.core.ingress.live_slots(from_a), 1);
+    assert_eq!(
+        incoming
+            .core
+            .ingress
+            .live_slots(from_a.on(b.transport_route("tcp").unwrap().origin)),
+        1
+    );
+}
+
+/// A sender may already have queued the record when the peer registration
+/// changes. Only its slot should fail, even if another slot shares the batcher.
+#[tokio::test]
+async fn losing_routed_fetch_after_queueing_ends_only_the_large_stream() {
+    use bytes::Bytes;
+    let (a, b) = tcp_nodes().await;
+    let mux = a
+        .inner
+        .anchor_manager
+        .mux_handle()
+        .unwrap()
+        .upgrade()
+        .unwrap();
+    let hooks = Arc::new(TestHooks::default());
+    assert!(mux.core.hooks.set(hooks.clone()).is_ok());
+    let open = async || {
+        let anchor = b.create_anchor_with_config::<Bytes>(AnchorConfig {
+            route: Some(b.transport_route("tcp").unwrap()),
+            ..Default::default()
+        });
+        let ticket = b.prebind_anchor(anchor.handle()).unwrap();
+        let sender = a
+            .open_anchor_stream::<Bytes>(anchor.handle(), ticket)
+            .await
+            .unwrap();
+        (sender, anchor)
+    };
+    let (large, mut first) = open().await;
+    let (small, mut second) = open().await;
+    // Observe delivery on both slots before holding the writer.
+    large.send_bytes(b"first").await.unwrap();
+    small.send_bytes(b"second").await.unwrap();
+    assert!(matches!(
+        first.next_bytes().await,
+        Some(Ok(StreamFrame::Item(_)))
+    ));
+    assert!(matches!(
+        second.next_bytes().await,
+        Some(Ok(StreamFrame::Item(_)))
+    ));
+    hooks.pause();
+    a.flush_batch();
+    hooks.wait_until_parked().await;
+    large.send_bytes(vec![7; 300 * 1024]).await.unwrap();
+    a.unregister_peer(b.instance_id());
+    a.register_peer(velo_ext::PeerInfo::new(
+        b.instance_id(),
+        b.peer_info().worker_address().clone(),
+    ))
+    .unwrap();
+    hooks.release();
+    small.send_bytes(b"still alive").await.unwrap();
+    assert!(
+        matches!(second.next_bytes().await, Some(Ok(StreamFrame::Item(b))) if b == "still alive")
+    );
+    let end = first.next_bytes().await;
+    assert!(
+        matches!(end, Some(Err(crate::StreamError::TransportError(ref why))) if why.contains("tcp")),
+        "{end:?}"
+    );
 }
 
 /// A bind nobody claimed goes back when its anchor dies, not when the accept
@@ -2075,6 +2234,108 @@ async fn a_close_refused_by_a_retired_batcher_reaches_the_producer_through_its_r
         !Arc::ptr_eq(replacement.value(), &batcher),
         "the registered batcher is the replacement, not the retired one"
     );
+}
+
+/// A batcher recreated after eviction does not reuse the slot id of the
+/// batcher it replaces, so a late grant for the old stream cannot reach the
+/// new one.
+///
+/// A `CreditUpdate` names its slot by id alone. When a new batcher started
+/// every slot index at generation 0 again, its first stream had the id of
+/// the evicted batcher's first stream, and a late grant for the old stream
+/// gave the new stream credit the consumer never gave it. The id check below
+/// is what fails on that build. The grant is then sent by hand, after the new
+/// stream opens, and the new stream must still run to its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_grant_for_an_evicted_batchers_stream_does_not_reach_the_next_one() {
+    const CREDIT: u32 = 4;
+    let pair = mux_pair(MuxConfig {
+        initial_credit: CREDIT,
+        ..test_config()
+    })
+    .await;
+    let at_consumer = lane0(pair.producer_worker);
+    let at_producer = lane0(pair.consumer_worker);
+
+    // The first stream runs to its end.
+    let rx = pair.bind(1, 1).await;
+    let tx = pair
+        .producer
+        .connect(pair.consumer_worker, 1, 1, None)
+        .await
+        .expect("connect")
+        .tx;
+    eventually(|| pair.consumer.live_ingress_slots(at_consumer) == 1).await;
+    let old = pair.consumer.live_slot_ids(at_consumer)[0];
+    tx.send_async(cached_finalized().clone())
+        .await
+        .expect("send terminal");
+    assert_eq!(rx.recv().await, *cached_finalized());
+    eventually(|| pair.consumer.live_ingress_slots(at_consumer) == 0).await;
+
+    // The sweep's eviction, by hand, once the producer's batcher is idle.
+    let mut evicted = None;
+    eventually(|| {
+        evicted = pair
+            .producer
+            .core
+            .batchers
+            .remove_if(&at_producer, |_, handle| handle.try_retire(0))
+            .map(|(_, handle)| handle);
+        evicted.is_some()
+    })
+    .await;
+    let evicted = evicted.expect("evicted");
+    evicted.retire();
+    eventually(|| evicted.is_closed()).await;
+
+    // The next stream spawns a new batcher.
+    let rx = pair.bind(2, 2).await;
+    let tx = pair
+        .producer
+        .connect(pair.consumer_worker, 2, 2, None)
+        .await
+        .expect("connect")
+        .tx;
+    eventually(|| pair.consumer.live_ingress_slots(at_consumer) == 1).await;
+    let new = pair.consumer.live_slot_ids(at_consumer)[0];
+    assert!(
+        pair.producer
+            .core
+            .batchers
+            .get(&at_producer)
+            .is_some_and(|entry| !Arc::ptr_eq(entry.value(), &evicted)),
+        "the second stream runs on a new batcher"
+    );
+    assert_ne!(
+        new, old,
+        "the new batcher reused the evicted batcher's slot id"
+    );
+
+    // The consumer's late grant for the first stream.
+    let batcher = pair.consumer.core.batcher(at_consumer).unwrap();
+    pair.consumer.core.send_replies(
+        &batcher,
+        at_consumer,
+        &[peer_batcher::ReplyRecord::credit(old, CREDIT, 1)],
+    );
+
+    // Twice the window: the new stream still runs on the credit the consumer
+    // gave it, and every record arrives.
+    let producer = tokio::spawn(async move {
+        for n in 0..2 * CREDIT {
+            tx.send_async(item(n)).await.expect("send item");
+        }
+        tx.send_async(cached_finalized().clone())
+            .await
+            .expect("send terminal");
+    });
+    for n in 0..2 * CREDIT {
+        assert_eq!(rx.recv().await, item(n), "frame {n} of the new stream");
+    }
+    assert_eq!(rx.recv().await, *cached_finalized());
+    producer.await.expect("producer task");
+    pair.assert_no_reader_stall();
 }
 
 /// A `close_claimed_slot` from a thread with no runtime still closes the slot

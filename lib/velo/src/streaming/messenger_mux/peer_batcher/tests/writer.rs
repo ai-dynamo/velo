@@ -33,6 +33,49 @@ const EPOCH: u64 = 7;
 /// Opens, at the order of magnitude the response plane runs at (~3k/s).
 const OPENS: u32 = 1000;
 
+/// Measure the whole synchronous send, including the eager cap lookup,
+/// encoding, message builder and admission. Draining the wire ourselves
+/// keeps the next send on the same fast path every time.
+#[tokio::test]
+async fn a_packed_primary_batch_stays_within_its_allocation_budget() {
+    use crate::streaming::messenger_mux::test_support::{StallingTransport, stalling_address};
+    use futures::FutureExt;
+
+    let (transport, wire) = StallingTransport::new(tokio::runtime::Handle::current());
+    let sender = crate::messenger::MessengerParts::new()
+        .add_transport(transport)
+        .build()
+        .await
+        .unwrap();
+    let peer = velo_ext::InstanceId::new_v4();
+    sender
+        .register_peer(velo_ext::PeerInfo::new(peer, stalling_address()))
+        .unwrap();
+    let key = PeerLane::new(peer.worker_id(), LaneIndex::ZERO);
+    let mut writer = BatchWriter::new(sender, key, MuxConfig::default(), None, EPOCH);
+    for n in 0..8 {
+        let (sent, allocations) = crate::test_alloc::allocations_in(|| {
+            writer.ensure_batch();
+            let batch = writer.encoder().unwrap();
+            for id in 0..32 {
+                batch.push_data(SlotId::from_raw(id), n, &[7; 32]).unwrap();
+            }
+            writer.flush().now_or_never()
+        });
+        sent.expect("synchronously admitted").unwrap();
+        let (_, payload) = wire.try_recv().unwrap();
+        assert_eq!(OwnedBatch::decode(&payload).records.len(), 32);
+        // Four allocations once warm. The FIFO response arena can still
+        // visit a new DashSet shard and allocate once on first use.
+        if n >= 2 {
+            assert!(
+                allocations <= 5,
+                "packed batch used {allocations} allocations"
+            );
+        }
+    }
+}
+
 /// A refused encode must give its `batch_seq` back, and neither refusal arm
 /// may meter a batch that was never sent.
 ///

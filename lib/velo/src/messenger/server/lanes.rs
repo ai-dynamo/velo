@@ -1305,7 +1305,13 @@ mod tests {
         );
 
         assert!(router.route(1, 0, Some(1)).is_ok());
-        wait_for("first item handled", || handled.lock().len() == 1).await;
+        // The handler records the item before it returns. The lane frees
+        // capacity only after that return.
+        let state = Arc::clone(&router.lanes.get(&1).unwrap().state);
+        wait_for("first item drained", || {
+            state.pending.load(Ordering::Acquire) == 0
+        })
+        .await;
         assert!(
             router.route(1, 1, Some(1)).is_ok(),
             "capacity must be reusable once the lane drains"

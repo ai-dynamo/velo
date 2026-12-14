@@ -256,7 +256,7 @@ pub(super) struct FlushGate {
 /// does not: how many slots could still add to the batch, and how big it is.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct FlushContext {
-    /// Slots open on this (peer, lane).
+    /// Slots open on this (peer, route, lane).
     pub(super) live_slots: usize,
     /// Encoded size of the open batch, header included.
     pub(super) batch_bytes: usize,

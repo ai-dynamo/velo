@@ -123,7 +123,63 @@ pub(crate) struct Connected {
     /// The largest encoded item the transport carries in one frame, when
     /// the producer should refuse a larger one at `send` rather than let the
     /// transport fail the stream.
-    pub(crate) item_limit: Option<usize>,
+    pub(crate) item_limit: Option<ItemLimit>,
+}
+
+/// A per-stream transport has a hard limit. A named mux stream can go
+/// beyond the staging threshold when its peer can fetch over that route.
+/// Box only the named case so a default sender keeps a two-word limit.
+#[derive(Debug)]
+pub(crate) enum ItemLimit {
+    Frame(usize),
+    Named(Box<NamedStage>),
+}
+
+#[derive(Debug)]
+pub(crate) struct NamedStage {
+    backend: std::sync::Weak<crate::transports::VeloBackend>,
+    peer: InstanceId,
+    origin: velo_ext::TransportOrigin,
+    threshold: usize,
+}
+
+impl ItemLimit {
+    pub(crate) fn named(
+        messenger: &crate::messenger::Messenger,
+        peer: InstanceId,
+        origin: velo_ext::TransportOrigin,
+    ) -> Option<Self> {
+        let stager = messenger.client().large_payload_stager.get()?;
+        Some(Self::Named(Box::new(NamedStage {
+            backend: Arc::downgrade(messenger.backend()),
+            peer,
+            origin,
+            threshold: stager.threshold(),
+        })))
+    }
+
+    pub(crate) fn check(&self, len: usize) -> Result<(), crate::SendError> {
+        use crate::streaming::messenger_mux::protocol::{BATCH_HEADER_LEN, RECORD_HEADER_LEN};
+        match self {
+            Self::Frame(limit) if len > *limit => {
+                return Err(crate::SendError::ItemTooLarge { len, limit: *limit });
+            }
+            Self::Frame(_) => (),
+            Self::Named(stage) => {
+                // Only a singleton is staged. Count its exact wire size and
+                // consult the current peer registration only for a large item.
+                let len = len + BATCH_HEADER_LEN + RECORD_HEADER_LEN;
+                if len > stage.threshold {
+                    let backend = stage
+                        .backend
+                        .upgrade()
+                        .ok_or(crate::SendError::ChannelClosed)?;
+                    backend.check_named_stage(stage.peer, stage.origin, len, stage.threshold)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Connected {

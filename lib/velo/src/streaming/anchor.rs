@@ -42,6 +42,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::streaming::frame::{StreamError, StreamFrame, decode_bytes_frame};
 use crate::streaming::handle::{MPSC_STREAM_BIT, StreamAnchorHandle};
+use crate::streaming::negotiation::{mux_route, scheme};
 
 /// Grouped handles needed by anchor constructors and background tasks to
 /// keep both registries and the metrics collector in a single parameter.
@@ -63,6 +64,10 @@ pub(crate) struct AnchorContext {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AttachError {
+    /// The requested mux transport cannot reach the anchor.
+    #[error(transparent)]
+    TransportChoice(#[from] crate::TransportChoiceError),
+
     /// The requested anchor handle was not found in the registry.
     #[error("anchor {handle} not found in registry")]
     AnchorNotFound { handle: StreamAnchorHandle },
@@ -99,17 +104,17 @@ pub enum AttachError {
 // AnchorConfig
 // ---------------------------------------------------------------------------
 
-/// Per-anchor overrides for the two liveness knobs.
-///
-/// Both fields are `Option`: `None` means "inherit the node's default" (a
-/// 120 s unattached timeout and a 5 s heartbeat interval); `Some(d)`
-/// overrides it for the single anchor created via
-/// [`Velo::create_anchor_with_config`](crate::Velo::create_anchor_with_config).
+/// Per-anchor transport and liveness settings.
 ///
 /// `AnchorConfig::default()` inherits everything, making it equivalent to
 /// [`Velo::create_anchor`](crate::Velo::create_anchor).
 #[derive(Debug, Clone, Default)]
 pub struct AnchorConfig {
+    /// Require this messenger transport for remote mux streams on the anchor.
+    /// Resolve it on the anchor's node with [`Velo::transport_route`](crate::Velo::transport_route).
+    /// `None` uses each sender's primary transport. Local sends stay local.
+    pub route: Option<crate::TransportRoute>,
+
     /// How long an unattached anchor may live before being auto-removed.
     /// `None` inherits the manager default (120 s under [`crate::Velo`]).
     /// `Some(Duration::MAX)` means the anchor never times out.
@@ -206,6 +211,7 @@ impl SweepTarget for DashMap<u64, AnchorEntry> {
 // Fields are consumed by the control handlers, the pump and the watchdog.
 #[allow(dead_code)]
 pub(crate) struct AnchorEntry {
+    pub route: Option<crate::TransportRoute>,
     /// The mux slot buffer this anchor's consumer reads directly, when a mux
     /// bind is feeding it. Shared with the [`StreamAnchor<T>`]; see
     /// [`FeedCell`](crate::streaming::control::FeedCell).
@@ -567,6 +573,7 @@ impl StreamController {
         } else if let Some(handle) = entry.stream_cancel_handle {
             crate::streaming::control::request_sender_stop(
                 handle,
+                entry.route,
                 self.inner.worker_id,
                 &self.inner.sender_registry,
                 self.inner.messenger.as_ref(),
@@ -599,7 +606,9 @@ impl StreamController {
                 .remove(&self.inner.local_id)
                 .and_then(|(_, entry)| {
                     entry.cancel_token.cancel();
-                    entry.stream_cancel_handle
+                    entry
+                        .stream_cancel_handle
+                        .map(|handle| (handle, entry.route))
                 });
         if let Some(metrics) = self.inner.metrics.as_ref() {
             metrics.record_streaming_operation(
@@ -610,9 +619,10 @@ impl StreamController {
             );
         }
 
-        if let Some(handle) = stream_cancel_handle {
+        if let Some((handle, route)) = stream_cancel_handle {
             crate::streaming::control::request_sender_cancel(
                 handle,
+                route,
                 self.inner.worker_id,
                 &self.inner.sender_registry,
                 self.inner.messenger.as_ref(),
@@ -1327,12 +1337,12 @@ impl AnchorManager {
         // An attached sender is also told by `_stream_cancel`.
         let ids: Vec<_> = self.registry.iter().map(|entry| *entry.key()).collect();
         for id in ids {
-            if let Some(handle) = self
-                .remove_anchor(id)
-                .and_then(|entry| entry.stream_cancel_handle)
+            if let Some(entry) = self.remove_anchor(id)
+                && let Some(handle) = entry.stream_cancel_handle
             {
                 crate::streaming::control::request_sender_cancel(
                     handle,
+                    entry.route,
                     self.worker_id,
                     &self.sender_registry,
                     peers,
@@ -1440,6 +1450,7 @@ impl AnchorManager {
 
         let feed = Arc::new(crate::streaming::control::FeedCell::default());
         let entry = AnchorEntry {
+            route: config.route,
             feed: Arc::clone(&feed),
             frame_tx,
             cancel_token,
@@ -1560,7 +1571,7 @@ impl AnchorManager {
         // below still has to redo -- an entry can change between the two, and
         // that race is the same bounded one every other caller of this check
         // already accepts (see the `Entry::Occupied` arm below).
-        match self.registry.get(&local_id) {
+        let route = match self.registry.get(&local_id) {
             None => {
                 tracing::debug!(%handle, "prebind_anchor: anchor is missing; no ticket minted");
                 self.record_streaming_operation(
@@ -1584,8 +1595,8 @@ impl AnchorManager {
                 );
                 return None;
             }
-            Some(_) => {}
-        }
+            Some(entry) => entry.route,
+        };
 
         // Receiver-allocated, for the reason the attach handler allocates one:
         // two senders reusing their own local counters would collide on the
@@ -1593,7 +1604,18 @@ impl AnchorManager {
         let routing_session_id = self.next_routing_session_id.fetch_add(1, Ordering::Relaxed) + 1;
         // No sender is known yet, so the lane is placed against this node's
         // own pre-binds. Chosen before the bind so the bind is counted on it.
-        let lane = mux.choose_lane(None, lane_key);
+        let (lane, key) = mux
+            .choose_lane(None, lane_key, route)
+            .map_err(|error| {
+                tracing::warn!(%handle, %error, "prebind_anchor: invalid transport route");
+                self.record_streaming_operation(
+                    StreamingOp::Prebind,
+                    HandlerOutcome::Error,
+                    "unknown",
+                    started,
+                );
+            })
+            .ok()?;
         let lane_index = lane.lane();
         // The bind fails once the mux is stopped. Mux shutdown can also land
         // just after the bind: it drops the bind's sending half, which leaves
@@ -1624,7 +1646,6 @@ impl AnchorManager {
         // intersect with — that is the whole point — so the terms are this
         // node's own window, which is exactly what `select` would have answered
         // a sender that named the mux.
-        let key = velo_ext::TransportKey::new(crate::streaming::MESSENGER_MUX_KEY);
         let prepared = {
             use dashmap::mapref::entry::Entry;
             match self.registry.entry(local_id) {
@@ -1734,7 +1755,7 @@ impl AnchorManager {
         self.record_streaming_operation(
             StreamingOp::Prebind,
             HandlerOutcome::Success,
-            ticket.streaming_transport_key.as_str(),
+            crate::streaming::MESSENGER_MUX_KEY,
             started,
         );
         Some(ticket)
@@ -1781,9 +1802,9 @@ impl AnchorManager {
                 // only answer that does.
                 Some(prebind) if prebind.is_claimed() => Verdict::Claimed,
                 Some(prebind)
-                    if !req
-                        .supported_transport_keys
-                        .contains(&prebind.ticket().streaming_transport_key) =>
+                    if !req.supported_transport_keys.iter().any(|key| {
+                        key.as_str() == scheme(&prebind.ticket().streaming_transport_key)
+                    }) =>
                 {
                     Verdict::Mismatch(prebind.ticket().streaming_transport_key.clone())
                 }
@@ -1851,6 +1872,7 @@ impl AnchorManager {
                     if entry.stop_requested {
                         crate::streaming::control::request_sender_stop(
                             req.stream_cancel_handle,
+                            entry.route,
                             self.worker_id,
                             &self.sender_registry,
                             self.messenger_lock.get(),
@@ -1902,6 +1924,7 @@ impl AnchorManager {
         offered: &[velo_ext::TransportKey],
         peer: velo_ext::WorkerId,
         lane_key: Option<u64>,
+        route: Option<crate::TransportRoute>,
     ) -> anyhow::Result<crate::streaming::negotiation::Selection> {
         crate::streaming::negotiation::select(
             offered,
@@ -1909,6 +1932,7 @@ impl AnchorManager {
             &self.transport,
             peer,
             lane_key,
+            route,
         )
     }
 
@@ -1926,7 +1950,7 @@ impl AnchorManager {
         anchor_id: u64,
         session_id: u64,
     ) {
-        if key.as_str() == crate::streaming::messenger_mux::MESSENGER_MUX_KEY
+        if scheme(key) == crate::streaming::messenger_mux::MESSENGER_MUX_KEY
             && let Some(mux) = self.mux.get()
         {
             mux.release_bind(anchor_id, session_id);
@@ -1965,14 +1989,14 @@ impl AnchorManager {
                 })?;
                 // The lane the receiver named, clamped to the lanes this node
                 // keeps to it. A receiver from before lanes names none: lane 0.
-                let key = mux.sender_lane(peer, ticket.lane);
+                let (key, item_limit) = mux.sender_lane(peer, ticket.lane, mux_route(key)).await?;
                 let tx = mux
                     .connect_controlled(key, anchor_id, session_id, limits, Some(lifecycle))
                     .await?;
                 Ok(crate::streaming::transport::Connected {
                     tx,
                     retires_on: RetiresOn::Transport,
-                    item_limit: None,
+                    item_limit,
                 })
             }
             Ok(crate::streaming::negotiation::Connect::Legacy) => Ok(self
@@ -2096,7 +2120,7 @@ impl AnchorManager {
     ) -> &'a str {
         advertised
             .iter()
-            .find(|key| key.as_str() == answered.as_str())
+            .find(|key| key.as_str() == scheme(answered))
             .map_or("unknown", |key| key.as_str())
     }
 
@@ -2442,7 +2466,7 @@ impl AnchorManager {
                 self.record_streaming_operation(
                     StreamingOp::Open,
                     HandlerOutcome::Error,
-                    ticket.streaming_transport_key.as_str(),
+                    scheme(&ticket.streaming_transport_key),
                     started,
                 );
                 return Err(err);
@@ -2453,6 +2477,14 @@ impl AnchorManager {
         let cancel_token = identity.entry.cancel_token.clone();
         identity.armed = false;
 
+        let transport = if mux_route(&ticket.streaming_transport_key).is_some()
+            && let Some(mux) = self.mux.get()
+        {
+            use crate::streaming::transport::FrameTransport;
+            mux.key()
+        } else {
+            ticket.streaming_transport_key.clone()
+        };
         // Build StreamSender: frame_tx from the transport (not a local registry
         // frame_tx). No local AnchorEntry is created for the remote anchor.
         let sender = crate::streaming::sender::StreamSender::new(
@@ -2471,12 +2503,12 @@ impl AnchorManager {
             },
             Duration::from_millis(ticket.heartbeat_interval_ms),
             self.metrics.clone(),
-            Some(ticket.streaming_transport_key.clone()),
+            Some(transport),
         );
         self.record_streaming_operation(
             StreamingOp::Open,
             HandlerOutcome::Success,
-            ticket.streaming_transport_key.as_str(),
+            scheme(&ticket.streaming_transport_key),
             started,
         );
         Ok(sender)
@@ -3605,7 +3637,7 @@ mod tests {
             let mgr = make_manager();
             let anchor = mgr.create_anchor_with_config::<u32>(AnchorConfig {
                 unattached_timeout: Some(Duration::from_secs(30)),
-                heartbeat_interval: None,
+                ..Default::default()
             });
             let (_, local_id) = anchor.handle().unpack();
             let frame_tx = mgr
@@ -4902,8 +4934,8 @@ mod tests {
         // Per-anchor override beats the manager default.
         let mgr = make_manager(); // 5s default heartbeat
         let cfg = AnchorConfig {
-            unattached_timeout: None,
             heartbeat_interval: Some(std::time::Duration::from_millis(123)),
+            ..Default::default()
         };
         let anchor = mgr.create_anchor_with_config::<u32>(cfg);
         let (_, local_id) = anchor.handle().unpack();
@@ -4931,7 +4963,7 @@ mod tests {
 
         let cfg = AnchorConfig {
             unattached_timeout: Some(std::time::Duration::from_millis(50)),
-            heartbeat_interval: None,
+            ..Default::default()
         };
         let anchor = mgr.create_anchor_with_config::<u32>(cfg);
         let (_, local_id) = anchor.handle().unpack();
@@ -4989,8 +5021,8 @@ mod tests {
             .expect("builder should succeed");
 
         let cfg = AnchorConfig {
-            unattached_timeout: None,
             heartbeat_interval: Some(std::time::Duration::from_millis(200)),
+            ..Default::default()
         };
         let anchor = mgr.create_anchor_with_config::<u32>(cfg);
         let handle = anchor.handle();
