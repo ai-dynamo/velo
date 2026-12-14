@@ -9,7 +9,7 @@ SPDX-License-Identifier: Apache-2.0
 
 What 0.22.1 deprecates is building and managing an instance through `Messenger` directly. A bare `Messenger` has no streaming transport, no anchor or rendezvous manager, and no per-stream listener. A peer that you register on it is not known to the streaming side, so a later `attach_anchor` fails with "peer not registered". The `Velo` forms do the whole job.
 
-The items below warn in 0.22.1 and are removed in 0.23.0.
+The items below warn in 0.22.1 and are removed in 0.24.0.
 
 | Deprecated | Use |
 |---|---|
@@ -22,7 +22,7 @@ The items below warn in 0.22.1 and are removed in 0.23.0.
 | `Velo::graceful_shutdown` | `Velo::shutdown` |
 | `Messenger::set_large_payload_support` | none: `Velo::builder` sets it up |
 
-`Velo::shutdown` runs the same four phases as `graceful_shutdown`, then stops the streaming services. In 0.23.0 `graceful_shutdown` folds into `shutdown`. If you call `begin_drain` and then `shutdown(policy)`, the sequence is the same as before.
+`Velo::shutdown` runs the same four phases as `graceful_shutdown`, then stops the streaming services. In 0.24.0 `graceful_shutdown` folds into `shutdown`. If you call `begin_drain` and then `shutdown(policy)`, the sequence is the same as before.
 
 ```rust,ignore
 // before

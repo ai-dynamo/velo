@@ -98,7 +98,7 @@ impl MessengerParts {
 /// Builder for Messenger allowing incremental configuration.
 #[deprecated(
     since = "0.22.1",
-    note = "Use `Velo::builder` (`VeloBuilder`). `MessengerBuilder` goes away in 0.23.0"
+    note = "Use `Velo::builder` (`VeloBuilder`). `MessengerBuilder` goes away in 0.24.0"
 )]
 pub struct MessengerBuilder {
     parts: MessengerParts,
@@ -158,7 +158,7 @@ impl Messenger {
     /// ```
     #[deprecated(
         since = "0.22.1",
-        note = "Use `Velo::builder`. `Messenger::builder` goes away in 0.23.0"
+        note = "Use `Velo::builder`. `Messenger::builder` goes away in 0.24.0"
     )]
     #[allow(deprecated)] // returns the deprecated builder; the caller sees the warning
     pub fn builder() -> MessengerBuilder {
@@ -502,7 +502,7 @@ impl Messenger {
     /// by `velo-rendezvous` which depends on this crate).
     #[deprecated(
         since = "0.22.1",
-        note = "`Velo::builder` sets up large payload support. It has no `Velo` method. This method goes away in 0.23.0"
+        note = "`Velo::builder` sets up large payload support. It has no `Velo` method. This method goes away in 0.24.0"
     )]
     pub fn set_large_payload_support(
         &self,
@@ -585,7 +585,7 @@ impl Messenger {
     /// Connect to a peer by registering their peer information.
     #[deprecated(
         since = "0.22.1",
-        note = "Use `Velo::register_peer`, which also registers the peer with the streaming transport. `Messenger::register_peer` goes away in 0.23.0"
+        note = "Use `Velo::register_peer`, which also registers the peer with the streaming transport. `Messenger::register_peer` goes away in 0.24.0"
     )]
     pub fn register_peer(&self, peer_info: PeerInfo) -> Result<()> {
         self.register_peer_inner(peer_info)
@@ -612,7 +612,7 @@ impl Messenger {
     /// call it.
     #[deprecated(
         since = "0.22.1",
-        note = "Use `Velo::unregister_peer`. `Messenger::unregister_peer` goes away in 0.23.0"
+        note = "Use `Velo::unregister_peer`. `Messenger::unregister_peer` goes away in 0.24.0"
     )]
     pub fn unregister_peer(&self, instance_id: InstanceId) {
         self.unregister_peer_inner(instance_id);
@@ -630,7 +630,7 @@ impl Messenger {
     /// Discover a peer by instance_id and register it for communication.
     #[deprecated(
         since = "0.22.1",
-        note = "Use `Velo::discover_and_register_peer`, which also registers the peer with the streaming transport. `Messenger::discover_and_register_peer` goes away in 0.23.0"
+        note = "Use `Velo::discover_and_register_peer`, which also registers the peer with the streaming transport. `Messenger::discover_and_register_peer` goes away in 0.24.0"
     )]
     pub async fn discover_and_register_peer(&self, instance_id: InstanceId) -> Result<()> {
         tracing::debug!(
@@ -749,7 +749,7 @@ impl Messenger {
     /// and tear down. Idempotent.
     #[deprecated(
         since = "0.22.1",
-        note = "Use `Velo::begin_drain`. `Messenger::begin_drain` goes away in 0.23.0"
+        note = "Use `Velo::begin_drain`. `Messenger::begin_drain` goes away in 0.24.0"
     )]
     pub fn begin_drain(&self) {
         self.begin_drain_inner();
@@ -808,7 +808,7 @@ impl Messenger {
     /// panics at once, without draining again.
     #[deprecated(
         since = "0.22.1",
-        note = "Use `Velo::shutdown`. `Messenger::graceful_shutdown` goes away in 0.23.0"
+        note = "Use `Velo::shutdown`. `Messenger::graceful_shutdown` goes away in 0.24.0"
     )]
     pub async fn graceful_shutdown(&self, policy: crate::transports::ShutdownPolicy) {
         self.graceful_shutdown_inner(policy).await;
