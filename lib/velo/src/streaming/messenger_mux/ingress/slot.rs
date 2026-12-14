@@ -48,6 +48,12 @@ pub(super) enum Applied {
     /// metered as such, then treated as a protocol fault so the slot does not
     /// silently swallow records.
     ReaderStall,
+    /// The peer sent a record its credit did not cover: data past its window,
+    /// or a second terminal. The slot closes with `ProtocolError`.
+    Overspend,
+    /// A record ahead of its sequence would take the hold past the slot or
+    /// peer byte budget. The slot closes with `ProtocolError`.
+    HoldOverflow,
     /// The slot must be closed with this reason. Scoped to this slot — the
     /// lane and the peer's other slots are untouched.
     Fault(CloseReason),
@@ -377,7 +383,7 @@ impl IngressSlot {
             return fault_reason(&fault);
         }
         if try_reserve_pair(peer_bytes, &mut self.hold_bytes, body.len()).is_err() {
-            return Applied::Fault(CloseReason::ProtocolError);
+            return Applied::HoldOverflow;
         }
         self.hold.insert(frame_seq, body);
         self.publish_credit();
@@ -437,7 +443,7 @@ fn classify(body: &[u8]) -> CreditClass {
 fn fault_reason(fault: &DeliverFault) -> Applied {
     match fault {
         // The peer spent credit it was not granted, or sent a second terminal.
-        DeliverFault::Overspend => Applied::Fault(CloseReason::ProtocolError),
+        DeliverFault::Overspend => Applied::Overspend,
         DeliverFault::ReaderStall => Applied::ReaderStall,
         // The consumer went away. Nothing is wrong with the peer; this side
         // simply has nowhere left to put the records, which is the same answer

@@ -802,6 +802,88 @@ fn hold_overflow_closes_that_slot_and_leaves_the_others_alone() {
     assert_eq!(drain(&rx_b), vec![item(42)], "slot B is untouched");
 }
 
+/// The overspend and hold overflow counters of a registry, in that order.
+fn slot_faults(registry: &prometheus::Registry) -> (f64, f64) {
+    let snapshot = crate::observability::test_helpers::MetricSnapshot::from_registry(registry);
+    (
+        snapshot.counter("velo_streaming_mux_credit_overspend_total", &[]),
+        snapshot.counter("velo_streaming_mux_hold_overflow_total", &[]),
+    )
+}
+
+/// An overspend is counted as an overspend, whether the record that spent the
+/// missing credit arrived in order or ahead of its sequence.
+///
+/// An overspend is what a stale grant looks like from here. A `CreditUpdate`
+/// names its slot by id alone, so a late grant for an old stream can widen
+/// the window of a new stream with the same id, and that stream then sends
+/// past the window this side gave it. Both slots below were once counted as
+/// hold overflows, though the in-order one never used the hold.
+#[test]
+fn an_overspend_is_counted_apart_from_a_hold_overflow() {
+    let registry_metrics = prometheus::Registry::new();
+    let metrics = crate::observability::VeloMetrics::register(&registry_metrics).unwrap();
+    let mux_metrics = metrics.bind_mux();
+    let config = config();
+    let registry = IngressRegistry::default();
+    let _in_order_consumer = register(&registry, &config, SESSION);
+    let _ahead_consumer = register(&registry, &config, SESSION + 1);
+    let in_order = slot(0, 0);
+    let ahead = slot(1, 0);
+    let payload = batch(1, 0, |encoder| {
+        encoder
+            .push_open_slot(in_order, 0, ANCHOR, SESSION)
+            .unwrap();
+        encoder
+            .push_open_slot(ahead, 0, ANCHOR, SESSION + 1)
+            .unwrap();
+    });
+    handle_batch(&registry, &config, Some(&mux_metrics), peer(), &payload);
+
+    // Nothing is drained, so the fifth record of each slot spends a credit
+    // that the window of four never gave. Seq 1 of `ahead` never arrives, so
+    // its records wait in the hold.
+    let payload = batch(1, 1, |encoder| {
+        for seq in 1..=5u32 {
+            encoder.push_data(in_order, seq, &item(seq as u8)).unwrap();
+        }
+        for seq in 2..=6u32 {
+            encoder.push_data(ahead, seq, &item(seq as u8)).unwrap();
+        }
+    });
+    handle_batch(&registry, &config, Some(&mux_metrics), peer(), &payload);
+
+    assert_eq!(registry.live_slots(peer()), 0, "both slots overspent");
+    assert_eq!(slot_faults(&registry_metrics), (2.0, 0.0));
+}
+
+/// A hold that goes past its byte budget is counted as a hold overflow, not
+/// as an overspend: the peer stayed inside its credit.
+#[test]
+fn a_hold_past_its_byte_budget_is_counted_as_a_hold_overflow() {
+    let registry_metrics = prometheus::Registry::new();
+    let metrics = crate::observability::VeloMetrics::register(&registry_metrics).unwrap();
+    let mux_metrics = metrics.bind_mux();
+    let config = MuxConfig {
+        // One item is over this, so the first record that waits in the hold
+        // overflows it.
+        slot_byte_budget: 1,
+        ..config()
+    };
+    let registry = IngressRegistry::default();
+    let _consumer = register(&registry, &config, SESSION);
+    let id = slot(0, 0);
+    open(&registry, &config, id, 1);
+
+    let payload = batch(1, 1, |encoder| {
+        encoder.push_data(id, 2, &item(2)).unwrap();
+    });
+    handle_batch(&registry, &config, Some(&mux_metrics), peer(), &payload);
+
+    assert_eq!(registry.live_slots(peer()), 0);
+    assert_eq!(slot_faults(&registry_metrics), (0.0, 1.0));
+}
+
 // ---------------------------------------------------------------------------
 // Generations and epochs
 // ---------------------------------------------------------------------------

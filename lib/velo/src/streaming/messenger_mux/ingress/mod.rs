@@ -1182,14 +1182,19 @@ fn deliver(
             }
             fail_slot(state, ctx, id, CloseReason::ProtocolError, outcome);
         }
-        Applied::Fault(reason) => {
-            if let Some(metrics) = ctx.metrics
-                && reason == CloseReason::ProtocolError
-            {
+        Applied::Overspend => {
+            if let Some(metrics) = ctx.metrics {
+                metrics.credit_overspend();
+            }
+            fail_slot(state, ctx, id, CloseReason::ProtocolError, outcome);
+        }
+        Applied::HoldOverflow => {
+            if let Some(metrics) = ctx.metrics {
                 metrics.hold_overflow();
             }
-            fail_slot(state, ctx, id, reason, outcome);
+            fail_slot(state, ctx, id, CloseReason::ProtocolError, outcome);
         }
+        Applied::Fault(reason) => fail_slot(state, ctx, id, reason, outcome),
     }
 }
 
