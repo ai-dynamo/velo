@@ -1136,6 +1136,7 @@ pub struct VeloMetrics {
     transport_send_backpressure_total: CounterVec,
     transport_registered_peers: GaugeVec,
     transport_active_connections: GaugeVec,
+    wire_peers: GaugeVec,
     messenger_handler_requests_total: CounterVec,
     messenger_handler_duration_seconds: HistogramVec,
     messenger_handler_request_bytes_total: CounterVec,
@@ -1332,6 +1333,17 @@ impl VeloMetrics {
                     "Active connection count per transport.",
                 ),
                 &["transport"],
+            )?,
+        )?;
+        let wire_peers = register_collector(
+            registry,
+            GaugeVec::new(
+                Opts::new(
+                    "velo_wire_peers",
+                    "Registered peers by the velo wire they speak. `none` is a peer with no \
+                     wire marker: velo 0.22 or older.",
+                ),
+                &["wire"],
             )?,
         )?;
         let messenger_handler_requests_total = register_collector(
@@ -2018,6 +2030,7 @@ impl VeloMetrics {
             transport_send_backpressure_total,
             transport_registered_peers,
             transport_active_connections,
+            wire_peers,
             messenger_handler_requests_total,
             messenger_handler_duration_seconds,
             messenger_handler_request_bytes_total,
@@ -2535,6 +2548,17 @@ impl VeloMetrics {
     pub(crate) fn record_rendezvous_rdma_get(&self, duration: std::time::Duration) {
         self.rendezvous_rdma_get_duration_seconds
             .observe(duration.as_secs_f64());
+    }
+
+    /// Count a registered peer under the wire it speaks.
+    pub(crate) fn add_wire_peer(&self, wire: &str) {
+        self.wire_peers.with_label_values(&[wire]).inc();
+    }
+
+    /// Stop counting a peer that [`add_wire_peer`](Self::add_wire_peer)
+    /// counted.
+    pub(crate) fn remove_wire_peer(&self, wire: &str) {
+        self.wire_peers.with_label_values(&[wire]).dec();
     }
 
     /// Count leases the reaper had to force-release.

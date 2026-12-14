@@ -182,6 +182,9 @@ pub struct VeloBackend {
     /// Each registered peer's `PeerInfo`, so that an observer installed
     /// late hears of it. Written under the peer's `primary_transport` entry.
     peers: DashMap<InstanceId, PeerInfo>,
+    /// Each registered peer's wire, for `velo_wire_peers` and to warn once
+    /// per peer. Written under the peer's `primary_transport` entry.
+    peer_wires: DashMap<InstanceId, wire::PeerWire>,
     peer_observer: OnceLock<Arc<dyn PeerTableObserver>>,
     advertised: OnceLock<PeerInfo>,
 }
@@ -356,6 +359,7 @@ impl VeloBackend {
                 runtime,
                 observability,
                 peers: DashMap::new(),
+                peer_wires: DashMap::new(),
                 peer_observer: OnceLock::new(),
                 advertised: OnceLock::new(),
             },
@@ -822,10 +826,24 @@ impl VeloBackend {
             .entry(instance_id)
             .insert(primary_transport.clone());
         self.peers.insert(instance_id, peer.clone());
+        let previous_wire = self.peer_wires.insert(instance_id, peer_wire);
+        // On the same wire, leave the gauge alone: a decrement and an
+        // increment would let a scrape between them miss the peer.
+        if previous_wire != Some(peer_wire)
+            && let Some(metrics) = self.observability.as_ref()
+        {
+            if let Some(previous) = previous_wire {
+                metrics.remove_wire_peer(&previous.label());
+            }
+            metrics.add_wire_peer(&peer_wire.label());
+        }
         if let Some(observer) = self.peer_observer.get() {
             observer.registered(&peer);
         }
         drop(route);
+        if previous_wire.is_none() {
+            peer_wire.warn_on_first_sight(instance_id);
+        }
         self.alternative_transports
             .insert(instance_id, alternative_transport_keys);
         self.workers.insert(instance_id.worker_id(), instance_id);
@@ -844,6 +862,11 @@ impl VeloBackend {
         // told under the route's entry, as `register_peer` tells it.
         let route = self.primary_transport.entry(instance_id);
         self.peers.remove(&instance_id);
+        if let Some((_, wire)) = self.peer_wires.remove(&instance_id)
+            && let Some(metrics) = self.observability.as_ref()
+        {
+            metrics.remove_wire_peer(&wire.label());
+        }
         if let Some(observer) = self.peer_observer.get() {
             observer.unregistered(instance_id);
         }

@@ -257,3 +257,134 @@ async fn a_peer_without_a_marker_is_admitted() {
     ping(&local, &old, false).await;
     close(&[&local, &old]).await;
 }
+
+/// A node with its own metrics registry.
+async fn node_with_metrics() -> (Velo, prometheus::Registry) {
+    let registry = prometheus::Registry::new();
+    let metrics = Arc::new(crate::observability::VeloMetrics::register(&registry).unwrap());
+    let velo = Velo::builder()
+        .metrics(metrics)
+        .add_transport(crate::learned_peer_tests::tcp_transport())
+        .build()
+        .await
+        .unwrap();
+    (velo, registry)
+}
+
+fn wire_peers(registry: &prometheus::Registry, wire: &str) -> f64 {
+    registry
+        .gather()
+        .iter()
+        .filter(|family| family.name() == "velo_wire_peers")
+        .flat_map(|family| family.get_metric())
+        .filter(|metric| {
+            metric
+                .get_label()
+                .iter()
+                .any(|pair| pair.name() == "wire" && pair.value() == wire)
+        })
+        .map(|metric| metric.get_gauge().value())
+        .sum()
+}
+
+/// `velo_wire_peers` counts each registered peer once, under the wire it
+/// speaks, or `none` without a marker. Registering a peer again does not
+/// count it twice, and unregistering it takes it out.
+#[tokio::test]
+async fn the_gauge_counts_registered_peers_by_wire() {
+    let (local, registry) = node_with_metrics().await;
+    let other = node(None, false).await;
+
+    local.register_peer(other.peer_info()).unwrap();
+    local.register_peer(other.peer_info()).unwrap();
+    let unmarked = with_marker(&other.peer_info(), InstanceId::new_v4(), None);
+    local.register_peer(unmarked.clone()).unwrap();
+    let newer = with_marker(
+        &other.peer_info(),
+        InstanceId::new_v4(),
+        Some(marker(24, 23)),
+    );
+    local.register_peer(newer.clone()).unwrap();
+    let counts =
+        |registry| [WIRE.to_string().as_str(), "none", "24"].map(|wire| wire_peers(registry, wire));
+    assert_eq!(counts(&registry), [1.0, 1.0, 1.0]);
+
+    local.unregister_peer(other.instance_id());
+    local.unregister_peer(unmarked.instance_id());
+    local.unregister_peer(newer.instance_id());
+    assert_eq!(counts(&registry), [0.0, 0.0, 0.0]);
+
+    close(&[&local, &other]).await;
+}
+
+/// Log lines captured on this thread.
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+impl CapturedLogs {
+    fn count(&self, needle: &str) -> usize {
+        String::from_utf8_lossy(&self.0.lock())
+            .matches(needle)
+            .count()
+    }
+}
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+    type Writer = CapturedLogs;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// A peer with no marker, or with a wire the next release refuses, is warned
+/// about once per peer instance, however often it registers again. A peer on
+/// this line is not warned about.
+///
+/// Registration is synchronous, so the warning is logged on this thread,
+/// where the subscriber is installed.
+#[tokio::test]
+async fn an_old_peer_is_warned_about_once() {
+    let local = node(None, false).await;
+    let other = node(None, false).await;
+    let logs = CapturedLogs::default();
+    let logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish(),
+    );
+
+    let unmarked = with_marker(&other.peer_info(), InstanceId::new_v4(), None);
+    let older = with_marker(
+        &other.peer_info(),
+        InstanceId::new_v4(),
+        Some(marker(22, 21)),
+    );
+    for _ in 0..3 {
+        local.register_peer(unmarked.clone()).unwrap();
+        local.register_peer(older.clone()).unwrap();
+        local.register_peer(other.peer_info()).unwrap();
+    }
+    drop(logging);
+
+    assert_eq!(logs.count("no velo wire marker"), 1);
+    assert_eq!(logs.count("velo 0.24 will refuse it"), 1);
+    assert_eq!(
+        logs.count("WARN"),
+        2,
+        "a peer on this line is not warned about"
+    );
+
+    close(&[&local, &other]).await;
+}

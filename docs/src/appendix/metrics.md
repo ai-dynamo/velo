@@ -15,6 +15,7 @@ This page lists every Prometheus metric family that `VeloMetrics` registers. The
 | `velo_transport_send_backpressure_total` | counter | `transport` | Sends that found the bounded channel for a target (and lane) full and were queued in its admission gate. |
 | `velo_transport_registered_peers` | gauge | `transport` | Registered peer count per transport. |
 | `velo_transport_active_connections` | gauge | `transport` | Active connection count per transport. |
+| `velo_wire_peers` | gauge | `wire` | Registered peers by the velo wire they speak. `none` is a peer with no wire marker: velo 0.22 or older. |
 
 ## Messenger
 
