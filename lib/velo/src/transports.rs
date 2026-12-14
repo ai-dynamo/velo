@@ -71,6 +71,9 @@ pub mod quic;
 pub(crate) mod teardown;
 mod transport;
 
+/// The wire marker each node carries in its address.
+pub(crate) mod wire;
+
 use std::sync::OnceLock;
 use std::{collections::HashMap, sync::Arc};
 
@@ -101,7 +104,10 @@ pub use transport::{
 };
 
 /// Errors returned by [`VeloBackend`] operations.
+///
+/// Non-exhaustive: a patch release may add a variant.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum VeloBackendError {
     /// No transport could accept the peer's address.
     #[error("No compatible transports found")]
@@ -122,6 +128,35 @@ pub enum VeloBackendError {
     /// The priority list does not match the set of available transports.
     #[error("Invalid transport priority: {0}")]
     InvalidTransportPriority(String),
+
+    /// The peer speaks a velo wire that this node does not talk to, or this
+    /// node speaks one that the peer does not talk to. Two nodes talk when
+    /// each one's wire is at or above the other's oldest.
+    #[error(
+        "peer {peer} speaks velo wire {peer_wire} and talks to wire {peer_oldest} and up; \
+         this node speaks wire {wire} and talks to wire {oldest} and up"
+    )]
+    IncompatibleWire {
+        /// The refused peer.
+        peer: InstanceId,
+        /// The wire the peer speaks.
+        peer_wire: u32,
+        /// The oldest wire the peer talks to.
+        peer_oldest: u32,
+        /// The wire this node speaks.
+        wire: u32,
+        /// The oldest wire this node talks to.
+        oldest: u32,
+    },
+
+    /// The peer's address has a wire marker that does not decode.
+    #[error("peer {peer} has a velo wire marker that does not decode: {reason}")]
+    InvalidWireMarker {
+        /// The refused peer.
+        peer: InstanceId,
+        /// Why the marker did not decode.
+        reason: String,
+    },
 }
 
 /// Central orchestrator that aggregates multiple transports and routes messages
@@ -251,6 +286,9 @@ impl VeloBackend {
         // build worker address
         let mut priorities = Vec::new();
         let mut builder = WorkerAddressBuilder::new();
+        // First, so that a transport that claims the key fails the build
+        // with `KeyExists("velo.wire")`.
+        builder.add_entry(wire::MARKER_KEY, wire::Marker::local().encode())?;
         let mut transport_metrics = HashMap::new();
 
         let (adapter, data_streams) = transport::make_channels();
@@ -708,10 +746,41 @@ impl VeloBackend {
     /// Register a remote peer with all compatible transports.
     ///
     /// The highest-priority compatible transport becomes the peer's *primary*.
-    /// Returns [`VeloBackendError::NoCompatibleTransports`] if no transport
-    /// can accept the peer's address.
+    ///
+    /// # Errors
+    ///
+    /// - [`VeloBackendError::IncompatibleWire`] if the peer's wire marker is
+    ///   outside this node's window, or this node is outside the peer's.
+    /// - [`VeloBackendError::InvalidWireMarker`] if the marker does not decode.
+    /// - [`VeloBackendError::NoCompatibleTransports`] if no transport can accept
+    ///   the peer's address.
+    ///
+    /// Every way a node learns a peer comes here: `Velo::register_peer`,
+    /// `_hello`, and discovery when a send names an unknown worker. A refused
+    /// peer reaches no transport. The refusal is logged at DEBUG only: every
+    /// path returns it to a caller, and a send to a refused worker repeats
+    /// the discovery on each send.
     pub fn register_peer(&self, peer: PeerInfo) -> Result<(), VeloBackendError> {
         let instance_id = peer.instance_id();
+        let peer_wire = wire::PeerWire::of(peer.worker_address()).map_err(|error| {
+            let error = VeloBackendError::InvalidWireMarker {
+                peer: instance_id,
+                reason: error.to_string(),
+            };
+            tracing::debug!(%error, "Refused peer");
+            error
+        })?;
+        if !peer_wire.is_compatible() {
+            let error = VeloBackendError::IncompatibleWire {
+                peer: instance_id,
+                peer_wire: peer_wire.wire,
+                peer_oldest: peer_wire.oldest,
+                wire: wire::WIRE,
+                oldest: wire::OLDEST,
+            };
+            tracing::debug!(%error, "Refused peer");
+            return Err(error);
+        }
         let mut compatible_transports = Vec::new();
         let mut failures = Vec::new();
         for (key, transport) in self.transports.iter() {

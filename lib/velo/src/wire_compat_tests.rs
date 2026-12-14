@@ -1,0 +1,259 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! A node admits a peer only inside the wire window, on every way it learns
+//! one.
+//!
+//! Each node carries a `velo.wire` marker in its address (see
+//! `transports::wire`). `VeloBackend::register_peer` reads it and refuses a
+//! peer outside the window with a typed error. The ways a node learns a peer
+//! are `Velo::register_peer`, `Messenger::register_peer`, `_hello`, and
+//! discovery when a send names an unknown worker. All of them must refuse,
+//! and a refused peer must reach no transport. A peer left half-registered
+//! would take sends that it then cannot read.
+//!
+//! A peer from a later line is made here by rewriting a real node's marker.
+//! The tests against a real velo 0.22.1 run in the interop job.
+
+use super::*;
+use crate::learned_peer_tests::{close, messenger_only, node, ping, stream_knows};
+use crate::messenger::server::system_handlers::HelloRequest;
+use crate::transports::VeloBackendError;
+use crate::transports::wire::{MARKER_KEY, Marker, OLDEST, WIRE};
+use bytes::Bytes;
+use std::collections::HashMap;
+use std::time::Duration;
+
+/// `peer`'s address under `instance_id`, with its marker replaced by
+/// `marker`, or removed for `None`.
+fn with_marker(peer: &PeerInfo, instance_id: InstanceId, marker: Option<Vec<u8>>) -> PeerInfo {
+    let mut map: HashMap<String, Vec<u8>> =
+        rmp_serde::from_slice(peer.worker_address().as_bytes()).unwrap();
+    match marker {
+        Some(marker) => map.insert(MARKER_KEY.to_string(), marker),
+        None => map.remove(MARKER_KEY),
+    };
+    PeerInfo::new(
+        instance_id,
+        WorkerAddress::from_encoded(rmp_serde::to_vec(&map).unwrap()),
+    )
+}
+
+/// A later line's marker.
+fn marker(wire: u32, oldest: u32) -> Vec<u8> {
+    Marker {
+        wire,
+        oldest,
+        release: format!("0.{wire}.0"),
+        caps: Vec::new(),
+    }
+    .encode()
+}
+
+fn assert_incompatible(error: &anyhow::Error, peer: InstanceId, peer_wire: u32, peer_oldest: u32) {
+    match error.downcast_ref::<VeloBackendError>() {
+        Some(VeloBackendError::IncompatibleWire {
+            peer: refused,
+            peer_wire: w,
+            peer_oldest: o,
+            wire,
+            oldest,
+        }) => {
+            assert_eq!(
+                (*refused, *w, *o, *wire, *oldest),
+                (peer, peer_wire, peer_oldest, WIRE, OLDEST)
+            );
+        }
+        _ => panic!("expected IncompatibleWire, got: {error:#}"),
+    }
+}
+
+/// Both kinds of node carry the marker: a `Velo`, whose address also has its
+/// stream endpoint, and a bare messenger. `_hello` sends the same address.
+#[tokio::test]
+#[allow(deprecated)] // Messenger::graceful_shutdown is deprecated in 0.22.1; a bare messenger has no other.
+async fn every_node_advertises_its_wire() {
+    let velo = node(None, false).await;
+    let messenger = messenger_only().await;
+    for peer in [velo.peer_info(), messenger.peer_info()] {
+        let bytes = peer
+            .worker_address()
+            .get_entry(MARKER_KEY)
+            .unwrap()
+            .expect("the address has a marker");
+        assert_eq!(Marker::decode(&bytes).unwrap(), Marker::local());
+    }
+    close(&[&velo]).await;
+    messenger
+        .graceful_shutdown(ShutdownPolicy::Timeout(Duration::from_secs(2)))
+        .await;
+}
+
+/// `Velo::register_peer` and `Messenger::register_peer` refuse a 0.25 peer
+/// (wire 25, oldest 24) with a typed error, and the peer reaches neither the
+/// messenger's transports nor the stream transport. A 0.24 peer (wire 24,
+/// oldest 23) is admitted.
+#[tokio::test]
+#[allow(deprecated)] // Messenger::register_peer is deprecated in 0.22.1; it is one of the paths.
+async fn direct_registration_refuses_a_peer_outside_the_window() {
+    let local = node(None, false).await;
+    let other = node(None, false).await;
+
+    let refused = with_marker(
+        &other.peer_info(),
+        InstanceId::new_v4(),
+        Some(marker(25, 24)),
+    );
+    let error = local.register_peer(refused.clone()).unwrap_err();
+    assert_incompatible(&error, refused.instance_id(), 25, 24);
+    let error = local
+        .messenger()
+        .register_peer(refused.clone())
+        .unwrap_err();
+    assert_incompatible(&error, refused.instance_id(), 25, 24);
+    assert!(
+        !local
+            .messenger()
+            .backend()
+            .is_registered(refused.instance_id())
+    );
+    assert!(!stream_knows(&local, refused.instance_id()));
+
+    let admitted = with_marker(
+        &other.peer_info(),
+        InstanceId::new_v4(),
+        Some(marker(24, 23)),
+    );
+    local.register_peer(admitted.clone()).unwrap();
+    assert!(
+        local
+            .messenger()
+            .backend()
+            .is_registered(admitted.instance_id())
+    );
+
+    close(&[&local, &other]).await;
+}
+
+/// A marker that does not decode is refused with its own typed error.
+#[tokio::test]
+async fn a_marker_that_does_not_decode_is_refused() {
+    let local = node(None, false).await;
+    let other = node(None, false).await;
+
+    let garbled = with_marker(&other.peer_info(), InstanceId::new_v4(), Some(vec![0xc1]));
+    let error = local.register_peer(garbled.clone()).unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<VeloBackendError>(),
+            Some(VeloBackendError::InvalidWireMarker { peer, .. }) if *peer == garbled.instance_id()
+        ),
+        "expected InvalidWireMarker, got: {error:#}"
+    );
+    assert!(
+        !local
+            .messenger()
+            .backend()
+            .is_registered(garbled.instance_id())
+    );
+
+    close(&[&local, &other]).await;
+}
+
+/// The `_hello` handler runs the same check, and answers with the refusal.
+///
+/// It can answer only a sender it has a route to. A `_hello` from a peer the
+/// receiver cannot register gets no answer, as before the marker existed. Two
+/// nodes that both check never get there: the check is the same from both
+/// sides, and the sender ran it when it registered the receiver. So this test
+/// registers the sender first, then sends a `_hello` that claims wire 25 for
+/// the same instance. The receiver refuses it and keeps the registration it
+/// had.
+#[tokio::test]
+async fn hello_refuses_a_peer_outside_the_window() {
+    let sender = node(None, false).await;
+    let receiver = node(None, false).await;
+    sender.register_peer(receiver.peer_info()).unwrap();
+    receiver.register_peer(sender.peer_info()).unwrap();
+
+    let refused = with_marker(
+        &sender.peer_info(),
+        sender.instance_id(),
+        Some(marker(25, 24)),
+    );
+    let request = serde_json::to_vec(&HelloRequest { peer_info: refused }).unwrap();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(5),
+        sender
+            .messenger()
+            .unary_streaming("_hello")
+            .raw_payload(Bytes::from(request))
+            .instance(receiver.instance_id())
+            .send(),
+    )
+    .await
+    .expect("a sender the receiver can reach gets an answer");
+    let error = answer.expect_err("the receiver refuses the claimed wire");
+    assert!(
+        format!("{error:#}").contains("speaks velo wire 25"),
+        "the answer names the refusal: {error:#}"
+    );
+    ping(&receiver, &sender, false).await;
+
+    close(&[&sender, &receiver]).await;
+}
+
+/// A send to an unknown worker resolves it through discovery and registers
+/// it. A 0.25 peer found that way is refused, and the send fails with the
+/// refusal.
+#[tokio::test]
+async fn discovery_refuses_a_peer_outside_the_window() {
+    let target = node(None, false).await;
+    let refused = with_marker(
+        &target.peer_info(),
+        target.instance_id(),
+        Some(marker(25, 24)),
+    );
+    let local = node(Some(refused), false).await;
+    target
+        .register_handler(Handler::unary_handler("ping", |_| Ok(Some(Bytes::new()))).build())
+        .unwrap();
+
+    let sent = tokio::time::timeout(
+        Duration::from_secs(5),
+        local
+            .unary("ping")
+            .unwrap()
+            .raw_payload(Bytes::new())
+            .worker(target.instance_id().worker_id())
+            .send(),
+    )
+    .await
+    .expect("the refusal must fail the send, not time it out");
+    let error = sent.expect_err("discovery found a peer outside the window");
+    assert!(
+        format!("{error:#}").contains("speaks velo wire 25"),
+        "the send fails with the refusal: {error:#}"
+    );
+    assert!(
+        !local
+            .messenger()
+            .backend()
+            .is_registered(target.instance_id())
+    );
+
+    close(&[&local, &target]).await;
+}
+
+/// A peer with no marker is velo 0.22, and 0.23 talks to it: the node
+/// registers it, and a message reaches it over that registration.
+#[tokio::test]
+async fn a_peer_without_a_marker_is_admitted() {
+    let local = node(None, false).await;
+    let old = node(None, false).await;
+    local
+        .register_peer(with_marker(&old.peer_info(), old.instance_id(), None))
+        .unwrap();
+    ping(&local, &old, false).await;
+    close(&[&local, &old]).await;
+}

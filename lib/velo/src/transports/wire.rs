@@ -1,0 +1,264 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The wire marker: the velo wire a node speaks, carried in its address.
+//!
+//! Each node puts one entry, [`MARKER_KEY`], in its `WorkerAddress`. The
+//! entry is not a transport. Every transport reads only its own key, so a
+//! velo 0.22 node, which has no marker, ignores it.
+//!
+//! The value is a MessagePack map, not a compact array. A later release can
+//! add keys, and this one ignores them. A later release never removes or
+//! changes `wire` or `oldest`.
+//!
+//! Two nodes can talk when each one's wire is at or above the other's
+//! `oldest`. The newer node adapts to the older one.
+//! `VeloBackend::register_peer` refuses a peer outside that window.
+
+use serde::{Deserialize, Serialize};
+use velo_ext::WorkerAddress;
+
+/// The `WorkerAddress` key of the marker. The `velo.` prefix is for velo's
+/// own entries, not for transports.
+pub(crate) const MARKER_KEY: &str = "velo.wire";
+
+/// The wire this release speaks. It is the crate minor while velo is 0.x.
+pub(crate) const WIRE: u32 = 23;
+
+/// The oldest wire this release talks to.
+///
+/// Its own constant, never computed from [`WIRE`]: a release can widen its
+/// window past the previous line, or narrow it for a deliberate break.
+pub(crate) const OLDEST: u32 = 22;
+
+/// How this release reads a peer with no marker: velo 0.22 or older, or a
+/// `PeerInfo` built by hand from one transport's address. 0.23 speaks the
+/// same wire as 0.22.1.
+pub(crate) const UNMARKED_WIRE: u32 = 22;
+
+// The window must hold this release and the wire it reads an unmarked peer as.
+const _: () = assert!(OLDEST <= UNMARKED_WIRE && UNMARKED_WIRE <= WIRE);
+
+/// The marker's value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Marker {
+    /// The wire the node speaks.
+    pub wire: u32,
+    /// The oldest wire the node talks to.
+    pub oldest: u32,
+    /// The node's crate version, for logs. Not used in any decision.
+    #[serde(default)]
+    pub release: String,
+    /// Features that depend on the node's configuration. None yet.
+    #[serde(default)]
+    pub caps: Vec<String>,
+}
+
+impl Marker {
+    /// This node's marker.
+    pub(crate) fn local() -> Self {
+        Self {
+            wire: WIRE,
+            oldest: OLDEST,
+            release: env!("CARGO_PKG_VERSION").to_string(),
+            caps: Vec::new(),
+        }
+    }
+
+    /// The marker as a MessagePack map.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        rmp_serde::to_vec_named(self).expect("a marker of plain fields always encodes")
+    }
+
+    /// Read a peer's marker. Keys this release does not know are ignored.
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, rmp_serde::decode::Error> {
+        rmp_serde::from_slice(bytes)
+    }
+}
+
+/// What this node knows of a peer's wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeerWire {
+    /// The wire the peer speaks.
+    pub wire: u32,
+    /// The oldest wire the peer talks to. 0 for a peer with no marker,
+    /// because it checks nothing.
+    pub oldest: u32,
+    /// Whether the peer's address had a marker.
+    pub marked: bool,
+}
+
+impl PeerWire {
+    /// A peer with no marker.
+    pub(crate) const UNMARKED: Self = Self {
+        wire: UNMARKED_WIRE,
+        oldest: 0,
+        marked: false,
+    };
+
+    /// Read a peer's wire from its address.
+    ///
+    /// An address that does not decode at all reads as unmarked. The
+    /// transports then refuse it, as they did before the marker existed.
+    pub(crate) fn of(address: &WorkerAddress) -> Result<Self, rmp_serde::decode::Error> {
+        match address.get_entry(MARKER_KEY) {
+            Ok(Some(bytes)) => {
+                let marker = Marker::decode(&bytes)?;
+                Ok(Self {
+                    wire: marker.wire,
+                    oldest: marker.oldest,
+                    marked: true,
+                })
+            }
+            Ok(None) | Err(_) => Ok(Self::UNMARKED),
+        }
+    }
+
+    /// Whether this node and the peer can talk: each one's wire is at or
+    /// above the other's oldest.
+    pub(crate) fn is_compatible(&self) -> bool {
+        self.wire >= OLDEST && WIRE >= self.oldest
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wire version is the crate minor. A version bump that forgets the
+    /// wire fails here.
+    #[test]
+    fn the_wire_version_is_the_crate_minor() {
+        assert_eq!(
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            "0",
+            "at 1.0 the wire version moves to the major; revisit this module"
+        );
+        let minor: u32 = env!("CARGO_PKG_VERSION_MINOR").parse().unwrap();
+        assert_eq!(WIRE, minor);
+    }
+
+    /// The window from this node's side, at 0.23 (wire 23, oldest 22).
+    #[test]
+    fn the_window_admits_each_side_only_within_the_others_oldest() {
+        let peer = |wire, oldest| PeerWire {
+            wire,
+            oldest,
+            marked: true,
+        };
+        let cases = [
+            (peer(23, 22), true, "the same line"),
+            (peer(22, 21), true, "the line before, had it a marker"),
+            (peer(24, 23), true, "0.24, whose window reaches 23"),
+            (
+                peer(25, 23),
+                true,
+                "a newer line that widened its window to 23",
+            ),
+            (peer(25, 24), false, "0.25: its window starts above 23"),
+            (peer(24, 24), false, "a newer line that narrowed its window"),
+            (peer(21, 20), false, "below this node's oldest"),
+            (PeerWire::UNMARKED, true, "no marker: velo 0.22"),
+        ];
+        for (peer, expected, what) in cases {
+            assert_eq!(peer.is_compatible(), expected, "{what}: {peer:?}");
+        }
+    }
+
+    fn address(entries: &[(&str, &[u8])]) -> WorkerAddress {
+        let map: std::collections::HashMap<&str, &[u8]> = entries.iter().copied().collect();
+        WorkerAddress::from_encoded(rmp_serde::to_vec(&map).unwrap())
+    }
+
+    #[test]
+    fn a_peers_wire_is_read_from_its_address() {
+        let local = Marker::local().encode();
+        let marked = address(&[("tcp", b"endpoint"), (MARKER_KEY, &local)]);
+        assert_eq!(
+            PeerWire::of(&marked).unwrap(),
+            PeerWire {
+                wire: WIRE,
+                oldest: OLDEST,
+                marked: true
+            }
+        );
+
+        let unmarked = address(&[("tcp", b"endpoint")]);
+        assert_eq!(PeerWire::of(&unmarked).unwrap(), PeerWire::UNMARKED);
+        let undecodable = WorkerAddress::from_encoded(&b"not an address"[..]);
+        assert_eq!(PeerWire::of(&undecodable).unwrap(), PeerWire::UNMARKED);
+
+        let garbage = address(&[("tcp", b"endpoint"), (MARKER_KEY, b"\xc1")]);
+        assert!(PeerWire::of(&garbage).is_err());
+    }
+
+    #[test]
+    fn the_marker_round_trips() {
+        let marker = Marker::local();
+        assert_eq!(Marker::decode(&marker.encode()).unwrap(), marker);
+        assert_eq!(marker.release, env!("CARGO_PKG_VERSION"));
+    }
+
+    /// A map, not an array, so that a later release can add keys. 0x80 to
+    /// 0x8f is a MessagePack fixmap.
+    #[test]
+    fn the_marker_is_a_map_with_named_keys() {
+        let bytes = Marker::local().encode();
+        assert_eq!(bytes[0] & 0xf0, 0x80, "not a fixmap: {bytes:02x?}");
+        let map: std::collections::BTreeMap<String, serde::de::IgnoredAny> =
+            rmp_serde::from_slice(&bytes).unwrap();
+        let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["caps", "oldest", "release", "wire"]);
+    }
+
+    /// A later release adds keys. This one reads the marker and ignores them.
+    #[test]
+    fn a_marker_with_keys_from_a_later_release_decodes() {
+        #[derive(Serialize)]
+        struct Later {
+            wire: u32,
+            oldest: u32,
+            release: &'static str,
+            caps: Vec<&'static str>,
+            routes: Vec<u32>,
+        }
+        let bytes = rmp_serde::to_vec_named(&Later {
+            wire: 25,
+            oldest: 24,
+            release: "0.25.0",
+            caps: vec!["velo.mux/3"],
+            routes: vec![1, 2],
+        })
+        .unwrap();
+        let marker = Marker::decode(&bytes).unwrap();
+        assert_eq!((marker.wire, marker.oldest), (25, 24));
+        assert_eq!(marker.caps, ["velo.mux/3"]);
+    }
+
+    /// A marker without `release` or `caps` still decodes. Without `wire` or
+    /// `oldest`, or with bytes that are not a marker, it does not.
+    #[test]
+    fn only_wire_and_oldest_are_required() {
+        #[derive(Serialize)]
+        struct Bare {
+            wire: u32,
+            oldest: u32,
+        }
+        let bare = rmp_serde::to_vec_named(&Bare {
+            wire: 23,
+            oldest: 22,
+        })
+        .unwrap();
+        let marker = Marker::decode(&bare).unwrap();
+        assert!(marker.release.is_empty() && marker.caps.is_empty());
+
+        #[derive(Serialize)]
+        struct NoOldest {
+            wire: u32,
+        }
+        let no_oldest = rmp_serde::to_vec_named(&NoOldest { wire: 23 }).unwrap();
+        assert!(Marker::decode(&no_oldest).is_err());
+        assert!(Marker::decode(b"").is_err());
+        assert!(Marker::decode(b"not msgpack").is_err());
+    }
+}
