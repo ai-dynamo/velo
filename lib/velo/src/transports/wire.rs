@@ -31,18 +31,16 @@ pub(crate) const WIRE: u32 = 23;
 /// window past the previous line, or narrow it for a deliberate break.
 pub(crate) const OLDEST: u32 = 22;
 
-/// How this release reads a peer with no marker: velo 0.22 or older, or a
-/// `PeerInfo` built by hand from one transport's address. 0.23 speaks the
-/// same wire as 0.22.1.
+/// The wire of a peer with no marker: velo 0.22 or older, the last line before
+/// the marker existed. Stays 22 when [`OLDEST`] moves past it.
 pub(crate) const UNMARKED_WIRE: u32 = 22;
 
 /// The oldest wire the next release will talk to. A peer with a marker below
 /// it is told, once, that the next release will refuse it.
 pub(crate) const NEXT_OLDEST: u32 = 23;
 
-// The window must hold this release, the wire it reads an unmarked peer as,
-// and the next release's oldest.
-const _: () = assert!(OLDEST <= UNMARKED_WIRE && UNMARKED_WIRE <= WIRE);
+// `UNMARKED_WIRE` is fixed at 22; the window must hold `NEXT_OLDEST` and `WIRE`.
+const _: () = assert!(UNMARKED_WIRE == 22 && UNMARKED_WIRE <= WIRE);
 const _: () = assert!(OLDEST <= NEXT_OLDEST && NEXT_OLDEST <= WIRE);
 
 /// The marker's value.

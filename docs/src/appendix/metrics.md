@@ -16,6 +16,7 @@ This page lists every Prometheus metric family that `VeloMetrics` registers. The
 | `velo_transport_registered_peers` | gauge | `transport` | Registered peer count per transport. |
 | `velo_transport_active_connections` | gauge | `transport` | Active connection count per transport. |
 | `velo_wire_peers` | gauge | `wire` | Registered peers by the velo wire they speak. `none` is a peer with no wire marker: velo 0.22 or older. |
+| `velo_wire_refusals_total` | counter | `reason` | Peer registrations refused for an incompatible or invalid velo wire marker (`incompatible`, `invalid_marker`). |
 
 ## Messenger
 

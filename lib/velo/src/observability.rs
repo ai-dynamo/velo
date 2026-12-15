@@ -1137,6 +1137,7 @@ pub struct VeloMetrics {
     transport_registered_peers: GaugeVec,
     transport_active_connections: GaugeVec,
     wire_peers: GaugeVec,
+    wire_refusals_total: CounterVec,
     messenger_handler_requests_total: CounterVec,
     messenger_handler_duration_seconds: HistogramVec,
     messenger_handler_request_bytes_total: CounterVec,
@@ -1344,6 +1345,16 @@ impl VeloMetrics {
                      wire marker: velo 0.22 or older.",
                 ),
                 &["wire"],
+            )?,
+        )?;
+        let wire_refusals_total = register_collector(
+            registry,
+            CounterVec::new(
+                Opts::new(
+                    "velo_wire_refusals_total",
+                    "Peer registrations refused for an incompatible or invalid velo wire marker.",
+                ),
+                &["reason"],
             )?,
         )?;
         let messenger_handler_requests_total = register_collector(
@@ -2031,6 +2042,7 @@ impl VeloMetrics {
             transport_registered_peers,
             transport_active_connections,
             wire_peers,
+            wire_refusals_total,
             messenger_handler_requests_total,
             messenger_handler_duration_seconds,
             messenger_handler_request_bytes_total,
@@ -2559,6 +2571,12 @@ impl VeloMetrics {
     /// counted.
     pub(crate) fn remove_wire_peer(&self, wire: &str) {
         self.wire_peers.with_label_values(&[wire]).dec();
+    }
+
+    /// Count a peer registration refused for its wire marker (`incompatible`
+    /// or `invalid_marker`).
+    pub(crate) fn record_wire_refusal(&self, reason: &'static str) {
+        self.wire_refusals_total.with_label_values(&[reason]).inc();
     }
 
     /// Count leases the reaper had to force-release.

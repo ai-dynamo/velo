@@ -773,12 +773,17 @@ impl VeloBackend {
     ///
     /// Every way a node learns a peer comes here: `Velo::register_peer`,
     /// `_hello`, and discovery when a send names an unknown worker. A refused
-    /// peer reaches no transport. The refusal is logged at DEBUG only: every
-    /// path returns it to a caller, and a send to a refused worker repeats
-    /// the discovery on each send.
+    /// peer reaches no transport, and is counted in `velo_wire_refusals_total`.
+    /// The refusal is logged at DEBUG only: a direct or discovery caller gets
+    /// the error, and `_hello` answers when this node can route back to the
+    /// sender (otherwise the sender gets no answer). A send to a refused
+    /// worker repeats the discovery on each send.
     pub fn register_peer(&self, peer: PeerInfo) -> Result<(), VeloBackendError> {
         let instance_id = peer.instance_id();
         let peer_wire = wire::PeerWire::of(peer.worker_address()).map_err(|error| {
+            if let Some(metrics) = self.observability.as_ref() {
+                metrics.record_wire_refusal("invalid_marker");
+            }
             let error = VeloBackendError::InvalidWireMarker {
                 peer: instance_id,
                 reason: error.to_string(),
@@ -787,6 +792,9 @@ impl VeloBackend {
             error
         })?;
         if !peer_wire.is_compatible() {
+            if let Some(metrics) = self.observability.as_ref() {
+                metrics.record_wire_refusal("incompatible");
+            }
             let error = VeloBackendError::IncompatibleWire {
                 peer: instance_id,
                 peer_wire: peer_wire.wire,

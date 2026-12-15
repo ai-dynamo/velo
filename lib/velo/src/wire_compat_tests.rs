@@ -286,6 +286,22 @@ fn wire_peers(registry: &prometheus::Registry, wire: &str) -> f64 {
         .sum()
 }
 
+fn wire_refusals(registry: &prometheus::Registry, reason: &str) -> f64 {
+    registry
+        .gather()
+        .iter()
+        .filter(|family| family.name() == "velo_wire_refusals_total")
+        .flat_map(|family| family.get_metric())
+        .filter(|metric| {
+            metric
+                .get_label()
+                .iter()
+                .any(|pair| pair.name() == "reason" && pair.value() == reason)
+        })
+        .map(|metric| metric.get_counter().value())
+        .sum()
+}
+
 /// `velo_wire_peers` counts each registered peer once, under the wire it
 /// speaks, or `none` without a marker. Registering a peer again does not
 /// count it twice, and unregistering it takes it out.
@@ -459,4 +475,56 @@ async fn a_dropped_node_counts_its_peers_out() {
     );
 
     close(&[&staying, &peer]).await;
+}
+
+/// `velo_wire_refusals_total` counts incompatible and undecodable markers,
+/// including an inbound `_hello` from a peer the receiver has no route back to.
+#[tokio::test]
+async fn wire_refusals_are_counted_by_reason() {
+    let (receiver, registry) = node_with_metrics().await;
+    let sender = node(None, false).await;
+
+    let incompatible = with_marker(
+        &sender.peer_info(),
+        InstanceId::new_v4(),
+        Some(marker(25, 24)),
+    );
+    receiver.register_peer(incompatible).unwrap_err();
+    let garbled = with_marker(&sender.peer_info(), InstanceId::new_v4(), Some(vec![0xc1]));
+    receiver.register_peer(garbled).unwrap_err();
+    receiver.register_peer(sender.peer_info()).unwrap();
+    receiver.unregister_peer(sender.instance_id());
+    assert_eq!(wire_refusals(&registry, "incompatible"), 1.0);
+    assert_eq!(wire_refusals(&registry, "invalid_marker"), 1.0);
+
+    // Sender knows receiver, receiver does not know sender: `_hello` cannot
+    // route its error reply back, so the counter on the receiver is the signal.
+    sender.register_peer(receiver.peer_info()).unwrap();
+    let unroutable = with_marker(
+        &sender.peer_info(),
+        sender.instance_id(),
+        Some(marker(25, 24)),
+    );
+    let payload = serde_json::to_vec(&HelloRequest {
+        peer_info: unroutable,
+    })
+    .unwrap();
+    let _ = tokio::time::timeout(
+        Duration::from_millis(100),
+        sender
+            .messenger()
+            .unary_streaming("_hello")
+            .raw_payload(Bytes::from(payload))
+            .instance(receiver.instance_id())
+            .send(),
+    )
+    .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while wire_refusals(&registry, "incompatible") < 2.0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(wire_refusals(&registry, "incompatible"), 2.0);
+    assert_eq!(wire_peers(&registry, "25"), 0.0);
+
+    close(&[&receiver, &sender]).await;
 }
