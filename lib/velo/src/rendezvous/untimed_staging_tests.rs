@@ -95,6 +95,29 @@ fn a_read_moves_the_deadline() {
     );
 }
 
+/// A reader that renews its lease keeps an untimed payload, as one that
+/// pulls does. An RDMA GET reads the slot's memory with no pull the owner
+/// sees, and renews its lease while it runs. Freeing the slot at the idle
+/// deadline would let that GET read memory the pool has reused.
+#[test]
+fn a_lease_renewal_moves_the_deadline() {
+    let (manager, stager) = stager();
+    let slot = slot_of(&stager.stage(Bytes::from(vec![7u8; 4096]), None));
+    let store = manager.data_store();
+    let lease = store.acquire_read_lock(slot).unwrap();
+    store.set_lease_deadline(lease, slot, 2 * UNTIMED_IDLE_TIMEOUT);
+
+    std::thread::sleep(Duration::from_millis(10));
+    let renewed = Instant::now();
+    assert!(store.renew_read(lease, slot));
+    store.sweep_expired(renewed + UNTIMED_IDLE_TIMEOUT - Duration::from_millis(1));
+
+    assert!(
+        store.metadata(slot).is_some(),
+        "the renewal did not move it"
+    );
+}
+
 /// A send with a timeout keeps its fixed deadline: once the caller has given
 /// up, a read still going is not worth the memory.
 #[test]

@@ -45,9 +45,9 @@
 //! has given up, the payload has no reader worth waiting for.
 //!
 //! A staged message whose call has no timeout gets an idle deadline instead
-//! ([`Expiry::Idle`]): the slot is freed once nobody has acquired it or pulled
-//! a chunk from it for that long. A reader that is still pulling keeps it,
-//! however slow the read. A receiver that died, never fetched, or failed a
+//! ([`Expiry::Idle`]): the slot is freed once nobody has acquired it, pulled
+//! a chunk from it, or renewed a lease on it for that long. A reader that is
+//! still pulling or renewing keeps it, however slow the read. A receiver that died, never fetched, or failed a
 //! pull and detached leaves a reference that nothing else ends.
 //!
 //! Both are enforced by `ensure_reaper`, which runs only while a deadline or
@@ -167,7 +167,7 @@ pub(crate) struct DataSlot {
     /// [`DataStore::expiring`].
     pub expiry: Expiry,
     /// For [`Expiry::Idle`], nanoseconds from `created_at` to the last
-    /// acquire or chunk read. A number, not a listing in `expiring`, so a
+    /// acquire, chunk read, or lease renewal. A number, not a listing in `expiring`, so a
     /// read stores one atomic; the sweep reads it before it frees the slot.
     touched: AtomicU64,
 }
@@ -202,7 +202,8 @@ pub(crate) enum Expiry {
     /// This long after staging, whether or not a consumer is still reading
     /// ([`RegisterOptions::ttl`]).
     After(Duration),
-    /// Once nobody has acquired it or read a chunk from it for this long.
+    /// Once nobody has acquired it, read a chunk from it, or renewed a lease
+    /// on it for this long.
     Idle(Duration),
 }
 
@@ -628,6 +629,18 @@ impl DataStore {
             }
             None => false,
         }
+    }
+
+    /// A reader's keepalive (`_rv_lease_renew`): renew the lease, and note a
+    /// read of `local_id`, which pushes an idle deadline back. An RDMA GET
+    /// reads with no pull the owner sees, so this is how a GET still running
+    /// keeps its slot. The slot is touched after the lease's entry is let go.
+    pub(crate) fn renew_read(&self, lease_id: u64, local_id: u64) -> bool {
+        let renewed = self.renew_lease(lease_id);
+        if let Some(slot) = self.slots.get(&local_id) {
+            slot.touch();
+        }
+        renewed
     }
 
     /// Leases whose deadline has passed, as `(lease_id, local_id)`.

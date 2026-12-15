@@ -33,7 +33,8 @@ use crate::RendezvousManager;
 pub const DEFAULT_THRESHOLD: usize = 256 * 1024;
 
 /// How long a payload staged by a send with no timeout waits for a read. Each
-/// acquire and chunk read starts it again, so a slow read is not cut off. The
+/// acquire, chunk read and lease renewal starts it again, so a slow read is
+/// not cut off. The
 /// same 60 s as velo 0.24's deadline for a staged message's reference.
 pub(crate) const UNTIMED_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
