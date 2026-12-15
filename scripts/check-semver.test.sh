@@ -662,6 +662,66 @@ if [[ "$(cat "$TMP_ROOT/zb.exit")" == "0" ]] \
 fi
 report "(zb) an explicit caret against a pre-release workspace version passes" "$ok" "$out"
 
+# ── (zc)-(zf) a release line is checked against its own published versions ──
+# A release branch such as release/0.10 ships 0.10.x patches after 0.11.0 is
+# on crates.io. Against the newest version overall, every such patch reads as
+# "below the published version", so the baseline is the newest published
+# version with the change's own major.minor.
+reset_index
+publish velo 0.10.0 0.11.0
+publish velo-ext 0.5.0
+CARGO_SEMVER_EXIT=0 run_case zc 0.10.0 0.5.0 0.10.1 0.5.0
+out=$(cat "$TMP_ROOT/zc.out")
+ok=1
+if [[ "$(cat "$TMP_ROOT/zc.exit")" == "0" ]] \
+    && grep -qF 'Checking velo against 0.10.0' <<<"$out" \
+    && grep -qF 'velo: ok, cargo-semver-checks accepts 0.10.1 against 0.10.0' <<<"$out" \
+    && grep -qF -- '--package velo --baseline-version 0.10.0' "$CARGO_ARGS_LOG"; then
+    ok=0
+fi
+report "(zc) a patch on a release line is checked against its own line" "$ok" "$out"
+
+# A breaking change cannot ship on a line whose next minor is already out.
+reset_index
+publish velo 0.10.0 0.11.0
+publish velo-ext 0.5.0
+run_case zd 0.10.0 0.5.0 0.10.1 0.5.0
+out=$(cat "$TMP_ROOT/zd.out")
+ok=1
+if [[ "$(cat "$TMP_ROOT/zd.exit")" == "1" ]] \
+    && grep -qF 'latest published version: 0.10.0' <<<"$out" \
+    && grep -qF '0.11.0 is already published, so the 0.10 line cannot take a breaking change' <<<"$out"; then
+    ok=0
+fi
+report "(zd) a breaking change on a release line fails against that line" "$ok" "$out"
+
+# A version below one already published in its own line is still a bad merge.
+reset_index
+publish velo 0.10.0 0.10.1 0.11.0
+publish velo-ext 0.5.0
+CARGO_SEMVER_EXIT=0 run_case ze 0.10.0 0.5.0 0.10.0 0.5.0
+out=$(cat "$TMP_ROOT/ze.out")
+ok=1
+if [[ "$(cat "$TMP_ROOT/ze.exit")" == "1" ]] \
+    && grep -qF 'is below its latest published version 0.10.1' <<<"$out"; then
+    ok=0
+fi
+report "(ze) a version below a published version of its own line fails" "$ok" "$out"
+
+# main, on a minor nothing has published yet, is checked against the newest
+# version below it, even when an older line published a patch later.
+reset_index
+publish velo 0.10.0 0.11.0 0.10.1
+publish velo-ext 0.5.0
+run_case zf 0.12.0 0.6.0 0.12.0 0.6.0
+out=$(cat "$TMP_ROOT/zf.out")
+ok=1
+if [[ "$(cat "$TMP_ROOT/zf.exit")" == "0" ]] \
+    && grep -qF 'version bumped 0.11.0 -> 0.12.0' <<<"$out"; then
+    ok=0
+fi
+report "(zf) an unpublished minor is checked against the newest version below it" "$ok" "$out"
+
 echo ""
 
 echo "passed: $pass_count, failed: $fail_count"
