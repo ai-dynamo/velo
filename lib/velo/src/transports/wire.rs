@@ -152,15 +152,18 @@ impl PeerWire {
         match self.notice() {
             Some(Notice::Unmarked) => tracing::warn!(
                 %peer,
-                "peer has no velo wire marker: it runs velo 0.22 or older. Upgrade it"
+                "peer has no velo wire marker: it runs velo 0.22 or older. Please consider \
+                 upgrading to 0.23 where wire format and back compatibility check will begin"
             ),
             Some(Notice::NextReleaseRefuses) => tracing::warn!(
                 %peer,
                 wire = self.wire,
-                "peer runs velo wire {} (velo 0.{}); velo 0.{} will refuse it. Upgrade it",
+                "peer runs velo wire {} (velo 0.{}); velo 0.{} will refuse it. Please \
+                 consider upgrading it to velo 0.{} or later",
                 self.wire,
                 self.wire,
-                WIRE + 1
+                WIRE + 1,
+                NEXT_OLDEST
             ),
             None => {}
         }
