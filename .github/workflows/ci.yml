@@ -19,6 +19,7 @@ on:
   push:
     branches:
     - main
+    - "release/**"
     - "pull-request/[0-9]+"
 
 concurrency:
@@ -42,6 +43,7 @@ jobs:
       pull-requests: read
     outputs:
       semver-skip: ${{ steps.metadata.outputs.semver-skip }}
+      base-ref: ${{ steps.metadata.outputs.base-ref }}
     steps:
     - name: Read labels
       id: metadata
@@ -58,6 +60,9 @@ jobs:
             'semver-skip',
             String(pull.labels.some((label) => label.name === 'semver:skip')),
           );
+          // A PR into a release branch selects its changed crates against
+          // that branch, not main.
+          core.setOutput('base-ref', pull.base.ref);
 
   fmt:
     name: Formatting
@@ -433,6 +438,7 @@ jobs:
     - name: Run semver check
       env:
         SEMVER_SKIP: ${{ needs.pr-metadata.outputs.semver-skip }}
+        BASE_REF: origin/${{ needs.pr-metadata.outputs.base-ref }}
       run: bash scripts/check-semver.sh
     - name: sccache stats
       if: always()
