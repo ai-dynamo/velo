@@ -19,8 +19,14 @@ reviews:
   auto_review:
     enabled: true
     drafts: false
-    # CodeRabbit reads this file from the PR head, so a PR into a release
-    # line is reviewed only once its branch carries this entry.
+    # Where CodeRabbit reads this file from depends on the PR:
+    #   - A trusted PR (same repository, or an author with write access) uses
+    #     the file on the PR head.
+    #   - A fork PR uses the file on the base commit by default, so a change
+    #     to this file in a fork PR does not apply to that PR.
+    # Either way, a PR into a release line is reviewed automatically only
+    # once the file on the branch it reads from carries this entry. Keep the
+    # entry on every release branch.
     base_branches:
       - main
       - "^release/.*$"
