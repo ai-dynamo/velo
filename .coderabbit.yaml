@@ -19,8 +19,11 @@ reviews:
   auto_review:
     enabled: true
     drafts: false
+    # CodeRabbit reads this file from the PR head, so a PR into a release
+    # line is reviewed only once its branch carries this entry.
     base_branches:
       - main
+      - "^release/.*$"
 
   path_instructions:
     # velo-ext: the stable extension surface — extra scrutiny on every change
