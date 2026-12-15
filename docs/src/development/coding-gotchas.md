@@ -576,10 +576,12 @@ and `transports::ucx::transport::tests::an_endpoint_whose_peer_never_sends_is_re
 ## A test's log capture can miss a callsite that another thread hit first
 
 **Rule.** When a test captures logs with a thread-local subscriber
-(`set_default`), keep a second dispatcher alive for as long as the capture.
-tracing caches, per callsite, whether any subscriber wants its events. While
-only one dispatcher exists, it asks just the default subscriber of the thread
-that registers the callsite. With two, it asks every live dispatcher.
+(`set_default`), keep a second dispatcher alive for as long as the capture,
+then call `tracing::callsite::rebuild_interest_cache()`. tracing caches, per
+callsite, whether any subscriber wants its events. While only one dispatcher
+exists, it asks just the default subscriber of the thread that registers the
+callsite. With two, it asks every live dispatcher. The rebuild redoes a cache
+entry that another thread wrote from the one-dispatcher state.
 
 **Failure.** `an_old_peer_is_warned_about_once` captured no warning in 2 of
 10 runs of the `wire_compat_tests` group. A parallel test,
