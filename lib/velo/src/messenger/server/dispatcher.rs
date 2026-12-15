@@ -523,8 +523,8 @@ pub(crate) struct DispatcherHub {
     /// Notifies waiters when `system` has been set
     system_ready: tokio::sync::Notify,
 
-    /// Hooks run when a payload staged for the named handler is refused for
-    /// its size. Written once per handler at startup, read only on a refusal.
+    /// Hooks run when a payload staged for the named handler cannot be
+    /// fetched. Written once per handler at startup, read only on a refusal.
     refusals: DashMap<String, RefusalHook>,
 }
 
@@ -579,8 +579,7 @@ impl DispatcherHub {
             .collect()
     }
 
-    /// Run `hook` when a payload staged for `handler_name` is refused for its
-    /// size.
+    /// Run `hook` when a payload staged for `handler_name` cannot be fetched.
     pub(crate) fn on_refused(&self, handler_name: &str, hook: RefusalHook) {
         self.refusals.insert(handler_name.to_string(), hook);
     }
