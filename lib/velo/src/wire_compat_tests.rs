@@ -317,7 +317,7 @@ async fn the_gauge_counts_registered_peers_by_wire() {
     close(&[&local, &other]).await;
 }
 
-/// Log lines captured on this thread.
+/// Log lines a subscriber wrote.
 #[derive(Clone, Default)]
 struct CapturedLogs(Arc<parking_lot::Mutex<Vec<u8>>>);
 
@@ -346,24 +346,74 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
     }
 }
 
+/// This thread's warnings, captured until the value is dropped.
+///
+/// tracing caches, per callsite, whether any subscriber wants its events.
+/// While only one dispatcher exists, it asks just the default subscriber of
+/// the thread that hits the callsite first. Tests run in parallel, so another
+/// test's thread, with no subscriber, can hit a `warn!` first and cache
+/// "never", and this thread then captures nothing. A second dispatcher, held
+/// as long as the capture, makes tracing ask every live dispatcher.
+struct Warnings {
+    logs: CapturedLogs,
+    _default: tracing::dispatcher::DefaultGuard,
+    _second: tracing::Dispatch,
+}
+
+impl Warnings {
+    fn capture() -> Self {
+        let logs = CapturedLogs::default();
+        let capture = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .finish(),
+        );
+        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let default = tracing::dispatcher::set_default(&capture);
+        // A thread that read the one-dispatcher state can store "never" after
+        // the second dispatcher's rebuild. Ask every dispatcher once more.
+        tracing::callsite::rebuild_interest_cache();
+        Self {
+            logs,
+            _default: default,
+            _second: second,
+        }
+    }
+
+    fn count(&self, needle: &str) -> usize {
+        self.logs.count(needle)
+    }
+}
+
+/// A warning from a callsite that another thread hit first is captured.
+///
+/// Run alone, this fails with a capture that is only a `set_default`: the
+/// spawned thread hits the callsite while the capture is the one dispatcher,
+/// and caches "never" for it.
+#[test]
+fn the_capture_sees_a_warning_another_thread_logged_first() {
+    fn warn_once() {
+        tracing::warn!("capture probe");
+    }
+    let warnings = Warnings::capture();
+    std::thread::spawn(warn_once).join().unwrap();
+    warn_once();
+    assert_eq!(warnings.count("capture probe"), 1);
+}
+
 /// A peer with no marker, or with a wire the next release refuses, is warned
 /// about once per peer instance, however often it registers again. A peer on
 /// this line is not warned about.
 ///
 /// Registration is synchronous, so the warning is logged on this thread,
-/// where the subscriber is installed.
+/// where the capture is installed.
 #[tokio::test]
 async fn an_old_peer_is_warned_about_once() {
     let local = node(None, false).await;
     let other = node(None, false).await;
-    let logs = CapturedLogs::default();
-    let logging = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .finish(),
-    );
+    let warnings = Warnings::capture();
 
     let unmarked = with_marker(&other.peer_info(), InstanceId::new_v4(), None);
     let older = with_marker(
@@ -376,12 +426,11 @@ async fn an_old_peer_is_warned_about_once() {
         local.register_peer(older.clone()).unwrap();
         local.register_peer(other.peer_info()).unwrap();
     }
-    drop(logging);
 
-    assert_eq!(logs.count("no velo wire marker"), 1);
-    assert_eq!(logs.count("velo 0.24 will refuse it"), 1);
+    assert_eq!(warnings.count("no velo wire marker"), 1);
+    assert_eq!(warnings.count("velo 0.24 will refuse it"), 1);
     assert_eq!(
-        logs.count("WARN"),
+        warnings.count("WARN"),
         2,
         "a peer on this line is not warned about"
     );

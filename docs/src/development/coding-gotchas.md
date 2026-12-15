@@ -572,3 +572,27 @@ endpoint is closed.
 Tests: `transports::ucx::transport::tests::an_endpoint_is_not_reaped_while_its_peer_sets_up`
 and `transports::ucx::transport::tests::an_endpoint_whose_peer_never_sends_is_reaped_after_the_setup_bound`
 (`lib/velo/src/transports/ucx/tests.rs`).
+
+## A test's log capture can miss a callsite that another thread hit first
+
+**Rule.** When a test captures logs with a thread-local subscriber
+(`set_default`), keep a second dispatcher alive for as long as the capture.
+tracing caches, per callsite, whether any subscriber wants its events. While
+only one dispatcher exists, it asks just the default subscriber of the thread
+that registers the callsite. With two, it asks every live dispatcher.
+
+**Failure.** `an_old_peer_is_warned_about_once` captured no warning in 2 of
+10 runs of the `wire_compat_tests` group. A parallel test,
+`a_peer_without_a_marker_is_admitted`, logs the same `warn!` on a thread with
+no subscriber. When that thread registered the callsite first, tracing cached
+"never" for it, and the warning on the capture thread was skipped. A test
+that checks that a line is absent passes in the same case, so there the miss
+is not seen.
+
+**Test.** Hit a new callsite on a spawned thread, then on the capture thread.
+With only `set_default`, the test fails each time it runs alone. With the
+second dispatcher, it passes.
+
+Tests: `wire_compat_tests::the_capture_sees_a_warning_another_thread_logged_first`
+and `wire_compat_tests::an_old_peer_is_warned_about_once`
+(`lib/velo/src/wire_compat_tests.rs`).
