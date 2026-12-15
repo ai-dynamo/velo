@@ -32,10 +32,16 @@ use crate::RendezvousManager;
 /// take as many as their size requires.
 pub const DEFAULT_THRESHOLD: usize = 256 * 1024;
 
+/// How long a payload staged by a send with no timeout waits for a read. Each
+/// acquire and chunk read starts it again, so a slow read is not cut off. The
+/// same 60 s as velo 0.24's deadline for a staged message's reference.
+pub(crate) const UNTIMED_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Sender-side: stages large payloads locally via the [`RendezvousManager`].
 pub struct RendezvousStager {
     manager: Arc<RendezvousManager>,
     threshold: usize,
+    untimed_idle: Duration,
 }
 
 impl RendezvousStager {
@@ -43,7 +49,15 @@ impl RendezvousStager {
         Self {
             manager,
             threshold: DEFAULT_THRESHOLD,
+            untimed_idle: UNTIMED_IDLE_TIMEOUT,
         }
+    }
+
+    /// A shorter idle timeout, so a test can watch the reaper free a payload.
+    #[cfg(test)]
+    pub(crate) fn with_untimed_idle(mut self, timeout: Duration) -> Self {
+        self.untimed_idle = timeout;
+        self
     }
 
     pub fn with_threshold(mut self, threshold: usize) -> Self {
@@ -77,14 +91,17 @@ impl LargePayloadStager for RendezvousStager {
     /// keeps transparent mode invisible to handler code — and it is why a
     /// transparently staged slot has refcount 1 and a single reader.
     fn stage(&self, payload: Bytes, ttl: Option<Duration>) -> String {
-        let opts = ttl.map(|ttl| crate::rendezvous::RegisterOptions::new().ttl(ttl));
+        use crate::rendezvous::store::Expiry;
+        // With no timeout, nothing else frees a payload whose receiver never
+        // reads it, or gave up a read without releasing it.
+        let expiry = ttl.map_or(Expiry::Idle(self.untimed_idle), Expiry::After);
         #[cfg(all(target_os = "linux", feature = "ucx"))]
-        let handle = self.manager.register_data_pinned_sync(payload, opts);
+        let handle = self.manager.register_data_pinned_sync(payload, expiry);
         #[cfg(not(all(target_os = "linux", feature = "ucx")))]
-        let handle = match opts {
-            Some(opts) => self.manager.register_data_with(payload, opts),
-            None => self.manager.register_data(payload),
-        };
+        let handle = self.manager.stage(
+            crate::rendezvous::store::SlotBody::InMemory(payload),
+            expiry,
+        );
         // Encode handle as u128 decimal string for header transport
         handle.as_u128().to_string()
     }

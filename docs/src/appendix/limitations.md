@@ -150,20 +150,22 @@ and the slowest peer's read rate, and give the drain its own time through
 **What happens.** The sender keeps a staged payload until the sender shuts
 down when nobody fetches and releases it, and nothing gives it a deadline.
 
-**When.** The message of a send without a `.timeout` never reaches a
-receiver, or the receiver stops before it releases the payload. Also a fetch
-that gives up against a sender from before the `_rv_lease_ms` header.
+**When.** The sender runs velo 0.22 or older, and the message of a send
+without a `.timeout` never reaches a receiver, or the receiver stops before
+it releases the payload. Also a fetch that gives up against a sender from
+before the `_rv_lease_ms` header. From velo 0.23, such a payload is freed 60 s
+after its last read.
 
-**Why.** Only the receiver's `release` frees a transparently staged payload.
-A time-to-live comes only from a call's `.timeout`, and a chunked lease gets a
-deadline only when a fetch with a bound asks for one.
+**Why.** On those senders, only the receiver's `release` frees a
+transparently staged payload. A time-to-live comes only from a call's
+`.timeout`, and a chunked lease gets a deadline only when a fetch with a bound
+asks for one.
 
 **Workaround.** Give large calls a `.timeout`. It gives their payloads a
 time-to-live.
 
-**Lifted by.** Not scheduled. A default time-to-live for transparently staged
-payloads would lift it, but it would also fail a fetch that is slower than
-that time.
+**Lifted by.** Velo 0.23 on the sender: an idle deadline frees a payload that
+nobody has read for 60 s.
 
 ## A task that holds its worker thread stalls velo's tasks
 

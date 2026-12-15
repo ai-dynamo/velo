@@ -44,6 +44,12 @@
 //! reading. A staged message whose call has a timeout uses it: once the caller
 //! has given up, the payload has no reader worth waiting for.
 //!
+//! A staged message whose call has no timeout gets an idle deadline instead
+//! ([`Expiry::Idle`]): the slot is freed once nobody has acquired it or pulled
+//! a chunk from it for that long. A reader that is still pulling keeps it,
+//! however slow the read. A receiver that died, never fetched, or failed a
+//! pull and detached leaves a reference that nothing else ends.
+//!
 //! Both are enforced by `ensure_reaper`, which runs only while a deadline or
 //! a time-to-live is pending.
 
@@ -156,11 +162,66 @@ pub(crate) struct DataSlot {
     /// Cached total length for metadata queries.
     pub total_len: u64,
     /// When this slot was created.
-    #[allow(dead_code)]
     pub created_at: Instant,
-    /// Optional time-to-live. Enforced through [`DataStore::expiring`].
-    #[allow(dead_code)]
-    pub ttl: Option<Duration>,
+    /// When the slot is freed if nothing frees it first. Enforced through
+    /// [`DataStore::expiring`].
+    pub expiry: Expiry,
+    /// For [`Expiry::Idle`], nanoseconds from `created_at` to the last
+    /// acquire or chunk read. A number, not a listing in `expiring`, so a
+    /// read stores one atomic; the sweep reads it before it frees the slot.
+    touched: AtomicU64,
+}
+
+impl DataSlot {
+    /// Note a read, which pushes an idle deadline back.
+    fn touch(&self) {
+        if matches!(self.expiry, Expiry::Idle(_)) {
+            let since = u64::try_from(self.created_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.touched.store(since, Ordering::Relaxed);
+        }
+    }
+
+    /// When an idle slot's deadline falls, given its last read. `None` for a
+    /// slot with another expiry, which ends at its listed time.
+    fn idle_deadline(&self) -> Option<Instant> {
+        let Expiry::Idle(timeout) = self.expiry else {
+            return None;
+        };
+        let touched = Duration::from_nanos(self.touched.load(Ordering::Relaxed));
+        self.created_at
+            .checked_add(touched)
+            .and_then(|at| at.checked_add(timeout))
+    }
+}
+
+/// When a slot is freed if nothing frees it first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expiry {
+    /// Never: it lives until its references and leases are gone.
+    Never,
+    /// This long after staging, whether or not a consumer is still reading
+    /// ([`RegisterOptions::ttl`]).
+    After(Duration),
+    /// Once nobody has acquired it or read a chunk from it for this long.
+    Idle(Duration),
+}
+
+impl Expiry {
+    /// The expiry a public registration's options ask for.
+    pub(crate) fn of(opts: Option<&RegisterOptions>) -> Self {
+        match opts.and_then(|o| o.ttl) {
+            Some(ttl) => Self::After(ttl),
+            None => Self::Never,
+        }
+    }
+
+    /// How long after staging the slot is first listed for the sweep.
+    fn first_listing(self) -> Option<Duration> {
+        match self {
+            Self::Never => None,
+            Self::After(after) | Self::Idle(after) => Some(after),
+        }
+    }
 }
 
 /// State for an active chunked transfer.
@@ -288,8 +349,9 @@ pub struct DataStore {
     /// [`consume_lease`](Self::consume_lease) that ends the lease, so a
     /// deadline never outlives the thing it bounds.
     lease_deadlines: DashMap<u64, LeaseDeadline>,
-    /// When each slot registered with a time-to-live expires. Only those
-    /// slots are here, so the reaper never walks the whole table.
+    /// When each slot with an [`Expiry`] is next due. Only those slots are
+    /// here, so the reaper never walks the whole table. An idle slot's
+    /// listing can be early: the sweep moves it to the slot's real deadline.
     expiring: DashMap<u64, Instant>,
     /// Whether [`ensure_reaper`]'s sweep is running, and what stops it.
     reaper: Reaper,
@@ -391,17 +453,16 @@ impl DataStore {
 
     /// Register data and return the local slot ID.
     pub fn register(&self, data: Bytes, opts: Option<RegisterOptions>) -> u64 {
-        self.register_body(SlotBody::InMemory(data), opts)
+        self.register_body(SlotBody::InMemory(data), Expiry::of(opts.as_ref()))
     }
 
     /// Register an already-built body and return the local slot ID.
     ///
     /// The staging path — pool, external region, or plain bytes — decides the
     /// body; everything after that is the same slot.
-    pub(crate) fn register_body(&self, body: SlotBody, opts: Option<RegisterOptions>) -> u64 {
+    pub(crate) fn register_body(&self, body: SlotBody, expiry: Expiry) -> u64 {
         let local_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let total_len = body.total_len();
-        let ttl = opts.as_ref().and_then(|o| o.ttl);
         // Counted in before the insert, so that a free on another thread
         // cannot count the slot out first and leave the gauge below 0.
         if let Some(m) = &self.metrics {
@@ -416,7 +477,8 @@ impl DataStore {
                 owner_released: AtomicBool::new(false),
                 total_len,
                 created_at: Instant::now(),
-                ttl,
+                expiry,
+                touched: AtomicU64::new(0),
             },
         );
         #[cfg(test)]
@@ -427,8 +489,8 @@ impl DataStore {
         // its slot existed: the sweep would drop the listing and the slot
         // would never be swept. A slot freed before it is listed leaves a
         // listing with no slot, which the sweep drops at its deadline.
-        if let Some(ttl) = ttl
-            && let Some(at) = Instant::now().checked_add(ttl)
+        if let Some(after) = expiry.first_listing()
+            && let Some(at) = Instant::now().checked_add(after)
         {
             self.expiring.insert(local_id, at);
         }
@@ -471,6 +533,7 @@ impl DataStore {
     /// Acquire a read lock on a slot. Returns a lease ID, or None if the slot doesn't exist.
     pub fn acquire_read_lock(&self, local_id: u64) -> Option<u64> {
         let slot = self.slots.get(&local_id)?;
+        slot.touch();
         slot.read_lock_count.fetch_add(1, Ordering::Relaxed);
         let lease_id = self.next_lease_id.fetch_add(1, Ordering::Relaxed);
         self.active_leases.insert(lease_id, local_id);
@@ -746,7 +809,7 @@ impl DataStore {
     /// the slot drops the staging, which is the whole point of removing it.
     pub fn remove(&self, local_id: u64) -> Option<Bytes> {
         let (_, slot) = self.slots.remove(&local_id)?;
-        if slot.ttl.is_some() {
+        if slot.expiry != Expiry::Never {
             self.expiring.remove(&local_id);
         }
         self.note_slot_removed();
@@ -763,7 +826,7 @@ impl DataStore {
         let Some((_, slot)) = freed else {
             return;
         };
-        if slot.ttl.is_some() {
+        if slot.expiry != Expiry::Never {
             self.expiring.remove(&local_id);
         }
         self.note_slot_removed();
@@ -827,6 +890,7 @@ impl DataStore {
         }
         let end = (offset + transfer.chunk_size as u64).min(slot.total_len);
 
+        slot.touch();
         slot.body.read_at(offset, (end - offset) as usize)
     }
 
@@ -951,22 +1015,41 @@ impl DataStore {
             .collect();
         let mut slots = 0;
         for local_id in due {
-            if self.expire_slot(local_id) {
+            if self.expire_slot(local_id, now) {
                 slots += 1;
             }
         }
         (leases, slots)
     }
 
-    /// Free a slot whose time-to-live is up, and end every lease on it.
+    /// Free a slot whose time is up at `now`, and end every lease on it.
     ///
     /// The leases go with it, deadlines and transfers included, so that a
     /// lease granted to a consumer that has since given up holds nothing. A
     /// consumer still reading gets "chunk not found", and its later release
     /// finds no lease, which is a no-op.
-    fn expire_slot(&self, local_id: u64) -> bool {
+    ///
+    /// An idle slot read since it was listed is listed again at its real
+    /// deadline instead. The check runs under the slot's shard lock, which a
+    /// read holds while it touches the slot, so a read either moves the
+    /// deadline first or finds the slot gone.
+    fn expire_slot(&self, local_id: u64, now: Instant) -> bool {
         self.expiring.remove(&local_id);
-        if self.slots.remove(&local_id).is_none() {
+        let mut later = None;
+        let removed = self
+            .slots
+            .remove_if(&local_id, |_, slot| match slot.idle_deadline() {
+                Some(at) if at > now => {
+                    later = Some(at);
+                    false
+                }
+                _ => true,
+            });
+        if let Some(at) = later {
+            self.expiring.insert(local_id, at);
+            return false;
+        }
+        if removed.is_none() {
             return false;
         }
         self.note_slot_removed();
