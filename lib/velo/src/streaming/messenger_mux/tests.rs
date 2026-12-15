@@ -216,13 +216,14 @@ async fn a_stale_payload_refusal_spares_a_stream_in_a_new_epoch() {
 
     // The resolver retains these headers while it waits for the first item's owner.
     let headers = singleton_headers(1, id, 11);
+    let error = anyhow::Error::new(PayloadTooLarge {
+        len: 64 << 20,
+        limit: 1 << 20,
+    });
     let refused = RefusedPayload {
         sender: key.peer,
         headers: Some(&headers),
-        too_large: PayloadTooLarge {
-            len: 64 << 20,
-            limit: 1 << 20,
-        },
+        error: &error,
     };
     let replacement = bind_slot(&mux, 7, 12).await;
     let mut open = BatchEncoder::new(2, 0, key.lane);
@@ -258,13 +259,14 @@ async fn a_refusal_after_cancel_spares_a_reused_id_in_the_same_epoch() {
     open.push_open_slot(id, 0, 7, 11).expect("first open");
     mux.core.deliver_batch(key, &open.finish().freeze());
     let headers = singleton_headers(1, id, 11);
+    let error = anyhow::Error::new(PayloadTooLarge {
+        len: 64 << 20,
+        limit: 1 << 20,
+    });
     let refused = RefusedPayload {
         sender: key.peer,
         headers: Some(&headers),
-        too_large: PayloadTooLarge {
-            len: 64 << 20,
-            limit: 1 << 20,
-        },
+        error: &error,
     };
     assert!(
         mux.core
@@ -346,10 +348,10 @@ async fn a_payload_refusal_ends_an_anchor_with_a_terminal_in_the_hold() {
         &RefusedPayload {
             sender: key.peer,
             headers: Some(&headers),
-            too_large: PayloadTooLarge {
+            error: &anyhow::Error::new(PayloadTooLarge {
                 len: 64 << 20,
                 limit: 1 << 20,
-            },
+            }),
         },
     );
     assert_eq!(node.mux.core.ingress.live_slots(key), 0);
@@ -365,12 +367,13 @@ async fn a_payload_refusal_ends_an_anchor_with_a_terminal_in_the_hold() {
 }
 
 /// An eager open can be queued while the detached resolver refuses its first item.
-/// The refusal must follow that open through the ordered lane.
+/// The refusal must follow that open through the ordered lane. The fetch here
+/// fails for a reason other than size: every failed fetch ends the stream at
+/// once, with the error as its terminal.
 #[tokio::test]
 async fn a_payload_refusal_ends_a_stream_whose_open_is_queued() {
     use crate::messenger::common::messages::ResponseType;
     use crate::messenger::common::responses::ResponseId;
-    use crate::messenger::large_payload::PayloadTooLarge;
     use crate::messenger::server::{DispatcherHub, InboundCall};
     use protocol::{BatchEncoder, SlotId};
 
@@ -427,23 +430,17 @@ async fn a_payload_refusal_ends_a_stream_whose_open_is_queued() {
         &RefusedPayload {
             sender: key.peer,
             headers: Some(&headers),
-            too_large: PayloadTooLarge {
-                len: 64 << 20,
-                limit: 1 << 20,
-            },
+            error: &anyhow::anyhow!("the owner holds no such payload"),
         },
     );
 
     let terminal = tokio::time::timeout(Duration::from_secs(1), anchor.next())
         .await
         .expect("a refusal must survive an OpenSlot already queued on its ordered lane");
-    assert!(
-        matches!(
-            terminal,
-            Some(Err(crate::streaming::StreamError::TransportError(_)))
-        ),
-        "expected the size error, got {terminal:?}"
-    );
+    let Some(Err(crate::streaming::StreamError::TransportError(why))) = terminal else {
+        panic!("expected the fetch error, got {terminal:?}");
+    };
+    assert!(why.contains("the owner holds no such payload"), "{why}");
     assert_eq!(node.mux.core.ingress.live_slots(key), 0);
 }
 

@@ -87,17 +87,21 @@ pub(crate) struct PayloadTooLarge {
     pub(crate) limit: u64,
 }
 
-/// What a handler's refusal hook is told about a payload refused for its size.
+/// What a handler's refusal hook is told about a staged payload it could not
+/// fetch.
 pub(crate) struct RefusedPayload<'a> {
     /// The worker that sent the message.
     pub(crate) sender: velo_ext::WorkerId,
     /// The headers the message carried, which name what the payload was for.
     pub(crate) headers: Option<&'a std::collections::HashMap<String, String>>,
-    pub(crate) too_large: PayloadTooLarge,
+    /// Why the fetch failed. A payload over this node's limit is a
+    /// [`PayloadTooLarge`].
+    pub(crate) error: &'a anyhow::Error,
 }
 
-/// Run when a payload staged for a handler is refused for its size. A
-/// fire-and-forget message has no reply to carry the refusal, so without a
+/// Run when a payload staged for a handler cannot be fetched: it is over this
+/// node's limit, the receiver's own bound ran out, or the fetch failed. A
+/// fire-and-forget message has no reply to carry the failure, so without a
 /// hook its handler would never learn that a message was lost.
 pub(crate) type RefusalHook = std::sync::Arc<dyn Fn(&RefusedPayload<'_>) + Send + Sync>;
 
