@@ -19,7 +19,7 @@ This book is the documentation of Velo. The source is in `docs/src/`. A GitHub A
 - **Keep only what lasts.** Write how it works, why, the numbers with their setup, and the results that did not work. Do not copy plans, phase or workstream labels, PR numbers, or handoff notes. History is in git.
 - **Write in simple English.** Use the `simple-english` skill for the book, README files, and comments.
 - **Keep comments short.** A comment says why, or which fault the code avoids. It does not repeat the code.
-- **Update the book in the same PR.** Each PR that changes behavior updates the chapters that describe it and the top-level `README.md`.
+- **Update the book in the same PR.** Each PR that changes behavior updates the chapters that describe it.
 
 ## Build the book locally
 
