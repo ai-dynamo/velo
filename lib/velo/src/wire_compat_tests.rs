@@ -13,7 +13,6 @@
 //! would take sends that it then cannot read.
 //!
 //! A peer from a later line is made here by rewriting a real node's marker.
-//! The tests against a real velo 0.22.1 run in the interop job.
 
 use super::*;
 use crate::learned_peer_tests::{close, messenger_only, node, ping, stream_knows};
@@ -346,74 +345,59 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
     }
 }
 
-/// This thread's warnings, captured until the value is dropped.
-///
-/// tracing caches, per callsite, whether any subscriber wants its events.
-/// While only one dispatcher exists, it asks just the default subscriber of
-/// the thread that hits the callsite first. Tests run in parallel, so another
-/// test's thread, with no subscriber, can hit a `warn!` first and cache
-/// "never", and this thread then captures nothing. A second dispatcher, held
-/// as long as the capture, makes tracing ask every live dispatcher.
-struct Warnings {
-    logs: CapturedLogs,
-    _default: tracing::dispatcher::DefaultGuard,
-    _second: tracing::Dispatch,
-}
+/// Marks the child process that `logs_in_child` starts.
+const LOG_CHILD: &str = "VELO_WIRE_LOG_TEST_CHILD";
 
-impl Warnings {
-    fn capture() -> Self {
+/// Reruns `test` alone in a child process with a global subscriber at `WARN`,
+/// and returns `None` in the parent once the child passes.
+///
+/// `tracing` caches per callsite whether a subscriber wants its events. In the
+/// shared test binary, a parallel thread with no subscriber can register the
+/// callsite while only one dispatcher exists and cache "never" for every
+/// thread. In the child no other test runs, and the subscriber is global, so
+/// every thread sees it.
+fn logs_in_child(test: &str) -> Option<CapturedLogs> {
+    if std::env::var_os(LOG_CHILD).is_some() {
         let logs = CapturedLogs::default();
-        let capture = tracing::Dispatch::new(
+        tracing::subscriber::set_global_default(
             tracing_subscriber::fmt()
                 .with_writer(logs.clone())
                 .with_max_level(tracing::Level::WARN)
                 .with_ansi(false)
                 .finish(),
-        );
-        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let default = tracing::dispatcher::set_default(&capture);
-        // A thread that read the one-dispatcher state can store "never" after
-        // the second dispatcher's rebuild. Ask every dispatcher once more.
-        tracing::callsite::rebuild_interest_cache();
-        Self {
-            logs,
-            _default: default,
-            _second: second,
-        }
+        )
+        .expect("the child process sets the only global subscriber");
+        return Some(logs);
     }
-
-    fn count(&self, needle: &str) -> usize {
-        self.logs.count(needle)
-    }
-}
-
-/// A warning from a callsite that another thread hit first is captured.
-///
-/// Run alone, this fails with a capture that is only a `set_default`: the
-/// spawned thread hits the callsite while the capture is the one dispatcher,
-/// and caches "never" for it.
-#[test]
-fn the_capture_sees_a_warning_another_thread_logged_first() {
-    fn warn_once() {
-        tracing::warn!("capture probe");
-    }
-    let warnings = Warnings::capture();
-    std::thread::spawn(warn_once).join().unwrap();
-    warn_once();
-    assert_eq!(warnings.count("capture probe"), 1);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(LOG_CHILD, "1")
+        .output()
+        .expect("run the test in a child process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{test} failed in its child process:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "the child process ran no test named {test}:\n{stdout}"
+    );
+    None
 }
 
 /// A peer with no marker, or with a wire the next release refuses, is warned
 /// about once per peer instance, however often it registers again. A peer on
 /// this line is not warned about.
-///
-/// Registration is synchronous, so the warning is logged on this thread,
-/// where the capture is installed.
 #[tokio::test]
 async fn an_old_peer_is_warned_about_once() {
+    let Some(warnings) = logs_in_child("wire_compat_tests::an_old_peer_is_warned_about_once")
+    else {
+        return;
+    };
     let local = node(None, false).await;
     let other = node(None, false).await;
-    let warnings = Warnings::capture();
 
     let unmarked = with_marker(&other.peer_info(), InstanceId::new_v4(), None);
     let older = with_marker(

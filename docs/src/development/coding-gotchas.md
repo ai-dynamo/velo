@@ -573,28 +573,27 @@ Tests: `transports::ucx::transport::tests::an_endpoint_is_not_reaped_while_its_p
 and `transports::ucx::transport::tests::an_endpoint_whose_peer_never_sends_is_reaped_after_the_setup_bound`
 (`lib/velo/src/transports/ucx/tests.rs`).
 
-## A test's log capture can miss a callsite that another thread hit first
+## Check a log line in a process of its own
 
-**Rule.** When a test captures logs with a thread-local subscriber
-(`set_default`), keep a second dispatcher alive for as long as the capture,
-then call `tracing::callsite::rebuild_interest_cache()`. tracing caches, per
-callsite, whether any subscriber wants its events. While only one dispatcher
-exists, it asks just the default subscriber of the thread that registers the
-callsite. With two, it asks every live dispatcher. The rebuild redoes a cache
-entry that another thread wrote from the one-dispatcher state.
+**Rule.** Do not capture logs with `tracing::subscriber::set_default` in a
+shared test binary. Use `tracing::subscriber::set_global_default` in a child
+process (`logs_in_child` reruns the test with `--exact`) or a binary of its
+own. Check that the child ran one test (`1 passed`) before you accept its
+exit status.
+
+`tracing` decides once per callsite, for the whole process, whether a
+subscriber wants it. A `set_default` subscriber is seen only on its own
+thread. When another test's thread with no subscriber registers the callsite
+while one dispatcher exists, `tracing` caches "never" for the whole process,
+and even a second dispatcher with `rebuild_interest_cache()` races a thread
+already inside `DefaultCallsite::register`.
 
 **Failure.** `an_old_peer_is_warned_about_once` captured no warning in 2 of
-10 runs of the `wire_compat_tests` group. A parallel test,
-`a_peer_without_a_marker_is_admitted`, logs the same `warn!` on a thread with
-no subscriber. When that thread registered the callsite first, tracing cached
-"never" for it, and the warning on the capture thread was skipped. A test
-that checks that a line is absent passes in the same case, so there the miss
-is not seen.
+10 runs of the `wire_compat_tests` group when `a_peer_without_a_marker_is_admitted`
+registered the `warn!` callsite first on a thread with no subscriber.
 
-**Test.** Hit a new callsite on a spawned thread, then on the capture thread.
-With only `set_default`, the test fails each time it runs alone. With the
-second dispatcher, it passes.
+**Test.** Change the warning's text: `an_old_peer_is_warned_about_once` must
+fail in its child process.
 
-Tests: `wire_compat_tests::the_capture_sees_a_warning_another_thread_logged_first`
-and `wire_compat_tests::an_old_peer_is_warned_about_once`
+Test: `wire_compat_tests::an_old_peer_is_warned_about_once`
 (`lib/velo/src/wire_compat_tests.rs`).
