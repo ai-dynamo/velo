@@ -209,6 +209,10 @@ chunks.
 
 ## No RDMA rendezvous over a TCP-only lane
 
+This entry applies where the RDMA path is on, as in velo 0.22. In velo 0.23
+no transfer tries a GET, and every transfer moves by chunks: see
+[No rendezvous RDMA in velo 0.23](#no-rendezvous-rdma-in-velo-023).
+
 **What happens.** A rendezvous transfer to a peer that UCX reaches only over
 TCP moves over the chunked path, not by RDMA GET. The first transfer to the
 peer tries a GET. UCX refuses it and logs `No zero-copy protocol found for
@@ -242,7 +246,8 @@ not used, and one detach.
 **Workaround.** Use a lane with GET in hardware, such as InfiniBand or RoCE.
 A TCP-only deployment that accepts the abort risk can set
 `UCX_PROTO_EMULATION_ENABLE=y` on the pullers. Every puller must have the
-emulation off for an owner to be safe.
+emulation off for an owner to be safe. In velo 0.23 neither one turns the
+RDMA path on.
 
 **Not protected: a system UCX older than 1.22.** The vendored UCX 1.22.0,
 which the `ucx` feature builds by default, refuses the software GET. A build
