@@ -320,7 +320,9 @@ impl Transport for LoopbackTransport {
     fn address(&self) -> velo_ext::WorkerAddress {
         let mut entries = std::collections::HashMap::<String, Vec<u8>>::new();
         entries.insert("loopback".to_string(), b"loopback://local".to_vec());
-        velo_ext::WorkerAddress::from_encoded(rmp_serde::to_vec(&entries).unwrap())
+        #[allow(clippy::disallowed_methods)]
+        let raw = rmp_serde::to_vec_named(&entries).unwrap();
+        velo_ext::WorkerAddress::from_encoded(raw)
     }
 
     fn register(&self, _peer_info: velo_ext::PeerInfo) -> Result<(), velo_ext::TransportError> {

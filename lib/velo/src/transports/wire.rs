@@ -78,7 +78,7 @@ impl Marker {
 
     /// The marker as a MessagePack map.
     pub(crate) fn encode(&self) -> Vec<u8> {
-        rmp_serde::to_vec_named(self).expect("a marker of plain fields always encodes")
+        crate::wire::encode_msgpack(self).expect("a marker of plain fields always encodes")
     }
 
     /// Read a peer's marker. Keys this release does not know are ignored.

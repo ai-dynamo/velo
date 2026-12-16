@@ -42,6 +42,15 @@ pub enum StreamFrame<T> {
     TransportError(String),
 }
 
+impl<T: Serialize> StreamFrame<T> {
+    /// Encode a streaming frame. The outer enum is a 1-entry map (`{"Item": ...}`)
+    /// and `Item(T)` preserves `rmp_serde`'s historical encoding for caller `T`.
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, rmp_serde::encode::Error> {
+        rmp_serde::to_vec(self)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Error types for the consumer (StreamAnchor) and producer (StreamSender) APIs
 // ---------------------------------------------------------------------------

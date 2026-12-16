@@ -909,7 +909,7 @@ impl GrpcTransportBuilder {
         }
 
         let encoded =
-            rmp_serde::to_vec(&endpoints).context("Failed to encode interface endpoints")?;
+            crate::transports::utils::interfaces::InterfaceEndpoint::encode_list(&endpoints)?;
         let mut addr_builder = crate::transports::address::WorkerAddressBuilder::new();
         addr_builder.add_entry(key.clone(), encoded)?;
         let local_address = addr_builder.build()?;

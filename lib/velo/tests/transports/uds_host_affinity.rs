@@ -53,7 +53,8 @@ fn peer_with_addresses(uds_path: &std::path::Path, real_backend_addr: &WorkerAdd
     );
     map.insert("tcp".to_string(), tcp_entry.to_vec());
 
-    let encoded = rmp_serde::to_vec(&map).unwrap();
+    #[allow(clippy::disallowed_methods)]
+    let encoded = rmp_serde::to_vec_named(&map).unwrap();
     let address = WorkerAddress::from_encoded(Bytes::from(encoded));
 
     PeerInfo::new(InstanceId::new_v4(), address)
