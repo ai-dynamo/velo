@@ -222,11 +222,13 @@ async fn the_receivers_fetch_bound_does_not_drop_a_stream_item() {
 }
 
 /// Send items of `sizes` on one stream, the first stalled at its fetch, and
-/// return what the consumer read: each item's length, then `None` at the end.
+/// return what the consumer read: each item as `describe` gives it, then
+/// `None` at the end. Panics unless the later items and the terminal all
+/// waited in the consumer's hold.
 ///
 /// Each staged item is fetched in a task of its own. With the first one
 /// stalled, the later ones arrive first and wait in the consumer's hold.
-async fn read_behind_a_stalled_item(sizes: &[usize]) -> Vec<Result<Option<usize>, String>> {
+async fn read_behind_a_stalled_item(sizes: &[usize]) -> Vec<Result<Option<(usize, u8)>, String>> {
     let consumer = node(Velo::builder()).await;
     let producer = node(Velo::builder()).await;
     introduce(&producer, &consumer).await;
@@ -246,14 +248,12 @@ async fn read_behind_a_stalled_item(sizes: &[usize]) -> Vec<Result<Option<usize>
         .await
         .expect("the consumer began to fetch the first item");
     serve_fetches(&producer.velo);
-    for &size in &sizes[1..] {
+    for (index, &size) in sizes.iter().enumerate().skip(1) {
         // A send fails once the stream is closed; the reads below show why.
-        let _ = tx.send(vec![0; size]).await;
+        let _ = tx.send(vec![index as u8; size]).await;
     }
     let _ = tx.finalize();
-    // The later items and the terminal wait in the hold. If the stream was
-    // closed instead, this times out and the reads below show the error.
-    let _ = tokio::time::timeout(PATIENCE, async {
+    let held = tokio::time::timeout(PATIENCE, async {
         while consumer.held_records() < sizes.len() as f64 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -265,14 +265,41 @@ async fn read_behind_a_stalled_item(sizes: &[usize]) -> Vec<Result<Option<usize>
     for _ in 0..=sizes.len() {
         let next = next(&mut anchor)
             .await
-            .map(|item| item.map(|item| item.len()));
+            .and_then(|item| item.map(describe).transpose());
         let end = !matches!(next, Ok(Some(_)));
         read.push(next);
         if end {
             break;
         }
     }
+    // Without this, the items could reach the consumer in order after the
+    // gate opens, and the test would not exercise the hold.
+    assert!(
+        held.is_ok(),
+        "the later items and the terminal did not all wait in the hold; read {read:?}"
+    );
     read
+}
+
+/// An item as `(length, fill byte)`. The producer fills item `i` with `i`.
+fn describe(item: Vec<u8>) -> Result<(usize, u8), String> {
+    let fill = item.first().copied().unwrap_or_default();
+    if item.iter().all(|&byte| byte == fill) {
+        Ok((item.len(), fill))
+    } else {
+        Err(format!("an item of {} bytes mixes fill bytes", item.len()))
+    }
+}
+
+/// What `read_behind_a_stalled_item` returns when every item delivers in order.
+fn in_order(sizes: &[usize]) -> Vec<Result<Option<(usize, u8)>, String>> {
+    let mut expected: Vec<_> = sizes
+        .iter()
+        .enumerate()
+        .map(|(index, &size)| Ok(Some((size, index as u8))))
+        .collect();
+    expected.push(Ok(None));
+    expected
 }
 
 /// Staged items that overtake a stalled staged item of their stream deliver.
@@ -284,10 +311,7 @@ async fn read_behind_a_stalled_item(sizes: &[usize]) -> Vec<Result<Option<usize>
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn staged_items_that_overtake_a_stalled_one_deliver() {
     let sizes = [STAGED; 4];
-    let mut expected: Vec<Result<Option<usize>, String>> =
-        sizes.iter().map(|&size| Ok(Some(size))).collect();
-    expected.push(Ok(None));
-    assert_eq!(read_behind_a_stalled_item(&sizes).await, expected);
+    assert_eq!(read_behind_a_stalled_item(&sizes).await, in_order(&sizes));
 }
 
 /// A staged item larger than the stream's byte budget delivers when it
@@ -295,10 +319,7 @@ async fn staged_items_that_overtake_a_stalled_one_deliver() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_staged_item_over_the_byte_budget_that_overtakes_delivers() {
     let sizes = [STAGED, 2 * 1024 * 1024];
-    let mut expected: Vec<Result<Option<usize>, String>> =
-        sizes.iter().map(|&size| Ok(Some(size))).collect();
-    expected.push(Ok(None));
-    assert_eq!(read_behind_a_stalled_item(&sizes).await, expected);
+    assert_eq!(read_behind_a_stalled_item(&sizes).await, in_order(&sizes));
 }
 
 /// Items that come on the lane still count against the stream's byte budget
@@ -350,8 +371,5 @@ async fn inline_items_over_the_byte_budget_behind_a_stalled_item_end_the_stream(
 async fn staged_and_inline_items_that_overtake_a_stalled_one_deliver() {
     const INLINE: usize = 100 * 1024;
     let sizes = [STAGED, INLINE, STAGED, INLINE, STAGED];
-    let mut expected: Vec<Result<Option<usize>, String>> =
-        sizes.iter().map(|&size| Ok(Some(size))).collect();
-    expected.push(Ok(None));
-    assert_eq!(read_behind_a_stalled_item(&sizes).await, expected);
+    assert_eq!(read_behind_a_stalled_item(&sizes).await, in_order(&sizes));
 }
