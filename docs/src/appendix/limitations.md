@@ -167,6 +167,30 @@ time-to-live.
 **Lifted by.** Velo 0.23 on the sender: an idle deadline frees a payload that
 nobody has read for 60 s.
 
+## A send that waits 60 s can arrive after its payload is freed
+
+**What happens.** The receiver's fetch of a staged payload fails with
+`rendezvous handle not found`. A unary or ack caller gets that error as its
+reply. A message without a reply, such as a stream item over the mux, is lost.
+A receiver on velo 0.22 or older runs the refusal hook only for a payload over
+its limit, so the hook does not see this loss.
+
+**When.** The sender runs velo 0.23, the message has no `.timeout`, and 60 s
+pass between the send and the receiver's first `_rv_acquire`. The 60 s starts
+when the send stages the payload, before the transport admits the frame. So a
+wait for admission counts. The transport admits the frame when its send channel
+has room, and nothing limits that wait while the connection stays up. The
+handshake with a new peer comes before staging and does not count.
+
+**Why.** The send stages the payload synchronously, so that its handle is in
+the frame's headers. Nothing restarts the idle deadline when the transport
+admits the frame.
+
+**Workaround.** Give the call a `.timeout`. Its payload then stays staged until
+the caller's deadline. A stream item over the mux cannot have a `.timeout`.
+
+**Lifted by.** Not scheduled.
+
 ## A task that holds its worker thread stalls velo's tasks
 
 **What happens.** An application task wakes a parked velo task, then holds its tokio worker thread without yielding. The velo task can then not run until the thread is free. For a stream over the mux, no record and no heartbeat leaves on that peer's lane, from this stream or any other (with the default single lane, that is every mux stream to the peer). While the sender holds data credit, the consumer's watchdog then ends the stream with `Dropped` after three to four heartbeat intervals of silence, though the producer is alive. For a unary or typed call, later messages to that peer on the same connection wait for the hold. A handler that returns its response and then holds its thread delays that connection's writer the same way. A consumer that reads items and then holds its thread delays the node-wide credit sweep, so credit returns that wait for the sweep are late for every peer; a batch that arrives can still return credit on its own.
