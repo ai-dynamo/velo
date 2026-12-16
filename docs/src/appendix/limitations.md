@@ -184,7 +184,9 @@ handshake with a new peer comes before staging and does not count.
 
 **Why.** The send stages the payload synchronously, so that its handle is in
 the frame's headers. Nothing restarts the idle deadline when the transport
-admits the frame.
+admits the frame. `an_untimed_payload_nobody_reads_is_freed` in
+`lib/velo/src/rendezvous/untimed_staging_tests.rs` frees a payload that
+nobody reads 60 s after it was staged.
 
 **Workaround.** Give the call a `.timeout`. Its payload then stays staged until
 the caller's deadline. A stream item over the mux cannot have a `.timeout`.
