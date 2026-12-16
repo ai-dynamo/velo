@@ -729,11 +729,25 @@ async fn reach_server_from_file(velo: &Velo, path: &std::path::Path) -> Result<I
     }
 }
 
-/// Run every benchmark cell against the server.
+/// Run every benchmark cell against the server, then shut the client down.
 async fn run_client(args: &Args, peer: PeerSource, done: Done) -> Result<Vec<CellResult>> {
     let transport = new_transport(args.tx.transport, "throughput").await?;
     let velo = Velo::builder().add_transport(transport).build().await?;
+    let results = run_cells(&velo, args, peer, done).await;
+    // Exit must not race the UCX teardown (docs/src/appendix/limitations.md),
+    // so shut down on the error path too.
+    velo.shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(5)))
+        .await;
+    results
+}
 
+/// Reach the server, then run each cell that `args` selects.
+async fn run_cells(
+    velo: &Velo,
+    args: &Args,
+    peer: PeerSource,
+    done: Done,
+) -> Result<Vec<CellResult>> {
     sleep(Duration::from_millis(100)).await;
 
     let target = match peer {
@@ -748,7 +762,7 @@ async fn run_client(args: &Args, peer: PeerSource, done: Done) -> Result<Vec<Cel
                 .await?;
             target
         }
-        PeerSource::File(path) => reach_server_from_file(&velo, &path).await?,
+        PeerSource::File(path) => reach_server_from_file(velo, &path).await?,
     };
 
     let mut all_results = Vec::new();
@@ -757,7 +771,7 @@ async fn run_client(args: &Args, peer: PeerSource, done: Done) -> Result<Vec<Cel
 
         if args.modes.contains(&Mode::Sequential) {
             println!("\nSequential, payload={}", format_payload(size));
-            all_results.push(run_sequential(&velo, target, payload.clone(), args.count).await?);
+            all_results.push(run_sequential(velo, target, payload.clone(), args.count).await?);
         }
 
         if args.modes.contains(&Mode::Concurrent) {
@@ -774,20 +788,16 @@ async fn run_client(args: &Args, peer: PeerSource, done: Done) -> Result<Vec<Cel
 
         if args.modes.contains(&Mode::Pipeline) {
             println!("Pipeline, payload={}", format_payload(size));
-            all_results
-                .push(run_pipeline(&velo, target, payload.clone(), args.count, &done).await?);
+            all_results.push(run_pipeline(velo, target, payload.clone(), args.count, &done).await?);
         }
 
         if args.modes.contains(&Mode::Stream) {
             for &streams in &args.streams {
                 println!("Stream streams={streams}, payload={}", format_payload(size));
-                all_results.push(run_stream(&velo, target, size, args.count, streams).await?);
+                all_results.push(run_stream(velo, target, size, args.count, streams).await?);
             }
         }
     }
 
-    // Exit must not race the UCX teardown (docs/src/appendix/limitations.md).
-    velo.shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(5)))
-        .await;
     Ok(all_results)
 }

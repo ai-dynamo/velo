@@ -487,15 +487,24 @@ its exit handlers. See
 program in a loop, and count the runs that end by a signal (exit status 134
 or 139). Keep the core dumps, and check which thread each one stopped in.
 
-Test: the `throughput` example (`examples/examples/throughput.rs`) over UCX,
-with the server in a second process, 150 runs with no crash:
+Test: the `throughput` example (`examples/examples/throughput.rs`) over UCX.
+Each run starts a server and a client in two processes, and stops the server
+after the client exits:
 
 ```bash
-throughput --role server --peer-file p.mp --transport ucx
-throughput --role client --peer-file p.mp --transport ucx --count 300 \
+cargo build --manifest-path examples/Cargo.toml --features ucx --example throughput
+bin=examples/target/debug/examples/throughput
+rm -f p.mp
+"$bin" --role server --peer-file p.mp --transport ucx &
+"$bin" --role client --peer-file p.mp --transport ucx --count 300 \
   --payload-sizes 0,1024,65536 --concurrency 1,8 --streams 1,4 \
   --modes sequential,concurrent,pipeline
+echo "client exit: $?"
+kill %1
 ```
+
+With the `velo.shutdown` call in `run_client`, 150 runs had no crash. To see
+the race, remove that call: 2 of 173 runs crashed.
 
 ## A refused UCX GET fails like a cancelled one
 
