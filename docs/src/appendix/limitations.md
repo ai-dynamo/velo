@@ -236,11 +236,10 @@ transparently staged message reads it the same way.
 **When.** The owner runs velo 0.22 or older, and the pair's `eager_max` (the
 smaller of the two nodes' values) is below 512 KiB plus the reply header. A
 velo 0.23 owner sizes each chunk to fit one reply. It refuses an acquire when
-`eager_max` leaves less than 160 bytes after the reply header, and that
-refusal can be too large to send as well.
+`eager_max` leaves less than 160 bytes after the reply header.
 
-**Why.** An owner on velo 0.22 or older always sends 512 KiB chunks. Velo
-0.23 sends no short error in place of a reply that its transport refused.
+**Why.** An owner on velo 0.22 or older always sends 512 KiB chunks, and it
+only logs a reply that UCX refused.
 
 **Workaround.** Keep `eager_max` at its 1 MiB default while a node on velo
 0.22 or older can send large messages or register data.
@@ -251,30 +250,40 @@ bytes after the reply header. `a_chunked_read_fits_a_small_eager_limit` and
 `lib/velo/tests/rendezvous_rdma.rs` read 1 MiB over UCX with `eager_max` at
 256 KiB. Smaller limits are not scheduled.
 
-## A reply larger than one frame never reaches its caller
+## A reply larger than one frame is not sent
 
-**What happens.** A unary or typed-unary call waits forever for its reply.
-The reply is larger than its transport carries in one frame, so it is lost,
-and nothing tells the caller. Over UCX, TCP, UDS and QUIC, the handler's node
-refuses to send it and only logs the refusal. A call with a `.timeout` fails
-at that timeout instead.
+**What happens.** A unary or typed-unary call whose reply is larger than its
+transport carries in one frame fails. The handler's node does not send the
+reply. It sends a short error in its place, and the call fails with
+`Reply not sent: a reply of <n> bytes is over the <limit>-byte frame limit of
+transport <key>`. A handler that fails with an error text that large fails
+the call the same way, on a sync call too. Over gRPC, the reply is lost
+instead, and the call waits for ever or until its `.timeout`.
 
 **When.** The reply's header and payload are larger than the frame limit of
 the transport that carries the reply. Over UCX the limit is `eager_max`: the
 smaller of the two nodes' values, 1 MiB by default. Over TCP, UDS and QUIC it
-is 16 MiB. Over gRPC it is tonic's default decode limit, which velo does not
-set: a 3 MB reply arrived and a 5 MB reply did not. Measured with the echo of
-`examples/examples/throughput.rs`: a 1 MiB reply over UCX and a 17 MB reply
-over TCP, UDS and QUIC never arrived. A 700 KiB reply over UCX and a 15 MB
-reply over TCP and UDS did. ZMQ and NATS were not measured.
+is 16 MiB. Over NATS it is the server's `max_payload`, less the NATS header.
+Over gRPC it is tonic's default decode limit, which velo does not set. ZMQ
+reports no limit.
+Measured with the echo of `examples/examples/throughput.rs`: a 17 MB reply
+over TCP, UDS and QUIC, and a 1 MiB reply over UCX, failed their calls within
+a second. Callers on velo 0.22.1 and 0.21.0 got the same error over TCP and
+UCX. A reply that filled the limit exactly arrived over TCP and UCX, and one
+byte more failed. Over gRPC a 3 MB reply arrived, and a 5 MB reply was lost.
+NATS and ZMQ were not measured.
 
 **Why.** A reply always travels in one frame. Only a request or a message
-over 256 KiB is staged and fetched by its receiver. Velo 0.23 sends no short
-error in place of a reply that its transport refused.
+over 256 KiB is staged and fetched by its receiver. The gRPC and ZMQ
+transports report no frame limit, so the handler's node cannot check a reply
+against one. A handler on velo 0.22 or older sends no error in place of a
+reply that its transport refused, and its caller waits.
 
-**Workaround.** Set `.timeout` on a call whose reply can be large. Keep each
-reply under the limits above. For example, send large results to the caller
-as a message, which is staged when it is over 256 KiB. Over UCX, a larger
-`eager_max` (at most 16 MiB) raises the limit.
+**Workaround.** Keep each reply under the limits above. For example, send
+large results to the caller as a message, which is staged when it is over
+256 KiB. Over UCX, a larger `eager_max` (at most 16 MiB) raises the limit.
+Over gRPC or ZMQ, or with a handler on velo 0.22 or older, set `.timeout` on
+a call whose reply can be large.
 
-**Lifted by.** Not scheduled.
+**Lifted by.** Not scheduled. The tests in `lib/velo/tests/reply_limit.rs`
+check the error reply over a transport that reports a 64 KiB limit.
