@@ -29,7 +29,15 @@ Velo registers each peer with every transport that the peer and the local instan
 
 `Velo::unregister_peer` undoes this. It removes the peer's routes, and then each transport drops the peer's address and closes its connections. See [Forget a peer](discovery.md#forget-a-peer). Dropping a connection's map entry does not close it: the writer task holds a sender of its own channel, so it would wait for frames forever. So TCP, UDS, QUIC, and gRPC give each connection its own cancel token, a child of the transport's token. UCX closes the endpoint on its progress thread, at the next point in the loop where closing one is safe. ZMQ closes the DEALER socket on its sender thread. NATS keeps no connection per peer.
 
-A `WorkerAddress` is a MessagePack map from entry keys to bytes. Each transport adds its endpoint under its `TransportKey`, and a peer reads the entries for the transports that it has. The runtime also adds a `velo.wire` entry carrying a MessagePack map (`wire`, `oldest`, `release`, `caps`). `VeloBackend::register_peer` admits a peer only when each side's `wire` is at or above the other's `oldest`. A peer with no `velo.wire` entry reads as wire 22 (velo 0.22 or older). Admitted peers are counted in `velo_wire_peers`, and refused peers in `velo_wire_refusals_total`. In `velo-ext` 0.5, `WorkerAddress::available_transports()` returns every map key, so `velo.wire` appears alongside transport keys.
+A `WorkerAddress` is a MessagePack map from entry keys to bytes. Each transport adds its endpoint under its `TransportKey`, and a peer reads the entries for the transports that it has. The runtime also adds a `velo.wire` entry carrying a MessagePack map (`wire`, `oldest`, `release`, `caps`). `VeloBackend::register_peer` admits a peer only when each side's `wire` is at or above the other's `oldest`. A peer with no `velo.wire` entry reads as wire 22 (velo 0.22 or older). Admitted peers are counted in `velo_wire_peers`, and refused peers in `velo_wire_refusals_total`. In `velo-ext` 0.5, `WorkerAddress::available_transports()` returns every map key, so `velo.wire` appears alongside transport keys. Keys that start with `velo.` are velo's own entries, never transports, so a caller that lists transports skips them:
+
+```rust,ignore
+let transports: Vec<TransportKey> = address
+    .available_transports()?
+    .into_iter()
+    .filter(|key| !key.as_str().starts_with("velo."))
+    .collect();
+```
 
 ## The transport contract
 
