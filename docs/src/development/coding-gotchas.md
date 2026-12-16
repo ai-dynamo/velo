@@ -575,6 +575,26 @@ Tests: `staged_items_that_overtake_a_stalled_one_deliver`
 `streaming::messenger_mux::ingress::tests::a_retired_slot_with_its_terminal_in_the_hold_ends_with_dropped`
 (`lib/velo/src/streaming/messenger_mux/ingress/tests.rs`).
 
+## Fail a test when the wait for its setup times out
+
+**Rule.** When a test waits for the state that it then checks, fail the
+test if the wait times out. Do not drop the result with
+`let _ = timeout(...)`. A dropped timeout lets the test go on from a state it
+did not set up, and pass.
+
+**Failure.** The tests that read stream items behind a stalled fetch waited
+for the later items to reach the reorder hold, dropped the timeout, and then
+opened the gate. Items that were not yet held reached the consumer in order
+after the gate opened, and the tests passed without using the hold.
+
+**Test.** Shorten the wait to zero. The old tests still passed. The fixed
+tests fail with "did not all wait in the hold" and show what the consumer
+read.
+
+Tests: `staged_items_that_overtake_a_stalled_one_deliver` and
+`staged_and_inline_items_that_overtake_a_stalled_one_deliver`
+(`lib/velo/tests/streaming/mux_rendezvous.rs`).
+
 ## A connection is not idle until both ends have set it up
 
 **Rule.** A timer that closes a connection for being idle must not count the
