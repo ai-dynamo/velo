@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use prometheus::Registry;
-use staged_fetch::{Stall, stall_fetches};
+use staged_fetch::{Stall, serve_fetches, stall_fetches};
 use velo::observability::VeloMetrics;
 use velo::observability::test_helpers::MetricSnapshot;
 use velo::streaming::{MuxConfig, StreamAnchor, StreamAnchorHandle, StreamFrame};
@@ -219,4 +219,139 @@ async fn the_receivers_fetch_bound_does_not_drop_a_stream_item() {
         Ok(None),
         "the stream did not end cleanly"
     );
+}
+
+/// Send items of `sizes` on one stream, the first stalled at its fetch, and
+/// return what the consumer read: each item's length, then `None` at the end.
+///
+/// Each staged item is fetched in a task of its own. With the first one
+/// stalled, the later ones arrive first and wait in the consumer's hold.
+async fn read_behind_a_stalled_item(sizes: &[usize]) -> Vec<Result<Option<usize>, String>> {
+    let consumer = node(Velo::builder()).await;
+    let producer = node(Velo::builder()).await;
+    introduce(&producer, &consumer).await;
+    let stall = Stall::new();
+    stall_fetches(&producer.velo, &stall);
+
+    let mut anchor = consumer.velo.create_anchor::<Vec<u8>>();
+    let tx = producer
+        .velo
+        .attach_anchor::<Vec<u8>>(transfer(anchor.handle()))
+        .await
+        .expect("attach");
+    tx.send(vec![0; sizes[0]])
+        .await
+        .expect("send the first item");
+    tokio::time::timeout(PATIENCE, stall.entered.notified())
+        .await
+        .expect("the consumer began to fetch the first item");
+    serve_fetches(&producer.velo);
+    for &size in &sizes[1..] {
+        // A send fails once the stream is closed; the reads below show why.
+        let _ = tx.send(vec![0; size]).await;
+    }
+    let _ = tx.finalize();
+    // The later items and the terminal wait in the hold. If the stream was
+    // closed instead, this times out and the reads below show the error.
+    let _ = tokio::time::timeout(PATIENCE, async {
+        while consumer.held_records() < sizes.len() as f64 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    stall.gate.add_permits(1);
+
+    let mut read = Vec::new();
+    for _ in 0..=sizes.len() {
+        let next = next(&mut anchor)
+            .await
+            .map(|item| item.map(|item| item.len()));
+        let end = !matches!(next, Ok(Some(_)));
+        read.push(next);
+        if end {
+            break;
+        }
+    }
+    read
+}
+
+/// Staged items that overtake a stalled staged item of their stream deliver.
+///
+/// The hold counts each waiting item at its full size against the stream's
+/// byte budget (1 MiB by default), and closes the stream as a protocol error
+/// when the items do not fit. Here three 512 KiB items wait. The producer
+/// sent nothing wrong: they are well inside its credit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staged_items_that_overtake_a_stalled_one_deliver() {
+    let sizes = [STAGED; 4];
+    let mut expected: Vec<Result<Option<usize>, String>> =
+        sizes.iter().map(|&size| Ok(Some(size))).collect();
+    expected.push(Ok(None));
+    assert_eq!(read_behind_a_stalled_item(&sizes).await, expected);
+}
+
+/// A staged item larger than the stream's byte budget delivers when it
+/// overtakes a stalled staged item. One such item does not fit the hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_item_over_the_byte_budget_that_overtakes_delivers() {
+    let sizes = [STAGED, 2 * 1024 * 1024];
+    let mut expected: Vec<Result<Option<usize>, String>> =
+        sizes.iter().map(|&size| Ok(Some(size))).collect();
+    expected.push(Ok(None));
+    assert_eq!(read_behind_a_stalled_item(&sizes).await, expected);
+}
+
+/// Items that come on the lane still count against the stream's byte budget
+/// (1 MiB by default) while they wait behind a staged item. Past it, the
+/// stream ends with `SenderDropped`; the consumer does not wait for ever.
+/// `docs/src/appendix/limitations.md` lists this limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inline_items_over_the_byte_budget_behind_a_stalled_item_end_the_stream() {
+    /// Under the staging threshold, so each item comes on the lane.
+    const INLINE: usize = 192 * 1024;
+    let consumer = node(Velo::builder()).await;
+    let producer = node(Velo::builder()).await;
+    introduce(&producer, &consumer).await;
+    let stall = Stall::new();
+    stall_fetches(&producer.velo, &stall);
+
+    let mut anchor = consumer.velo.create_anchor::<Vec<u8>>();
+    let tx = producer
+        .velo
+        .attach_anchor::<Vec<u8>>(transfer(anchor.handle()))
+        .await
+        .expect("attach");
+    tx.send(vec![0; STAGED])
+        .await
+        .expect("send the staged item");
+    tokio::time::timeout(PATIENCE, stall.entered.notified())
+        .await
+        .expect("the consumer began to fetch the staged item");
+    // Six of them are over the budget. A send fails once the stream is closed.
+    for _ in 0..6 {
+        let _ = tx.send(vec![0; INLINE]).await;
+    }
+
+    let read = next(&mut anchor).await;
+    stall.gate.add_permits(1);
+    assert!(
+        matches!(&read, Err(error) if error.contains("SenderDropped")),
+        "{read:?}"
+    );
+    let overflows = MetricSnapshot::from_registry(&consumer.registry)
+        .counter("velo_streaming_mux_hold_overflow_total", &[]);
+    assert_eq!(overflows, 1.0, "the stream ended on the byte budget");
+}
+
+/// As `staged_items_that_overtake_a_stalled_one_deliver`, with items under
+/// the staging threshold between the staged ones. Those come on the lane and
+/// count against the stream's byte budget: 200 KiB of them fit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staged_and_inline_items_that_overtake_a_stalled_one_deliver() {
+    const INLINE: usize = 100 * 1024;
+    let sizes = [STAGED, INLINE, STAGED, INLINE, STAGED];
+    let mut expected: Vec<Result<Option<usize>, String>> =
+        sizes.iter().map(|&size| Ok(Some(size))).collect();
+    expected.push(Ok(None));
+    assert_eq!(read_behind_a_stalled_item(&sizes).await, expected);
 }

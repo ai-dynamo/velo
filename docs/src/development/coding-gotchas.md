@@ -548,6 +548,33 @@ Tests: `streaming::messenger_mux::tests::a_watchdog_firing_closes_its_slot`
 and `streaming::messenger_mux::tests::the_watchdog_does_not_fire_while_its_sender_is_parked`
 (`lib/velo/src/streaming/messenger_mux/tests.rs`).
 
+## Do not charge a reorder budget for what the protocol reorders itself
+
+**Rule.** When a receiver holds records that arrive ahead of their turn, ask
+why each one can be early. A record that came by a path with no order, such
+as a fetch that runs in its own task, is early with no fault. Do not count it
+against a budget whose overflow closes the stream as a fault. Bound it as the
+in-order path is bounded, and write the bound down.
+
+**Failure.** The mux's ingress hold counted every early record against the
+stream's 1 MiB byte budget. Each staged stream item is fetched in its own
+task, so a later item can arrive before an earlier one. Behind one item
+whose fetch was slow, three more 512 KiB items went over the budget, and the
+hold closed a stream that its sender built by every rule. A 2 MiB item did
+the same, and when the stream's terminal had arrived first and waited in the
+hold, the consumer was never told: the close assumed that a spent terminal
+reserve meant a delivered terminal.
+
+**Test.** Hold the first item's fetch with a gate, let the later items
+resolve first, then open the gate, and check that every item arrives in
+order. Then count a fetched record in full on purpose: the test fails with
+`SenderDropped`.
+
+Tests: `staged_items_that_overtake_a_stalled_one_deliver`
+(`lib/velo/tests/streaming/mux_rendezvous.rs`) and
+`streaming::messenger_mux::ingress::tests::a_retired_slot_with_its_terminal_in_the_hold_ends_with_dropped`
+(`lib/velo/src/streaming/messenger_mux/ingress/tests.rs`).
+
 ## A connection is not idle until both ends have set it up
 
 **Rule.** A timer that closes a connection for being idle must not count the

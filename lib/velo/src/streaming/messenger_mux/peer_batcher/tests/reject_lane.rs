@@ -16,7 +16,7 @@
 use velo_ext::WorkerId;
 
 use crate::streaming::messenger_mux::ingress::{
-    IngressRegistry, MAX_INGRESS_SLOTS_PER_PEER, handle_batch,
+    Arrival, IngressRegistry, MAX_INGRESS_SLOTS_PER_PEER, handle_batch,
 };
 use crate::streaming::messenger_mux::peer_batcher::ReplyRecord;
 use crate::streaming::messenger_mux::peer_batcher::control::{ControlInbox, MAX_PENDING_REJECTS};
@@ -49,7 +49,7 @@ fn a_bogus_open_slot_flood_reaches_control_as_a_bounded_reject() {
     }
     let payload = encoder.finish().freeze();
 
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     assert_eq!(
         outcome.replies.len(),

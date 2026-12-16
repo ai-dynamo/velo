@@ -17,7 +17,7 @@ use std::time::Duration;
 use futures::StreamExt;
 
 use super::lane_choice::keyed_lane;
-use super::{LaneIndex, MessengerMuxTransport, PeerLane};
+use super::{Arrival, LaneIndex, MessengerMuxTransport, PeerLane};
 use crate::Velo;
 use crate::streaming::{StreamAnchor, StreamAnchorHandle, StreamFrame};
 use crate::transports::quic::{QuicTransport, QuicTransportBuilder};
@@ -781,7 +781,8 @@ async fn a_one_lane_producer_opens_past_a_sixteenth_of_the_slot_ceiling() {
                 session,
             )
             .expect("encode");
-        mux.core.deliver_batch(key, &encoder.finish().freeze());
+        mux.core
+            .deliver_batch(key, &encoder.finish().freeze(), Arrival::Lane);
     }
     assert_eq!(
         mux.live_ingress_slots(key),

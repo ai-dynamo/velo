@@ -491,6 +491,12 @@ async fn resolve_and_dispatch(job: ResolveJob) {
             let Some(system) = hub.system() else {
                 return;
             };
+            // A stream batch fetched here can overtake the batches its lane
+            // carried, and the mux holds it by that (see `Arrival`).
+            let mut headers = headers;
+            if crate::streaming::messenger_mux::is_batch_handler(&handler_name) {
+                crate::messenger::large_payload::mark_fetched(&mut headers);
+            }
             let call = InboundCall {
                 message_id,
                 payload: resolved_payload,

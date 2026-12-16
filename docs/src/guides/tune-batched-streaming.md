@@ -97,8 +97,8 @@ The settings below are fields of `MuxConfig`. Always build it with `..Default::d
 | `enabled` | `true` | Installs the mux and advertises `messenger-mux-v2`. Setting it to `false` is the rollback. |
 | `max_batch_bytes` | 60 KiB | The configured cap on one batch. The eager budget and the 64 KiB coalescing threshold also clamp it. |
 | `initial_credit` | 32 | Data credit C per slot. Each slot buffer holds C+1 records. Zero is refused at build time. |
-| `slot_byte_budget` | 1 MiB | Bytes one slot can hold in flight, and the cap on its withheld queue. Zero means the default. |
-| `peer_byte_budget` | 8 MiB | Bytes all slots of one peer, on all its lanes, can hold in flight on the receive side. |
+| `slot_byte_budget` | 1 MiB | Bytes one slot can hold in flight, and the cap on its withheld queue. A staged item that waits in the reorder hold does not count. Zero means the default. |
+| `peer_byte_budget` | 8 MiB | Bytes all slots of one peer, on all its lanes, can hold in flight on the receive side. A staged item that waits in the reorder hold does not count. |
 | `credit_sweep_interval` | 200 ms | Period of the whole-table credit walk, the batcher eviction check, and the check that closes expired accept windows. An unclaimed bind is reclaimed up to one interval after its accept window closes. Zero is refused at build time. |
 | `drain_visit_floor` | 2 ms | Shortest gap between two doorbell visits to the same (peer, lane). Zero turns the floor off. Values above 1 hour are clamped. |
 | `batcher_idle_ttl` | 60 s | How long a batcher with no slots stays alive before eviction. |
@@ -123,7 +123,7 @@ Each slot buffer holds `initial_credit + 1` records. The byte budgets, not the r
 
 `slot_byte_budget` sets how far a producer can run ahead of its consumer before its `send` waits. A larger cap absorbs longer bursts, and costs that much memory per slot on the producer's node. A smaller cap makes the producer wait sooner.
 
-If one peer carries many slots with large records, increase `peer_byte_budget`. It bounds only the receive side.
+If one peer carries many slots with large records, increase `peer_byte_budget`. It bounds only the receive side. Neither budget counts a staged item that waits in the reorder hold for an earlier one: credit bounds those, and `VeloBuilder::staged_payload_max` bounds their size.
 
 Read [Stream saturation](../operations/saturation.md) before you change either budget.
 

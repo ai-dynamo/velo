@@ -22,8 +22,9 @@
 //! rendezvous payloads resolve in a detached task *before* dispatch, so an
 //! oversized record routed that way is not ordered against the eager batches
 //! around it. `frame_seq` carries the order proof and the per-slot hold is where
-//! an early record waits — bounded by the credit already granted and by the byte
-//! budget behind it. Overflow closes **that** slot and nothing else. The same
+//! an early record waits — bounded by the credit already granted, and a record
+//! that came on its lane by the byte budget behind it too (see [`Arrival`]).
+//! Overflow closes **that** slot and nothing else. The same
 //! gap can keep a slot open after its sender has closed it and reused its
 //! index; [`PeerIngress::closing`] is where such a slot finishes.
 
@@ -276,6 +277,18 @@ pub(crate) struct BatchOutcome {
     pub(crate) closed: usize,
 }
 
+/// How a batch reached this node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arrival {
+    /// On its lane, in the order its sender sent it.
+    Lane,
+    /// Staged by its sender and fetched by this node, outside its lane's
+    /// order. Fetches finish in any order, so its records can arrive ahead of
+    /// their sequence without any fault. The hold counts them against credit
+    /// only, not against the byte budgets.
+    Fetched,
+}
+
 /// The read-only context an apply pass needs.
 struct ApplyCtx<'a> {
     registry: &'a IngressRegistry,
@@ -285,6 +298,7 @@ struct ApplyCtx<'a> {
     /// tell the bind's [`DrainSignal`] which (peer, lane) it turned out to
     /// belong to.
     key: PeerLane,
+    arrival: Arrival,
 }
 
 impl IngressRegistry {
@@ -650,6 +664,7 @@ pub(crate) fn handle_batch(
     metrics: Option<&MuxMetricsHandle>,
     key: PeerLane,
     payload: &Bytes,
+    arrival: Arrival,
 ) -> BatchOutcome {
     let mut outcome = BatchOutcome::default();
 
@@ -722,6 +737,7 @@ pub(crate) fn handle_batch(
         config,
         metrics,
         key,
+        arrival,
     };
     for decoded in decoder {
         match decoded {
@@ -1057,7 +1073,7 @@ fn deliver(
         Place::Closing(at) => &mut state.closing[at],
     };
     let held_before = slot.held();
-    let applied = slot.apply_data(record.frame_seq, body, peer_bytes);
+    let applied = slot.apply_data(record.frame_seq, body, peer_bytes, ctx.arrival);
     let held_after = slot.held();
     let due = slot.due_close();
 
