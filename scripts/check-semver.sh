@@ -5,11 +5,15 @@
 set -euo pipefail
 
 # BASE_REF only selects which crates this change touches. The baseline that
-# a crate is checked against is its latest version on crates.io: only
-# published versions take part in Cargo's resolution, so a version on `main`
-# that was never published needs no bump of its own. Several breaking
-# changes between two publishes all ride on the one bump `main` carries over
-# the published version (pre-1.0: one minor bump).
+# a crate is checked against is a version on crates.io: only published
+# versions take part in Cargo's resolution, so a version on `main` that was
+# never published needs no bump of its own. Several breaking changes between
+# two publishes all ride on the one bump `main` carries over the published
+# version (pre-1.0: one minor bump). The baseline is the newest published
+# version in the change's own major.minor line, or the newest below the
+# change when its line has none. A release branch (release/0.23) then checks
+# 0.23.x against 0.23.x after 0.24.0 is out, and `main` checks an
+# unpublished minor against the newest release below it.
 BASE_REF="${BASE_REF:-origin/main}"
 SEMVER_INDEX_URL="${SEMVER_INDEX_URL:-https://index.crates.io}"
 
@@ -235,11 +239,11 @@ index_path() {
     esac
 }
 
-# Prints the crate's highest non-yanked version on the registry, or nothing
-# if the registry has never seen the crate (HTTP 404). Any other failure
-# exits: a network error must not read as "unpublished", which would skip
-# the check.
-latest_published_version() {
+# Prints every published version of the crate that can be a baseline, one per
+# line: not yanked and not a pre-release. Prints nothing if the registry has
+# never seen the crate (HTTP 404). Any other failure exits: a network error
+# must not read as "unpublished", which would skip the check.
+published_versions() {
     local crate_name="$1" body status
     body=$(mktemp)
     status=$(curl -sS --max-time 30 --retry 2 -o "$body" -w '%{http_code}' "${SEMVER_INDEX_URL}/$(index_path "$crate_name")") || {
@@ -261,34 +265,87 @@ latest_published_version() {
         echo "::error::${SEMVER_INDEX_URL} answered 200 for ${crate_name} with a body that is not an index entry" >&2
         exit 1
     fi
-    local latest
+    local versions
     # A pre-release is not a baseline. cargo-semver-checks also prefers a
     # non-pre-release baseline; where it would fall back to a pre-release,
     # this gate fails instead. The `-` test runs on the version before any
     # `+build` metadata, which may itself contain a `-`.
-    latest=$(grep -F '"yanked":false' "$body" | sed -n 's/.*"vers":"\([^"]*\)".*/\1/p' \
-        | awk '{ split($0, core, "+"); if (core[1] !~ /-/) print }' | sort -V | tail -1) || latest=""
+    versions=$(grep -F '"yanked":false' "$body" | sed -n 's/.*"vers":"\([^"]*\)".*/\1/p' \
+        | awk '{ split($0, core, "+"); if (core[1] !~ /-/) print }') || versions=""
     rm -f "$body"
-    if [[ -z "$latest" ]]; then
+    if [[ -z "$versions" ]]; then
         echo "::error::every published version of ${crate_name} is yanked or a pre-release; there is no baseline to check against" >&2
         exit 1
     fi
-    echo "$latest"
+    printf '%s\n' "$versions"
+}
+
+# The major.minor of an X.Y.Z version: its release line.
+release_line() {
+    cut -d. -f1-2 <<<"${1%%+*}"
+}
+
+# Prints the baseline for a change at version $1 (X.Y.Z, no build metadata)
+# from the published versions on stdin: the newest one in the change's own
+# release line, else the newest one below the change. Prints nothing when
+# every published version is above the change and in another line.
+select_baseline() {
+    local pr_core="$1" line v core in_line="" below=""
+    line=$(release_line "$pr_core")
+    while IFS= read -r v; do
+        [[ -n "$v" ]] || continue
+        core="${v%%+*}"
+        if [[ "$(release_line "$core")" == "$line" ]]; then
+            in_line+="${v}"$'\n'
+        elif [[ "$(printf '%s\n%s\n' "$core" "$pr_core" | sort -V | head -1)" == "$core" ]]; then
+            below+="${v}"$'\n'
+        fi
+    done
+    if [[ -n "$in_line" ]]; then
+        printf '%s' "$in_line" | sort -V | tail -1
+    elif [[ -n "$below" ]]; then
+        printf '%s' "$below" | sort -V | tail -1
+    fi
 }
 
 failures=()
 
 for crate_name in "${changed_crates[@]}"; do
-    published=$(latest_published_version "$crate_name")
-    if [[ -z "$published" ]]; then
+    all_published=$(published_versions "$crate_name")
+    if [[ -z "$all_published" ]]; then
         echo "  ${crate_name}: never published, skipping semver check"
         continue
     fi
 
-    echo "Checking ${crate_name} against ${published}, its latest published version..."
+    pr_version=$(extract_crate_version "$crate_name")
+    newest=$(sort -V <<<"$all_published" | tail -1)
+    pr_core="${pr_version%%+*}"
+    if [[ "$pr_core" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        published=$(select_baseline "$pr_core" <<<"$all_published")
+    else
+        # The parse check below reports the version; any baseline will do.
+        published="$newest"
+    fi
+    if [[ -z "$published" ]]; then
+        echo "::error::${crate_name} ${pr_core} is below its latest published version ${newest%%+*}"
+        exit 1
+    fi
+
+    if [[ "$(release_line "$published")" == "$(release_line "$pr_core")" ]]; then
+        echo "Checking ${crate_name} against ${published}, its latest published version in the $(release_line "$pr_core") line..."
+    else
+        echo "Checking ${crate_name} against ${published}, its latest published version below ${pr_core}..."
+    fi
+
+    # A newer line already on crates.io: this change is on a release branch,
+    # which cannot take a breaking change.
+    newer_line=""
+    if [[ "$(release_line "$newest")" != "$(release_line "$pr_core")" \
+        && "$(printf '%s\n%s\n' "${newest%%+*}" "$pr_core" | sort -V | tail -1)" == "${newest%%+*}" ]]; then
+        newer_line="${newest%%+*}"
+    fi
 
     base_version="$published"
-    pr_version=$(extract_crate_version "$crate_name")
 
     # crates/ucx-rs pins "0.1.0+ucx.1.22.0". Build metadata records which UCX
     # release is vendored and takes no part in precedence (semver 2.0 s10), so
@@ -347,7 +404,7 @@ for crate_name in "${changed_crates[@]}"; do
     echo ""
     echo "$crate_output"
     echo ""
-    failures+=("${crate_name}|${base_version}|${pr_version}")
+    failures+=("${crate_name}|${base_version}|${pr_version}|${newer_line}")
 done
 
 echo ""
@@ -363,12 +420,15 @@ echo ""
 echo "  The following crates have breaking changes and need a version bump:"
 echo ""
 for entry in "${failures[@]}"; do
-    IFS='|' read -r name base_ver pr_ver <<< "$entry"
-    required=$(required_bump_label "$base_ver")
+    IFS='|' read -r name base_ver pr_ver newer <<< "$entry"
     echo "    ${name}"
     echo "      latest published version: ${base_ver}"
     echo "      version on this change:   ${pr_ver}"
-    echo "      required: at least ${required}"
+    if [[ -n "$newer" ]]; then
+        echo "      ${newer} is already published, so the $(release_line "$pr_ver") line cannot take a breaking change; land it on main"
+    else
+        echo "      required: at least $(required_bump_label "$base_ver")"
+    fi
     echo ""
 done
 echo "  To skip this check, add the 'semver:skip' label to the PR."
