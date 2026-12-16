@@ -43,7 +43,7 @@ let transports: Vec<TransportKey> = address
 
 Each wire type stays in the module that uses it, and `lib/velo/src/wire/tests.rs` lists every one. The hub's HTTP types are in `lib/velo-hub-ext/`. Five rules keep a node readable by the release before it and the release after it:
 
-- **Named maps through one helper.** MessagePack writes go through `crate::wire::encode_msgpack` (`rmp_serde::to_vec_named`). `lib/velo/clippy.toml` disallows direct `rmp_serde::to_vec`, `to_vec_named`, `encode::write*` and `Serializer::new` calls outside tests. Stream frames are the exception: `StreamFrame::encode` keeps the positional encoding, because an item's type belongs to the application.
+- **Named maps through one helper.** MessagePack writes go through `crate::wire::encode_msgpack` (`rmp_serde::to_vec_named`). `lib/velo/clippy.toml` disallows direct `rmp_serde::to_vec`, `to_vec_named`, `encode::write*` and `Serializer::new` calls outside tests. Two writes keep the positional encoding, because the application owns the type: stream items (`StreamFrame::encode`) and work-queue items (`serialize` in `queue/sender.rs`).
 - **Ignore unknown keys.** Wire structs do not use `#[serde(deny_unknown_fields)]`, so an older node ignores a field that a newer release adds.
 - **Default to the earlier behavior.** A field added to a wire struct carries `#[serde(default)]`, and its default means what the protocol did before the field existed. `StreamOpenTicket`'s core fields are the exception: a missing one means a corrupt envelope.
 - **Send a new enum variant only to a peer that supports it.** Serde enums refuse unknown variants, so a new variant goes only to a peer that advertised it, for example in the `velo.wire` `caps` or in a request offer.
