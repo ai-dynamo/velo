@@ -207,8 +207,9 @@ async fn ticket_cancel_wakes_idle_producer() {
 /// reference. An application carries one in the request envelope it already
 /// sends, so anything that failed to serialise would fail there and not here.
 fn ship(ticket: StreamOpenTicket) -> StreamOpenTicket {
-    rmp_serde::from_slice(&rmp_serde::to_vec(&ticket).expect("encode ticket"))
-        .expect("decode ticket")
+    #[allow(clippy::disallowed_methods)]
+    let raw = rmp_serde::to_vec_named(&ticket).expect("encode ticket");
+    rmp_serde::from_slice(&raw).expect("decode ticket")
 }
 
 /// Runs of the `_anchor_attach` handler on this node, whatever they answered.

@@ -107,7 +107,9 @@ impl Transport for SlowSendTransport {
     fn address(&self) -> WorkerAddress {
         let mut entries = std::collections::HashMap::<String, Vec<u8>>::new();
         entries.insert(self.key.to_string(), b"slow://local".to_vec());
-        WorkerAddress::from_encoded(rmp_serde::to_vec(&entries).unwrap())
+        #[allow(clippy::disallowed_methods)]
+        let raw = rmp_serde::to_vec_named(&entries).unwrap();
+        WorkerAddress::from_encoded(raw)
     }
 
     fn register(&self, _peer_info: PeerInfo) -> Result<(), TransportError> {

@@ -67,7 +67,9 @@ impl Transport for Wire {
 
     fn address(&self) -> velo_ext::WorkerAddress {
         let entries = HashMap::from([("review", b"local".to_vec())]);
-        velo_ext::WorkerAddress::from_encoded(rmp_serde::to_vec(&entries).unwrap())
+        #[allow(clippy::disallowed_methods)]
+        let raw = rmp_serde::to_vec_named(&entries).unwrap();
+        velo_ext::WorkerAddress::from_encoded(raw)
     }
 
     fn register(&self, _: PeerInfo) -> Result<(), TransportError> {

@@ -39,7 +39,7 @@ impl SimTransport {
     pub fn new(fabric: Arc<SimFabric>) -> anyhow::Result<Self> {
         let address_map: std::collections::HashMap<String, Vec<u8>> =
             [("sim".to_string(), b"sim".to_vec())].into_iter().collect();
-        let encoded = rmp_serde::to_vec(&address_map)?;
+        let encoded = crate::wire::encode_msgpack(&address_map)?;
         let local_address = WorkerAddress::from_encoded(Bytes::from(encoded));
 
         Ok(Self {

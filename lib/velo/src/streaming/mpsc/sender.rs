@@ -191,7 +191,8 @@ impl<T: Serialize> MpscStreamSender<T> {
         if self.closed.is_closed() {
             return Err(SendError::ChannelClosed);
         }
-        let bytes = rmp_serde::to_vec(&StreamFrame::Item(item))
+        let bytes = StreamFrame::Item(item)
+            .encode()
             .map_err(|e| SendError::SerializationError(e.to_string()))?;
         // The same refusal as the SPSC sender's: the producer learns at once,
         // and the stream stays open.
@@ -240,7 +241,8 @@ impl<T: Serialize> MpscStreamSender<T> {
         if self.closed.is_closed() {
             return Err(SendError::ChannelClosed);
         }
-        let bytes = rmp_serde::to_vec(&StreamFrame::<()>::SenderError(msg.to_string()))
+        let bytes = StreamFrame::<()>::SenderError(msg.to_string())
+            .encode()
             .expect("SenderError serializes infallibly");
         // The same shape as `send`: the token is raced only when the channel
         // is full, so a free channel takes no lock.

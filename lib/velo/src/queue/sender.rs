@@ -67,6 +67,8 @@ impl<T: Serialize> WorkQueueSender<T> {
     }
 }
 
+// Caller-defined queue item `T: Serialize`, not a velo control wire struct.
+#[allow(clippy::disallowed_methods)]
 fn serialize<T: Serialize>(data: &T) -> Result<Bytes, WorkQueueSendError> {
     rmp_serde::to_vec(data)
         .map(Bytes::from)

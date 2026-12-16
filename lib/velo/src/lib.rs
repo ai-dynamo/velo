@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 //! # Velo
 //!
 //! Active messaging runtime for Velo distributed systems. Wraps [`Messenger`]
@@ -27,6 +29,7 @@ pub mod queue;
 pub mod rendezvous;
 pub mod streaming;
 pub mod transports;
+pub(crate) mod wire;
 
 #[cfg(feature = "simulation")]
 pub mod simulation;
