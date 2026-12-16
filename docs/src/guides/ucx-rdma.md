@@ -2,7 +2,7 @@
 
 This guide builds velo with the `ucx` feature and wires the UCX transport for the rendezvous RDMA path. It then verifies that the path runs on the NIC you expect. For how the path works, see [Rendezvous and RDMA](../concepts/rendezvous.md).
 
-In velo 0.23 the RDMA path is off, and every transfer moves by chunks. See [No rendezvous RDMA in velo 0.23](../appendix/limitations.md#no-rendezvous-rdma-in-velo-023).
+In velo 0.23 the RDMA path is off, and every remote rendezvous read moves by chunks. See [No rendezvous RDMA in velo 0.23](../appendix/limitations.md#no-rendezvous-rdma-in-velo-023).
 
 ## What you need
 
