@@ -225,3 +225,28 @@ start that names the UCX version it found.
 emulation can be turned back on. The test
 `software_get_aborts_an_owner_whose_puller_vanishes` in
 `lib/velo/src/transports/ucx/tests.rs` fails when that happens.
+
+## A read over UCX waits forever for a chunk larger than `eager_max`
+
+**What happens.** A chunked read never finishes. The owner answers a pull
+with a chunk that UCX refuses to send, and the owner only logs the refusal.
+The reader waits for that reply with no time limit. The receiver of a
+transparently staged message reads it the same way.
+
+**When.** The owner runs velo 0.22 or older, and the pair's `eager_max` (the
+smaller of the two nodes' values) is below 512 KiB plus the reply header. A
+velo 0.23 owner sizes each chunk to fit one reply. It refuses an acquire when
+`eager_max` leaves less than 160 bytes after the reply header, and that
+refusal can be too large to send as well.
+
+**Why.** An owner on velo 0.22 or older always sends 512 KiB chunks. Velo
+0.23 sends no short error in place of a reply that its transport refused.
+
+**Workaround.** Keep `eager_max` at its 1 MiB default while a node on velo
+0.22 or older can send large messages or register data.
+
+**Lifted by.** Velo 0.23 on the owner, for an `eager_max` that leaves 160
+bytes after the reply header. `a_chunked_read_fits_a_small_eager_limit` and
+`a_staged_message_fits_a_small_eager_limit` in
+`lib/velo/tests/rendezvous_rdma.rs` read 1 MiB over UCX with `eager_max` at
+256 KiB. Smaller limits are not scheduled.

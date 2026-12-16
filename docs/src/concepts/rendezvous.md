@@ -2,7 +2,7 @@
 
 Rendezvous moves a large payload by handle. One worker (the *owner*) stages the bytes and gets a compact `DataHandle`. The owner passes the handle to consumers by any means: a message field, an event, or a typed response. Each consumer then pulls the bytes from the owner. The consumer drives every transfer. The owner only answers.
 
-The bytes move on one of two paths. The **chunked path** works everywhere and pulls the payload in 512 KiB messages. The **RDMA path** lets the consumer's NIC read the owner's memory with one UCX `ucp_get_nbx` call. The owner decides the path for each transfer, and a caller writes the same code for both.
+The bytes move on one of two paths. The **chunked path** works everywhere and pulls the payload in messages of at most 512 KiB, each small enough for one reply. The **RDMA path** lets the consumer's NIC read the owner's memory with one UCX `ucp_get_nbx` call. The owner decides the path for each transfer, and a caller writes the same code for both.
 
 The RDMA path needs the `ucx` feature on Linux. See [Run rendezvous over RDMA](../guides/ucx-rdma.md) for the build and the runtime setup. See [RDMA performance](../operations/rdma-performance.md) for measured numbers, and [RDMA design](../development/rdma-design.md) for why the design has this shape.
 
@@ -76,6 +76,8 @@ sequenceDiagram
 ```
 
 Both answers end in the same `detach` or `release`. The owner checks the registration again at every acquire, so no cross-node invalidation protocol exists.
+
+The owner picks `chunk_size` for each transfer. It is 512 KiB (`DEFAULT_CHUNK_SIZE`), or less when the transport that carries the owner's replies carries less in one message. Over UCX, that limit is the pair's `eager_max`, and the chunk is the limit less the reply header. The owner refuses an acquire when the limit leaves less than 160 bytes after the header, the most that a chunked answer needs. An owner on velo 0.22 or older always picks 512 KiB ([the limitation](../appendix/limitations.md#a-read-over-ucx-waits-forever-for-a-chunk-larger-than-eager_max)).
 
 ## When the owner answers RDMA
 
@@ -383,7 +385,7 @@ See [Shutdown and drain](shutdown.md) for the messenger half.
 |---|---|---|---|
 | `DEFAULT_THRESHOLD` | constant (the `Velo` builder uses it) | 256 KiB | Messenger payloads above this go through rendezvous. |
 | `staged_fetch_timeout` | `VeloBuilder` | `None` | The longest the receiver fetches a staged payload. A call's `.timeout` bounds it too. Stream items are exempt. |
-| `DEFAULT_CHUNK_SIZE` | constant | 512 KiB | Chunk size of the chunked path. |
+| `DEFAULT_CHUNK_SIZE` | constant | 512 KiB | Largest chunk of the chunked path. |
 | `staged_payload_max` | `VeloBuilder` | `None` | The largest payload this node takes from a peer by rendezvous. Checked before anything of its size is allocated. |
 | `rdma_min_bytes` | `RdmaRendezvousConfig` | 64 KiB | Pinned slots below this answer chunked. |
 | `enabled` | `RdmaRendezvousConfig` | `true` | The kill switch. |
@@ -396,7 +398,7 @@ See [Shutdown and drain](shutdown.md) for the messenger half.
 | `retain_arena_bytes` | `RdmaPoolConfig` | 64 MiB | Warm floor that reclamation keeps. |
 | `shutdown_timeout` | `RdmaConfig` | 30 s | Sweep bound under `WaitForever`. |
 | `drop_dereg_timeout` | `RdmaConfig` | 30 s | Bound on a dropped guard's background deregistration. |
-| `eager_max` | `UcxTransportBuilder` | 1 MiB | Largest UCX Active Message. Not related to the RDMA path. |
+| `eager_max` | `UcxTransportBuilder` | 1 MiB | Largest UCX Active Message. A chunk over UCX is at most this, less the reply header. Not related to the RDMA path. |
 | `ep_idle_timeout` | `UcxTransportBuilder` | `None` | Endpoint idle reaper. Floor 500 ms. |
 | `eager_endpoints` | `UcxTransportBuilder` | `false` | Wire up endpoints at `register()`. |
 

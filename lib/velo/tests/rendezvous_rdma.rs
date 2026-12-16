@@ -1923,3 +1923,128 @@ async fn a_draining_owner_still_records_a_heap_staged_slot_as_not_pinned() {
     assert_eq!(pair.owner.path_count("ok"), 0);
     shutdown(pair).await;
 }
+
+// ---------------------------------------------------------------------------
+// Chunks under a small UCX eager limit
+// ---------------------------------------------------------------------------
+
+/// A UCX `eager_max` below the 512 KiB default chunk, so a default chunk and
+/// its reply header cannot go in one UCX send.
+const SMALL_EAGER_MAX: u32 = 256 * 1024;
+
+/// The RDMA path off, so every read is chunked.
+fn rdma_off() -> RdmaConfig {
+    RdmaConfig {
+        rendezvous: RdmaRendezvousConfig {
+            enabled: false,
+            ..RdmaRendezvousConfig::default()
+        },
+        ..RdmaConfig::default()
+    }
+}
+
+impl Node {
+    /// A node whose UCX transport carries at most `eager_max` bytes in one
+    /// send.
+    async fn start_with_eager_max(eager_max: u32, config: Option<RdmaConfig>) -> Self {
+        let transport = Arc::new(
+            UcxTransportBuilder::new()
+                .tls("tcp")
+                .eager_max(eager_max)
+                .build()
+                .expect("build ucx transport"),
+        );
+        let registry = Registry::new();
+        let metrics = Arc::new(VeloMetrics::register(&registry).expect("register metrics"));
+        let mut builder = Velo::builder()
+            .metrics(metrics)
+            .add_ucx_transport(transport);
+        if let Some(config) = config {
+            builder = builder.rdma_config(config);
+        }
+        let velo = builder.build().await.expect("build velo");
+        Self { velo, registry }
+    }
+}
+
+/// A chunked read over UCX completes when the pair's `eager_max` is below the
+/// default chunk.
+///
+/// UCX refuses a send over the pair's `eager_max`, and the owner only logs a
+/// reply that its transport refused. A reader whose owner answers a pull with
+/// a chunk that does not fit therefore waits for that reply forever. The owner
+/// sizes each chunk to fit one reply instead. The consumer has the RDMA path
+/// off, so the heap-staged slot and the pinned slot are both read by pulls.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunked_read_fits_a_small_eager_limit() {
+    let owner = Node::start_with_eager_max(SMALL_EAGER_MAX, None).await;
+    let consumer = Node::start_with_eager_max(SMALL_EAGER_MAX, Some(rdma_off())).await;
+    connect(&owner, &consumer).await;
+    let pair = Pair { owner, consumer };
+    let len = 1024 * 1024;
+
+    let heap = pair.owner.velo.register_data(Bytes::from(pattern(len)));
+    let pinned = pair.owner.velo.register_data_pinned(&pattern(len)).await;
+    for handle in [heap, pinned] {
+        let (data, lease) = tokio::time::timeout(T, pair.consumer.velo.get(handle))
+            .await
+            .expect("the read waited for a chunk that UCX refused to send")
+            .expect("get");
+        assert_pattern(&data, len);
+        pair.consumer
+            .velo
+            .release(handle, lease)
+            .await
+            .expect("release");
+    }
+    assert_eq!(pair.owner.path_count("ok"), 0, "a GET ran");
+    assert_eq!(pair.consumer.path_count("ok"), 0, "a GET ran");
+    shutdown(pair).await;
+}
+
+/// A transparently staged message reaches its handler when the pair's
+/// `eager_max` is below the default chunk.
+///
+/// The receiver pulls the payload from the sender by the same chunks as a
+/// `get`, before its handler sees the message. This is the path of a large
+/// request or stream item.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staged_message_fits_a_small_eager_limit() {
+    let owner = Node::start_with_eager_max(SMALL_EAGER_MAX, Some(rdma_off())).await;
+    let consumer = Node::start_with_eager_max(SMALL_EAGER_MAX, Some(rdma_off())).await;
+    connect(&owner, &consumer).await;
+    let pair = Pair { owner, consumer };
+
+    // `pair.owner` hosts the handler; `pair.consumer` sends, and is therefore
+    // the rendezvous owner of the staged payload.
+    let handler = Handler::unary_handler("len", |ctx: Context| {
+        Ok(Some(Bytes::from(ctx.payload.len().to_string())))
+    })
+    .build();
+    pair.owner.velo.register_handler(handler).unwrap();
+    tokio::time::timeout(
+        T,
+        pair.consumer
+            .velo
+            .wait_for_handler(pair.owner.velo.instance_id(), "len"),
+    )
+    .await
+    .expect("handler list")
+    .expect("wait_for_handler");
+
+    let len = 1024 * 1024; // over the 256 KiB transparent threshold
+    let send = pair
+        .consumer
+        .velo
+        .unary("len")
+        .unwrap()
+        .raw_payload(Bytes::from(pattern(len)))
+        .instance(pair.owner.velo.instance_id())
+        .send();
+    let response: Bytes = tokio::time::timeout(T, send)
+        .await
+        .expect("the receiver waited for a chunk that UCX refused to send")
+        .expect("unary");
+    assert_eq!(response, Bytes::from(len.to_string()));
+    shutdown(pair).await;
+}
