@@ -154,7 +154,7 @@ down when nobody fetches and releases it, and nothing gives it a deadline.
 without a `.timeout` never reaches a receiver, or the receiver stops before
 it releases the payload. Also a fetch that gives up against a sender from
 before the `_rv_lease_ms` header. From velo 0.23, such a payload is freed 60 s
-after its last read.
+after its last read, or 60 s after it was staged if nobody reads it.
 
 **Why.** On those senders, only the receiver's `release` frees a
 transparently staged payload. A time-to-live comes only from a call's
