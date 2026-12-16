@@ -189,7 +189,11 @@ reviews:
         This file defines or tests a type that velo nodes exchange. Review every change for
         mixed-version wire compatibility:
         - MessagePack writes MUST go through `crate::wire::encode_msgpack` (`rmp_serde::to_vec_named`),
-          never positional arrays (`rmp_serde::to_vec`). `StreamFrame::encode` is the one exception.
+          never positional arrays (`rmp_serde::to_vec`). Two writes keep the positional encoding,
+          because the application owns the type: `StreamFrame::encode` (stream items) and
+          `serialize` in `lib/velo/src/queue/sender.rs` (work-queue items). Tests may call
+          `rmp_serde::to_vec` to build the positional baselines of older releases, as
+          `lib/velo/src/wire/tests.rs` does.
         - Wire structs MUST NOT use `#[serde(deny_unknown_fields)]`.
         - Every new field on an existing wire struct MUST carry `#[serde(default)]` whose
           default preserves the behavior of peers that omit the field (`StreamOpenTicket`'s
