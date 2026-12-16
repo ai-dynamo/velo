@@ -94,7 +94,8 @@ pub struct RdmaRendezvousConfig {
     /// The **kill switch**, and it acts on both roles: an owner with it off
     /// never answers `AcquireResponse::Rdma` and stages new pooled slots in
     /// plain memory instead; a consumer with it off never advertises an offer,
-    /// so any owner it talks to answers chunked. Either side alone is enough to
+    /// so any owner it talks to answers chunked, and it refuses a descriptor
+    /// that an owner sends anyway. Either side alone is enough to
     /// take the path out, which is what makes a rollout reversible one node at
     /// a time.
     ///
@@ -767,7 +768,8 @@ impl RdmaRegistry {
     }
 }
 
-// The tests live beside their siblings as `rdma/tests.rs`.
+// The tests live beside their siblings as `rdma/tests.rs`. `pub(crate)` lets
+// other rendezvous tests build a registry on its `MockBackend`.
 #[cfg(test)]
 #[path = "tests.rs"]
-mod tests;
+pub(crate) mod tests;
