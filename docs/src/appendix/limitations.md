@@ -47,8 +47,9 @@ not count.
 
 A consumer on velo 0.22.1 or older counts the staged items too, so one item
 over 1 MiB that overtakes another ends the stream there. If the stream's
-terminal arrived first, that consumer waits for ever instead. Only a 0.23
-consumer is fixed, whatever velo the sender runs.
+terminal arrived first, that consumer waits for ever instead. Only a consumer
+on velo 0.23.0 or a later 0.23 release is fixed, whatever velo the sender
+runs.
 
 **Why.** An item under the eager budget comes on the lane, in order. The
 large item is fetched in a task of its own, so the items after it arrive

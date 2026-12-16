@@ -123,7 +123,7 @@ Each slot buffer holds `initial_credit + 1` records. The byte budgets, not the r
 
 `slot_byte_budget` sets how far a producer can run ahead of its consumer before its `send` waits. A larger cap absorbs longer bursts, and costs that much memory per slot on the producer's node. A smaller cap makes the producer wait sooner.
 
-If one peer carries many slots with large records, increase `peer_byte_budget`. It bounds only the receive side. Neither budget counts a staged item that waits in the reorder hold for an earlier one: credit bounds those, and `VeloBuilder::staged_payload_max` bounds their size.
+If one peer carries many slots with large records, increase `peer_byte_budget`. It bounds only the receive side. Neither budget counts a staged item that waits in the reorder hold for an earlier one. Credit bounds how many of them a slot holds. Only `VeloBuilder::staged_payload_max` bounds their size, and it is unset by default.
 
 Read [Stream saturation](../operations/saturation.md) before you change either budget.
 
