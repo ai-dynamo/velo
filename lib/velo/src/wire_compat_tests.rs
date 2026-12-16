@@ -559,7 +559,7 @@ async fn wire_refusals_are_counted_by_reason() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(wire_refusals(&registry, "incompatible"), 2.0);
-    assert_eq!(wire_peers(&registry, "25"), 0.0);
+    assert_eq!(wire_peers(&registry, "other"), 0.0);
 
     close(&[&receiver, &sender]).await;
 }
