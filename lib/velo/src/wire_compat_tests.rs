@@ -346,11 +346,11 @@ fn wire_labels(registry: &prometheus::Registry) -> Vec<String> {
         .collect()
 }
 
-/// A wire past the next release's counts under `other`. The peer picks its
+/// A wire past the labeled range counts under `other`. The peer picks its
 /// wire, and a series stays in the registry after its gauge returns to zero,
 /// so a label per value would let one peer grow the registry without bound.
 #[tokio::test]
-async fn a_wire_past_the_next_release_counts_as_other() {
+async fn a_wire_past_the_labeled_range_counts_as_other() {
     let (local, registry) = node_with_metrics().await;
     let other = node(None, false).await;
     let far = InstanceId::new_v4();
@@ -559,7 +559,16 @@ async fn wire_refusals_are_counted_by_reason() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(wire_refusals(&registry, "incompatible"), 2.0);
-    assert_eq!(wire_peers(&registry, "other"), 0.0);
+    // Summed over every label, so the check holds wherever a refused peer
+    // would have been counted.
+    let counted: f64 = wire_labels(&registry)
+        .iter()
+        .map(|wire| wire_peers(&registry, wire))
+        .sum();
+    assert_eq!(
+        counted, 0.0,
+        "a refused peer was counted in velo_wire_peers"
+    );
 
     close(&[&receiver, &sender]).await;
 }

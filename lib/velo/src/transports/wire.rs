@@ -39,10 +39,12 @@ pub(crate) const UNMARKED_WIRE: u32 = 22;
 /// it is told, once, that the next release will refuse it.
 pub(crate) const NEXT_OLDEST: u32 = 23;
 
-/// The newest wire `velo_wire_peers` names: the next release's. The peer picks
-/// its wire, and a series stays in a registry after its gauge returns to zero,
-/// so a newer wire reads `other` and the label set stays bounded.
-const NEWEST_LABELED: u32 = WIRE + 1;
+/// The newest wire `velo_wire_peers` names. A later line that keeps this one
+/// in its window can share a fleet with it for many releases, so the range
+/// reaches 32 lines past this one. It still ends: the peer picks its wire, and
+/// a series stays in a registry after its gauge returns to zero, so a wire past
+/// this reads `other`.
+const NEWEST_LABELED: u32 = WIRE + 32;
 
 // `UNMARKED_WIRE` is fixed at 22; the window must hold `NEXT_OLDEST` and `WIRE`.
 const _: () = assert!(UNMARKED_WIRE == 22 && UNMARKED_WIRE <= WIRE);
@@ -244,11 +246,12 @@ mod tests {
         assert_eq!(peer(24, 23).label(), "24");
     }
 
-    /// The peer picks its wire, so the label names only the wires from
-    /// `OLDEST` to the next release's. Any other wire reads `other`, or one
-    /// peer could add a series for every value it sends.
+    /// A later line keeps its own label, so a node can tell apart the lines
+    /// it meets. The peer picks its wire, so the range ends: past
+    /// `NEWEST_LABELED` a wire reads `other`, or one peer could add a series
+    /// for every value it sends.
     #[test]
-    fn the_wire_label_names_only_known_wires() {
+    fn the_wire_label_names_later_lines_up_to_a_bound() {
         let peer = |wire| PeerWire {
             wire,
             oldest: OLDEST,
@@ -258,7 +261,9 @@ mod tests {
         assert_eq!(peer(22).label(), "22");
         assert_eq!(peer(23).label(), "23");
         assert_eq!(peer(24).label(), "24");
-        assert_eq!(peer(25).label(), "other");
+        assert_eq!(peer(25).label(), "25");
+        assert_eq!(peer(55).label(), "55");
+        assert_eq!(peer(56).label(), "other");
         assert_eq!(peer(u32::MAX).label(), "other");
     }
 
