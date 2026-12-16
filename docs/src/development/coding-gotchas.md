@@ -470,6 +470,33 @@ Tests: `transports::ucx::transport::tests::shutdown_cancels_a_get_its_peer_stopp
 and `transports::ucx::transport::tests::an_owner_survives_a_puller_that_vanishes_mid_get`
 (`lib/velo/src/transports/ucx/tests.rs`).
 
+## Await `Velo::shutdown` before the process exits
+
+**Rule.** A program that uses UCX awaits `Velo::shutdown` before `main`
+returns. Dropping the last `Velo` handle only starts the teardown, on
+threads that nothing joins. The process can exit while they still use UCX.
+
+**Failure.** The `throughput` example over UCX dropped its client `Velo` and
+returned from `main`. In 2 of 173 runs the client then crashed: a segfault in
+`ucs_async_context_cleanup`, or an abort on "double free or corruption". The
+UCX progress thread was still in `ucp_worker_destroy` while the process ran
+its exit handlers. See
+[Known limitations](../appendix/limitations.md#a-process-that-exits-during-ucx-teardown-can-crash).
+
+**Test.** One run proves nothing: the crash came in 2 of 173 runs. Run the
+program in a loop, and count the runs that end by a signal (exit status 134
+or 139). Keep the core dumps, and check which thread each one stopped in.
+
+Test: the `throughput` example (`examples/examples/throughput.rs`) over UCX,
+with the server in a second process, 150 runs with no crash:
+
+```bash
+throughput --role server --peer-file p.mp --transport ucx
+throughput --role client --peer-file p.mp --transport ucx --count 300 \
+  --payload-sizes 0,1024,65536 --concurrency 1,8 --streams 1,4 \
+  --modes sequential,concurrent,pipeline
+```
+
 ## A refused UCX GET fails like a cancelled one
 
 **Rule.** Over TCP, velo leaves UCX's software RMA off, so a GET there is

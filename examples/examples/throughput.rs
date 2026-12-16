@@ -786,5 +786,8 @@ async fn run_client(args: &Args, peer: PeerSource, done: Done) -> Result<Vec<Cel
         }
     }
 
+    // Exit must not race the UCX teardown (docs/src/appendix/limitations.md).
+    velo.shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(5)))
+        .await;
     Ok(all_results)
 }
