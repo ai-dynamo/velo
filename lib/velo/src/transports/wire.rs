@@ -39,6 +39,11 @@ pub(crate) const UNMARKED_WIRE: u32 = 22;
 /// it is told, once, that the next release will refuse it.
 pub(crate) const NEXT_OLDEST: u32 = 23;
 
+/// The newest wire `velo_wire_peers` names: the next release's. The peer picks
+/// its wire, and a series stays in a registry after its gauge returns to zero,
+/// so a newer wire reads `other` and the label set stays bounded.
+const NEWEST_LABELED: u32 = WIRE + 1;
+
 // `UNMARKED_WIRE` is fixed at 22; the window must hold `NEXT_OLDEST` and `WIRE`.
 const _: () = assert!(UNMARKED_WIRE == 22 && UNMARKED_WIRE <= WIRE);
 const _: () = assert!(OLDEST <= NEXT_OLDEST && NEXT_OLDEST <= WIRE);
@@ -124,12 +129,15 @@ impl PeerWire {
         self.wire >= OLDEST && WIRE >= self.oldest
     }
 
-    /// The `velo_wire_peers` label: the wire, or `none` without a marker.
+    /// The `velo_wire_peers` label: the wire, `none` without a marker, or
+    /// `other` for a wire outside `OLDEST` to [`NEWEST_LABELED`].
     pub(crate) fn label(&self) -> String {
-        if self.marked {
+        if !self.marked {
+            "none".to_string()
+        } else if (OLDEST..=NEWEST_LABELED).contains(&self.wire) {
             self.wire.to_string()
         } else {
-            "none".to_string()
+            "other".to_string()
         }
     }
 
@@ -234,6 +242,24 @@ mod tests {
         assert_eq!(peer(23, 22).notice(), None);
         assert_eq!(peer(24, 23).notice(), None);
         assert_eq!(peer(24, 23).label(), "24");
+    }
+
+    /// The peer picks its wire, so the label names only the wires from
+    /// `OLDEST` to the next release's. Any other wire reads `other`, or one
+    /// peer could add a series for every value it sends.
+    #[test]
+    fn the_wire_label_names_only_known_wires() {
+        let peer = |wire| PeerWire {
+            wire,
+            oldest: OLDEST,
+            marked: true,
+        };
+        assert_eq!(PeerWire::UNMARKED.label(), "none");
+        assert_eq!(peer(22).label(), "22");
+        assert_eq!(peer(23).label(), "23");
+        assert_eq!(peer(24).label(), "24");
+        assert_eq!(peer(25).label(), "other");
+        assert_eq!(peer(u32::MAX).label(), "other");
     }
 
     fn address(entries: &[(&str, &[u8])]) -> WorkerAddress {

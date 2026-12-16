@@ -332,6 +332,41 @@ async fn the_gauge_counts_registered_peers_by_wire() {
     close(&[&local, &other]).await;
 }
 
+/// Every `velo_wire_peers` series in `registry`, by its `wire` label. A series
+/// stays after its gauge returns to zero.
+fn wire_labels(registry: &prometheus::Registry) -> Vec<String> {
+    registry
+        .gather()
+        .iter()
+        .filter(|family| family.name() == "velo_wire_peers")
+        .flat_map(|family| family.get_metric())
+        .flat_map(|metric| metric.get_label())
+        .filter(|pair| pair.name() == "wire")
+        .map(|pair| pair.value().to_string())
+        .collect()
+}
+
+/// A wire past the next release's counts under `other`. The peer picks its
+/// wire, and a series stays in the registry after its gauge returns to zero,
+/// so a label per value would let one peer grow the registry without bound.
+#[tokio::test]
+async fn a_wire_past_the_next_release_counts_as_other() {
+    let (local, registry) = node_with_metrics().await;
+    let other = node(None, false).await;
+    let far = InstanceId::new_v4();
+
+    for wire in [u32::MAX, u32::MAX - 1] {
+        let peer = with_marker(&other.peer_info(), far, Some(marker(wire, OLDEST)));
+        local.register_peer(peer).unwrap();
+        assert_eq!(wire_peers(&registry, "other"), 1.0, "wire {wire}");
+    }
+    local.unregister_peer(far);
+    assert_eq!(wire_peers(&registry, "other"), 0.0);
+    assert_eq!(wire_labels(&registry), ["other"]);
+
+    close(&[&local, &other]).await;
+}
+
 /// Log lines a subscriber wrote.
 #[derive(Clone, Default)]
 struct CapturedLogs(Arc<parking_lot::Mutex<Vec<u8>>>);

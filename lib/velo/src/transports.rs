@@ -847,15 +847,20 @@ impl VeloBackend {
             .insert(primary_transport.clone());
         self.peers.insert(instance_id, peer.clone());
         let previous_wire = self.peer_wires.insert(instance_id, peer_wire);
-        // On the same wire, leave the gauge alone: a decrement and an
-        // increment would let a scrape between them miss the peer.
+        // Under the same label, leave the gauge alone: a decrement and an
+        // increment would let a scrape between them miss the peer. Two wires
+        // can share a label (`other`).
         if previous_wire != Some(peer_wire)
             && let Some(metrics) = self.observability.as_ref()
         {
-            if let Some(previous) = previous_wire {
-                metrics.remove_wire_peer(&previous.label());
+            let label = peer_wire.label();
+            let previous = previous_wire.map(|previous| previous.label());
+            if previous.as_ref() != Some(&label) {
+                if let Some(previous) = previous {
+                    metrics.remove_wire_peer(&previous);
+                }
+                metrics.add_wire_peer(&label);
             }
-            metrics.add_wire_peer(&peer_wire.label());
         }
         if let Some(observer) = self.peer_observer.get() {
             observer.registered(&peer);
