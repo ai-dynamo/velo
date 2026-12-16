@@ -254,18 +254,19 @@ bytes after the reply header. `a_chunked_read_fits_a_small_eager_limit` and
 ## A reply larger than one frame never reaches its caller
 
 **What happens.** A unary or typed-unary call waits forever for its reply.
-The handler's node sends a reply that its transport cannot carry in one
-frame. The transport refuses it, and the node only logs the refusal. A call
-with a `.timeout` fails at that timeout instead.
+The reply is larger than its transport carries in one frame, so it is lost,
+and nothing tells the caller. Over UCX, TCP, UDS and QUIC, the handler's node
+refuses to send it and only logs the refusal. A call with a `.timeout` fails
+at that timeout instead.
 
-**When.** The reply's header and payload are larger than one frame of the
-transport that carries the reply. Over UCX, a frame holds `eager_max`: the
-smaller of the two nodes' values, 1 MiB by default. Over TCP, UDS, QUIC and
-gRPC, a frame holds 16 MiB. A 5 MB reply over gRPC did not arrive either,
-and a 3 MB one did. Measured with the echo of
+**When.** The reply's header and payload are larger than the frame limit of
+the transport that carries the reply. Over UCX the limit is `eager_max`: the
+smaller of the two nodes' values, 1 MiB by default. Over TCP, UDS and QUIC it
+is 16 MiB. Over gRPC it is tonic's default decode limit, which velo does not
+set: a 3 MB reply arrived and a 5 MB reply did not. Measured with the echo of
 `examples/examples/throughput.rs`: a 1 MiB reply over UCX and a 17 MB reply
-over TCP, UDS, QUIC and gRPC never arrived. A 700 KiB reply over UCX and a
-15 MB reply over TCP and UDS did.
+over TCP, UDS and QUIC never arrived. A 700 KiB reply over UCX and a 15 MB
+reply over TCP and UDS did. ZMQ and NATS were not measured.
 
 **Why.** A reply always travels in one frame. Only a request or a message
 over 256 KiB is staged and fetched by its receiver. Velo 0.23 sends no short
