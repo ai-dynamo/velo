@@ -155,7 +155,7 @@ Chunked reads of an external slot never form a Rust reference into the region. A
 
 ### Transparent staging
 
-The messenger stages any request or message payload above 256 KiB through rendezvous and replaces it in the frame with a handle. The receiver resolves the handle before the handler runs, so handler code never sees the difference. A reply is never staged ([the limitation](../appendix/limitations.md#a-reply-larger-than-one-frame-never-reaches-its-caller)).
+The messenger stages any request or message payload above 256 KiB through rendezvous and replaces it in the frame with a handle. The receiver resolves the handle before the handler runs, so handler code never sees the difference. A reply is never staged ([the limitation](../appendix/limitations.md#a-reply-larger-than-one-frame-is-not-sent)).
 
 The transparent stager runs inside the synchronous `send_message`. It uses only arenas that the pool has already mapped. It never maps a new arena, because mapping is an `ibv_reg_mr` whose cost is linear in size. A send must not stall on that.
 

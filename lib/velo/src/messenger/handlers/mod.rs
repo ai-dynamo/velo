@@ -47,7 +47,7 @@ use crate::messenger::server::dispatcher::{
     ActiveMessageDispatcher, ActiveMessageHandler, HandlerContext, OrderedDispatcher,
     SpawnedDispatcher,
 };
-use crate::transports::{MessageType, SendOutcome, VeloBackend};
+use crate::transports::{MessageType, ReplyTooLarge, SendOutcome, VeloBackend};
 use derive_getters::Dissolve;
 
 /// Wait for a queued frame to reach the send channel.
@@ -991,19 +991,93 @@ fn get_response_error_handler() -> Arc<dyn crate::transports::TransportErrorHand
         .clone()
 }
 
+/// Send one reply frame to the caller.
+///
+/// A reply over its transport's frame limit is not sent: the backend refuses
+/// it with [`ReplyTooLarge`] before the transport sees it. The caller then
+/// gets a short error reply in its place, so its call ends with the reason.
+/// Without it the caller would wait for a reply that the transport dropped at
+/// this node. The first error is still returned, so the handler counts the
+/// reply as not sent.
+///
+/// `on_error` makes the transport error handler. It is called again only for
+/// the error reply.
+#[inline]
+pub(crate) async fn send_reply(
+    backend: &VeloBackend,
+    response_id: ResponseId,
+    header: Bytes,
+    payload: Bytes,
+    message_type: MessageType,
+    on_error: impl Fn() -> Arc<dyn crate::transports::TransportErrorHandler>,
+) -> Result<()> {
+    let worker = WorkerId::from_u64(response_id.worker_id());
+    let error =
+        match backend.send_reply_to_worker(worker, header, payload, message_type, on_error()) {
+            Ok(outcome) => return await_admission(outcome).await,
+            Err(error) => error,
+        };
+    if let Some(too_large) = error.downcast_ref::<ReplyTooLarge>()
+        && let Err(second) =
+            send_too_large_reply(backend, response_id, message_type, too_large, on_error()).await
+    {
+        error!("Failed to tell the caller that its reply was not sent: {second}");
+    }
+    Err(error)
+}
+
+/// Send the short error reply that takes the place of a reply its transport
+/// cannot carry. If it is refused too, nothing more is sent.
+#[cold]
+async fn send_too_large_reply(
+    backend: &VeloBackend,
+    response_id: ResponseId,
+    message_type: MessageType,
+    too_large: &ReplyTooLarge,
+    on_error: Arc<dyn crate::transports::TransportErrorHandler>,
+) -> Result<()> {
+    let (header, payload) = too_large_reply(response_id, message_type, too_large)?;
+    let outcome = backend.send_reply_to_worker(
+        WorkerId::from_u64(response_id.worker_id()),
+        header,
+        payload,
+        message_type,
+        on_error,
+    )?;
+    await_admission(outcome).await
+}
+
+/// The header and text of the error reply for a reply too large for its
+/// transport. It echoes no request headers, so its size does not depend on
+/// the request. Its text is cut to the room the header leaves under the same
+/// limit, so a transport that carries the bare header carries this reply.
+fn too_large_reply(
+    response_id: ResponseId,
+    message_type: MessageType,
+    too_large: &ReplyTooLarge,
+) -> Result<(Bytes, Bytes)> {
+    let header = match message_type {
+        MessageType::Response => encode_response_header(response_id, Outcome::Error, None)
+            .map_err(|e| anyhow::anyhow!("Failed to encode response header: {}", e))?,
+        _ => encode_event_header(EventType::Ack(response_id, Outcome::Error)),
+    };
+    let mut text = format!("Reply not sent: {too_large}");
+    let room = too_large.capacity.saturating_sub(header.len());
+    text.truncate(text.floor_char_boundary(room));
+    Ok((header, Bytes::from(text)))
+}
+
 async fn send_ack(backend: Arc<VeloBackend>, response_id: ResponseId) -> Result<()> {
     let header = encode_event_header(EventType::Ack(response_id, Outcome::Ok));
-
-    let outcome = backend.send_message_to_worker(
-        WorkerId::from_u64(response_id.worker_id()),
+    send_reply(
+        &backend,
+        response_id,
         header,
         Bytes::new(),
         MessageType::Ack,
-        get_ack_error_handler(),
-    )?;
-    await_admission(outcome).await?;
-
-    Ok(())
+        get_ack_error_handler,
+    )
+    .await
 }
 
 #[cfg(feature = "distributed-tracing")]
@@ -1030,17 +1104,15 @@ async fn send_nack(
 ) -> Result<()> {
     let header = encode_event_header(EventType::Ack(response_id, Outcome::Error));
     let payload = Bytes::from(error_message.into_bytes());
-
-    let outcome = backend.send_message_to_worker(
-        WorkerId::from_u64(response_id.worker_id()),
+    send_reply(
+        &backend,
+        response_id,
         header,
         payload,
         MessageType::Ack,
-        get_nack_error_handler(),
-    )?;
-    await_admission(outcome).await?;
-
-    Ok(())
+        get_nack_error_handler,
+    )
+    .await
 }
 
 async fn send_response_ok(
@@ -1050,17 +1122,15 @@ async fn send_response_ok(
 ) -> Result<()> {
     let header = encode_response_header(response_id, Outcome::Ok, headers)
         .map_err(|e| anyhow::anyhow!("Failed to encode response header: {}", e))?;
-
-    let outcome = backend.send_message_to_worker(
-        WorkerId::from_u64(response_id.worker_id()),
+    send_reply(
+        &backend,
+        response_id,
         header,
         Bytes::new(),
         MessageType::Response,
-        get_response_error_handler(),
-    )?;
-    await_admission(outcome).await?;
-
-    Ok(())
+        get_response_error_handler,
+    )
+    .await
 }
 
 async fn send_response(
@@ -1071,17 +1141,15 @@ async fn send_response(
 ) -> Result<()> {
     let header = encode_response_header(response_id, Outcome::Ok, headers)
         .map_err(|e| anyhow::anyhow!("Failed to encode response header: {}", e))?;
-
-    let outcome = backend.send_message_to_worker(
-        WorkerId::from_u64(response_id.worker_id()),
+    send_reply(
+        &backend,
+        response_id,
         header,
         payload,
         MessageType::Response,
-        get_response_error_handler(),
-    )?;
-    await_admission(outcome).await?;
-
-    Ok(())
+        get_response_error_handler,
+    )
+    .await
 }
 
 async fn send_response_error(
@@ -1093,17 +1161,15 @@ async fn send_response_error(
     let header = encode_response_header(response_id, Outcome::Error, headers)
         .map_err(|e| anyhow::anyhow!("Failed to encode response header: {}", e))?;
     let payload = Bytes::from(error_message.into_bytes());
-
-    let outcome = backend.send_message_to_worker(
-        WorkerId::from_u64(response_id.worker_id()),
+    send_reply(
+        &backend,
+        response_id,
         header,
         payload,
         MessageType::Response,
-        get_response_error_handler(),
-    )?;
-    await_admission(outcome).await?;
-
-    Ok(())
+        get_response_error_handler,
+    )
+    .await
 }
 
 // ============================================================================
@@ -1518,5 +1584,72 @@ mod tests {
         // A cap of zero would shed or warn on every single message, so the
         // handler would silently never run.
         let _ = OrderedConfig::by_sender().with_max_queue_depth(Some(0));
+    }
+
+    /// The error reply that takes the place of an oversized reply must fit
+    /// the transport too. Its text names the transport and both sizes, about
+    /// 100 bytes. A transport that carries less would refuse it as well, and
+    /// the caller would again wait for ever. So the text is cut to the room
+    /// that the header leaves, and the frame fills the limit at most. The
+    /// same holds for the short nack.
+    #[test]
+    fn the_error_for_a_reply_too_large_is_cut_to_fit_the_transport() {
+        use crate::messenger::common::events::decode_event_header;
+        use crate::messenger::common::responses::decode_response_header;
+
+        const TINY: usize = 64;
+        let id = ResponseId::from_u128(7);
+        let too_large = ReplyTooLarge {
+            transport: "tcp".into(),
+            len: 1 << 20,
+            capacity: TINY,
+        };
+
+        let (header, payload) = too_large_reply(id, MessageType::Response, &too_large).unwrap();
+        assert_eq!(header.len() + payload.len(), TINY, "cut to fill the frame");
+        assert!(payload.starts_with(b"Reply not sent: "));
+        let (got, outcome, headers) = decode_response_header(header).unwrap();
+        assert_eq!(got, id, "the error names the caller's call");
+        assert!(matches!(outcome, Outcome::Error));
+        assert!(headers.is_none(), "no request headers are echoed");
+
+        let (header, payload) = too_large_reply(id, MessageType::Ack, &too_large).unwrap();
+        assert_eq!(header.len() + payload.len(), TINY, "cut to fill the frame");
+        assert!(payload.starts_with(b"Reply not sent: "));
+        let Some(EventType::Ack(got, Outcome::Error)) = decode_event_header(header) else {
+            panic!("the reply is not a nack");
+        };
+        assert_eq!(got, id);
+
+        // A limit with room for the whole text keeps it whole.
+        let roomy = ReplyTooLarge {
+            capacity: 1 << 20,
+            ..too_large
+        };
+        let (_, payload) = too_large_reply(id, MessageType::Response, &roomy).unwrap();
+        assert_eq!(payload, format!("Reply not sent: {roomy}").as_bytes());
+    }
+
+    /// The caller reads the error text as UTF-8, and reads text that is not
+    /// UTF-8 as "unknown error". So the cut never splits a character, even
+    /// in a transport's name, at any limit.
+    #[test]
+    fn the_cut_never_splits_a_character() {
+        let id = ResponseId::from_u128(7);
+        for capacity in 0..256 {
+            let too_large = ReplyTooLarge {
+                transport: "ü".repeat(40).into(),
+                len: 1 << 20,
+                capacity,
+            };
+            for message_type in [MessageType::Response, MessageType::Ack] {
+                let (header, payload) = too_large_reply(id, message_type, &too_large).unwrap();
+                assert!(std::str::from_utf8(&payload).is_ok(), "at {capacity}");
+                assert!(
+                    header.len() + payload.len() <= capacity.max(header.len()),
+                    "at {capacity}"
+                );
+            }
+        }
     }
 }
