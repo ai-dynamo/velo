@@ -27,6 +27,9 @@ pub mod observability;
 #[cfg(feature = "services")]
 pub mod queue;
 pub mod rendezvous;
+// Streaming keeps the writers of velo 0.22.1 in this release, so the stream code
+// does not change. See "Wire compatibility rules" in docs/src/concepts/transports.md.
+#[allow(clippy::disallowed_methods)]
 pub mod streaming;
 pub mod transports;
 pub(crate) mod wire;

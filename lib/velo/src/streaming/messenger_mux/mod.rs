@@ -635,7 +635,9 @@ impl MuxCore {
             return;
         };
         let why = format!("refused a staged stream item: {:#}", refused.error);
-        let Ok(frame) = crate::streaming::StreamFrame::<()>::TransportError(why).encode() else {
+        let Ok(frame) =
+            rmp_serde::to_vec(&crate::streaming::StreamFrame::<()>::TransportError(why))
+        else {
             return;
         };
         let Some(reply) = self.ingress.refuse_record(
