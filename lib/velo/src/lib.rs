@@ -50,7 +50,7 @@ pub use velo_ext::{
 pub use velo_ext as ext;
 
 // Messenger surface
-#[allow(deprecated)] // re-exported until 0.23.0 removes `MessengerBuilder`
+#[allow(deprecated)] // re-exported until 0.24.0 removes `MessengerBuilder`
 pub use crate::messenger::{
     Admitted, AmHandlerBuilder, AmSendBuilder, AmSyncBuilder, AsyncExecutor, Context, FireResult,
     Handler, HandlerExecutor, Messenger, MessengerBuilder, OrderedConfig, OrderingKey,
@@ -904,7 +904,7 @@ impl Velo {
     /// released. A later call panics at once, without draining again.
     #[deprecated(
         since = "0.22.1",
-        note = "Use `Velo::shutdown`. 0.23.0 folds `graceful_shutdown` into `shutdown`"
+        note = "Use `Velo::shutdown`. 0.24.0 folds `graceful_shutdown` into `shutdown`"
     )]
     pub async fn graceful_shutdown(&self, policy: ShutdownPolicy) {
         self.graceful_shutdown_inner(policy).await;

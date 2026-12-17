@@ -35,5 +35,5 @@ pub use handlers::{
     UnifiedResponse,
 };
 pub(crate) use messenger::MessengerParts;
-#[allow(deprecated)] // re-exported until 0.23.0 removes `MessengerBuilder`
+#[allow(deprecated)] // re-exported until 0.24.0 removes `MessengerBuilder`
 pub use messenger::{Messenger, MessengerBuilder};
