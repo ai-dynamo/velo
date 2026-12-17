@@ -177,7 +177,41 @@ that time.
 
 **Lifted by.** Not scheduled. Running velo's own tasks on a runtime the application cannot hold would lift it; what that costs per message is not measured. `lib/velo/tests/streaming/held_thread.rs` tests the workaround, and shows the stall in an ignored test (`--ignored`): no test setup can force the stall, because another wake can reach the velo task first.
 
+## No rendezvous RDMA in velo 0.23
+
+**What happens.** Every rendezvous transfer moves by chunks, on every lane.
+`VeloBuilder::build` sets `RdmaRendezvousConfig::enabled` to `false`,
+whatever the config says. An owner stages `register_data_pinned` data in
+plain memory. A reader sends no RDMA offer, and it refuses a descriptor that
+an owner sends anyway. An owner answers an offer from a velo 0.22 reader with
+the chunked path. `velo_rendezvous_rdma_path_total`
+counts `kill_switch` and `no_offer`, never `ok`.
+
+**When.** Every velo 0.23 node with a UCX transport added by
+`add_ucx_transport`.
+
+**Why.** An RDMA read that outlives its lease can return another payload's
+bytes as `Ok`. The owner's reaper can free a lease, and the pool can reuse
+its memory, while the reader's GET still reads it. Off, a 0.23 node takes
+no part in an RDMA read, as owner or as reader, whatever the other node
+runs.
+
+**Workaround.** None. The memory registration API (`register_owned`,
+`register_external_memory`, `register_data_in_region`,
+`alloc_pinned_writer`) still works. A slot in registered memory is read by
+chunks.
+
+**Lifted by.** velo 0.24. `no_config_turns_the_rdma_path_on` and
+`an_rdma_offer_from_an_older_reader_is_answered_chunked` in
+`lib/velo/tests/rendezvous_rdma.rs` test that the path stays off.
+`a_reader_with_the_rdma_path_off_refuses_a_descriptor` in
+`lib/velo/src/rendezvous/consumer.rs` tests the reader's refusal.
+
 ## No RDMA rendezvous over a TCP-only lane
+
+This entry applies where the RDMA path is on, as in velo 0.22. In velo 0.23
+no transfer tries a GET, and every transfer moves by chunks: see
+[No rendezvous RDMA in velo 0.23](#no-rendezvous-rdma-in-velo-023).
 
 **What happens.** A rendezvous transfer to a peer that UCX reaches only over
 TCP moves over the chunked path, not by RDMA GET. The first transfer to the
@@ -212,7 +246,8 @@ not used, and one detach.
 **Workaround.** Use a lane with GET in hardware, such as InfiniBand or RoCE.
 A TCP-only deployment that accepts the abort risk can set
 `UCX_PROTO_EMULATION_ENABLE=y` on the pullers. Every puller must have the
-emulation off for an owner to be safe.
+emulation off for an owner to be safe. In velo 0.23 neither one turns the
+RDMA path on.
 
 **Not protected: a system UCX older than 1.22.** The vendored UCX 1.22.0,
 which the `ucx` feature builds by default, refuses the software GET. A build

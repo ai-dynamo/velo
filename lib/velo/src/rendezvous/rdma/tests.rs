@@ -54,7 +54,7 @@ static LEAK_COUNTER: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 /// injectable knobs exist because the interesting registry behaviour is what it
 /// does when the backend misbehaves, and UCX cannot be asked to misbehave on
 /// cue.
-struct MockBackend {
+pub(crate) struct MockBackend {
     next_id: AtomicU64,
     mapped: dashmap::DashMap<u64, (usize, usize)>,
     unmapped: AtomicUsize,
@@ -74,7 +74,7 @@ struct MockBackend {
 }
 
 impl MockBackend {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             next_id: AtomicU64::new(1),
             mapped: dashmap::DashMap::new(),

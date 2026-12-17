@@ -18,7 +18,7 @@ The default features are `http`, `nats-transport`, `grpc`, and `services`. Add o
 | `grpc` (default) | gRPC messenger transport and gRPC frame transport |
 | `http` (default) | The `axum` dependency. The HTTP messenger transport is not built at this time. |
 | `zmq` | ZeroMQ transport. The build compiles libzmq and needs `cmake`. |
-| `ucx` | UCX transport and RDMA rendezvous. Linux only. See [Run rendezvous over RDMA](ucx-rdma.md). |
+| `ucx` | UCX transport and RDMA rendezvous. Linux only. The RDMA path is off in velo 0.23. See [Run rendezvous over RDMA](ucx-rdma.md). |
 | `quic` | QUIC transport (quinn, TLS 1.3) |
 | `nats-discovery` | NATS peer and service discovery |
 | `etcd` | etcd peer and service discovery |

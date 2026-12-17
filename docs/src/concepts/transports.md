@@ -18,7 +18,7 @@ let node = Velo::builder()
 | NATS | `nats-transport` (default) | NATS subjects | Subject scheme `velo.{id}.{type}` |
 | gRPC | `grpc` (default) | HTTP/2 bidirectional stream | Reconnects with exponential backoff |
 | ZMQ | `zmq` | ZMQ DEALER/ROUTER | Reconnects and queues messages |
-| UCX | `ucx`, Linux only | UCX active messages over RDMA, TCP, or shared memory | Also carries RDMA rendezvous. See [Rendezvous and RDMA](rendezvous.md). |
+| UCX | `ucx`, Linux only | UCX active messages over RDMA, TCP, or shared memory | Also carries RDMA rendezvous, which is off in velo 0.23. See [Rendezvous and RDMA](rendezvous.md). |
 | QUIC | `quic` | QUIC over UDP, TLS 1.3 | Pinned self-signed certificate. Coalescing writer. See [QUIC](#quic). |
 
 The `http` feature exists, but the HTTP messenger transport is not built at this time.
