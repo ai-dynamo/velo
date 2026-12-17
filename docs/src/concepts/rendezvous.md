@@ -194,7 +194,7 @@ A payload over the limit is refused:
 
 - The consumer releases the handle, so the owner frees the staged copy. Transparent handles are single-use, and a detached one would stay on the owner with nobody left to read it.
 - A request that expects a reply fails with an error that names both sizes. Its handler never runs.
-- A stream item on the messenger mux ends its own stream with a `TransportError` that names both sizes, and the producer is told to stop ([Batched streaming](batched-streaming.md#a-record-refused-for-its-size)). Other streams from the same peer go on.
+- A stream item on the messenger mux ends its own stream with a `TransportError` that names both sizes, and the producer is told to stop ([Batched streaming](batched-streaming.md#a-record-whose-fetch-fails)). Other streams from the same peer go on. A stream item whose fetch fails for another reason ends its stream the same way, with that error.
 - Any other fire-and-forget message is lost, and the refusal is logged.
 
 The limit does not bound a payload under the staging threshold. Such a payload travels inline, in one transport frame, and the frame limit bounds it.
