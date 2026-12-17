@@ -239,11 +239,18 @@ velo 0.23 owner sizes each chunk to fit one reply. It refuses an acquire when
 `eager_max` leaves less than 160 bytes after the reply header, and that
 refusal can be too large to send as well.
 
+A velo 0.23 reader also meets this on a pinned slot. With RDMA hardware, two
+nodes on velo 0.22 or older can read a pinned slot by an RDMA GET, which sends
+no chunks. A velo 0.23 reader never asks for a GET, so it reads that slot by
+chunks.
+
 **Why.** An owner on velo 0.22 or older always sends 512 KiB chunks. Velo
 0.23 sends no short error in place of a reply that its transport refused.
 
-**Workaround.** Keep `eager_max` at its 1 MiB default while a node on velo
-0.22 or older can send large messages or register data.
+**Workaround.** Keep `eager_max` at its 1 MiB default on every node while a
+node on velo 0.22 or older can send large messages or register data. The
+pair's limit is the smaller of the two values, so one node with a lower value
+is enough to cause this.
 
 **Lifted by.** Velo 0.23 on the owner, for an `eager_max` that leaves 160
 bytes after the reply header. `a_chunked_read_fits_a_small_eager_limit` and
