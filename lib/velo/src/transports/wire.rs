@@ -16,7 +16,7 @@
 //! `VeloBackend::register_peer` refuses a peer outside that window.
 
 use serde::{Deserialize, Serialize};
-use velo_ext::WorkerAddress;
+use velo_ext::{InstanceId, WorkerAddress};
 
 /// The `WorkerAddress` key of the marker. The `velo.` prefix is for velo's
 /// own entries, not for transports.
@@ -31,13 +31,24 @@ pub(crate) const WIRE: u32 = 23;
 /// window past the previous line, or narrow it for a deliberate break.
 pub(crate) const OLDEST: u32 = 22;
 
-/// How this release reads a peer with no marker: velo 0.22 or older, or a
-/// `PeerInfo` built by hand from one transport's address. 0.23 speaks the
-/// same wire as 0.22.1.
+/// The wire of a peer with no marker: velo 0.22 or older, the last line before
+/// the marker existed. Stays 22 when [`OLDEST`] moves past it.
 pub(crate) const UNMARKED_WIRE: u32 = 22;
 
-// The window must hold this release and the wire it reads an unmarked peer as.
-const _: () = assert!(OLDEST <= UNMARKED_WIRE && UNMARKED_WIRE <= WIRE);
+/// The oldest wire the next release will talk to. A peer with a marker below
+/// it is told, once, that the next release will refuse it.
+pub(crate) const NEXT_OLDEST: u32 = 23;
+
+/// The newest wire `velo_wire_peers` names. A later line that keeps this one
+/// in its window can share a fleet with it for many releases, so the range
+/// reaches 32 lines past this one. It still ends: the peer picks its wire, and
+/// a series stays in a registry after its gauge returns to zero, so a wire past
+/// this reads `other`.
+const NEWEST_LABELED: u32 = WIRE + 32;
+
+// `UNMARKED_WIRE` is fixed at 22; the window must hold `NEXT_OLDEST` and `WIRE`.
+const _: () = assert!(UNMARKED_WIRE == 22 && UNMARKED_WIRE <= WIRE);
+const _: () = assert!(OLDEST <= NEXT_OLDEST && NEXT_OLDEST <= WIRE);
 
 /// The marker's value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +130,61 @@ impl PeerWire {
     pub(crate) fn is_compatible(&self) -> bool {
         self.wire >= OLDEST && WIRE >= self.oldest
     }
+
+    /// The `velo_wire_peers` label: the wire, `none` without a marker, or
+    /// `other` for a wire outside `OLDEST` to [`NEWEST_LABELED`].
+    pub(crate) fn label(&self) -> String {
+        if !self.marked {
+            "none".to_string()
+        } else if (OLDEST..=NEWEST_LABELED).contains(&self.wire) {
+            self.wire.to_string()
+        } else {
+            "other".to_string()
+        }
+    }
+
+    /// What to tell an operator about a peer the first time this node
+    /// registers it.
+    pub(crate) fn notice(&self) -> Option<Notice> {
+        if !self.marked {
+            Some(Notice::Unmarked)
+        } else if self.wire < NEXT_OLDEST {
+            Some(Notice::NextReleaseRefuses)
+        } else {
+            None
+        }
+    }
+
+    /// Log [`notice`](Self::notice), if there is one.
+    pub(crate) fn warn_on_first_sight(&self, peer: InstanceId) {
+        match self.notice() {
+            Some(Notice::Unmarked) => tracing::warn!(
+                %peer,
+                "peer has no velo wire marker: it runs velo 0.22 or older. Please consider \
+                 upgrading to 0.23 where wire format and back compatibility check will begin"
+            ),
+            Some(Notice::NextReleaseRefuses) => tracing::warn!(
+                %peer,
+                wire = self.wire,
+                "peer runs velo wire {} (velo 0.{}); velo 0.{} will refuse it. Please \
+                 consider upgrading it to velo 0.{} or later",
+                self.wire,
+                self.wire,
+                WIRE + 1,
+                NEXT_OLDEST
+            ),
+            None => {}
+        }
+    }
+}
+
+/// Why a newly registered peer is worth a warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Notice {
+    /// The peer has no marker: velo 0.22 or older.
+    Unmarked,
+    /// The peer's wire is below [`NEXT_OLDEST`].
+    NextReleaseRefuses,
 }
 
 #[cfg(test)]
@@ -163,6 +229,42 @@ mod tests {
         for (peer, expected, what) in cases {
             assert_eq!(peer.is_compatible(), expected, "{what}: {peer:?}");
         }
+    }
+
+    #[test]
+    fn a_peer_is_noticed_without_a_marker_or_below_next_oldest() {
+        let peer = |wire, oldest| PeerWire {
+            wire,
+            oldest,
+            marked: true,
+        };
+        assert_eq!(PeerWire::UNMARKED.notice(), Some(Notice::Unmarked));
+        assert_eq!(PeerWire::UNMARKED.label(), "none");
+        assert_eq!(peer(22, 21).notice(), Some(Notice::NextReleaseRefuses));
+        assert_eq!(peer(23, 22).notice(), None);
+        assert_eq!(peer(24, 23).notice(), None);
+        assert_eq!(peer(24, 23).label(), "24");
+    }
+
+    /// A later line keeps its own label, so a node can tell apart the lines
+    /// it meets. The peer picks its wire, so the range ends: past
+    /// `NEWEST_LABELED` a wire reads `other`, or one peer could add a series
+    /// for every value it sends.
+    #[test]
+    fn the_wire_label_names_later_lines_up_to_a_bound() {
+        let peer = |wire| PeerWire {
+            wire,
+            oldest: OLDEST,
+            marked: true,
+        };
+        assert_eq!(PeerWire::UNMARKED.label(), "none");
+        assert_eq!(peer(22).label(), "22");
+        assert_eq!(peer(23).label(), "23");
+        assert_eq!(peer(24).label(), "24");
+        assert_eq!(peer(25).label(), "25");
+        assert_eq!(peer(55).label(), "55");
+        assert_eq!(peer(56).label(), "other");
+        assert_eq!(peer(u32::MAX).label(), "other");
     }
 
     fn address(entries: &[(&str, &[u8])]) -> WorkerAddress {
