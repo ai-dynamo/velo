@@ -27,7 +27,8 @@ fn make_test_peer_info() -> PeerInfo {
     let map: HashMap<String, Vec<u8>> = [("nats".to_string(), subject.into_bytes())]
         .into_iter()
         .collect();
-    let encoded = rmp_serde::to_vec(&map).unwrap();
+    #[allow(clippy::disallowed_methods)]
+    let encoded = rmp_serde::to_vec_named(&map).unwrap();
     let address = WorkerAddress::from_encoded(encoded);
     PeerInfo::new(instance_id, address)
 }

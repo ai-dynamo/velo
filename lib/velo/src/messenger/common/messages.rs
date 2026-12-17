@@ -197,8 +197,8 @@ pub(crate) fn encode_active_message(
             }
         }
 
-        // Serialize headers to MessagePack
-        let msgpack_bytes = rmp_serde::to_vec(headers)?;
+        // Serialize headers to MessagePack map
+        let msgpack_bytes = crate::wire::encode_msgpack(headers)?;
 
         // Validate total size (16KB max)
         if msgpack_bytes.len() > MAX_HEADERS_LEN {
@@ -292,7 +292,7 @@ fn msgpack_str_len(len: usize) -> usize {
 /// The three terms mirror the encoder exactly:
 ///
 /// ```text
-/// FIXED_HEADER_SIZE (22) + handler_name.len() + rmp_serde::to_vec(headers).len()
+/// FIXED_HEADER_SIZE (22) + handler_name.len() + wire::encode_msgpack(headers).len()
 /// ```
 ///
 /// The MessagePack term is derived from `rmp`'s marker widths rather than

@@ -64,7 +64,7 @@ pub(crate) struct UcxEndpoint {
 
 impl UcxEndpoint {
     pub fn encode(&self) -> anyhow::Result<Vec<u8>> {
-        Ok(rmp_serde::to_vec(self)?)
+        Ok(crate::wire::encode_msgpack(self)?)
     }
 
     pub fn decode(bytes: &[u8]) -> anyhow::Result<Self> {

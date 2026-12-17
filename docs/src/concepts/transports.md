@@ -39,6 +39,16 @@ let transports: Vec<TransportKey> = address
     .collect();
 ```
 
+### Wire compatibility rules
+
+Each wire type stays in the module that uses it, and `lib/velo/src/wire/tests.rs` lists every one. The hub's HTTP types are in `lib/velo-hub-ext/`. Five rules keep a node readable by the release before it and the release after it:
+
+- **Named maps through one helper.** MessagePack writes go through `crate::wire::encode_msgpack` (`rmp_serde::to_vec_named`). `lib/velo/clippy.toml` disallows direct `rmp_serde::to_vec`, `to_vec_named`, `encode::write*` and `Serializer::new` calls outside tests. Work-queue items (`serialize` in `queue/sender.rs`) keep the positional encoding, because the application owns the type. In velo 0.23 the `streaming` module is exempt and keeps the writes of velo 0.22.1: stream items, and the address entries of the TCP and gRPC stream transports, stay positional.
+- **Ignore unknown keys.** Wire structs do not use `#[serde(deny_unknown_fields)]`, so an older node ignores a field that a newer release adds.
+- **Default to the earlier behavior.** A field added to a wire struct carries `#[serde(default)]`, and its default means what the protocol did before the field existed. `StreamOpenTicket`'s core fields are the exception: a missing one means a corrupt envelope.
+- **Send a new enum variant only to a peer that supports it.** Serde enums refuse unknown variants, so a new variant goes only to a peer that advertised it, for example in the `velo.wire` `caps` or in a request offer.
+- **List every wire type in `wire::tests`.** The tests check that each type encodes as a map or an object, ignores unknown keys, and decodes the smallest payload a velo 0.22.1 node sends. The stream handles and a lane-0 ticket are checked against bytes recorded from velo 0.22.1.
+
 ## The transport contract
 
 Every transport implements the `Transport` trait from `velo-ext`. The runtime relies on these rules:

@@ -39,6 +39,12 @@ impl InterfaceEndpoint {
             .ok()
             .map(|ip| SocketAddr::new(ip, self.port))
     }
+
+    /// Encode a list of endpoints as an array of named MessagePack maps. A
+    /// velo 0.22.1 reader decodes named entries as well as positional ones.
+    pub(crate) fn encode_list(endpoints: &[Self]) -> Result<Vec<u8>> {
+        crate::wire::encode_msgpack(endpoints).context("Failed to encode interface endpoints")
+    }
 }
 
 /// User-specified interface selection policy.

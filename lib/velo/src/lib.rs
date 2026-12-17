@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 //! # Velo
 //!
 //! Active messaging runtime for Velo distributed systems. Wraps [`Messenger`]
@@ -25,8 +27,12 @@ pub mod observability;
 #[cfg(feature = "services")]
 pub mod queue;
 pub mod rendezvous;
+// Streaming keeps the writers of velo 0.22.1 in this release, so the stream code
+// does not change. See "Wire compatibility rules" in docs/src/concepts/transports.md.
+#[allow(clippy::disallowed_methods)]
 pub mod streaming;
 pub mod transports;
+pub(crate) mod wire;
 
 #[cfg(feature = "simulation")]
 pub mod simulation;
