@@ -28,11 +28,12 @@
 //!
 //! # Falling back is a routing decision, never an error
 //!
-//! Four things can go wrong once the owner has answered with a descriptor: it
-//! does not decode, it names a backend this consumer does not have, no
-//! registered destination can be had, or the GET itself fails. All four detach
-//! the lease, re-acquire with no offer, and pull chunks — which always works,
-//! because a pinned slot serves the chunked path too.
+//! Five things can go wrong once the owner has answered with a descriptor: the
+//! RDMA path is off on this reader, the descriptor does not decode, it names a
+//! backend this consumer does not have, no registered destination can be had,
+//! or the GET itself fails. All five detach the lease, re-acquire with no
+//! offer, and pull chunks — which always works, because a pinned slot serves
+//! the chunked path too.
 //!
 //! **Exactly one attempt.** The re-acquire carries no offer, so an owner that
 //! answers it with another descriptor is broken; that is an error rather than a
