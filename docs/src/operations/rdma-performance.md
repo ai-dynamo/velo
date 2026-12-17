@@ -2,7 +2,7 @@
 
 This chapter records measured numbers for the rendezvous RDMA path, with the setup behind each number. For how the path works, see [Rendezvous and RDMA](../concepts/rendezvous.md). For the setup procedure, see [Run rendezvous over RDMA](../guides/ucx-rdma.md).
 
-> **The rendezvous runs here had the RDMA path on.** In velo 0.23 the path is off, so the same runs take the chunked path. To reproduce an RDMA number, use a release with the path on, such as velo 0.22. See [No rendezvous RDMA in velo 0.23](../appendix/limitations.md#no-rendezvous-rdma-in-velo-023).
+> **The rendezvous runs here had the RDMA path on.** In velo 0.23 the path is off, so the same runs take the chunked path. To reproduce an RDMA number, use a release with the path on. See [No rendezvous RDMA in velo 0.23](../appendix/limitations.md#no-rendezvous-rdma-in-velo-023).
 
 > **Every two-node number here is an unaccelerated floor.** The runs used `rc_verbs` on a plain verbs memory domain. At the time, velo's vendored UCX opened no mlx5 memory domain (see [RDMA design](../development/rdma-design.md#the-mlx5-link-order-defect)). They are lower bounds on what the hardware does, not measurements of it. No run has used the accelerated `rc_mlx5` lane yet. Re-derive `rdma_min_bytes` on that lane before you trust the 64 KiB default.
 
@@ -140,7 +140,7 @@ The spin-then-park loop of the UCX progress thread (`UcxConfig::spin_us`, 20 µs
 
 ## How the sweep works
 
-The warm-pair table came from a measurement harness, `rv_sweep`. It is not a shipped example. It compiles against the current API as an example with `required-features = ["ucx"]`, using only dependencies that `examples/Cargo.toml` already has. This section describes it so that it can be rebuilt. The sweep, its arms, and the steps in **Run it** need a release with the RDMA path on, such as velo 0.22.
+The warm-pair table came from a measurement harness, `rv_sweep`. It is not a shipped example. It compiles against the current API as an example with `required-features = ["ucx"]`, using only dependencies that `examples/Cargo.toml` already has. This section describes it so that it can be rebuilt. The sweep, its arms, and the steps in **Run it** need a release with the RDMA path on.
 
 **Shape.** It has the same two-process shape as `rendezvous_rdma_two_proc`. Each role builds a `Velo` with a TCP transport, a UCX transport added through `add_ucx_transport`, a Prometheus registry, and `RdmaConfig { rendezvous: RdmaRendezvousConfig { rdma_min_bytes, .. }, .. }`.
 
