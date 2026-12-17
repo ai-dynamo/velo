@@ -37,8 +37,9 @@ that test asserts.
 `StreamError::SenderDropped`, though its producer did nothing wrong. The
 consumer's node closes the stream as a protocol error and counts it in
 `velo_streaming_mux_hold_overflow_total`. If the stream's terminal already
-waits in the consumer's hold, the consumer gets nothing and waits for ever.
-The heartbeat watchdog does not end that stream.
+waits in the consumer's hold, the consumer receives no more items, no terminal
+and no error, and waits for ever. The heartbeat watchdog does not end that
+stream.
 
 **When.** A stream item over the eager budget (256 KiB by default) is staged,
 and its fetch is slow. The items behind it that arrive first add up to more
@@ -58,9 +59,9 @@ stream's terminal already waits in the hold.
 **Workaround.** Raise `slot_byte_budget` and `peer_byte_budget` in the
 consumer's `MuxConfig`. Only the consumer's settings decide the overflow. The
 sender adopts the consumer's `slot_byte_budget`, so more bytes can queue per
-stream on both nodes. The budgets also decide when the consumer stops
-granting credit, so they change backpressure on every stream. Or keep stream
-items under the eager budget.
+stream on both nodes. The slot budget also decides when the consumer stops
+granting credit, so raising it changes backpressure on every stream. Or keep
+stream items under the eager budget.
 
 **Lifted by.** Not scheduled. The tests
 `staged_items_over_the_byte_budget_behind_a_stalled_item_end_the_stream` and
