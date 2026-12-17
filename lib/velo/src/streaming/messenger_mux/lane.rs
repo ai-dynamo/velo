@@ -60,7 +60,8 @@ pub(crate) fn mux_lanes(transport: NonZeroU16) -> NonZeroU16 {
 
 /// Whether `name` is one of the mux's batch handlers.
 ///
-/// Read when a handler's metrics are bound, not per batch.
+/// Read when a handler's metrics are bound and for each payload this node
+/// fetches, not per batch.
 pub(crate) fn is_batch_handler(name: &str) -> bool {
     STREAM_BATCH_HANDLERS.contains(&name)
 }

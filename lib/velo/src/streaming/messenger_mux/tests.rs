@@ -211,7 +211,8 @@ async fn a_stale_payload_refusal_spares_a_stream_in_a_new_epoch() {
     let first = bind_slot(&mux, 7, 11).await;
     let mut open = BatchEncoder::new(1, 0, key.lane);
     open.push_open_slot(id, 0, 7, 11).expect("first open");
-    mux.core.deliver_batch(key, &open.finish().freeze());
+    mux.core
+        .deliver_batch(key, &open.finish().freeze(), Arrival::Lane);
     assert_eq!(mux.core.ingress.live_slot_ids(key), vec![id]);
 
     // The resolver retains these headers while it waits for the first item's owner.
@@ -228,7 +229,8 @@ async fn a_stale_payload_refusal_spares_a_stream_in_a_new_epoch() {
     let mut open = BatchEncoder::new(2, 0, key.lane);
     open.push_open_slot(id, 0, 7, 12).expect("replacement open");
     open.push_data(id, 1, &item(7)).expect("replacement item");
-    mux.core.deliver_batch(key, &open.finish().freeze());
+    mux.core
+        .deliver_batch(key, &open.finish().freeze(), Arrival::Lane);
     assert!(first.is_disconnected(), "the first epoch has ended");
     assert_eq!(replacement.recv().await, item(7));
 
@@ -256,7 +258,8 @@ async fn a_refusal_after_cancel_spares_a_reused_id_in_the_same_epoch() {
     let first = bind_slot(mux, 7, 11).await;
     let mut open = BatchEncoder::new(1, 0, key.lane);
     open.push_open_slot(id, 0, 7, 11).expect("first open");
-    mux.core.deliver_batch(key, &open.finish().freeze());
+    mux.core
+        .deliver_batch(key, &open.finish().freeze(), Arrival::Lane);
     let headers = singleton_headers(1, id, 11);
     let refused = RefusedPayload {
         sender: key.peer,
@@ -286,7 +289,8 @@ async fn a_refusal_after_cancel_spares_a_reused_id_in_the_same_epoch() {
         batch
             .push_close_slot(next_id, 2, CloseReason::TerminalSent)
             .expect("close");
-        mux.core.deliver_batch(key, &batch.finish().freeze());
+        mux.core
+            .deliver_batch(key, &batch.finish().freeze(), Arrival::Lane);
         assert_eq!(consumer.recv().await, *cached_finalized());
         assert!(consumer.is_disconnected());
     }
@@ -296,7 +300,8 @@ async fn a_refusal_after_cancel_spares_a_reused_id_in_the_same_epoch() {
     open.push_open_slot(id, 0, 7, 267)
         .expect("replacement open");
     open.push_data(id, 1, &item(7)).expect("replacement item");
-    mux.core.deliver_batch(key, &open.finish().freeze());
+    mux.core
+        .deliver_batch(key, &open.finish().freeze(), Arrival::Lane);
     assert_eq!(replacement.recv().await, item(7));
 
     mux.core.refuse_singleton(key, &refused);
@@ -334,7 +339,9 @@ async fn a_payload_refusal_ends_an_anchor_with_a_terminal_in_the_hold() {
     batch
         .push_close_slot(id, 4, CloseReason::TerminalSent)
         .expect("close");
-    node.mux.core.deliver_batch(key, &batch.finish().freeze());
+    node.mux
+        .core
+        .deliver_batch(key, &batch.finish().freeze(), Arrival::Lane);
     let first = tokio::time::timeout(Duration::from_secs(1), anchor.next())
         .await
         .expect("first item arrives");
@@ -388,7 +395,7 @@ async fn a_payload_refusal_ends_a_stream_whose_open_is_queued() {
     let handler = Handler::am_handler_async(key.lane.handler_name(), move |ctx: Context| {
         let core = Arc::clone(&core);
         async move {
-            core.deliver_batch(key, &ctx.payload);
+            core.deliver_batch(key, &ctx.payload, Arrival::Lane);
             Ok(())
         }
     })

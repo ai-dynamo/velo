@@ -124,7 +124,7 @@ use futures::future::BoxFuture;
 use velo_ext::{TransportKey, WorkerAddress, WorkerId};
 
 use self::flow_control::NegotiatedLimits;
-use self::ingress::IngressRegistry;
+use self::ingress::{Arrival, IngressRegistry};
 use self::lane_choice::LaneLoad;
 use self::peer_batcher::{BatcherHandle, BatcherMap, OpenRejected, OpenSlotRequest};
 use crate::messenger::large_payload::RefusedPayload;
@@ -433,7 +433,13 @@ impl MessengerMuxTransport {
                         // The lane is the handler's, never the header's: the
                         // header only confirms it (see `handle_batch`).
                         let key = PeerLane::new(ctx.sender_worker_id(), lane);
-                        core.deliver_batch(key, &ctx.payload);
+                        let arrival =
+                            if crate::messenger::large_payload::was_fetched(ctx.headers.as_ref()) {
+                                Arrival::Fetched
+                            } else {
+                                Arrival::Lane
+                            };
+                        core.deliver_batch(key, &ctx.payload, arrival);
                     }
                     Ok(())
                 }
@@ -473,7 +479,7 @@ impl MuxCore {
     /// lane it arrived on. Replies name the peer's slots on that lane, and
     /// grants, closes and stops name this side's slots, whose ids are unique
     /// only within that lane's batcher.
-    fn deliver_batch(&self, key: PeerLane, payload: &bytes::Bytes) {
+    fn deliver_batch(&self, key: PeerLane, payload: &bytes::Bytes, arrival: Arrival) {
         if self.tasks.is_stopped() {
             return;
         }
@@ -483,6 +489,7 @@ impl MuxCore {
             self.metrics.as_ref(),
             key,
             payload,
+            arrival,
         );
 
         if let Some(metrics) = &self.metrics {

@@ -160,21 +160,47 @@ pub(crate) struct Staging {
     pub(crate) budget: Option<String>,
 }
 
-/// Take the staging headers out of an inbound message's `headers`.
+/// Take the staging headers out of an inbound message's `headers`, and a
+/// [`FETCHED_HEADER_KEY`] that came over the wire.
 ///
-/// `None` for a message without a handle, whose headers are left as they
-/// are: a budget without a handle means nothing. A staged message whose
-/// headers are left empty gets `None`, as an eager message without headers
-/// has. One map lookup for a message that was not staged, as a read of the
-/// handle would cost.
+/// `None` for a message without a handle, whose other headers are left as
+/// they are: a budget without a handle means nothing. Headers left empty
+/// become `None`, as an eager message without headers has. Two map lookups
+/// for a message that was not staged.
 pub(crate) fn take_staging(headers: &mut Option<HashMap<String, String>>) -> Option<Staging> {
     let map = headers.as_mut()?;
-    let handle = map.remove(RV_HEADER_KEY)?;
+    let marked = map.remove(FETCHED_HEADER_KEY).is_some();
+    let Some(handle) = map.remove(RV_HEADER_KEY) else {
+        if marked && map.is_empty() {
+            *headers = None;
+        }
+        return None;
+    };
     let budget = map.remove(RV_BUDGET_HEADER_KEY);
     if map.is_empty() {
         *headers = None;
     }
     Some(Staging { handle, budget })
+}
+
+/// Header key that marks a message this node fetched before dispatch.
+///
+/// The mux's batch handlers read it: a fetched batch reaches them outside its
+/// lane's order, so its records can arrive ahead of their sequence. Only this
+/// node writes it ([`mark_fetched`]), and only for those handlers.
+/// [`take_staging`] removes a copy that came over the wire.
+pub(crate) const FETCHED_HEADER_KEY: &str = "_rv_fetched";
+
+/// Mark a message this node fetched (see [`FETCHED_HEADER_KEY`]).
+pub(crate) fn mark_fetched(headers: &mut Option<HashMap<String, String>>) {
+    headers
+        .get_or_insert_with(HashMap::new)
+        .insert(FETCHED_HEADER_KEY.to_string(), String::new());
+}
+
+/// Whether this node fetched the message these headers came with.
+pub(crate) fn was_fetched(headers: Option<&HashMap<String, String>>) -> bool {
+    headers.is_some_and(|map| map.contains_key(FETCHED_HEADER_KEY))
 }
 
 /// How long a receiver may fetch one staged payload, and whose bound it is.
@@ -318,6 +344,34 @@ mod tests {
             headers, None,
             "left empty, as an eager message without headers"
         );
+    }
+
+    /// The fetch mark is this node's own. A copy that came over the wire is
+    /// taken out with the staging headers, so a handler never reads one on a
+    /// message this node did not fetch.
+    #[test]
+    fn take_staging_drops_a_fetch_mark_that_came_over_the_wire() {
+        let mut headers = Some(map(&[(FETCHED_HEADER_KEY, ""), ("trace", "t")]));
+        assert_eq!(take_staging(&mut headers), None);
+        assert_eq!(headers, Some(map(&[("trace", "t")])));
+
+        let mut headers = Some(map(&[(FETCHED_HEADER_KEY, "")]));
+        assert_eq!(take_staging(&mut headers), None);
+        assert_eq!(headers, None, "left empty, as a message without headers");
+
+        let mut headers = Some(map(&[(RV_HEADER_KEY, "42"), (FETCHED_HEADER_KEY, "")]));
+        assert_eq!(
+            take_staging(&mut headers),
+            Some(Staging {
+                handle: "42".into(),
+                budget: None,
+            })
+        );
+        assert_eq!(headers, None);
+        assert!(!was_fetched(headers.as_ref()));
+
+        mark_fetched(&mut headers);
+        assert!(was_fetched(headers.as_ref()));
     }
 
     /// The sender writes its own handle, and its own budget or none: a handle

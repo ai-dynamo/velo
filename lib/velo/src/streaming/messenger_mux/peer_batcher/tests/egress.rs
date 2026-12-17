@@ -969,7 +969,9 @@ async fn a_synchronously_admitted_rendezvous_record_still_fences_its_slot() {
 async fn a_slot_reused_behind_a_rendezvous_record_opens_on_the_receiver() {
     use crate::streaming::messenger_mux::LaneIndex;
     use crate::streaming::messenger_mux::flow_control::slot_buffer_depth;
-    use crate::streaming::messenger_mux::ingress::{DrainSignal, IngressRegistry, handle_batch};
+    use crate::streaming::messenger_mux::ingress::{
+        Arrival, DrainSignal, IngressRegistry, handle_batch,
+    };
     use crate::streaming::messenger_mux::lane_choice::LaneReservation;
 
     let cap = 256;
@@ -996,7 +998,9 @@ async fn a_slot_reused_behind_a_rendezvous_record_opens_on_the_receiver() {
     };
     let old_rx = bind(1);
     let new_rx = bind(2);
-    let apply = |batch: &OwnedBatch| handle_batch(&ingress, &config, None, from, &batch.payload);
+    let apply = |batch: &OwnedBatch| {
+        handle_batch(&ingress, &config, None, from, &batch.payload, Arrival::Lane)
+    };
 
     let (old_inlet, old_open) = harness
         .open_credited_batch(1, 1, config.initial_credit)
@@ -1058,7 +1062,9 @@ async fn a_slot_reused_behind_a_rendezvous_record_opens_on_the_receiver() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delayed_payload_refusal_reply_spares_a_reused_slot() {
     use crate::streaming::messenger_mux::flow_control::slot_buffer_depth;
-    use crate::streaming::messenger_mux::ingress::{DrainSignal, IngressRegistry, handle_batch};
+    use crate::streaming::messenger_mux::ingress::{
+        Arrival, DrainSignal, IngressRegistry, handle_batch,
+    };
     use crate::streaming::messenger_mux::lane_choice::LaneReservation;
     use crate::streaming::messenger_mux::{LaneIndex, SingletonRecord};
 
@@ -1080,7 +1086,9 @@ async fn a_delayed_payload_refusal_reply_spares_a_reused_slot() {
         );
         rx
     };
-    let apply = |batch: &OwnedBatch| handle_batch(&ingress, &config, None, from, &batch.payload);
+    let apply = |batch: &OwnedBatch| {
+        handle_batch(&ingress, &config, None, from, &batch.payload, Arrival::Lane)
+    };
     let old_rx = bind(1);
     let (old_inlet, old_open) = harness
         .open_credited_batch(1, 1, config.initial_credit)

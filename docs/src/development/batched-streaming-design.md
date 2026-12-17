@@ -109,7 +109,7 @@ Dense slot reuse without a generation delivers a stale record to the stream that
 
 ### The byte side throttles grants and does not refuse records
 
-When frame credit and the byte cap disagree, the receiver withholds the next grant. Refusing a record whose frame credit was already granted breaks a stream for a peer that obeyed every rule. The ingress hold is the one exception, because the alternative is unbounded growth behind a gap that can stay open.
+When frame credit and the byte cap disagree, the receiver withholds the next grant. Refusing a record whose frame credit was already granted breaks a stream for a peer that obeyed every rule. The ingress hold is the one exception, because the alternative is unbounded growth behind a gap that can stay open. It refuses only a record that came on the lane. A record that this node fetched waits on credit alone. Charging it in full was rejected: fetches finish in any order, so three 512 KiB items behind a stalled fetch went over the 1 MiB slot budget, and the hold closed a stream that its sender built by every rule.
 
 ### Drain every inlet up to the byte budget, and do not split control from data
 

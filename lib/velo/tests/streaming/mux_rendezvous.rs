@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use prometheus::Registry;
-use staged_fetch::{Stall, stall_fetches};
+use staged_fetch::{Stall, serve_fetches, stall_fetches};
 use velo::observability::VeloMetrics;
 use velo::observability::test_helpers::MetricSnapshot;
 use velo::streaming::{MuxConfig, StreamAnchor, StreamAnchorHandle, StreamFrame};
@@ -219,4 +219,157 @@ async fn the_receivers_fetch_bound_does_not_drop_a_stream_item() {
         Ok(None),
         "the stream did not end cleanly"
     );
+}
+
+/// Send items of `sizes` on one stream, the first stalled at its fetch, and
+/// return what the consumer read: each item as `describe` gives it, then
+/// `None` at the end. Panics unless the later items and the terminal all
+/// waited in the consumer's hold.
+///
+/// Each staged item is fetched in a task of its own. With the first one
+/// stalled, the later ones arrive first and wait in the consumer's hold.
+async fn read_behind_a_stalled_item(sizes: &[usize]) -> Vec<Result<Option<(usize, u8)>, String>> {
+    let consumer = node(Velo::builder()).await;
+    let producer = node(Velo::builder()).await;
+    introduce(&producer, &consumer).await;
+    let stall = Stall::new();
+    stall_fetches(&producer.velo, &stall);
+
+    let mut anchor = consumer.velo.create_anchor::<Vec<u8>>();
+    let tx = producer
+        .velo
+        .attach_anchor::<Vec<u8>>(transfer(anchor.handle()))
+        .await
+        .expect("attach");
+    tx.send(vec![0; sizes[0]])
+        .await
+        .expect("send the first item");
+    tokio::time::timeout(PATIENCE, stall.entered.notified())
+        .await
+        .expect("the consumer began to fetch the first item");
+    serve_fetches(&producer.velo);
+    for (index, &size) in sizes.iter().enumerate().skip(1) {
+        // A send fails once the stream is closed; the reads below show why.
+        let _ = tx.send(vec![index as u8; size]).await;
+    }
+    let _ = tx.finalize();
+    let held = tokio::time::timeout(PATIENCE, async {
+        while consumer.held_records() < sizes.len() as f64 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    stall.gate.add_permits(1);
+
+    let mut read = Vec::new();
+    for _ in 0..=sizes.len() {
+        let next = next(&mut anchor)
+            .await
+            .and_then(|item| item.map(describe).transpose());
+        let end = !matches!(next, Ok(Some(_)));
+        read.push(next);
+        if end {
+            break;
+        }
+    }
+    // Without this, the items could reach the consumer in order after the
+    // gate opens, and the test would not exercise the hold.
+    assert!(
+        held.is_ok(),
+        "the later items and the terminal did not all wait in the hold; read {read:?}"
+    );
+    read
+}
+
+/// An item as `(length, fill byte)`. The producer fills item `i` with `i`.
+fn describe(item: Vec<u8>) -> Result<(usize, u8), String> {
+    let fill = item.first().copied().unwrap_or_default();
+    if item.iter().all(|&byte| byte == fill) {
+        Ok((item.len(), fill))
+    } else {
+        Err(format!("an item of {} bytes mixes fill bytes", item.len()))
+    }
+}
+
+/// What `read_behind_a_stalled_item` returns when every item delivers in order.
+fn in_order(sizes: &[usize]) -> Vec<Result<Option<(usize, u8)>, String>> {
+    let mut expected: Vec<_> = sizes
+        .iter()
+        .enumerate()
+        .map(|(index, &size)| Ok(Some((size, index as u8))))
+        .collect();
+    expected.push(Ok(None));
+    expected
+}
+
+/// Staged items that overtake a stalled staged item of their stream deliver.
+///
+/// The hold counts each waiting item at its full size against the stream's
+/// byte budget (1 MiB by default), and closes the stream as a protocol error
+/// when the items do not fit. Here three 512 KiB items wait. The producer
+/// sent nothing wrong: they are well inside its credit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staged_items_that_overtake_a_stalled_one_deliver() {
+    let sizes = [STAGED; 4];
+    assert_eq!(read_behind_a_stalled_item(&sizes).await, in_order(&sizes));
+}
+
+/// A staged item larger than the stream's byte budget delivers when it
+/// overtakes a stalled staged item. One such item does not fit the hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_item_over_the_byte_budget_that_overtakes_delivers() {
+    let sizes = [STAGED, 2 * 1024 * 1024];
+    assert_eq!(read_behind_a_stalled_item(&sizes).await, in_order(&sizes));
+}
+
+/// Items that come on the lane still count against the stream's byte budget
+/// (1 MiB by default) while they wait behind a staged item. Past it, the
+/// stream ends with `SenderDropped`; the consumer does not wait for ever.
+/// `docs/src/appendix/limitations.md` lists this limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inline_items_over_the_byte_budget_behind_a_stalled_item_end_the_stream() {
+    /// Under the staging threshold, so each item comes on the lane.
+    const INLINE: usize = 192 * 1024;
+    let consumer = node(Velo::builder()).await;
+    let producer = node(Velo::builder()).await;
+    introduce(&producer, &consumer).await;
+    let stall = Stall::new();
+    stall_fetches(&producer.velo, &stall);
+
+    let mut anchor = consumer.velo.create_anchor::<Vec<u8>>();
+    let tx = producer
+        .velo
+        .attach_anchor::<Vec<u8>>(transfer(anchor.handle()))
+        .await
+        .expect("attach");
+    tx.send(vec![0; STAGED])
+        .await
+        .expect("send the staged item");
+    tokio::time::timeout(PATIENCE, stall.entered.notified())
+        .await
+        .expect("the consumer began to fetch the staged item");
+    // Six of them are over the budget. A send fails once the stream is closed.
+    for _ in 0..6 {
+        let _ = tx.send(vec![0; INLINE]).await;
+    }
+
+    let read = next(&mut anchor).await;
+    stall.gate.add_permits(1);
+    assert!(
+        matches!(&read, Err(error) if error.contains("SenderDropped")),
+        "{read:?}"
+    );
+    let overflows = MetricSnapshot::from_registry(&consumer.registry)
+        .counter("velo_streaming_mux_hold_overflow_total", &[]);
+    assert_eq!(overflows, 1.0, "the stream ended on the byte budget");
+}
+
+/// As `staged_items_that_overtake_a_stalled_one_deliver`, with items under
+/// the staging threshold between the staged ones. Those come on the lane and
+/// count against the stream's byte budget: 200 KiB of them fit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staged_and_inline_items_that_overtake_a_stalled_one_deliver() {
+    const INLINE: usize = 100 * 1024;
+    let sizes = [STAGED, INLINE, STAGED, INLINE, STAGED];
+    assert_eq!(read_behind_a_stalled_item(&sizes).await, in_order(&sizes));
 }

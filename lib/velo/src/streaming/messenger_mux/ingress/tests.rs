@@ -234,7 +234,7 @@ fn open(registry: &IngressRegistry, config: &MuxConfig, id: SlotId, epoch: u64) 
     let payload = batch(epoch, 0, |encoder| {
         encoder.push_open_slot(id, 0, ANCHOR, SESSION).unwrap();
     });
-    handle_batch(registry, config, None, peer(), &payload)
+    handle_batch(registry, config, None, peer(), &payload, Arrival::Lane)
 }
 
 /// Take everything the consumer can see, without counting it on a drain
@@ -280,7 +280,7 @@ fn open_slot_for_an_unregistered_anchor_rejects_that_slot_only() {
         // A pair nobody bound.
         encoder.push_open_slot(id, 0, 999, 999).unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     assert_eq!(outcome.opened, 0);
     assert_eq!(
@@ -307,7 +307,7 @@ fn an_out_of_range_open_slot_is_rejected_without_touching_the_table() {
     let payload = batch(1, 0, |encoder| {
         encoder.push_open_slot(id, 0, ANCHOR, SESSION).unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     assert_eq!(outcome.opened, 0);
     assert_eq!(
@@ -367,7 +367,7 @@ fn a_colliding_open_slot_is_rejected_and_the_incumbent_survives() {
     let payload = batch(1, 1, |encoder| {
         encoder.push_data(incumbent, 2, &item(2)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     let held_bytes = registry.peer_bytes_used(peer().peer);
     assert!(
         held_bytes > 0,
@@ -381,7 +381,7 @@ fn a_colliding_open_slot_is_rejected_and_the_incumbent_survives() {
             .push_open_slot(collider, 0, ANCHOR, SESSION + 1)
             .unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     assert_eq!(outcome.opened, 0);
     assert_eq!(outcome.closed, 0, "the incumbent must not be retired");
@@ -412,7 +412,7 @@ fn a_colliding_open_slot_is_rejected_and_the_incumbent_survives() {
     let payload = batch(1, 3, |encoder| {
         encoder.push_data(incumbent, 1, &item(1)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(drain(&incumbent_rx), vec![item(1), item(2)]);
 
     // The rejected open did not consume the bind it named, so the opener that
@@ -423,12 +423,12 @@ fn a_colliding_open_slot_is_rejected_and_the_incumbent_survives() {
             .push_open_slot(rightful, 0, ANCHOR, SESSION + 1)
             .unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(outcome.opened, 1);
     let payload = batch(1, 5, |encoder| {
         encoder.push_data(rightful, 1, &item(9)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(drain(&rival_rx), vec![item(9)]);
 }
 
@@ -472,14 +472,14 @@ fn a_duplicate_open_retires_the_incumbent_through_the_ordinary_close() {
     let payload = batch(1, 1, |encoder| {
         encoder.push_data(id, 2, &item(2)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert!(registry.peer_bytes_used(peer().peer) > 0);
 
     // The same slot id opens again, against a different bind.
     let payload = batch(1, 2, |encoder| {
         encoder.push_open_slot(id, 0, ANCHOR, SESSION + 1).unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     assert_eq!(outcome.opened, 1);
     assert_eq!(
@@ -501,7 +501,7 @@ fn a_duplicate_open_retires_the_incumbent_through_the_ordinary_close() {
     let payload = batch(1, 3, |encoder| {
         encoder.push_data(id, 1, &item(9)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(drain(&second_rx), vec![item(9)]);
     assert_eq!(registry.live_slots(peer()), 1);
 }
@@ -533,7 +533,7 @@ fn a_same_id_duplicate_with_no_bind_is_rejected_without_disturbing_the_incumbent
     let payload = batch(1, 1, |encoder| {
         encoder.push_open_slot(id, 0, 999, 999).unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     assert_eq!(outcome.opened, 0);
     assert_eq!(outcome.closed, 0, "the incumbent must not be retired");
@@ -557,7 +557,7 @@ fn a_same_id_duplicate_with_no_bind_is_rejected_without_disturbing_the_incumbent
     let payload = batch(1, 2, |encoder| {
         encoder.push_data(id, 1, &item(1)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(consumer.pump(), vec![item(1)]);
 }
 
@@ -568,7 +568,7 @@ fn records_for_a_slot_that_never_opened_are_dropped() {
     let payload = batch(1, 0, |encoder| {
         encoder.push_data(slot(5, 0), 0, &item(1)).unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     assert!(outcome.replies.is_empty());
     assert!(consumer.pump().is_empty());
@@ -591,7 +591,7 @@ fn data_applies_in_frame_seq_order() {
                 .expect("push data");
         }
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     let frames = consumer.pump();
     assert_eq!(frames.len(), 4);
@@ -612,7 +612,7 @@ fn ahead_of_sequence_records_are_held_until_the_gap_closes() {
         encoder.push_data(id, 2, &item(2)).unwrap();
         encoder.push_data(id, 3, &item(3)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert!(
         consumer.pump().is_empty(),
         "nothing may be delivered while the gap is open"
@@ -621,7 +621,7 @@ fn ahead_of_sequence_records_are_held_until_the_gap_closes() {
     let payload = batch(1, 2, |encoder| {
         encoder.push_data(id, 1, &item(1)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     let frames = consumer.pump();
     assert_eq!(frames, vec![item(1), item(2), item(3)]);
@@ -651,7 +651,7 @@ fn records_held_behind_a_gap_do_not_keep_the_stream_alive() {
             encoder.push_data(id, seq, &item(seq as u8)).unwrap();
         }
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert!(
         consumer.pump().is_empty(),
         "the gap is open, so nothing is delivered"
@@ -678,7 +678,7 @@ fn a_window_delivered_in_order_parks_the_sender() {
             encoder.push_data(id, seq, &item(seq as u8)).unwrap();
         }
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert!(consumer.drain.arrivals() > 0);
     assert!(
         consumer.drain.sender_parked(),
@@ -696,7 +696,7 @@ fn records_behind_the_sequence_are_dropped_as_duplicates() {
         encoder.push_data(id, 1, &item(1)).unwrap();
         encoder.push_data(id, 1, &item(9)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     assert_eq!(consumer.pump(), vec![item(1)]);
     assert_eq!(registry.live_slots(peer()), 1, "a duplicate is not a fault");
@@ -733,7 +733,7 @@ fn hold_overflow_closes_that_slot_and_leaves_the_others_alone() {
         encoder.push_open_slot(a, 0, ANCHOR, SESSION).unwrap();
         encoder.push_open_slot(b, 0, ANCHOR, SESSION + 1).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(registry.live_slots(peer()), 2);
 
     // Slot A holds more than its `C` credits ahead of sequence: seq 1 never
@@ -744,7 +744,7 @@ fn hold_overflow_closes_that_slot_and_leaves_the_others_alone() {
         }
         encoder.push_data(b, 1, &item(42)).unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     assert_eq!(registry.live_slots(peer()), 1, "only slot A may close");
     assert!(
@@ -778,14 +778,28 @@ fn a_record_at_the_wrong_generation_is_dropped_and_metered() {
     let payload = batch(1, 0, |encoder| {
         encoder.push_open_slot(id, 0, ANCHOR, SESSION).unwrap();
     });
-    handle_batch(&registry, &config, Some(&mux_metrics), peer(), &payload);
+    handle_batch(
+        &registry,
+        &config,
+        Some(&mux_metrics),
+        peer(),
+        &payload,
+        Arrival::Lane,
+    );
 
     // The same index at the previous generation: a record still in flight for a
     // slot that has since been recycled.
     let payload = batch(1, 1, |encoder| {
         encoder.push_data(slot(0, 2), 1, &item(1)).unwrap();
     });
-    handle_batch(&registry, &config, Some(&mux_metrics), peer(), &payload);
+    handle_batch(
+        &registry,
+        &config,
+        Some(&mux_metrics),
+        peer(),
+        &payload,
+        Arrival::Lane,
+    );
 
     assert!(
         consumer.pump().is_empty(),
@@ -813,7 +827,14 @@ fn a_stale_epoch_batch_is_discarded_wholesale() {
         encoder.push_data(id, 1, &item(1)).unwrap();
         encoder.push_data(id, 2, &item(2)).unwrap();
     });
-    handle_batch(&registry, &config, Some(&mux_metrics), peer(), &payload);
+    handle_batch(
+        &registry,
+        &config,
+        Some(&mux_metrics),
+        peer(),
+        &payload,
+        Arrival::Lane,
+    );
 
     assert!(consumer.pump().is_empty());
     let snapshot =
@@ -837,14 +858,14 @@ fn a_newer_epoch_retires_the_old_slots_with_exactly_one_dropped() {
     let payload = batch(1, 1, |encoder| {
         encoder.push_data(id, 1, &item(1)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     // The sender reconnected. Its first batch under the new epoch is what tells
     // this side; nothing else can.
     let payload = batch(2, 0, |encoder| {
         encoder.push_data(slot(0, 0), 0, &item(2)).unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     assert_eq!(outcome.closed, 1);
     assert_eq!(
@@ -877,14 +898,28 @@ fn a_batch_arriving_after_its_successor_is_not_metered_as_a_gap() {
     let payload = batch(1, 0, |encoder| {
         encoder.push_open_slot(id, 0, ANCHOR, SESSION).unwrap();
     });
-    handle_batch(&registry, &config, Some(&mux_metrics), peer(), &payload);
+    handle_batch(
+        &registry,
+        &config,
+        Some(&mux_metrics),
+        peer(),
+        &payload,
+        Arrival::Lane,
+    );
 
     // Batch 2 lands before batch 1. As far as the meter can tell here, one
     // batch is missing, and that is the one count it may make for the pair.
     let payload = batch(1, 2, |encoder| {
         encoder.push_data(id, 2, &item(2)).unwrap();
     });
-    handle_batch(&registry, &config, Some(&mux_metrics), peer(), &payload);
+    handle_batch(
+        &registry,
+        &config,
+        Some(&mux_metrics),
+        peer(),
+        &payload,
+        Arrival::Lane,
+    );
     assert_eq!(
         gaps(),
         1.0,
@@ -895,7 +930,14 @@ fn a_batch_arriving_after_its_successor_is_not_metered_as_a_gap() {
     let payload = batch(1, 1, |encoder| {
         encoder.push_data(id, 1, &item(1)).unwrap();
     });
-    handle_batch(&registry, &config, Some(&mux_metrics), peer(), &payload);
+    handle_batch(
+        &registry,
+        &config,
+        Some(&mux_metrics),
+        peer(),
+        &payload,
+        Arrival::Lane,
+    );
     assert_eq!(
         gaps(),
         1.0,
@@ -906,7 +948,14 @@ fn a_batch_arriving_after_its_successor_is_not_metered_as_a_gap() {
     let payload = batch(1, 3, |encoder| {
         encoder.push_data(id, 3, &item(3)).unwrap();
     });
-    handle_batch(&registry, &config, Some(&mux_metrics), peer(), &payload);
+    handle_batch(
+        &registry,
+        &config,
+        Some(&mux_metrics),
+        peer(),
+        &payload,
+        Arrival::Lane,
+    );
     assert_eq!(
         gaps(),
         1.0,
@@ -934,7 +983,7 @@ fn terminal_then_close_delivers_the_terminal_and_injects_nothing() {
             .push_close_slot(id, 2, CloseReason::TerminalSent)
             .unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     assert_eq!(outcome.closed, 1);
     assert_eq!(registry.live_slots(peer()), 0);
@@ -971,7 +1020,7 @@ fn a_terminal_gets_through_after_the_data_credit_is_spent() {
             .push_close_slot(id, 3, CloseReason::TerminalSent)
             .unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     assert_eq!(outcome.closed, 1);
     assert_eq!(
@@ -996,14 +1045,14 @@ fn a_terminal_close_defers_behind_records_still_in_the_hold() {
             .push_close_slot(id, 3, CloseReason::TerminalSent)
             .unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(outcome.closed, 0, "the close waits for the gap to close");
     assert_eq!(registry.live_slots(peer()), 1);
 
     let payload = batch(1, 2, |encoder| {
         encoder.push_data(id, 1, &item(1)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     assert_eq!(
         consumer.pump(),
@@ -1011,6 +1060,170 @@ fn a_terminal_close_defers_behind_records_still_in_the_hold() {
         "the consumer sees Finalized, not the Dropped an early close would have injected"
     );
     assert_eq!(registry.live_slots(peer()), 0);
+}
+
+/// Fetches finish in any order, so a record this node fetched can arrive ahead
+/// of its sequence with no fault. It waits in the hold on credit alone,
+/// however large, and reserves none of the byte budgets.
+#[test]
+fn fetched_records_wait_in_the_hold_whatever_their_size() {
+    let (registry, consumer, config) = bound();
+    let id = slot(0, 0);
+    open(&registry, &config, id, 1);
+    let big = |n: u8| vec![n; config.slot_byte_budget as usize * 2];
+    for seq in [3u32, 2] {
+        let payload = batch(1, seq, |encoder| {
+            encoder.push_data(id, seq, &big(seq as u8)).unwrap();
+        });
+        let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Fetched);
+        assert_eq!(outcome.closed, 0, "seq {seq} waits for seq 1");
+    }
+    assert_eq!(registry.peer_bytes_used(peer().peer), 0);
+    assert!(consumer.pump().is_empty());
+
+    let payload = batch(1, 4, |encoder| {
+        encoder.push_data(id, 1, &item(1)).unwrap();
+    });
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
+
+    assert_eq!(consumer.pump(), vec![item(1), big(2), big(3)]);
+    assert_eq!(registry.live_slots(peer()), 1);
+}
+
+/// A held record gives back exactly what it reserved, on either way out of
+/// the hold: delivered when the gap closes, or dropped with its slot.
+#[test]
+fn a_held_record_gives_back_exactly_what_it_reserved() {
+    for close_gap in [true, false] {
+        let (registry, consumer, config) = bound();
+        let id = slot(0, 0);
+        open(&registry, &config, id, 1);
+        let fetched = vec![7; 100];
+        let payload = batch(1, 1, |encoder| {
+            encoder.push_data(id, 2, &fetched).unwrap();
+        });
+        handle_batch(&registry, &config, None, peer(), &payload, Arrival::Fetched);
+        let payload = batch(1, 2, |encoder| {
+            encoder.push_data(id, 3, &item(3)).unwrap();
+        });
+        handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
+        assert_eq!(
+            registry.peer_bytes_used(peer().peer),
+            item(3).len() as u64,
+            "only the record that came on its lane reserves"
+        );
+
+        if close_gap {
+            let payload = batch(1, 3, |encoder| {
+                encoder.push_data(id, 1, &item(1)).unwrap();
+            });
+            handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
+            assert_eq!(consumer.pump(), vec![item(1), fetched.clone(), item(3)]);
+        } else {
+            let payload = batch(2, 0, |encoder| {
+                encoder.push_data(slot(0, 0), 0, &item(9)).unwrap();
+            });
+            handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
+            assert_eq!(consumer.pump(), vec![cached_dropped().clone()]);
+        }
+        assert_eq!(
+            registry.peer_bytes_used(peer().peer),
+            0,
+            "close_gap: {close_gap}"
+        );
+    }
+}
+
+/// A terminal the consumer already has spent the reserve, and nothing waits in
+/// the hold. A close that follows it appends no `Dropped`: neither a
+/// `PeerGone` from the sender nor a newer epoch.
+#[test]
+fn a_close_after_a_delivered_terminal_appends_nothing() {
+    for retire in [false, true] {
+        let (registry, consumer, config) = bound();
+        let id = slot(0, 0);
+        open(&registry, &config, id, 1);
+        let payload = batch(1, 1, |encoder| {
+            encoder.push_data(id, 1, cached_finalized()).unwrap();
+            if !retire {
+                encoder
+                    .push_close_slot(id, 2, CloseReason::PeerGone)
+                    .unwrap();
+            }
+        });
+        handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
+        if retire {
+            let payload = batch(2, 0, |encoder| {
+                encoder.push_data(slot(0, 0), 0, &item(9)).unwrap();
+            });
+            handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
+        }
+
+        assert_eq!(registry.live_slots(peer()), 0, "retire: {retire}");
+        assert_eq!(
+            consumer.pump(),
+            vec![cached_finalized().clone()],
+            "retire: {retire}"
+        );
+    }
+}
+
+/// A terminal can overtake a staged item and spend the terminal reserve in the
+/// hold. A newer epoch (the sender restarted) retires the slot with that
+/// terminal still held, and the consumer must still end with `Dropped`.
+#[test]
+fn a_retired_slot_with_its_terminal_in_the_hold_ends_with_dropped() {
+    let (registry, consumer, config) = bound();
+    let id = slot(0, 0);
+    open(&registry, &config, id, 1);
+    let payload = batch(1, 1, |encoder| {
+        encoder.push_data(id, 2, cached_finalized()).unwrap();
+        encoder
+            .push_close_slot(id, 3, CloseReason::TerminalSent)
+            .unwrap();
+    });
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
+    assert!(consumer.pump().is_empty(), "seq 1 has not resolved");
+
+    let payload = batch(2, 0, |encoder| {
+        encoder.push_data(slot(0, 0), 0, &item(2)).unwrap();
+    });
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
+
+    assert_eq!(outcome.closed, 1);
+    assert_eq!(consumer.pump(), vec![cached_dropped().clone()]);
+    assert!(consumer.rx.is_disconnected());
+}
+
+/// As above, when the slot fails instead: a record over the hold's byte
+/// budget arrives after a terminal that overtook it.
+#[test]
+fn a_hold_overflow_behind_a_held_terminal_ends_with_dropped() {
+    let (registry, consumer, config) = bound();
+    let id = slot(0, 0);
+    open(&registry, &config, id, 1);
+    let payload = batch(1, 1, |encoder| {
+        encoder.push_data(id, 3, cached_finalized()).unwrap();
+    });
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
+
+    let over = vec![0; config.slot_byte_budget as usize + 1];
+    let payload = batch(1, 2, |encoder| {
+        encoder.push_data(id, 2, &over).unwrap();
+    });
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
+
+    assert_eq!(outcome.closed, 1);
+    assert!(
+        outcome.replies.contains(&ReplyRecord::CloseSlot {
+            slot: id,
+            reason: CloseReason::ProtocolError
+        }),
+        "the owner is told the slot failed: {:?}",
+        outcome.replies
+    );
+    assert_eq!(consumer.pump(), vec![cached_dropped().clone()]);
+    assert_eq!(registry.peer_bytes_used(peer().peer), 0);
 }
 
 /// A terminal can overtake a staged item and spend the terminal reserve in the hold.
@@ -1026,7 +1239,7 @@ fn a_payload_refusal_replaces_a_terminal_waiting_in_the_hold() {
             .push_close_slot(id, 3, CloseReason::TerminalSent)
             .unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(outcome.closed, 0, "seq 1 has not resolved");
     assert!(consumer.pump().is_empty());
     let error = rmp_serde::to_vec(&crate::streaming::StreamFrame::<()>::TransportError(
@@ -1173,7 +1386,7 @@ fn reopen_behind_rendezvous(
             .push_close_slot(old, 3, CloseReason::TerminalSent)
             .unwrap();
     });
-    handle_batch(registry, config, None, peer(), &payload);
+    handle_batch(registry, config, None, peer(), &payload, Arrival::Lane);
 
     // The sender freed index 0 when it wrote that close, and its next stream
     // took it at the next generation.
@@ -1183,7 +1396,7 @@ fn reopen_behind_rendezvous(
             .unwrap();
         encoder.push_data(slot(0, 1), 1, &item(7)).unwrap();
     });
-    let outcome = handle_batch(registry, config, None, peer(), &payload);
+    let outcome = handle_batch(registry, config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(
         outcome.replies,
         vec![],
@@ -1208,7 +1421,7 @@ fn a_new_epoch_retires_a_predecessor_still_waiting_on_rendezvous() {
     );
 
     let payload = batch(2, 0, |_| {});
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     assert_eq!(outcome.closed, 2);
     assert_eq!(registry.live_slots(peer()), 0);
@@ -1247,8 +1460,8 @@ fn a_gone_consumer_retires_its_own_stream_behind_a_reused_index() {
 /// B's. When B also ended behind a rendezvous record and waited in `closing`
 /// beside A, B's record completed A and A's record completed B, with no
 /// error. Rejecting B alone is not enough: B's records already on the wire
-/// would then reach A. So B is rejected as a collision, A is failed, and the
-/// late records of both find no slot.
+/// would then reach A. So B is rejected as a collision, A is failed (its
+/// consumer ends with `Dropped`), and the late records of both find no slot.
 #[test]
 fn a_wrapped_slot_id_never_mixes_two_streams_waiting_on_rendezvous() {
     /// The terminal and close of `id`, which overtook its record at seq 1.
@@ -1261,7 +1474,8 @@ fn a_wrapped_slot_id_never_mixes_two_streams_waiting_on_rendezvous() {
 
     let config = config();
     let registry = IngressRegistry::default();
-    let apply = |payload: Bytes| handle_batch(&registry, &config, None, peer(), &payload);
+    let apply =
+        |payload: Bytes| handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     let wrapped = slot(0, 0);
     let a_consumer = register(&registry, &config, SESSION);
     open(&registry, &config, wrapped, 1);
@@ -1310,7 +1524,11 @@ fn a_wrapped_slot_id_never_mixes_two_streams_waiting_on_rendezvous() {
         encoder.push_data(wrapped, 1, &item(1)).unwrap();
     }));
 
-    assert_eq!(a_consumer.pump(), Vec::<Vec<u8>>::new(), "A got B's record");
+    assert_eq!(
+        a_consumer.pump(),
+        vec![cached_dropped().clone()],
+        "A is failed, and gets neither record"
+    );
     assert_eq!(b_consumer.pump(), Vec::<Vec<u8>>::new(), "B got A's record");
     assert_eq!(
         b_open.replies,
@@ -1337,7 +1555,7 @@ fn a_non_terminal_close_from_the_receiver_is_routed_to_the_batcher() {
             .push_close_slot(id, 0, CloseReason::UnknownSlot)
             .unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     assert_eq!(
         outcome.peer_closes,
@@ -1366,7 +1584,7 @@ fn credit_is_returned_as_the_consumer_drains() {
             encoder.push_data(id, seq, &item(seq as u8)).unwrap();
         }
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert!(
         outcome.replies.is_empty(),
         "nothing has drained yet, so there is nothing to grant back"
@@ -1400,7 +1618,7 @@ fn credit_is_withheld_while_the_slot_is_over_its_byte_watermark() {
             encoder.push_data(id, seq, &item(seq as u8)).unwrap();
         }
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(consumer.pump().len(), 2);
 
     // Occupancy is back to zero, so the watermark no longer binds and the
@@ -1438,7 +1656,7 @@ fn open_many(registry: &IngressRegistry, config: &MuxConfig, count: u32) -> Vec<
                 .unwrap();
         }
     });
-    handle_batch(registry, config, None, peer(), &payload);
+    handle_batch(registry, config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(registry.live_slots(peer()), count as usize);
     consumers
 }
@@ -1461,7 +1679,7 @@ fn a_batch_reconciles_the_slots_it_delivered_into_and_no_others_when_nothing_dra
     let payload = batch(1, 1, |encoder| {
         encoder.push_data(slot(7, 0), 1, &item(1)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     let visits = registry.reconcile_visits(peer()) - before;
 
     assert_eq!(
@@ -1519,7 +1737,7 @@ fn a_batch_returns_the_credit_of_every_slot_that_drained() {
             encoder.push_data(b, seq, &item(seq as u8)).unwrap();
         }
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert!(outcome.replies.is_empty(), "nothing has drained yet");
 
     // Only B's consumer drains. A's records are still in its buffer, so A has
@@ -1530,7 +1748,7 @@ fn a_batch_returns_the_credit_of_every_slot_that_drained() {
     let payload = batch(1, 2, |encoder| {
         encoder.push_data(a, 3, &item(3)).unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(
         outcome.replies,
         vec![ReplyRecord::CreditUpdate { slot: b, delta: 2 }],
@@ -1550,7 +1768,7 @@ fn a_batch_returns_the_credit_of_every_slot_that_drained() {
     let payload = batch(1, 3, |encoder| {
         encoder.push_data(b, 3, &item(3)).unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(
         outcome.replies,
         vec![ReplyRecord::CreditUpdate { slot: a, delta: 3 }],
@@ -1573,7 +1791,7 @@ fn a_doorbell_visit_reconciles_only_the_slots_that_drained() {
     let payload = batch(1, 1, |encoder| {
         encoder.push_data(id, 1, &item(1)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(consumers[7].pump().len(), 1);
 
     let before = registry.reconcile_visits(peer());
@@ -1628,7 +1846,7 @@ fn the_grant_is_what_the_pump_counted_not_what_the_channel_holds() {
             encoder.push_data(id, seq, &item(seq as u8)).unwrap();
         }
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(consumer.pump_n(2).len(), 2);
 
     // A fourth record the mux never admitted. The buffer now holds two, and
@@ -1679,7 +1897,7 @@ fn the_periodic_walk_takes_the_dirty_set_and_the_next_drain_lists_again() {
             encoder.push_data(id, seq, &item(seq as u8)).unwrap();
         }
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(consumer.pump().len(), 2);
 
     let dirty = registry.dirty_slots(peer());
@@ -1695,7 +1913,7 @@ fn the_periodic_walk_takes_the_dirty_set_and_the_next_drain_lists_again() {
     let payload = batch(1, 2, |encoder| {
         encoder.push_data(id, 3, &item(3)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(consumer.pump().len(), 1);
     let mut listed = Vec::new();
     dirty.take(|index| listed.push(index));
@@ -1719,7 +1937,7 @@ fn a_held_record_earns_its_credit_only_when_the_consumer_takes_it() {
     let payload = batch(1, 1, |encoder| {
         encoder.push_data(id, 2, &item(2)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert!(
         registry.sweep_credit(peer()).is_empty(),
         "a record in the hold has been taken out of nothing"
@@ -1730,7 +1948,7 @@ fn a_held_record_earns_its_credit_only_when_the_consumer_takes_it() {
     let payload = batch(1, 2, |encoder| {
         encoder.push_data(id, 1, &item(1)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert!(
         registry.sweep_credit(peer()).is_empty(),
         "in the buffer is not drained either"
@@ -1769,7 +1987,7 @@ fn no_grant_is_lost_or_double_counted_when_a_batch_touches_one_of_two_slots() {
             encoder.push_data(b, seq, &item(seq as u8)).unwrap();
         }
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(consumers[0].pump().len(), 2);
     assert_eq!(consumers[1].pump().len(), 2);
 
@@ -1787,7 +2005,7 @@ fn no_grant_is_lost_or_double_counted_when_a_batch_touches_one_of_two_slots() {
             }
         }
     };
-    tally(handle_batch(&registry, &config, None, peer(), &payload).replies);
+    tally(handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane).replies);
     tally(registry.sweep_credit(peer()));
     tally(registry.sweep_credit(peer()));
 
@@ -1814,7 +2032,7 @@ fn a_held_record_marks_its_slot_and_its_release_is_reconciled_in_the_same_batch(
     let payload = batch(1, 1, |encoder| {
         encoder.push_data(id, 2, &item(2)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     let visits = registry.reconcile_visits(peer()) - before;
     assert_eq!(
         visits, 1,
@@ -1828,7 +2046,7 @@ fn a_held_record_marks_its_slot_and_its_release_is_reconciled_in_the_same_batch(
     let payload = batch(1, 2, |encoder| {
         encoder.push_data(id, 1, &item(1)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     let visits = registry.reconcile_visits(peer()) - before;
     assert_eq!(visits, 1, "the releasing batch visits its slot: {visits}");
     assert_eq!(
@@ -1840,7 +2058,7 @@ fn a_held_record_marks_its_slot_and_its_release_is_reconciled_in_the_same_batch(
     let payload = batch(1, 3, |encoder| {
         encoder.push_data(id, 3, &item(3)).unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(
         outcome.replies,
         vec![ReplyRecord::CreditUpdate { slot: id, delta: 2 }],
@@ -1866,7 +2084,7 @@ fn a_reused_index_reconciles_its_replacement_and_grants_it_nothing() {
     let payload = batch(1, 1, |encoder| {
         encoder.push_data(id, 1, &item(1)).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     assert_eq!(
         consumer.pump(),
         vec![item(1)],
@@ -1887,7 +2105,7 @@ fn a_reused_index_reconciles_its_replacement_and_grants_it_nothing() {
             .push_open_slot(new_id, 0, ANCHOR, SESSION + 1)
             .unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
     let visits = registry.reconcile_visits(peer()) - before;
 
     assert_eq!(outcome.closed, 1);
@@ -1937,7 +2155,7 @@ fn a_heartbeat_record_reaches_the_consumer_as_a_heartbeat_frame() {
     let payload = batch(1, 1, |encoder| {
         encoder.push_heartbeat(id, 1).unwrap();
     });
-    handle_batch(&registry, &config, None, peer(), &payload);
+    handle_batch(&registry, &config, None, peer(), &payload, Arrival::Lane);
 
     assert_eq!(
         consumer.pump(),
@@ -2045,14 +2263,14 @@ fn lanes_of_one_peer_keep_separate_tables() {
     let payload = batch(5, 0, |encoder| {
         encoder.push_open_slot(id, 0, ANCHOR, SESSION).unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, zero, &payload);
+    let outcome = handle_batch(&registry, &config, None, zero, &payload, Arrival::Lane);
     assert_eq!(outcome.opened, 1);
 
     // The same slot id on lane 1, under that lane's own epoch.
     let payload = batch_on(one.lane, 9, 0, |encoder| {
         encoder.push_open_slot(id, 0, ANCHOR, SESSION + 1).unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, one, &payload);
+    let outcome = handle_batch(&registry, &config, None, one, &payload, Arrival::Lane);
     assert_eq!(outcome.opened, 1);
     assert!(
         outcome.replies.is_empty(),
@@ -2065,13 +2283,13 @@ fn lanes_of_one_peer_keep_separate_tables() {
     let payload = batch_on(one.lane, 9, 1, |encoder| {
         encoder.push_data(id, 1, &item(1)).unwrap();
     });
-    handle_batch(&registry, &config, None, one, &payload);
+    handle_batch(&registry, &config, None, one, &payload, Arrival::Lane);
     assert_eq!(on_one.pump(), vec![item(1)]);
     assert!(on_zero.pump().is_empty());
 
     // A new epoch on lane 1 retires lane 1's slot and nothing on lane 0.
     let payload = batch_on(one.lane, 10, 0, |_| {});
-    let outcome = handle_batch(&registry, &config, None, one, &payload);
+    let outcome = handle_batch(&registry, &config, None, one, &payload, Arrival::Lane);
     assert_eq!(outcome.closed, 1);
     assert_eq!(registry.live_slots(one), 0);
     assert_eq!(
@@ -2113,7 +2331,7 @@ fn a_claim_and_its_wake_name_the_arrival_lane() {
         encoder.push_open_slot(id, 0, ANCHOR, SESSION).unwrap();
         encoder.push_data(id, 1, &item(7)).unwrap();
     });
-    handle_batch(&registry, &config, None, one, &payload);
+    handle_batch(&registry, &config, None, one, &payload, Arrival::Lane);
 
     assert_eq!(consumer.drain.claimed(), Some((one, id)));
     assert_eq!(consumer.pump(), vec![item(7)]);
@@ -2146,7 +2364,14 @@ fn a_batch_on_the_wrong_lane_is_dropped_and_metered() {
 
     // Stamped lane 0, arriving on lane 3's handler.
     let payload = batch(1, 0, open_slot);
-    let outcome = handle_batch(&registry, &config, Some(&mux_metrics), three, &payload);
+    let outcome = handle_batch(
+        &registry,
+        &config,
+        Some(&mux_metrics),
+        three,
+        &payload,
+        Arrival::Lane,
+    );
     assert_eq!(outcome.opened, 0);
     assert!(outcome.replies.is_empty());
     assert!(
@@ -2165,7 +2390,14 @@ fn a_batch_on_the_wrong_lane_is_dropped_and_metered() {
 
     // The control: stamped with the handler's lane, the same batch opens.
     let payload = batch_on(three.lane, 1, 0, open_slot);
-    let outcome = handle_batch(&registry, &config, Some(&mux_metrics), three, &payload);
+    let outcome = handle_batch(
+        &registry,
+        &config,
+        Some(&mux_metrics),
+        three,
+        &payload,
+        Arrival::Lane,
+    );
     assert_eq!(outcome.opened, 1);
     assert_eq!(registry.live_slots(three), 1);
 }
@@ -2184,7 +2416,7 @@ fn every_lane_table_takes_the_whole_slot_range() {
     let payload = batch_on(last.lane, 1, 0, |encoder| {
         encoder.push_open_slot(top, 0, ANCHOR, SESSION).unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, last, &payload);
+    let outcome = handle_batch(&registry, &config, None, last, &payload, Arrival::Lane);
     assert_eq!(outcome.opened, 1);
     assert!(outcome.replies.is_empty());
 
@@ -2193,7 +2425,7 @@ fn every_lane_table_takes_the_whole_slot_range() {
     let payload = batch_on(last.lane, 1, 1, |encoder| {
         encoder.push_open_slot(past, 0, ANCHOR, SESSION).unwrap();
     });
-    let outcome = handle_batch(&registry, &config, None, last, &payload);
+    let outcome = handle_batch(&registry, &config, None, last, &payload, Arrival::Lane);
     assert_eq!(
         outcome.replies,
         vec![ReplyRecord::RejectSlot {
@@ -2239,7 +2471,7 @@ fn the_live_count_per_lane_matches_the_slot_tables() {
         let payload = batch_on(key.lane, epoch, batch_seq, |encoder| {
             encoder.push_open_slot(id, 0, ANCHOR, session).unwrap();
         });
-        handle_batch(&registry, &config, None, key, &payload)
+        handle_batch(&registry, &config, None, key, &payload, Arrival::Lane)
     };
     // Every count against a walk of the tables, and the live slots per
     // placed lane, 0 to 6, for the step to be checked against.
@@ -2300,7 +2532,7 @@ fn the_live_count_per_lane_matches_the_slot_tables() {
     assert_eq!(counts("after a consumer-side close"), [0, 1, 1, 0, 0, 1, 0]);
 
     let payload = batch_on(a1.lane, 6, 0, |_| {});
-    let outcome = handle_batch(&registry, &config, None, a1, &payload);
+    let outcome = handle_batch(&registry, &config, None, a1, &payload, Arrival::Lane);
     assert_eq!(outcome.closed, 1);
     assert_eq!(counts("after a new epoch on a1"), [0, 1, 1, 0, 0, 0, 0]);
 
@@ -2341,7 +2573,7 @@ fn the_lanes_of_one_peer_share_one_byte_budget() {
     let id = slot(0, 0);
     let run = |key: PeerLane, epoch: u64, batch_seq: u32, build: &dyn Fn(&mut BatchEncoder)| {
         let payload = batch_on(key.lane, epoch, batch_seq, |encoder| build(encoder));
-        handle_batch(&registry, &config, None, key, &payload)
+        handle_batch(&registry, &config, None, key, &payload, Arrival::Lane)
     };
 
     run(a0, 1, 0, &|encoder| {

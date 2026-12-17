@@ -31,6 +31,40 @@ consumer's own acknowledgement before shutting down.
 `lib/velo/tests/streaming/retired.rs` pins the behaviour; a fix changes what
 that test asserts.
 
+## Small stream items sent while a large one is fetched can end the stream
+
+**What happens.** A stream over the messenger mux ends with
+`StreamError::SenderDropped`, though its producer did nothing wrong. The
+consumer's node closes the stream with `ProtocolError` and counts it in
+`velo_streaming_mux_hold_overflow_total`.
+
+**When.** An item over the eager budget (256 KiB by default) is still being
+fetched, and the items sent after it that are under the eager budget add up
+to more than `slot_byte_budget` (1 MiB by default). The same happens when
+such items of all the streams from one peer add up to more than
+`peer_byte_budget` (8 MiB by default). Items that were themselves staged do
+not count.
+
+A consumer on velo 0.22.1 or older counts the staged items too, so one item
+over 1 MiB that overtakes another ends the stream there. If the stream's
+terminal arrived first, that consumer waits for ever instead. Only a consumer
+on velo 0.23.0 or a later 0.23 release is fixed, whatever velo the sender
+runs.
+
+**Why.** An item under the eager budget comes on the lane, in order. The
+large item is fetched in a task of its own, so the items after it arrive
+first and wait in the reorder hold. The hold counts the bytes of items that
+came on the lane against both budgets, so that a gap that never closes
+cannot keep more than that.
+
+**Workaround.** Raise `slot_byte_budget` and `peer_byte_budget` in the
+consumer's `MuxConfig`. The sender adopts the consumer's `slot_byte_budget`,
+so this costs more memory per stream on both nodes.
+
+**Lifted by.** Not scheduled. The test
+`inline_items_over_the_byte_budget_behind_a_stalled_item_end_the_stream` in
+`lib/velo/tests/streaming/mux_rendezvous.rs` pins the behaviour.
+
 ## QUIC discards queued frames at teardown
 
 **What happens.** A frame the QUIC transport admitted but had not yet written

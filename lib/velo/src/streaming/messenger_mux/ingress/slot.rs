@@ -31,7 +31,7 @@ use super::super::flow_control::{
 };
 use super::super::lane_choice::LaneReservation;
 use super::super::protocol::{CloseReason, RecordType, SlotId};
-use super::DrainSignal;
+use super::{Arrival, DrainSignal};
 use crate::streaming::sender::{cached_dropped, cached_heartbeat, is_terminal_sentinel};
 
 /// What applying a record did.
@@ -103,7 +103,7 @@ pub(super) struct IngressSlot {
     /// Occupancy above which credit stops being advertised.
     byte_watermark: u64,
     next_seq: u32,
-    hold: BTreeMap<u32, Vec<u8>>,
+    hold: BTreeMap<u32, Held>,
     hold_bytes: ByteBudget,
     /// Whether this slot is already on the peer's reconcile list for the pass
     /// being run.
@@ -127,6 +127,16 @@ pub(super) struct IngressSlot {
     /// Applying the close on arrival would drop the mux-side sender early and
     /// hand the consumer `Dropped` where it should have seen `Finalized`.
     pending_close: Option<(u32, CloseReason)>,
+    /// A terminal of this node's own is in the buffer: an error
+    /// ([`Self::inject_error`]) or a `Dropped`. Nothing goes after it.
+    own_terminal: bool,
+}
+
+/// A record parked ahead of its sequence, and the bytes it reserved from the
+/// slot and peer budgets.
+struct Held {
+    body: Vec<u8>,
+    reserved: usize,
 }
 
 /// Why a record could not be handed to the consumer.
@@ -172,6 +182,7 @@ impl IngressSlot {
             hold_bytes: ByteBudget::new(u64::from(slot_byte_budget)),
             touched: false,
             pending_close: None,
+            own_terminal: false,
         }
     }
 
@@ -219,12 +230,13 @@ impl IngressSlot {
         frame_seq: u32,
         body: Vec<u8>,
         peer_bytes: &SharedByteBudget,
+        arrival: Arrival,
     ) -> Applied {
         if frame_seq < self.next_seq {
             return Applied::Duplicate;
         }
         if frame_seq > self.next_seq {
-            return self.park(frame_seq, body, peer_bytes);
+            return self.park(frame_seq, body, peer_bytes, arrival);
         }
 
         let class = classify(&body);
@@ -341,11 +353,28 @@ impl IngressSlot {
     /// Spends the terminal reserve, which is also the guard against a second
     /// one: a slot that already delivered a terminal has none left, so a close
     /// arriving behind a `Finalized` cannot append a spurious `Dropped`.
+    ///
+    /// A terminal that waits in the hold has spent the reserve too, and it is
+    /// dropped with the slot. The `Dropped` is sent then as well, as
+    /// [`Self::inject_error`] sends its error, so the consumer does not wait
+    /// for a terminal that never comes. The buffer has room: a terminal in
+    /// the hold takes none of it. Nothing is sent after this node's own
+    /// terminal.
     pub(super) fn inject_dropped(&mut self) -> bool {
-        if self.account.admit(CreditClass::Terminal).is_err() {
+        if self.own_terminal
+            || (self.account.admit(CreditClass::Terminal).is_err() && !self.terminal_held())
+        {
             return false;
         }
+        self.own_terminal = true;
         self.frame_tx.try_send(cached_dropped().clone()).is_ok()
+    }
+
+    /// Whether the slot's terminal waits in the hold. Read only on a close.
+    fn terminal_held(&self) -> bool {
+        self.hold
+            .values()
+            .any(|held| is_terminal_sentinel(&held.body))
     }
 
     /// Inject a `TransportError` frame as this slot's terminal: the record
@@ -357,10 +386,12 @@ impl IngressSlot {
     /// there, and it is dropped with the slot; without this frame the consumer
     /// would get no terminal at all, and its anchor would wait. The buffer has
     /// room: it is `C + 1` deep, and a terminal in the hold takes none of it.
-    /// The reserve is spent here when it is still free, so the close that
-    /// follows appends no `Dropped` behind the error.
+    /// The reserve is spent here when it is still free, and the error counts
+    /// as this node's own terminal, so the close that follows appends no
+    /// `Dropped` behind it.
     pub(super) fn inject_error(&mut self, frame: Vec<u8>) -> bool {
         let _ = self.account.admit(CreditClass::Terminal);
+        self.own_terminal = true;
         self.frame_tx.try_send(frame).is_ok()
     }
 
@@ -369,27 +400,46 @@ impl IngressSlot {
         self.hold_bytes.used()
     }
 
-    fn park(&mut self, frame_seq: u32, body: Vec<u8>, peer_bytes: &SharedByteBudget) -> Applied {
+    /// Park a record ahead of its sequence.
+    ///
+    /// A record that came on its lane reserves its size from the slot and peer
+    /// budgets. A record this node fetched reserves nothing: fetches finish in
+    /// any order, so it is early by design, and credit bounds it as it bounds
+    /// the buffer (`docs/src/concepts/batched-streaming.md`).
+    fn park(
+        &mut self,
+        frame_seq: u32,
+        body: Vec<u8>,
+        peer_bytes: &SharedByteBudget,
+        arrival: Arrival,
+    ) -> Applied {
         let class = classify(&body);
         if let Err(fault) = self.admit(class) {
             return fault_reason(&fault);
         }
-        if try_reserve_pair(peer_bytes, &mut self.hold_bytes, body.len()).is_err() {
+        let reserved = match arrival {
+            Arrival::Lane => body.len(),
+            Arrival::Fetched => 0,
+        };
+        if try_reserve_pair(peer_bytes, &mut self.hold_bytes, reserved).is_err() {
             return Applied::Fault(CloseReason::ProtocolError);
         }
-        self.hold.insert(frame_seq, body);
+        self.hold.insert(frame_seq, Held { body, reserved });
         self.publish_credit();
         Applied::Held
     }
 
     fn release_hold(&mut self, peer_bytes: &SharedByteBudget) -> Applied {
-        while let Some(body) = self.hold.remove(&self.next_seq) {
-            let len = body.len();
-            if let Err(fault) = self.deliver(body) {
-                super::super::flow_control::release_pair(peer_bytes, &mut self.hold_bytes, len);
+        while let Some(held) = self.hold.remove(&self.next_seq) {
+            let delivered = self.deliver(held.body);
+            super::super::flow_control::release_pair(
+                peer_bytes,
+                &mut self.hold_bytes,
+                held.reserved,
+            );
+            if let Err(fault) = delivered {
                 return fault_reason(&fault);
             }
-            super::super::flow_control::release_pair(peer_bytes, &mut self.hold_bytes, len);
             self.next_seq = self.next_seq.saturating_add(1);
         }
         self.publish_credit();
