@@ -384,6 +384,9 @@ impl VeloBuilder {
 
     /// Tune the RDMA registration layer: arena sizing, the registered-bytes
     /// budget, and the shutdown budgets. Ignored without a UCX transport.
+    ///
+    /// On the 0.23 line `build` forces `rendezvous.enabled` off, whatever this
+    /// config says. See [`RdmaRendezvousConfig::enabled`](crate::RdmaRendezvousConfig::enabled).
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub fn rdma_config(mut self, config: crate::rendezvous::rdma::RdmaConfig) -> Self {
         self.rdma_config = Some(config);
@@ -676,18 +679,22 @@ impl VeloBuilder {
         let rdma = match self.ucx_transport.as_ref() {
             Some(transport) => {
                 let mut config = self.rdma_config.clone().unwrap_or_default();
-                // The kill switch (D6), read once at build. An environment
-                // variable rather than only a config field so a rollback is a
-                // restart rather than a rebuild, and applied here rather than
-                // at each decision point so one process cannot answer half its
-                // acquires one way and half the other.
-                if rdma_rendezvous_disabled_by_env() {
-                    tracing::info!(
-                        "VELO_RDMA_RENDEZVOUS_DISABLE is set: the rendezvous RDMA path is off. \
-                         Staged data is still readable — every slot answers the chunked path."
-                    );
-                    config.rendezvous.enabled = false;
+                // Rendezvous RDMA is off on the 0.23 line, with no way to turn
+                // it on: a GET that outlives its lease can return another
+                // slot's bytes as `Ok`. Off, this node never offers RDMA as a
+                // reader and never grants it as an owner, so every read it
+                // takes part in moves by chunks. WARN only for a caller that
+                // asked for RDMA, so a default UCX node does not warn at each
+                // start.
+                const RDMA_OFF: &str = "rendezvous RDMA is off in velo 0.23: an RDMA read \
+                    that outlives its lease can return another payload's bytes. Reads move \
+                    by chunks over the messenger. RDMA reads return in velo 0.24.";
+                if self.rdma_config.is_some() && config.rendezvous.enabled {
+                    tracing::warn!("{RDMA_OFF}");
+                } else {
+                    tracing::info!("{RDMA_OFF}");
                 }
+                config.rendezvous.enabled = false;
                 let rendezvous_config = config.rendezvous.clone();
                 let registry = Arc::new(crate::rendezvous::rdma::RdmaRegistry::new(
                     crate::rendezvous::rdma::UcxBackend::new(transport.rdma_endpoint()),
@@ -734,17 +741,6 @@ impl Default for VeloBuilder {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Whether `VELO_RDMA_RENDEZVOUS_DISABLE` asks for the rendezvous RDMA path to
-/// be switched off (D6). Parsed by [`kill_switch_set`].
-#[cfg(all(target_os = "linux", feature = "ucx"))]
-fn rdma_rendezvous_disabled_by_env() -> bool {
-    kill_switch_set(
-        std::env::var("VELO_RDMA_RENDEZVOUS_DISABLE")
-            .ok()
-            .as_deref(),
-    )
 }
 
 fn resolve_mux_config(
@@ -1443,6 +1439,9 @@ impl Velo {
     /// switched-off kill switch and an instance with no UCX transport all stage
     /// the data in plain memory instead. See
     /// [`RendezvousManager::register_data_pinned`] for the full contract.
+    ///
+    /// On the 0.23 line rendezvous RDMA is off, so this always stages in plain
+    /// memory.
     pub async fn register_data_pinned(&self, data: &[u8]) -> DataHandle {
         self.inner
             .rendezvous_manager
@@ -1484,6 +1483,9 @@ impl Velo {
     /// Returns `(buffer, lease_id)`. Dropping the buffer returns its space to
     /// the pool. See [`RendezvousManager::get_pinned`] for what the lease does
     /// and does not cover.
+    ///
+    /// On the 0.23 line rendezvous RDMA is off, so the data moves by chunks and
+    /// is copied into the buffer.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub async fn get_pinned(&self, handle: DataHandle) -> Result<(PinnedBuf, u64)> {
         self.inner.rendezvous_manager.get_pinned(handle).await
@@ -1760,8 +1762,7 @@ mod tests {
     /// The asymmetry is deliberate and worth pinning down: a switch that fired
     /// on a typo would silently cost performance in production, while one that
     /// misses a misspelling shows up the moment anybody reads the feature's
-    /// signal: `velo_rendezvous_rdma_path_total` for RDMA, and
-    /// `StreamSender::negotiated_transport()` for the mux.
+    /// signal: `StreamSender::negotiated_transport()` for the mux.
     #[test]
     fn the_kill_switches_read_only_affirmatives() {
         for on in [

@@ -2,6 +2,8 @@
 
 This chapter records why the RDMA stack has its current shape. It covers the decision for UCX, the rejected alternatives, the invariants that the code depends on, and the faults found on the way. For how the path works, see [Rendezvous and RDMA](../concepts/rendezvous.md). For numbers, see [RDMA performance](../operations/rdma-performance.md).
 
+In velo 0.23 the RDMA path is off, and every transfer takes the chunked path. This chapter describes the design where the path is on. See [No rendezvous RDMA in velo 0.23](../appendix/limitations.md#no-rendezvous-rdma-in-velo-023).
+
 ## The decision: vendored UCX, not raw ibverbs
 
 Velo reaches RDMA through UCX, built from a vendored release tarball and linked statically by the `ucx-rs` crate. A pure-ibverbs messaging transport was designed in full and kept as the fallback (see [The raw ibverbs design](#the-raw-ibverbs-design)).

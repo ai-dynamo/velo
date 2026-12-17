@@ -2,6 +2,8 @@
 
 This guide builds velo with the `ucx` feature and wires the UCX transport for the rendezvous RDMA path. It then verifies that the path runs on the NIC you expect. For how the path works, see [Rendezvous and RDMA](../concepts/rendezvous.md).
 
+In velo 0.23 the RDMA path is off, and every remote rendezvous read moves by chunks. See [No rendezvous RDMA in velo 0.23](../appendix/limitations.md#no-rendezvous-rdma-in-velo-023).
+
 ## What you need
 
 - Linux on x86_64 or aarch64. On other platforms the `ucx` feature builds but adds no transport.
@@ -97,7 +99,6 @@ Velo reads the UCX variables from the environment. **The environment wins over t
 | `UCX_PROTO_INFO` | `y` | Prints the protocol table, with the device for each range. |
 | `UCX_LOG_LEVEL` | `debug` | Shows which memory domain opened. |
 | `UCX_IB_MLX5_DEVX` | `y` | Forces the DEVX memory domain open. See the failures table. |
-| `VELO_RDMA_RENDEZVOUS_DISABLE` | `1` | Turns the RDMA path off with no rebuild. |
 
 NOTE: No hardware run has used velo's build on `rc_mlx5` yet. All two-node results so far are on `rc_verbs` (see [RDMA performance](../operations/rdma-performance.md)). On `rc_mlx5`, do all steps in [Verify the lane](#verify-the-lane).
 
@@ -233,7 +234,7 @@ timeout 300 cargo test -p velo --features ucx,test-helpers --lib transports::ucx
 | `anonymous version tag cannot be combined with other version tags` | A cdylib added its own `--version-script`. rustc already supplies one. | Remove the extra script. rustc's script already hides every UCX symbol. |
 | Consumer reports `no_offer` | The owner was not registered on the consumer yet (first `get`), or UCX is not registered for the owner. | Register the peer before the first `get`. Make sure that the owner advertises a UCX address. |
 | Owner reports `no_offer` | The consumer sent no offer: it has no UCX, its kill switch is on, or this was the fallback acquire after a failed GET. | Read the consumer's own `path_total` reasons. |
-| Either side reports `kill_switch` | `VELO_RDMA_RENDEZVOUS_DISABLE` is set to an affirmative value, or `RdmaRendezvousConfig::enabled` is `false`. | Unset the variable and restart. |
+| Either side reports `kill_switch` | The node runs velo 0.23, which forces `RdmaRendezvousConfig::enabled` off. | None in velo 0.23. See [No rendezvous RDMA in velo 0.23](../appendix/limitations.md#no-rendezvous-rdma-in-velo-023). |
 | `not_configured` | UCX was added with `add_transport`. | Use `add_ucx_transport`. |
 | Owner reports `draining` | The owner called `begin_drain`. It serves pulls of staged payloads chunked until it shuts down. | Nothing to do. This is expected during a shutdown. |
 | `pool_exhausted` on transparent sends | No arena is mapped. | Call `register_data_pinned` once at startup. |

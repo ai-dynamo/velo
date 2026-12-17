@@ -1,7 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Two processes moving 8 MiB by RDMA GET, with a TCP control plane.
+//! Two processes moving 8 MiB by rendezvous, with a TCP control plane.
+//!
+//! On the 0.23 line rendezvous RDMA is off: an RDMA read that outlives its
+//! lease can return another payload's bytes. Both sides run the default
+//! config, which asks for it. The transfer moves by chunks, and either side
+//! exits non-zero if it used RDMA.
+//! The rest of this page describes the path as it runs on `main`.
 //!
 //! ```text
 //! cargo run --features ucx --example rendezvous_rdma_two_proc
@@ -27,9 +33,8 @@
 //!   chunked path too, so the metric is the only honest answer, and the
 //!   consumer exits non-zero if it did not get the fast path.
 //! * **What a fallback looks like.** Run it with `UCX_TLS` set to a transport
-//!   that cannot reach the peer, or with `VELO_RDMA_RENDEZVOUS_DISABLE=1`, and
-//!   it still transfers correctly — the reason label changes and the exit code
-//!   says the fast path was not used.
+//!   that cannot reach the peer, and it still transfers correctly — the reason
+//!   label changes and the exit code says the fast path was not used.
 //! * **A tcp-only lane takes the chunked path.** Over tcp, UCX can only emulate
 //!   a GET in software, and in UCX 1.22 that emulation can abort the owner's
 //!   process when the consumer goes away. So velo does not use it: the first
@@ -196,19 +201,14 @@ async fn owner(args: Args) -> Result<()> {
 
     println!("owner: {}", path_summary(&registry));
     // Read before shutting down, and asserted the same way the consumer does:
-    // the owner is the side that *decides* whether a descriptor goes out, so an
-    // owner that quietly answered chunked is exactly the failure this example
-    // exists to make visible.
+    // the owner is the side that *decides* whether a descriptor goes out.
     let served_rdma = path_count(&registry, "ok") > 0;
 
     velo.shutdown(ShutdownPolicy::Timeout(Duration::from_secs(30)))
         .await;
 
-    if !served_rdma {
-        bail!(
-            "the owner answered chunked rather than with a descriptor; see the reason label \
-             above"
-        );
+    if served_rdma {
+        bail!("the owner answered with a descriptor, but rendezvous RDMA is off in velo 0.23");
     }
     Ok(())
 }
@@ -264,11 +264,8 @@ async fn consumer(args: Args) -> Result<()> {
     velo.shutdown(ShutdownPolicy::Timeout(Duration::from_secs(30)))
         .await;
 
-    if !took_rdma {
-        bail!(
-            "the transfer was correct but did not use the RDMA path; see the \
-             reason label above"
-        );
+    if took_rdma {
+        bail!("the transfer used the RDMA path, but rendezvous RDMA is off in velo 0.23");
     }
     Ok(())
 }

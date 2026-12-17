@@ -94,13 +94,14 @@ pub struct RdmaRendezvousConfig {
     /// The **kill switch**, and it acts on both roles: an owner with it off
     /// never answers `AcquireResponse::Rdma` and stages new pooled slots in
     /// plain memory instead; a consumer with it off never advertises an offer,
-    /// so any owner it talks to answers chunked. Either side alone is enough to
+    /// so any owner it talks to answers chunked, and it refuses a descriptor
+    /// that an owner sends anyway. Either side alone is enough to
     /// take the path out, which is what makes a rollout reversible one node at
     /// a time.
     ///
-    /// `VELO_RDMA_RENDEZVOUS_DISABLE=1` in the environment forces this off at
-    /// `VeloBuilder::build`, whatever the config says — production rollback
-    /// without a rebuild, which is the reason D6 asked for it.
+    /// On the 0.23 line `VeloBuilder::build` forces this off, whatever the
+    /// config says: an RDMA read that outlives its lease can return another
+    /// payload's bytes. RDMA reads return in 0.24.
     ///
     /// Switching it off changes *how* data moves and never *whether* it does:
     /// pinned slots keep answering the chunked path, so nothing staged before
@@ -767,7 +768,8 @@ impl RdmaRegistry {
     }
 }
 
-// The tests live beside their siblings as `rdma/tests.rs`.
+// The tests live beside their siblings as `rdma/tests.rs`. `pub(crate)` lets
+// other rendezvous tests build a registry on its `MockBackend`.
 #[cfg(test)]
 #[path = "tests.rs"]
-mod tests;
+pub(crate) mod tests;

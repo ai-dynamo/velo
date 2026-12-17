@@ -177,7 +177,41 @@ that time.
 
 **Lifted by.** Not scheduled. Running velo's own tasks on a runtime the application cannot hold would lift it; what that costs per message is not measured. `lib/velo/tests/streaming/held_thread.rs` tests the workaround, and shows the stall in an ignored test (`--ignored`): no test setup can force the stall, because another wake can reach the velo task first.
 
+## No rendezvous RDMA in velo 0.23
+
+**What happens.** Every rendezvous transfer moves by chunks, on every lane.
+`VeloBuilder::build` sets `RdmaRendezvousConfig::enabled` to `false`,
+whatever the config says. An owner stages `register_data_pinned` data in
+plain memory. A reader sends no RDMA offer, and it refuses a descriptor that
+an owner sends anyway. An owner answers an offer from a velo 0.22 reader with
+the chunked path. `velo_rendezvous_rdma_path_total`
+counts `kill_switch` and `no_offer`, never `ok`.
+
+**When.** Every velo 0.23 node with a UCX transport added by
+`add_ucx_transport`.
+
+**Why.** An RDMA read that outlives its lease can return another payload's
+bytes as `Ok`. The owner's reaper can free a lease, and the pool can reuse
+its memory, while the reader's GET still reads it. Off, a 0.23 node takes
+no part in an RDMA read, as owner or as reader, whatever the other node
+runs.
+
+**Workaround.** None. The memory registration API (`register_owned`,
+`register_external_memory`, `register_data_in_region`,
+`alloc_pinned_writer`) still works. A slot in registered memory is read by
+chunks.
+
+**Lifted by.** velo 0.24. `no_config_turns_the_rdma_path_on` and
+`an_rdma_offer_from_an_older_reader_is_answered_chunked` in
+`lib/velo/tests/rendezvous_rdma.rs` test that the path stays off.
+`a_reader_with_the_rdma_path_off_refuses_a_descriptor` in
+`lib/velo/src/rendezvous/consumer.rs` tests the reader's refusal.
+
 ## No RDMA rendezvous over a TCP-only lane
+
+This entry applies where the RDMA path is on, as in velo 0.22. In velo 0.23
+no transfer tries a GET, and every transfer moves by chunks: see
+[No rendezvous RDMA in velo 0.23](#no-rendezvous-rdma-in-velo-023).
 
 **What happens.** A rendezvous transfer to a peer that UCX reaches only over
 TCP moves over the chunked path, not by RDMA GET. The first transfer to the
@@ -212,7 +246,8 @@ not used, and one detach.
 **Workaround.** Use a lane with GET in hardware, such as InfiniBand or RoCE.
 A TCP-only deployment that accepts the abort risk can set
 `UCX_PROTO_EMULATION_ENABLE=y` on the pullers. Every puller must have the
-emulation off for an owner to be safe.
+emulation off for an owner to be safe. In velo 0.23 neither one turns the
+RDMA path on.
 
 **Not protected: a system UCX older than 1.22.** The vendored UCX 1.22.0,
 which the `ucx` feature builds by default, refuses the software GET. A build
@@ -225,3 +260,63 @@ start that names the UCX version it found.
 emulation can be turned back on. The test
 `software_get_aborts_an_owner_whose_puller_vanishes` in
 `lib/velo/src/transports/ucx/tests.rs` fails when that happens.
+
+## A read over UCX waits forever for a chunk larger than `eager_max`
+
+**What happens.** A chunked read never finishes. The owner answers a pull
+with a chunk that UCX refuses to send, and the owner only logs the refusal.
+The reader waits for that reply with no time limit. The receiver of a
+transparently staged message reads it the same way.
+
+**When.** The owner runs velo 0.22 or older, and the pair's `eager_max` (the
+smaller of the two nodes' values) is below 512 KiB plus the reply header. A
+velo 0.23 owner sizes each chunk to fit one reply. It refuses an acquire when
+`eager_max` leaves less than 160 bytes after the reply header, and that
+refusal can be too large to send as well.
+
+A velo 0.23 reader also meets this on a pinned slot. With RDMA hardware, two
+nodes on velo 0.22 or older can read a pinned slot by an RDMA GET, which sends
+no chunks. A velo 0.23 reader never asks for a GET, so it reads that slot by
+chunks.
+
+**Why.** An owner on velo 0.22 or older always sends 512 KiB chunks. Velo
+0.23 sends no short error in place of a reply that its transport refused.
+
+**Workaround.** Keep `eager_max` at its 1 MiB default on every node while a
+node on velo 0.22 or older can send large messages or register data. The
+pair's limit is the smaller of the two values, so one node with a lower value
+is enough to cause this.
+
+**Lifted by.** Velo 0.23 on the owner, for an `eager_max` that leaves 160
+bytes after the reply header. `a_chunked_read_fits_a_small_eager_limit` and
+`a_staged_message_fits_a_small_eager_limit` in
+`lib/velo/tests/rendezvous_rdma.rs` read 1 MiB over UCX with `eager_max` at
+256 KiB. Smaller limits are not scheduled.
+
+## A reply larger than one frame never reaches its caller
+
+**What happens.** A unary or typed-unary call waits forever for its reply.
+The reply is larger than its transport carries in one frame, so it is lost,
+and nothing tells the caller. Over UCX, TCP, UDS and QUIC, the handler's node
+refuses to send it and only logs the refusal. A call with a `.timeout` fails
+at that timeout instead.
+
+**When.** The reply's header and payload are larger than the frame limit of
+the transport that carries the reply. Over UCX the limit is `eager_max`: the
+smaller of the two nodes' values, 1 MiB by default. Over TCP, UDS and QUIC it
+is 16 MiB. Over gRPC it is tonic's default decode limit, which velo does not
+set: a 3 MB reply arrived and a 5 MB reply did not. Measured with the echo of
+`examples/examples/throughput.rs`: a 1 MiB reply over UCX and a 17 MB reply
+over TCP, UDS and QUIC never arrived. A 700 KiB reply over UCX and a 15 MB
+reply over TCP and UDS did. ZMQ and NATS were not measured.
+
+**Why.** A reply always travels in one frame. Only a request or a message
+over 256 KiB is staged and fetched by its receiver. Velo 0.23 sends no short
+error in place of a reply that its transport refused.
+
+**Workaround.** Set `.timeout` on a call whose reply can be large. Keep each
+reply under the limits above. For example, send large results to the caller
+as a message, which is staged when it is over 256 KiB. Over UCX, a larger
+`eager_max` (at most 16 MiB) raises the limit.
+
+**Lifted by.** Not scheduled.

@@ -785,6 +785,10 @@ impl UcxTransportBuilder {
     }
 
     /// Largest `header + payload` accepted in one AM send (capped at 16 MiB).
+    ///
+    /// Keep the 1 MiB default while a peer runs velo 0.22 or older. Below
+    /// 512 KiB plus the reply header, a rendezvous read from such a peer never
+    /// completes (the "Known limitations" appendix of the book).
     pub fn eager_max(mut self, bytes: u32) -> Self {
         self.config.eager_max = bytes.min(MAX_EAGER);
         self

@@ -22,7 +22,8 @@
 //!
 //! * **Chunked** ([`AcquireResponse::Ready`](protocol::AcquireResponse::Ready))
 //!   — the owner opens a transfer and the consumer pulls `_rv_pull` chunks of
-//!   [`DEFAULT_CHUNK_SIZE`](store::DEFAULT_CHUNK_SIZE) until it has them all.
+//!   at most [`DEFAULT_CHUNK_SIZE`](store::DEFAULT_CHUNK_SIZE), each small enough
+//!   for one reply, until it has them all.
 //!   Always available, for every slot and every consumer.
 //!
 //! * **RDMA** ([`AcquireResponse::Rdma`](protocol::AcquireResponse::Rdma)) —

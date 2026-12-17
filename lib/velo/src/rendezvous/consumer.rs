@@ -28,11 +28,12 @@
 //!
 //! # Falling back is a routing decision, never an error
 //!
-//! Four things can go wrong once the owner has answered with a descriptor: it
-//! does not decode, it names a backend this consumer does not have, no
-//! registered destination can be had, or the GET itself fails. All four detach
-//! the lease, re-acquire with no offer, and pull chunks — which always works,
-//! because a pinned slot serves the chunked path too.
+//! Five things can go wrong once the owner has answered with a descriptor: the
+//! RDMA path is off on this reader, the descriptor does not decode, it names a
+//! backend this consumer does not have, no registered destination can be had,
+//! or the GET itself fails. All five detach the lease, re-acquire with no
+//! offer, and pull chunks — which always works, because a pinned slot serves
+//! the chunked path too.
 //!
 //! **Exactly one attempt.** The re-acquire carries no offer, so an owner that
 //! answers it with another descriptor is broken; that is an error rather than a
@@ -758,6 +759,15 @@ fn decode_for<'a>(
             "no rdma registry on this instance",
         )
     })?;
+    // The reader's half of the kill switch. With the path off this reader sent
+    // no offer, so a descriptor comes from an owner that ignored that, and the
+    // GET it asks for is the read the switch exists to stop.
+    if !ctx.config.enabled {
+        return Err(RdmaFallback::new(
+            RdmaPathReason::KillSwitch,
+            "the RDMA path is off here, but the owner answered with a descriptor",
+        ));
+    }
     let desc = crate::rendezvous::descriptor::RdmaDescriptor::decode(descriptor)
         .map_err(|e| RdmaFallback::new(RdmaPathReason::DecodeError, e.to_string()))?;
     if desc.backend != ctx.backend {
@@ -1186,4 +1196,72 @@ async fn pull_chunks_into(
     }
 
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux", feature = "ucx"))]
+mod kill_switch_tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use velo_ext::WorkerId;
+
+    use super::decode_for;
+    use crate::observability::RdmaPathReason;
+    use crate::rendezvous::descriptor::{DescriptorBackend, RdmaDescriptor};
+    use crate::rendezvous::rdma::tests::MockBackend;
+    use crate::rendezvous::rdma::{RdmaConfig, RdmaRegistry, RdmaRendezvousConfig};
+    use crate::rendezvous::{RdmaContext, RendezvousManager};
+
+    fn reader(enabled: bool) -> RendezvousManager {
+        let manager = RendezvousManager::new(WorkerId::from_u64(1));
+        let registry = Arc::new(RdmaRegistry::new(
+            MockBackend::new(),
+            RdmaConfig::default(),
+            tokio::runtime::Handle::current(),
+            None,
+        ));
+        let context = RdmaContext {
+            registry,
+            config: RdmaRendezvousConfig {
+                enabled,
+                ..RdmaRendezvousConfig::default()
+            },
+            backend: DescriptorBackend::Ucx,
+        };
+        assert!(manager.data_store().set_rdma(context).is_ok());
+        manager
+    }
+
+    fn descriptor() -> Vec<u8> {
+        RdmaDescriptor {
+            backend: DescriptorBackend::Ucx,
+            generation: 1,
+            addr: 0x1000,
+            len: 4096,
+            packed_key: Bytes::from_static(b"packed key"),
+        }
+        .encode()
+        .expect("a well-formed descriptor encodes")
+    }
+
+    /// The kill switch must hold on the reader even when the owner ignores it.
+    ///
+    /// A reader with the path off sends no offer, and velo's own owners answer
+    /// that with chunks. An owner that answers with a descriptor anyway must
+    /// not get a GET out of this reader: the GET is what can return another
+    /// payload's bytes on the 0.23 line. The reader falls back to chunks.
+    #[tokio::test]
+    async fn a_reader_with_the_rdma_path_off_refuses_a_descriptor() {
+        let on = reader(true);
+        assert!(
+            decode_for(&on, &descriptor()).is_ok(),
+            "control: with the path on, the same descriptor decodes"
+        );
+
+        let off = reader(false);
+        match decode_for(&off, &descriptor()) {
+            Err(fallback) => assert_eq!(fallback.reason, RdmaPathReason::KillSwitch),
+            Ok(_) => panic!("a reader with the RDMA path off accepted a descriptor"),
+        }
+    }
 }
