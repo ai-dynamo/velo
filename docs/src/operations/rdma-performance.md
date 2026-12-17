@@ -2,7 +2,7 @@
 
 This chapter records measured numbers for the rendezvous RDMA path, with the setup behind each number. For how the path works, see [Rendezvous and RDMA](../concepts/rendezvous.md). For the setup procedure, see [Run rendezvous over RDMA](../guides/ucx-rdma.md).
 
-> **The rendezvous runs here had the RDMA path on.** In velo 0.23 the path is off, so the same runs take the chunked path. To reproduce an RDMA number, use a release with the path on. See [No rendezvous RDMA in velo 0.23](../appendix/limitations.md#no-rendezvous-rdma-in-velo-023).
+> **The RDMA numbers here came from a release with the RDMA path on.** In velo 0.23 the path is off, and every rendezvous transfer takes the chunked path. To reproduce an RDMA number, use a release with the path on. See [No rendezvous RDMA in velo 0.23](../appendix/limitations.md#no-rendezvous-rdma-in-velo-023).
 
 > **Every two-node number here is an unaccelerated floor.** The runs used `rc_verbs` on a plain verbs memory domain. At the time, velo's vendored UCX opened no mlx5 memory domain (see [RDMA design](../development/rdma-design.md#the-mlx5-link-order-defect)). They are lower bounds on what the hardware does, not measurements of it. No run has used the accelerated `rc_mlx5` lane yet. Re-derive `rdma_min_bytes` on that lane before you trust the 64 KiB default.
 
