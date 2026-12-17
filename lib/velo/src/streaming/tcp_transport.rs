@@ -141,8 +141,8 @@ impl TcpFrameTransport {
         let actual_addr = listener.local_addr()?;
         // Encode the listener's interface(s) for advertisement.
         let endpoints = resolve_advertise_endpoints(actual_addr, &interface_filter)?;
-        let encoded =
-            crate::transports::utils::interfaces::InterfaceEndpoint::encode_list(&endpoints)?;
+        let encoded = rmp_serde::to_vec(&endpoints)
+            .map_err(|e| anyhow!("Failed to encode interface endpoints: {e}"))?;
         let mut addr_builder = WorkerAddressBuilder::new();
         addr_builder
             .add_entry(key.as_str(), encoded)

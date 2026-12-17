@@ -8,7 +8,8 @@
 //! one. The rules, enforced by `lib/velo/clippy.toml` and `wire::tests`:
 //! 1. MessagePack writes go through [`encode_msgpack`] (`to_vec_named`), never
 //!    positional arrays. `rmp_serde::to_vec`, `to_vec_named`, `encode::write*`
-//!    and `Serializer::new` are disallowed outside tests.
+//!    and `Serializer::new` are disallowed outside tests. In this release the
+//!    `streaming` module is exempt and keeps the writes of velo 0.22.1.
 //! 2. Wire structs never carry `#[serde(deny_unknown_fields)]`.
 //! 3. A field added to a wire struct carries `#[serde(default)]`, and the
 //!    default keeps the behavior from before the field. `StreamOpenTicket`'s

@@ -91,9 +91,7 @@ pub(crate) enum RetiresOn {
 pub(crate) fn cached_heartbeat() -> &'static Vec<u8> {
     static HEARTBEAT: OnceLock<Vec<u8>> = OnceLock::new();
     HEARTBEAT.get_or_init(|| {
-        StreamFrame::<()>::Heartbeat
-            .encode()
-            .expect("Heartbeat serializes infallibly")
+        rmp_serde::to_vec(&StreamFrame::<()>::Heartbeat).expect("Heartbeat serializes infallibly")
     })
 }
 
@@ -103,9 +101,7 @@ pub(crate) fn cached_heartbeat() -> &'static Vec<u8> {
 pub(crate) fn cached_dropped() -> &'static Vec<u8> {
     static DROPPED: OnceLock<Vec<u8>> = OnceLock::new();
     DROPPED.get_or_init(|| {
-        StreamFrame::<()>::Dropped
-            .encode()
-            .expect("Dropped serializes infallibly")
+        rmp_serde::to_vec(&StreamFrame::<()>::Dropped).expect("Dropped serializes infallibly")
     })
 }
 
@@ -113,9 +109,7 @@ pub(crate) fn cached_dropped() -> &'static Vec<u8> {
 pub(crate) fn cached_finalized() -> &'static Vec<u8> {
     static FINALIZED: OnceLock<Vec<u8>> = OnceLock::new();
     FINALIZED.get_or_init(|| {
-        StreamFrame::<()>::Finalized
-            .encode()
-            .expect("Finalized serializes infallibly")
+        rmp_serde::to_vec(&StreamFrame::<()>::Finalized).expect("Finalized serializes infallibly")
     })
 }
 
@@ -123,9 +117,7 @@ pub(crate) fn cached_finalized() -> &'static Vec<u8> {
 pub(crate) fn cached_detached() -> &'static Vec<u8> {
     static DETACHED: OnceLock<Vec<u8>> = OnceLock::new();
     DETACHED.get_or_init(|| {
-        StreamFrame::<()>::Detached
-            .encode()
-            .expect("Detached serializes infallibly")
+        rmp_serde::to_vec(&StreamFrame::<()>::Detached).expect("Detached serializes infallibly")
     })
 }
 
@@ -459,8 +451,7 @@ impl<T: Serialize> StreamSender<T> {
         if self.closed.is_closed() {
             return Err(SendError::ChannelClosed);
         }
-        let bytes = StreamFrame::Item(item)
-            .encode()
+        let bytes = rmp_serde::to_vec(&StreamFrame::Item(item))
             .map_err(|e| SendError::SerializationError(e.to_string()))?;
         self.send_item_frame(bytes).await
     }
@@ -482,8 +473,7 @@ impl<T: Serialize> StreamSender<T> {
         }
         // Safe to use StreamFrame::<()> here: the SenderError variant carries
         // only a String and its msgpack encoding is identical for any T.
-        let bytes = StreamFrame::<()>::SenderError(msg.to_string())
-            .encode()
+        let bytes = rmp_serde::to_vec(&StreamFrame::<()>::SenderError(msg.to_string()))
             .expect("SenderError serializes infallibly");
         // The same shape as `send`, so the two agree on a cancel.
         match self.tx.try_send(bytes) {

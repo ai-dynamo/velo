@@ -750,7 +750,8 @@ fn named_msgpack_writers_interoperate_both_ways_with_v0_22_positional_peers() {
         old_peer
     );
 
-    // 2. Vec<InterfaceEndpoint> (TCP & gRPC messenger and stream transports)
+    // 2. Vec<InterfaceEndpoint>. The TCP and gRPC messenger transports write it
+    // with `encode_list`. The stream transports keep the positional write.
     let ep = sample_interface_endpoint();
     let old_ep = v0_22::OldInterfaceEndpoint {
         name: ep.name.clone(),
@@ -805,7 +806,6 @@ fn named_msgpack_writers_interoperate_both_ways_with_v0_22_positional_peers() {
 
 #[tokio::test]
 async fn transport_writers_emit_named_maps_on_the_wire() {
-    use crate::streaming::FrameTransport;
     use velo_ext::Transport;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -818,20 +818,6 @@ async fn transport_writers_emit_named_maps_on_the_wire() {
     let tcp_maps: Vec<std::collections::BTreeMap<String, serde::de::IgnoredAny>> =
         rmp_serde::from_slice(&raw_tcp).expect("TCP endpoint entry must be an array of named maps");
     assert!(!tcp_maps.is_empty());
-
-    let stream_tcp = crate::streaming::TcpFrameTransport::new(std::net::Ipv4Addr::LOCALHOST.into())
-        .await
-        .unwrap();
-    let raw_stream = stream_tcp
-        .address()
-        .get_entry(stream_tcp.key())
-        .unwrap()
-        .unwrap();
-    let stream_maps: Vec<std::collections::BTreeMap<String, serde::de::IgnoredAny>> =
-        rmp_serde::from_slice(&raw_stream)
-            .expect("stream TCP endpoint entry must be an array of named maps");
-    assert!(!stream_maps.is_empty());
-    stream_tcp.shutdown().await;
 }
 
 /// Adding a field without `#[serde(default)]` breaks decoding a `0.22.1`
