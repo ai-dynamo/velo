@@ -150,20 +150,48 @@ and the slowest peer's read rate, and give the drain its own time through
 **What happens.** The sender keeps a staged payload until the sender shuts
 down when nobody fetches and releases it, and nothing gives it a deadline.
 
-**When.** The message of a send without a `.timeout` never reaches a
-receiver, or the receiver stops before it releases the payload. Also a fetch
-that gives up against a sender from before the `_rv_lease_ms` header.
+**When.** The sender runs velo 0.22 or older, and the message of a send
+without a `.timeout` never reaches a receiver, or the receiver stops before
+it releases the payload. Also a fetch that gives up against a sender from
+before the `_rv_lease_ms` header. From velo 0.23, such a payload is freed 60 s
+after its last read, or 60 s after it was staged if nobody reads it.
 
-**Why.** Only the receiver's `release` frees a transparently staged payload.
-A time-to-live comes only from a call's `.timeout`, and a chunked lease gets a
-deadline only when a fetch with a bound asks for one.
+**Why.** On those senders, only the receiver's `release` frees a
+transparently staged payload. A time-to-live comes only from a call's
+`.timeout`, and a chunked lease gets a deadline only when a fetch with a bound
+asks for one.
 
 **Workaround.** Give large calls a `.timeout`. It gives their payloads a
 time-to-live.
 
-**Lifted by.** Not scheduled. A default time-to-live for transparently staged
-payloads would lift it, but it would also fail a fetch that is slower than
-that time.
+**Lifted by.** Velo 0.23 on the sender: an idle deadline frees a payload that
+nobody has read for 60 s.
+
+## A send that waits 60 s can arrive after its payload is freed
+
+**What happens.** The receiver's fetch of a staged payload fails with
+`rendezvous handle not found`. A unary or ack caller gets that error as its
+reply. A message without a reply, such as a stream item over the mux, is lost.
+A receiver on velo 0.22 or older runs the refusal hook only for a payload over
+its limit, so the hook does not see this loss.
+
+**When.** The sender runs velo 0.23, the message has no `.timeout`, and 60 s
+pass between the send and the receiver's first `_rv_acquire`. The 60 s starts
+when the send stages the payload, before the transport admits the frame. So a
+wait for admission counts. The transport admits the frame when its send channel
+has room, and nothing limits that wait while the connection stays up. The
+handshake with a new peer comes before staging and does not count.
+
+**Why.** The send stages the payload synchronously, so that its handle is in
+the frame's headers. Nothing restarts the idle deadline when the transport
+admits the frame. `an_untimed_payload_nobody_reads_is_freed` in
+`lib/velo/src/rendezvous/untimed_staging_tests.rs` frees a payload that
+nobody reads 60 s after it was staged.
+
+**Workaround.** Give the call a `.timeout`. Its payload then stays staged until
+the caller's deadline. A stream item over the mux cannot have a `.timeout`.
+
+**Lifted by.** Not scheduled.
 
 ## A task that holds its worker thread stalls velo's tasks
 

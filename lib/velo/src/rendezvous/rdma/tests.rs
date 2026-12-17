@@ -2795,7 +2795,7 @@ fn shutdown_demotes_a_pinned_slot_rather_than_dropping_it() {
             1,
             Bytes::from_static(b"packed-key"),
         )),
-        None,
+        crate::rendezvous::store::Expiry::Never,
     );
     assert_eq!(store.stage_mode(local_id), Some(StageMode::Pinned));
     assert_eq!(
@@ -2867,7 +2867,7 @@ fn shutdown_drops_a_slot_whose_region_has_already_gone() {
             1,
             Bytes::from_static(b"packed-key"),
         )),
-        None,
+        crate::rendezvous::store::Expiry::Never,
     );
 
     region.latch_deregistered();

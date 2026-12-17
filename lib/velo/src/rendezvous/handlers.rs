@@ -303,7 +303,7 @@ pub fn create_rv_lease_renew_handler(store: Arc<DataStore>) -> crate::messenger:
 
             match store.lease_slot(req.lease_id) {
                 Some(expected_local_id) if expected_local_id == local_id => {
-                    if !store.renew_lease(req.lease_id) {
+                    if !store.renew_read(req.lease_id, local_id) {
                         tracing::debug!(
                             lease = req.lease_id,
                             %handle,

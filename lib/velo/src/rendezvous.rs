@@ -89,6 +89,8 @@ mod reclaim_tests;
 pub mod rdma;
 pub mod store;
 pub mod transparent;
+#[cfg(test)]
+mod untimed_staging_tests;
 pub mod write;
 
 pub use handle::DataHandle;
@@ -344,21 +346,23 @@ impl RendezvousManager {
     ///
     /// Default refcount is 1.
     pub fn register_data(&self, data: Bytes) -> DataHandle {
-        self.stage(store::SlotBody::InMemory(data), None)
+        self.stage(store::SlotBody::InMemory(data), store::Expiry::Never)
     }
 
     /// Stage data with options (TTL, etc.) and return a [`DataHandle`].
     pub fn register_data_with(&self, data: Bytes, opts: RegisterOptions) -> DataHandle {
-        self.stage(store::SlotBody::InMemory(data), Some(opts))
+        self.stage(
+            store::SlotBody::InMemory(data),
+            store::Expiry::of(Some(&opts)),
+        )
     }
 
     /// Insert a body and account for it. The one place a slot is created.
-    fn stage(&self, body: store::SlotBody, opts: Option<RegisterOptions>) -> DataHandle {
+    pub(crate) fn stage(&self, body: store::SlotBody, expiry: store::Expiry) -> DataHandle {
         let started = Instant::now();
         let data_len = body.total_len() as usize;
-        let expires = opts.as_ref().is_some_and(|o| o.ttl.is_some());
-        let local_id = self.store.register_body(body, opts);
-        if expires {
+        let local_id = self.store.register_body(body, expiry);
+        if expiry != store::Expiry::Never {
             store::ensure_reaper(&self.store);
         }
         if let Some(m) = &self.metrics {
@@ -418,7 +422,7 @@ impl RendezvousManager {
                                 buf,
                                 ctx.backend,
                             )),
-                            None,
+                            store::Expiry::Never,
                         );
                     }
                     Err(e) => {
@@ -459,7 +463,7 @@ impl RendezvousManager {
     pub(crate) fn register_data_pinned_sync(
         &self,
         data: Bytes,
-        opts: Option<RegisterOptions>,
+        expiry: store::Expiry,
     ) -> DataHandle {
         use crate::observability::RdmaPathReason;
         if !data.is_empty()
@@ -471,13 +475,13 @@ impl RendezvousManager {
                 buf.copy_from_slice(&data);
                 return self.stage(
                     store::SlotBody::Pinned(pinned::PinnedSlot::from_pool(buf, ctx.backend)),
-                    opts,
+                    expiry,
                 );
             } else {
                 self.store.record_path(RdmaPathReason::PoolExhausted);
             }
         }
-        self.stage(store::SlotBody::InMemory(data), opts)
+        self.stage(store::SlotBody::InMemory(data), expiry)
     }
 
     /// Stage a range of memory the caller registered, without copying it.
@@ -567,7 +571,7 @@ impl RendezvousManager {
                 remote.generation,
                 remote.packed_key,
             )),
-            None,
+            store::Expiry::Never,
         ))
     }
 
