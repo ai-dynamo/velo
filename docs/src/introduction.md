@@ -10,7 +10,7 @@ A `Velo` instance wraps three managers behind one API:
 
 - **Messenger**: active messages with four patterns (fire-and-forget, sync, unary, typed unary) and named handlers.
 - **AnchorManager**: typed streams. One producer attaches to one anchor and sends items to the consumer that owns the anchor.
-- **RendezvousManager**: large payloads. The owner stages the bytes, and a peer pulls them by handle. Over UCX, the pull is a one-sided RDMA read.
+- **RendezvousManager**: large payloads. The owner stages the bytes, and a peer pulls them by handle. Over UCX, the pull can be a one-sided RDMA read. In velo 0.23 the RDMA path is off, and every pull moves by chunks.
 
 You inject transports, discovery, and metrics when you build the instance.
 

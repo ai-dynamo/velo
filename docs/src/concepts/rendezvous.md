@@ -108,7 +108,7 @@ The consumer builds its offer from three local facts. It asks the owner nothing.
 
 The GET uses this consumer's own UCX endpoint to the owner. So "UCX is registered for that peer" is the whole condition. UCX does not have to be the primary transport. The expected deployment is a TCP control plane with UCX beside it.
 
-The rule has a cold-start effect. A peer that is not registered yet translates to nothing. The first `get` to an unknown owner therefore offers nothing and pulls chunks. Later gets take the RDMA path when it is on.
+The rule has a cold-start effect. A peer that is not registered yet translates to nothing. The first `get` to an unknown owner therefore offers nothing and pulls chunks. Later gets can send an offer. The owner answers it with RDMA only when every check in [When the owner answers RDMA](#when-the-owner-answers-rdma) passes.
 
 One more fact can stop the offer: a GET to the owner was refused because UCX has no native GET to it, as over a TCP-only lane (`no_native_get`). See [No RDMA rendezvous over a TCP-only lane](../appendix/limitations.md#no-rdma-rendezvous-over-a-tcp-only-lane).
 
@@ -410,7 +410,7 @@ The defaults keep the order `rdma_min_bytes <= DEFAULT_THRESHOLD < DEFAULT_CHUNK
 
 In velo 0.23, `VeloBuilder::build` sets `RdmaRendezvousConfig::enabled` to `false`, whatever the config says. No config field or environment variable turns it on. See [No rendezvous RDMA in velo 0.23](../appendix/limitations.md#no-rendezvous-rdma-in-velo-023).
 
-The switch acts on both roles. An owner with it on never answers `Rdma` and stages new pooled slots in plain memory. A consumer with it on never sends an offer. Either side alone turns the path off, so a rollback works one node at a time. Pinned slots keep answering the chunked path, so no staged data becomes unreachable.
+The switch acts on both roles. An owner with it on never answers `Rdma` and stages new pooled slots in plain memory. A consumer with it on never sends an offer. Either side alone turns the path off. Pinned slots keep answering the chunked path, so no staged data becomes unreachable. In velo 0.22, `RdmaRendezvousConfig::enabled` or `VELO_RDMA_RENDEZVOUS_DISABLE=1` sets the switch on one node, so a rollback there works one node at a time.
 
 ## Metrics
 
