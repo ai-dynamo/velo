@@ -7,21 +7,33 @@
 //!
 //! IMPORTANT: Both tests use #[tokio::test] (current_thread, the default).
 //! DO NOT use #[tokio::test(flavor = "multi_thread")] — fake time is unreliable
-//! in multi-thread runtimes.
+//! in multi-thread runtimes. For the same reason velo's tasks run on the test's
+//! runtime: a dedicated one has a clock of its own, which nothing here moves.
 
 mod common;
 
 use futures::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
-use velo::StreamError;
+use velo::{StreamError, TaskRuntime};
+
+/// One node whose tasks read the test's clock.
+async fn node() -> Arc<velo::Velo> {
+    let node = velo::Velo::builder()
+        .task_runtime(TaskRuntime::Application)
+        .add_transport(common::loopback_tcp())
+        .build()
+        .await
+        .expect("build velo");
+    Arc::new(node)
+}
 
 // TEST-09: Inactivity timeout
 // Anchor configured with 1s timeout; no sender attaches; stream yields None after ~1s.
 #[tokio::test] // current_thread — required for fake time
 async fn test_09_inactivity_timeout() {
     // Build the node on real time: its startup does socket work.
-    let mgr = Arc::new(common::local_node().await);
+    let mgr = node().await;
     tokio::time::pause();
 
     let mut anchor = mgr.create_anchor::<u32>();
@@ -54,7 +66,7 @@ async fn test_09_inactivity_timeout() {
 #[tokio::test] // current_thread — required for fake time
 async fn test_10_heartbeat_timeout() {
     // Build the node on real time: its startup does socket work.
-    let mgr = Arc::new(common::local_node().await);
+    let mgr = node().await;
     tokio::time::pause();
 
     let mut anchor = mgr.create_anchor::<u32>();

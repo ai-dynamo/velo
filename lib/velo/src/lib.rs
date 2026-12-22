@@ -3480,12 +3480,13 @@ mod tests {
     /// waits for the mux's tasks. Streams must already be off their slots and
     /// their anchors removed by then; a dropped future that had withdrawn the
     /// feeds but not removed the anchors would leave their readers waiting on
-    /// nothing. The runtime is single-threaded, so the mux's own tasks have
-    /// not run and its join is still pending at the first poll.
+    /// nothing. The mux's own tasks share the test's one thread, so they have
+    /// not run and the join is still pending at the first poll.
     #[tokio::test(flavor = "current_thread")]
     async fn abandoning_anchor_shutdown_still_removes_every_anchor() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let velo = Velo::builder()
+            .task_runtime(TaskRuntime::Application)
             .add_transport(Arc::new(
                 crate::transports::tcp::TcpTransportBuilder::new()
                     .from_listener(listener)
