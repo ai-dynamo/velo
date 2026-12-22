@@ -200,6 +200,10 @@ async fn create_message_handler(
     let mut held = BurstRef::default();
 
     loop {
+        // Between messages, so none is in hand while other tasks run.
+        if held.end_burst() {
+            tokio::task::yield_now().await;
+        }
         let inbound = {
             // One queue poll per message, as with a plain `recv_async`. The
             // held reference is released inside that poll when it would park,
@@ -591,7 +595,8 @@ async fn create_response_handler(
     response_manager: ResponseManager,
     response_rx: flume::Receiver<(Bytes, Bytes)>,
 ) -> anyhow::Result<()> {
-    while let Ok((header, payload)) = response_rx.recv_async().await {
+    let mut queue = SharedQueue::new(response_rx);
+    while let Some((header, payload)) = queue.next().await {
         match decode_response_header(header) {
             Ok((response_id, outcome, _headers)) => match outcome {
                 Outcome::Ok => {
@@ -623,7 +628,8 @@ async fn create_shutdown_handler(
     response_manager: ResponseManager,
     shutdown_rx: flume::Receiver<(Bytes, Bytes)>,
 ) -> anyhow::Result<()> {
-    while let Ok((header, _payload)) = shutdown_rx.recv_async().await {
+    let mut queue = SharedQueue::new(shutdown_rx);
+    while let Some((header, _payload)) = queue.next().await {
         match decode_response_id_from_request_header(&header) {
             Some(response_id) => {
                 tracing::debug!(
@@ -653,7 +659,8 @@ async fn create_ack_and_event_handler(
     response_manager: ResponseManager,
     event_rx: flume::Receiver<(Bytes, Bytes)>,
 ) -> anyhow::Result<()> {
-    while let Ok((header, payload)) = event_rx.recv_async().await {
+    let mut queue = SharedQueue::new(event_rx);
+    while let Some((header, payload)) = queue.next().await {
         let event_type = decode_event_header(header);
         match event_type {
             Some(EventType::Ack(response_id, Outcome::Ok)) => {
@@ -677,6 +684,39 @@ async fn create_ack_and_event_handler(
     Ok(())
 }
 
+/// A receive loop's queue, on a runtime the loop shares with velo's other
+/// tasks.
+///
+/// A flume receive uses none of tokio's cooperative budget, so a loop over a
+/// queue that never drains would never return to the runtime, and the
+/// heartbeats, the mux and the transports on that thread would stop. This
+/// yields once every [`BURST`] items: at most one more reschedule for that
+/// many.
+struct SharedQueue<T> {
+    rx: flume::Receiver<T>,
+    received: u32,
+}
+
+impl<T> SharedQueue<T> {
+    fn new(rx: flume::Receiver<T>) -> Self {
+        Self { rx, received: 0 }
+    }
+
+    /// The next item, or `None` once every sender is gone.
+    async fn next(&mut self) -> Option<T> {
+        if self.received == BURST {
+            self.received = 0;
+            tokio::task::yield_now().await;
+        }
+        self.received += 1;
+        self.rx.recv_async().await.ok()
+    }
+}
+
+/// How many items a receive loop takes from its queue before it lets the
+/// runtime's other tasks run.
+const BURST: u32 = 128;
+
 /// A strong reference to a weakly held value, kept across a burst of work.
 ///
 /// The hub holds the messenger weakly, so its final drop can start teardown.
@@ -690,19 +730,17 @@ async fn create_ack_and_event_handler(
 /// queue access.
 ///
 /// Two bounds keep the held reference from extending the value's life: the
-/// loop calls [`release`](Self::release) before it parks, and releases again
-/// every [`BURST_REFRESH`] dequeues ([`tick`](Self::tick)). Without the
+/// loop calls [`release`](Self::release) before it parks, and ends the burst
+/// after [`BURST`] dequeues ([`end_burst`](Self::end_burst)). Without the
 /// second, a peer that keeps the queue from ever draining would keep the
 /// messenger alive after its owner dropped it, and teardown would never
 /// start. The bound counts dequeues, not uses, so frames that fail to decode
-/// count too.
+/// count too. The loop yields at the same point, for the reason
+/// [`SharedQueue`] gives.
 struct BurstRef<T> {
     held: Option<Arc<T>>,
     dequeues: u32,
 }
-
-/// Re-upgrade after this many messages. Adds well under 1 ns per message.
-const BURST_REFRESH: u32 = 128;
 
 impl<T> Default for BurstRef<T> {
     fn default() -> Self {
@@ -723,12 +761,18 @@ impl<T> BurstRef<T> {
         self.held.as_ref()
     }
 
-    /// Count one dequeue; release the reference every [`BURST_REFRESH`].
+    /// Count one dequeue.
     fn tick(&mut self) {
         self.dequeues += 1;
-        if self.dequeues > BURST_REFRESH {
+    }
+
+    /// After [`BURST`] dequeues, release the reference and return true.
+    fn end_burst(&mut self) -> bool {
+        let ended = self.dequeues >= BURST;
+        if ended {
             self.release();
         }
+        ended
     }
 
     fn release(&mut self) {
@@ -794,6 +838,85 @@ mod tests {
         drop(messenger);
     }
 
+    /// How many of `queued` items one poll of a receive loop took.
+    fn taken_in_one_poll<T, R>(
+        rx: &flume::Receiver<T>,
+        receive_loop: impl std::future::Future<Output = R>,
+    ) -> usize {
+        let queued = rx.len();
+        let mut receive_loop = std::pin::pin!(receive_loop);
+        let ended = futures::FutureExt::now_or_never(receive_loop.as_mut());
+        assert!(ended.is_none(), "the loop ended");
+        queued - rx.len()
+    }
+
+    /// Each receive loop shares its runtime with the heartbeats, the mux and
+    /// the transports. A queue receive uses none of tokio's cooperative
+    /// budget, so the loop itself must let them run while its queue is full.
+    #[tokio::test]
+    async fn a_receive_loop_yields_after_a_burst() {
+        const QUEUED: usize = 1024;
+        let messenger = crate::messenger::MessengerParts::new()
+            .build()
+            .await
+            .unwrap();
+        let hub = Arc::new(DispatcherHub::new(Arc::clone(messenger.backend())));
+        hub.set_system(Arc::clone(&messenger)).unwrap();
+        let (adapter, streams) = velo_ext::transport::make_channels();
+        // Neither frame decodes, and each is still work taken off its queue.
+        let bad = || (Bytes::from_static(b"x"), Bytes::new());
+        for _ in 0..QUEUED {
+            let (header, payload) = bad();
+            assert!(matches!(
+                adapter.admit_message(header, payload),
+                velo_ext::AdmitOutcome::Admitted
+            ));
+            adapter.response_stream.send(bad()).unwrap();
+            adapter.event_stream.send(bad()).unwrap();
+            adapter.shutdown_stream.send(bad()).unwrap();
+        }
+        let responses = ResponseManager::new(1);
+        let taken = [
+            (
+                "messages",
+                taken_in_one_poll(
+                    &streams.message_stream,
+                    create_message_handler(
+                        streams.message_stream.clone(),
+                        hub,
+                        None,
+                        Default::default(),
+                        streams.shutdown_state.clone(),
+                    ),
+                ),
+            ),
+            (
+                "responses",
+                taken_in_one_poll(
+                    &streams.response_stream,
+                    create_response_handler(responses.clone(), streams.response_stream.clone()),
+                ),
+            ),
+            (
+                "acks and events",
+                taken_in_one_poll(
+                    &streams.event_stream,
+                    create_ack_and_event_handler(responses.clone(), streams.event_stream.clone()),
+                ),
+            ),
+            (
+                "drain rejections",
+                taken_in_one_poll(
+                    &streams.shutdown_stream,
+                    create_shutdown_handler(responses.clone(), streams.shutdown_stream.clone()),
+                ),
+            ),
+        ];
+        for (queue, taken) in taken {
+            assert_eq!(taken, BURST as usize, "{queue}");
+        }
+    }
+
     /// A queue that never drains must not keep the messenger alive: once its
     /// owner drops it, the loop must see it gone within one refresh, so that
     /// final drop starts teardown even under a flood.
@@ -805,13 +928,14 @@ mod tests {
         held.tick();
         assert!(held.get(|| weak.upgrade()).is_some());
         drop(owner);
-        let seen = (0..=BURST_REFRESH)
+        let seen = (0..=BURST)
             .map_while(|_| {
+                held.end_burst();
                 held.tick();
                 held.get(|| weak.upgrade()).cloned()
             })
             .count();
-        assert!(seen < BURST_REFRESH as usize, "held past one refresh");
+        assert!(seen < BURST as usize, "held past one burst");
         assert!(weak.upgrade().is_none());
     }
 
@@ -825,10 +949,11 @@ mod tests {
         held.tick();
         assert!(held.get(|| weak.upgrade()).is_some());
         drop(owner);
-        for _ in 0..=BURST_REFRESH {
+        for _ in 0..=BURST {
+            held.end_burst();
             held.tick();
         }
-        assert!(weak.upgrade().is_none(), "held past one refresh");
+        assert!(weak.upgrade().is_none(), "held past one burst");
     }
 
     #[tokio::test]
