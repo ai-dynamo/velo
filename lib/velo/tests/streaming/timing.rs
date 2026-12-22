@@ -36,12 +36,20 @@ async fn test_09_inactivity_timeout() {
     let mgr = node().await;
     tokio::time::pause();
 
+    let start = tokio::time::Instant::now();
     let mut anchor = mgr.create_anchor::<u32>();
     // Configure inactivity timeout of 1 second.
     anchor.set_timeout(Some(Duration::from_secs(1)));
 
+    tokio::time::advance(Duration::from_millis(900)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        futures::poll!(anchor.next()).is_pending(),
+        "the stream ended before its timeout"
+    );
+
     // Advance fake clock past the timeout.
-    tokio::time::advance(Duration::from_millis(1100)).await;
+    tokio::time::advance(Duration::from_millis(200)).await;
     // Yield to allow the spawned timeout task to run and remove the anchor.
     tokio::task::yield_now().await;
 
@@ -51,6 +59,13 @@ async fn test_09_inactivity_timeout() {
         result.is_none(),
         "stream must yield None after inactivity timeout, got {:?}",
         result
+    );
+    // A paused clock jumps to the next timer, so without this an ignored
+    // timeout would end the stream at the default one, and pass.
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "ended by another timeout, after {:?}",
+        start.elapsed()
     );
 }
 

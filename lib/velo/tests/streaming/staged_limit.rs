@@ -30,7 +30,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::StreamExt;
 use velo::transports::tcp::TcpTransportBuilder;
-use velo::{Handler, Velo};
+use velo::{Handler, TaskRuntime, Velo};
 use velo::{StreamAnchor, StreamError, StreamFrame};
 
 struct Counting;
@@ -105,6 +105,9 @@ async fn node(limit: Option<usize>) -> Velo {
         .build()
         .expect("build transport");
     let builder = Velo::builder()
+        // `runtime` tags the threads whose allocations count, so velo must
+        // resolve the staged payloads on them.
+        .task_runtime(TaskRuntime::Application)
         .add_transport(Arc::new(transport))
         .mux_only();
     let builder = match limit {

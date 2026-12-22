@@ -162,6 +162,17 @@ async fn stream_once(producer: &Velo, consumer: &Velo) {
     assert_eq!(items, [0, 1, 2]);
 }
 
+/// A builder that is told nothing runs velo's tasks on one thread of their own.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_unset_builder_gets_a_dedicated_runtime() {
+    let _serial = serial().await;
+    let node = Velo::builder().add_transport(tcp()).build().await.unwrap();
+    wait_for_threads(1);
+    node.shutdown(ShutdownPolicy::WaitForever).await;
+    wait_for_threads(0);
+}
+
 /// `shutdown` returns after the runtime's threads have exited.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

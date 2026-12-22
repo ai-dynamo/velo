@@ -981,11 +981,19 @@ async fn co_located_local_attach_is_refused_once_the_prebind_is_claimed() {
 ///
 /// Counts every task on the shared runtime, so it covers the producer's side
 /// as well: once the streams have ended and their anchors are dropped, nothing
-/// per stream may stay alive.
+/// per stream may stay alive. Both nodes run velo's tasks on that runtime: it
+/// does not count the tasks of a dedicated one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_finished_zero_rtt_stream_leaves_no_task_behind() {
     const STREAMS: usize = 200;
-    let (consumer, producer) = pair(Some(mux_config()), Some(mux_config())).await;
+    let node = || {
+        node_on(
+            TaskRuntime::Application,
+            Some(mux_config()),
+            ReservationConfig::default(),
+        )
+    };
+    let (consumer, producer) = introduce(node().await, node().await).await;
     let alive = || {
         tokio::runtime::Handle::current()
             .metrics()
