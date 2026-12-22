@@ -348,6 +348,8 @@ struct State {
     /// Counts the decisions on [`Shared::recovered`]; see
     /// [`decide_recovered`](Self::decide_recovered).
     recovered_seq: u64,
+    /// The last decision, published or still waiting to be.
+    recovered: bool,
 }
 
 /// A value for [`Shared::recovered`], decided under the state lock and
@@ -380,6 +382,7 @@ impl State {
     /// that borrow.
     fn decide_recovered(&mut self, value: bool) -> RecoveredUpdate {
         self.recovered_seq += 1;
+        self.recovered = value;
         RecoveredUpdate {
             seq: self.recovered_seq,
             value,
@@ -1007,8 +1010,10 @@ fn heartbeat_handler(shared: Weak<Shared>) -> Handler {
                     // it, so a late probe cannot set it on a fresh
                     // registration. Still ok: the hub holds the registration
                     // from before the restart, and the app re-registers with
-                    // its credential.
-                    let restarted = restarted.then(|| state.decide_recovered(true));
+                    // its credential. Once per restart: the hub repeats its
+                    // probe, and each decision is a task that can wait long.
+                    let restarted =
+                        (restarted && !state.recovered).then(|| state.decide_recovered(true));
                     (state.answer_ok(), restarted)
                 };
                 if let Some(restarted) = restarted {

@@ -192,3 +192,60 @@ fn a_waiting_recovery_write_does_not_keep_a_dropped_clients_watch_open() {
     );
     assert!(ended.is_err(), "the watch outlived its client: {ended:?}");
 }
+
+/// A hub that restarted sends its id with every probe. The write to
+/// `recovered()` can wait long for an application worker, so the probes that
+/// follow must not each leave one more waiting.
+#[test]
+fn repeated_restart_probes_leave_one_recovery_write_waiting() {
+    let (fixture, client) = Fixture::start();
+    let mut watch = client.recovered();
+    let held = fixture.hold_workers();
+    let restarted = HubId::new();
+    let tasks = || fixture.application.metrics().num_alive_tasks();
+    let first = fixture.probe(1, Some(restarted));
+    let after_one = tasks();
+    let later: Vec<_> = (2..=5)
+        .map(|seq| fixture.probe(seq, Some(restarted)))
+        .collect();
+    let after_five = tasks();
+    drop(held);
+    let raised = fixture.application.block_on(async {
+        tokio::time::timeout(PATIENCE, watch.wait_for(|restarted| *restarted))
+            .await
+            .is_ok_and(|seen| seen.is_ok())
+    });
+    fixture.stop();
+
+    assert!(first.is_some() && later.iter().all(Option::is_some));
+    assert_eq!(after_five, after_one, "each probe left a task waiting");
+    assert!(raised, "the flag was never raised");
+}
+
+/// A registration clears the flag, and the next restart raises it again.
+#[test]
+fn a_second_restart_raises_recovered_again() {
+    let (fixture, client) = Fixture::start();
+    let raised = || {
+        let mut watch = client.recovered();
+        fixture.application.block_on(async {
+            tokio::time::timeout(PATIENCE, watch.wait_for(|restarted| *restarted))
+                .await
+                .is_ok_and(|seen| seen.is_ok())
+        })
+    };
+    let first = fixture.probe(1, Some(HubId::new())).is_some() && raised();
+    fixture
+        .application
+        .block_on(client.register(&fixture.node, Extensions::new()))
+        .expect("register again");
+    let cleared = !*client.recovered().borrow();
+    let second = fixture.probe(2, Some(HubId::new())).is_some() && raised();
+    fixture.stop();
+
+    assert_eq!(
+        [first, cleared, second],
+        [true; 3],
+        "[raised, cleared, raised again]"
+    );
+}
