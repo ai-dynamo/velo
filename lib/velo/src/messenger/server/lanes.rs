@@ -562,6 +562,29 @@ mod tests {
         }
     }
 
+    /// `route` makes the lane before it checks the capacity, so a refusal can
+    /// leave an empty new lane. Its task must run all the same: the next item
+    /// for the key goes to that lane.
+    #[tokio::test]
+    async fn a_lane_made_by_a_refused_item_handles_the_next_one() {
+        let (handled, items) = flume::unbounded();
+        let router: LaneRouter<u64, u32> = LaneRouter::new(
+            Arc::new(move |item| {
+                let handled = handled.clone();
+                Box::pin(async move {
+                    let _ = handled.send(item);
+                })
+            }),
+            config(None, Arc::new(CountingObserver::default())),
+        );
+        assert_eq!(router.route(1, 10, Some(0)), Err(10));
+        assert_eq!(router.route(1, 11, None), Ok(0));
+        let item = tokio::time::timeout(Duration::from_secs(5), items.recv_async())
+            .await
+            .expect("no task serves the lane");
+        assert_eq!(item, Ok(11));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn lane_preserves_per_key_order() {
         let log = Arc::new(Mutex::new(Vec::new()));
