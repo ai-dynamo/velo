@@ -13,8 +13,13 @@ use std::time::Duration;
 use crate::streaming::{AnchorConfig, AnchorReservation};
 
 async fn tcp_node() -> crate::Velo {
+    tcp_node_on(crate::TaskRuntime::default()).await
+}
+
+async fn tcp_node_on(task_runtime: crate::TaskRuntime) -> crate::Velo {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     crate::Velo::builder()
+        .task_runtime(task_runtime)
         .add_transport(Arc::new(
             crate::transports::tcp::TcpTransportBuilder::new()
                 .from_listener(listener)
@@ -121,7 +126,8 @@ async fn staging_threshold_is_the_one_the_send_path_uses() {
 }
 
 /// Under `TaskRuntime::Dedicated` the keeper's renewals do not need an
-/// application worker: with every one held, the deadline still moves.
+/// application worker: with every one held, the deadlines still move, on this
+/// node and on a peer.
 #[test]
 fn a_kept_reservation_is_renewed_while_every_worker_is_held() {
     const WORKERS: usize = 2;
@@ -130,45 +136,68 @@ fn a_kept_reservation_is_renewed_while_every_worker_is_held() {
         .enable_all()
         .build()
         .unwrap();
-    let (velo, anchor, keeper) = application.block_on(async {
-        let velo = crate::Velo::builder()
-            .task_runtime(crate::TaskRuntime::dedicated())
-            .build()
+    let (nodes, anchors, keeper) = application.block_on(async {
+        let nodes = [
+            tcp_node_on(crate::TaskRuntime::dedicated()).await,
+            tcp_node_on(crate::TaskRuntime::dedicated()).await,
+        ];
+        nodes[0].register_peer(nodes[1].peer_info()).unwrap();
+        nodes[1].register_peer(nodes[0].peer_info()).unwrap();
+        // Off the held path: the test is about the renewals, not the first
+        // contact.
+        nodes[0]
+            .wait_for_handler(nodes[1].instance_id(), "_anchor_renew")
             .await
             .unwrap();
-        let anchor = velo.create_anchor::<u32>();
-        let keeper = velo.keep_reservations(Duration::from_millis(20)).unwrap();
-        (velo, anchor, keeper)
+        let anchors = nodes.each_ref().map(|node| node.create_anchor::<u32>());
+        let keeper = nodes[0]
+            .keep_reservations(Duration::from_millis(20))
+            .unwrap();
+        (nodes, anchors, keeper)
     });
-    let id = anchor.handle().unpack().1;
-    let expires = || {
-        let manager = &velo.inner.anchor_manager;
-        manager.registry.get(&id).unwrap().expires.unwrap()
+    let expires = || -> [_; 2] {
+        std::array::from_fn(|i| {
+            let id = anchors[i].handle().unpack().1;
+            let manager = &nodes[i].inner.anchor_manager;
+            manager.registry.get(&id).unwrap().expires.unwrap()
+        })
     };
-    let (held_tx, held_rx) = std::sync::mpsc::channel();
-    let release = Arc::new(std::sync::Barrier::new(WORKERS + 1));
+    let (started, starts) = std::sync::mpsc::channel();
+    // Each holder waits for its sender to drop. A failed assert drops them as
+    // it unwinds, so the runtime can still end.
+    let workers: Vec<_> = (0..WORKERS)
+        .map(|_| {
+            let (hold, released) = std::sync::mpsc::channel::<()>();
+            let started = started.clone();
+            application.spawn(async move {
+                let _ = started.send(());
+                let _ = released.recv();
+            });
+            hold
+        })
+        .collect();
     for _ in 0..WORKERS {
-        let (held_tx, release) = (held_tx.clone(), Arc::clone(&release));
-        application.spawn(async move {
-            held_tx.send(()).unwrap();
-            release.wait();
-        });
-    }
-    for _ in 0..WORKERS {
-        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        starts.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     let before = expires();
-    let held = keeper.hold(AnchorReservation::new(anchor.handle(), None));
+    let held = anchors
+        .each_ref()
+        .map(|anchor| keeper.hold(AnchorReservation::new(anchor.handle(), None)));
+    let moved = || -> [bool; 2] { std::array::from_fn(|i| expires()[i] > before[i]) };
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while expires() == before && std::time::Instant::now() < deadline {
+    while moved() != [true; 2] && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let renewed = expires() > before;
-    release.wait();
-    drop((held, keeper, anchor));
-    application.block_on(shut_down(velo));
-    assert!(renewed, "the renewals waited for the application");
+    let renewed = moved();
+    drop(workers);
+    drop((held, keeper, anchors));
+    application.block_on(async {
+        for node in nodes {
+            shut_down(node).await;
+        }
+    });
+    assert_eq!(renewed, [true; 2], "[own anchor, the peer's anchor]");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

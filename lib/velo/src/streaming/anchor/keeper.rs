@@ -8,10 +8,11 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use dashmap::DashMap;
-use tokio::time::{Instant, MissedTickBehavior};
+use tokio::time::MissedTickBehavior;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::{AnchorManager, AnchorReservation};
+use crate::streaming::deadline::deadline_after;
 
 /// Renews every reservation it holds, once per interval. Get one from
 /// [`Velo::keep_reservations`](crate::Velo::keep_reservations).
@@ -49,8 +50,8 @@ impl ReservationKeeper {
         })
     }
 
-    /// Renew `reservation` until the returned guard drops. The first renewal
-    /// is at most one interval away.
+    /// Renew `reservation` every interval until the returned guard drops. The
+    /// first renewal starts at the next round, not at once.
     pub fn hold(&self, reservation: AnchorReservation) -> HeldReservation {
         let id = self.held.next.fetch_add(1, Ordering::Relaxed);
         self.held.reservations.insert(id, reservation);
@@ -71,7 +72,8 @@ impl std::fmt::Debug for ReservationKeeper {
 
 /// Keeps one reservation renewed. Drop it once the stream is attached, or
 /// when the request ends without one: a guard that outlives its request holds
-/// the reserved slot.
+/// the reserved slot. A renewal already on its way when the guard drops can
+/// still extend the reservation, by one lifetime at most.
 #[must_use = "dropping the guard stops the renewal"]
 pub struct HeldReservation {
     held: Arc<Held>,
@@ -96,7 +98,7 @@ async fn renew_every(
     manager: Weak<AnchorManager>,
     stop: CancellationToken,
 ) {
-    let mut ticks = tokio::time::interval_at(Instant::now() + interval, interval);
+    let mut ticks = tokio::time::interval_at(deadline_after(interval), interval);
     // A late round renews everything held, so a missed one needs no replay.
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -191,16 +193,35 @@ mod tests {
 
     /// The task holds the second reference to the held set, so one left means
     /// that it ended.
+    fn task_lives(keeper: &ReservationKeeper) -> bool {
+        Arc::strong_count(&keeper.held) == 2
+    }
+
+    /// Both ways to end a manager: its last drop calls `stop`, and
+    /// `Velo::shutdown` calls `shutdown`.
     #[tokio::test(start_paused = true)]
-    async fn the_managers_stop_ends_the_renewals() {
-        let (manager, _anchor, reservation) = waiting_anchor().await;
-        let keeper = ReservationKeeper::start(&manager, INTERVAL).expect("keeper");
-        drop(keeper.hold(reservation));
+    async fn the_managers_end_stops_a_live_keeper() {
+        for graceful in [false, true] {
+            let (manager, _anchor, _reservation) = waiting_anchor().await;
+            let keeper = ReservationKeeper::start(&manager, INTERVAL).expect("keeper");
+            tokio::time::sleep(INTERVAL * 2).await;
+            assert!(task_lives(&keeper), "control: the keeper runs");
+            if graceful {
+                manager.shutdown().await;
+            } else {
+                manager.stop();
+            }
+            tokio::time::sleep(INTERVAL).await;
+            assert!(!task_lives(&keeper), "outlived it, graceful: {graceful}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_interval_past_the_end_of_the_clock_is_a_long_one() {
+        let (manager, _anchor, _reservation) = waiting_anchor().await;
+        let keeper = ReservationKeeper::start(&manager, Duration::MAX).expect("keeper");
         tokio::time::sleep(INTERVAL).await;
-        assert_eq!(Arc::strong_count(&keeper.held), 2, "the task never ran");
-        manager.stop();
-        tokio::time::sleep(INTERVAL).await;
-        assert_eq!(Arc::strong_count(&keeper.held), 1, "the task outlived it");
+        assert!(task_lives(&keeper), "the renewal task panicked");
     }
 
     #[tokio::test]

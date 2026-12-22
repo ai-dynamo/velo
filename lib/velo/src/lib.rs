@@ -1580,8 +1580,9 @@ impl Velo {
     /// Renew held reservations every `interval`, where velo's own tasks run.
     ///
     /// Under [`TaskRuntime::Dedicated`] the renewals go on while the
-    /// application holds all its worker threads. Choose an interval well below
-    /// the reservations' lifetime. Fails if `interval` is zero.
+    /// application holds all its worker threads. One round can take up to an
+    /// interval, so choose at most a third of the reservations' lifetime. Fails
+    /// if `interval` is zero.
     ///
     /// ```no_run
     /// # use std::time::Duration;
