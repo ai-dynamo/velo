@@ -813,6 +813,8 @@ impl<T> BurstRef<T> {
 mod tests {
     use super::*;
     use crate::messenger::common::events::{EventType, Outcome, encode_event_header};
+    use crate::messenger::common::messages::{ActiveMessage, MessageMetadata};
+    use crate::messenger::common::responses::{ResponseId, encode_response_header};
     use tokio::time::{Duration, timeout};
 
     /// A resolver that waits forever, as a pull from an owner that stopped
@@ -866,23 +868,25 @@ mod tests {
         drop(messenger);
     }
 
-    /// How many of `queued` items one poll of a receive loop took.
-    fn taken_in_one_poll<T, R>(
+    /// How many items each of the first three polls of a receive loop took.
+    fn taken_per_poll<T, R>(
         rx: &flume::Receiver<T>,
         receive_loop: impl std::future::Future<Output = R>,
-    ) -> usize {
-        let queued = rx.len();
+    ) -> [usize; 3] {
         let mut receive_loop = std::pin::pin!(receive_loop);
-        let ended = futures::FutureExt::now_or_never(receive_loop.as_mut());
-        assert!(ended.is_none(), "the loop ended");
-        queued - rx.len()
+        std::array::from_fn(|_| {
+            let queued = rx.len();
+            let ended = futures::FutureExt::now_or_never(receive_loop.as_mut());
+            assert!(ended.is_none(), "the loop ended");
+            queued - rx.len()
+        })
     }
 
     /// Each receive loop shares its runtime with the heartbeats, the mux and
     /// the transports. A queue receive uses none of tokio's cooperative
     /// budget, so the loop itself must let them run while its queue is full.
     #[tokio::test]
-    async fn a_receive_loop_yields_after_a_burst() {
+    async fn a_receive_loop_yields_after_each_burst() {
         const QUEUED: usize = 1024;
         let messenger = crate::messenger::MessengerParts::new()
             .build()
@@ -908,7 +912,7 @@ mod tests {
         let taken = [
             (
                 "messages",
-                taken_in_one_poll(
+                taken_per_poll(
                     &streams.message_stream,
                     create_message_handler(
                         streams.message_stream.clone(),
@@ -921,7 +925,7 @@ mod tests {
             ),
             (
                 "responses",
-                taken_in_one_poll(
+                taken_per_poll(
                     &streams.response_stream,
                     create_response_handler(
                         responses.clone(),
@@ -931,7 +935,7 @@ mod tests {
             ),
             (
                 "acks and events",
-                taken_in_one_poll(
+                taken_per_poll(
                     &streams.event_stream,
                     create_ack_and_event_handler(
                         responses.clone(),
@@ -941,7 +945,7 @@ mod tests {
             ),
             (
                 "drain rejections",
-                taken_in_one_poll(
+                taken_per_poll(
                     &streams.shutdown_stream,
                     create_shutdown_handler(
                         responses.clone(),
@@ -951,7 +955,7 @@ mod tests {
             ),
         ];
         for (queue, taken) in taken {
-            assert_eq!(taken, BURST as usize, "{queue}");
+            assert_eq!(taken, [BURST as usize; 3], "{queue}");
         }
     }
 
@@ -987,17 +991,90 @@ mod tests {
     /// and before it sees that teardown began. That reply still completes.
     #[tokio::test]
     async fn a_reply_that_races_with_teardown_is_taken() {
+        // `tx` outlives the queue: the loop ends for the teardown, and not
+        // because its last sender is gone.
         let (tx, rx) = flume::unbounded();
+        let late = tx.clone();
         let mut queue = SharedQueue::until(
             rx,
             std::future::poll_fn(move |_| {
-                tx.send(7).unwrap();
+                late.send(7).unwrap();
                 std::task::Poll::Ready(())
             }),
         );
         let limit = Duration::from_secs(5);
         assert_eq!(timeout(limit, queue.next()).await, Ok(Some(7)));
         assert_eq!(timeout(limit, queue.next()).await, Ok(None));
+        drop(tx);
+    }
+
+    /// The same through the server's own loops: a wrapper that ends one of them
+    /// at teardown would end it at its first yield, with replies still queued.
+    #[tokio::test]
+    async fn a_server_in_teardown_completes_every_queued_reply() {
+        const QUEUED: usize = 2 * BURST as usize + 1;
+        let messenger = crate::messenger::MessengerParts::new()
+            .build()
+            .await
+            .unwrap();
+        let (adapter, streams) = velo_ext::transport::make_channels();
+        let teardown = streams.shutdown_state.teardown_token().clone();
+        let responses = ResponseManager::new(1);
+        let server = ActiveMessageServer::new(
+            responses.clone(),
+            streams,
+            Arc::clone(messenger.backend()),
+            TaskTracker::new(),
+            None,
+            Default::default(),
+            &tokio::runtime::Handle::current(),
+        )
+        .await;
+        // The loops park, and next run when all of this has happened.
+        tokio::task::yield_now().await;
+        type Header = fn(ResponseId) -> Bytes;
+        let queues: [(_, Header, _); 3] = [
+            (
+                "responses",
+                |id| encode_response_header(id, Outcome::Ok, None).unwrap(),
+                &adapter.response_stream,
+            ),
+            (
+                "acks and events",
+                |id| encode_event_header(EventType::Ack(id, Outcome::Ok)),
+                &adapter.event_stream,
+            ),
+            (
+                "drain rejections",
+                |id| {
+                    let metadata = MessageMetadata::new_unary(id, "late".to_string(), None);
+                    let payload = Bytes::new();
+                    ActiveMessage { metadata, payload }.encode().unwrap().0
+                },
+                &adapter.shutdown_stream,
+            ),
+        ];
+        let mut waiting = Vec::new();
+        for (queue, header, stream) in queues {
+            for _ in 0..QUEUED {
+                let reply = responses.register_outcome().unwrap();
+                stream
+                    .send((header(reply.response_id()), Bytes::new()))
+                    .unwrap();
+                waiting.push((queue, reply));
+            }
+        }
+        teardown.cancel();
+        timeout(Duration::from_secs(5), server.closed())
+            .await
+            .expect("a receive loop outlived teardown");
+        let mut stranded = std::collections::BTreeMap::new();
+        for (queue, mut reply) in waiting {
+            if futures::FutureExt::now_or_never(reply.recv()).is_none() {
+                *stranded.entry(queue).or_insert(0) += 1;
+            }
+        }
+        assert!(stranded.is_empty(), "replies left: {stranded:?}");
     }
 
     /// A loop that parks for each item has let the runtime's other tasks run
