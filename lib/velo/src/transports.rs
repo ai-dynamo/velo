@@ -159,13 +159,6 @@ pub enum VeloBackendError {
     },
 }
 
-/// One frame on its way to a transport.
-struct OutboundFrame {
-    header: Bytes,
-    payload: Bytes,
-    message_type: MessageType,
-}
-
 /// A reply over the frame limit of the transport that would carry it. See
 /// [`VeloBackend::send_reply_to_worker`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -624,31 +617,7 @@ impl VeloBackend {
             .primary_transport
             .get(&target)
             .ok_or(VeloBackendError::InstanceNotRegistered(target))?;
-        let frame = OutboundFrame {
-            header,
-            payload,
-            message_type,
-        };
-        Ok(self.send_on(transport.value(), target, lane, frame, on_error))
-    }
-
-    /// Send `frame` on `transport`, the peer's primary transport, whose route
-    /// entry the caller holds.
-    #[inline]
-    fn send_on(
-        &self,
-        transport: &Arc<dyn Transport>,
-        target: InstanceId,
-        lane: u16,
-        frame: OutboundFrame,
-        on_error: Arc<dyn TransportErrorHandler>,
-    ) -> SendOutcome {
-        let OutboundFrame {
-            header,
-            payload,
-            message_type,
-        } = frame;
-        let transport_key = transport.key();
+        let transport_key = transport.value().key();
         // Only the span below needs this; `finalize_send_outcome` recomputes it
         // from the report's own frame handles.
         #[cfg(feature = "distributed-tracing")]
@@ -693,7 +662,7 @@ impl VeloBackend {
             error_handler,
         );
 
-        finalize_send_outcome(outcome, report)
+        Ok(finalize_send_outcome(outcome, report))
     }
 
     /// Send a message to a registered peer via a specific transport.
@@ -810,6 +779,13 @@ impl VeloBackend {
     /// fails with [`ReplyTooLarge`], and the transport never sees it. The
     /// transport would drop it at this node, and the caller would wait for
     /// ever. A transport that reports no limit gets every reply.
+    ///
+    /// The check is here and not in [`send_message_on_lane`], which every
+    /// stream batch goes through. So it reads the route once more, and a
+    /// peer that registers again on a transport with a smaller limit between
+    /// the check and the send can still lose that one reply.
+    ///
+    /// [`send_message_on_lane`]: Self::send_message_on_lane
     pub(crate) fn send_reply_to_worker(
         &self,
         worker_id: WorkerId,
@@ -819,27 +795,20 @@ impl VeloBackend {
         on_error: Arc<dyn TransportErrorHandler>,
     ) -> anyhow::Result<SendOutcome> {
         let target = self.try_translate_worker_id(worker_id)?;
-        let transport = self
-            .primary_transport
-            .get(&target)
-            .ok_or(VeloBackendError::InstanceNotRegistered(target))?;
         let len = header.len() + payload.len();
-        if let Some(capacity) = transport.value().max_message_size(target)
+        // Both reads give up their map entry before the send takes it again.
+        if let Some(capacity) = self.max_message_size(target)
             && len > capacity
+            && let Some(transport) = self.primary_transport_key(target)
         {
             return Err(ReplyTooLarge {
-                transport: transport.value().key(),
+                transport,
                 len,
                 capacity,
             }
             .into());
         }
-        let frame = OutboundFrame {
-            header,
-            payload,
-            message_type,
-        };
-        Ok(self.send_on(transport.value(), target, 0, frame, on_error))
+        self.send_message(target, header, payload, message_type, on_error)
     }
 
     /// Register a remote peer with all compatible transports.
