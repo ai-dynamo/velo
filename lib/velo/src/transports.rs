@@ -106,7 +106,7 @@ pub use transport::{
 /// Errors returned by [`VeloBackend`] operations.
 ///
 /// Non-exhaustive: a patch release may add a variant.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum VeloBackendError {
     /// No transport could accept the peer's address.

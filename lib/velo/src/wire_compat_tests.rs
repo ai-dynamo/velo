@@ -230,10 +230,9 @@ async fn discovery_refuses_a_peer_outside_the_window() {
     .await
     .expect("the refusal must fail the send, not time it out");
     let error = sent.expect_err("discovery found a peer outside the window");
-    assert!(
-        format!("{error:#}").contains("speaks velo wire 25"),
-        "the send fails with the refusal: {error:#}"
-    );
+    // Typed, so a caller can tell a permanent refusal from a discovery
+    // failure that a retry can fix.
+    assert_incompatible(&error, target.instance_id(), 25, 24);
     assert!(
         !local
             .messenger()
