@@ -331,6 +331,27 @@ async fn the_gauge_counts_registered_peers_by_wire() {
     close(&[&local, &other]).await;
 }
 
+/// A peer that registers again with another wire moves to that wire's series,
+/// and unregistering it leaves neither behind.
+#[tokio::test]
+async fn a_peer_that_changes_its_wire_moves_between_series() {
+    let (local, registry) = node_with_metrics().await;
+    let other = node(None, false).await;
+    let id = other.instance_id();
+    let own = WIRE.to_string();
+    let counts = || [own.as_str(), "24"].map(|wire| wire_peers(&registry, wire));
+
+    let newer = with_marker(&other.peer_info(), id, Some(marker(24, 23)));
+    local.register_peer(newer).unwrap();
+    assert_eq!(counts(), [0.0, 1.0]);
+    local.register_peer(other.peer_info()).unwrap();
+    assert_eq!(counts(), [1.0, 0.0]);
+    local.unregister_peer(id);
+    assert_eq!(counts(), [0.0, 0.0]);
+
+    close(&[&local, &other]).await;
+}
+
 /// Every `velo_wire_peers` series in `registry`, by its `wire` label. A series
 /// stays after its gauge returns to zero.
 fn wire_labels(registry: &prometheus::Registry) -> Vec<String> {

@@ -192,14 +192,18 @@ pub struct VeloBackend {
     teardown_outcome: teardown::Outcome,
     runtime: tokio::runtime::Handle,
     observability: Option<Arc<VeloMetrics>>,
-    /// Each registered peer's `PeerInfo`, so that an observer installed
-    /// late hears of it. Written under the peer's `primary_transport` entry.
-    peers: DashMap<InstanceId, PeerInfo>,
-    /// Each registered peer's wire, for `velo_wire_peers` and to warn once
-    /// per peer. Written under the peer's `primary_transport` entry.
-    peer_wires: DashMap<InstanceId, wire::PeerWire>,
+    /// Written under the peer's `primary_transport` entry.
+    peers: DashMap<InstanceId, RegisteredPeer>,
     peer_observer: OnceLock<Arc<dyn PeerTableObserver>>,
     advertised: OnceLock<PeerInfo>,
+}
+
+/// What the backend keeps of a registered peer, beside its routes.
+struct RegisteredPeer {
+    /// For an observer installed after the peer registered.
+    info: PeerInfo,
+    /// For `velo_wire_peers`, and to warn once per peer.
+    wire: wire::PeerWire,
 }
 
 /// Told when the backend's peer table changes.
@@ -286,8 +290,8 @@ impl Drop for VeloBackend {
         // Nothing unregisters the peers left at shutdown, and the gauge can
         // outlive this backend in a shared registry.
         if let Some(metrics) = self.observability.as_ref() {
-            for entry in self.peer_wires.iter() {
-                metrics.remove_wire_peer(&entry.value().label());
+            for peer in self.peers.iter() {
+                metrics.remove_wire_peer(&peer.wire.label());
             }
         }
     }
@@ -384,7 +388,6 @@ impl VeloBackend {
                 runtime,
                 observability,
                 peers: DashMap::new(),
-                peer_wires: DashMap::new(),
                 peer_observer: OnceLock::new(),
                 advertised: OnceLock::new(),
             },
@@ -451,7 +454,7 @@ impl VeloBackend {
         // holds each shard while it calls, so a register or an unregister of
         // that peer comes after it.
         for peer in self.peers.iter() {
-            observer.registered(peer.value());
+            observer.registered(&peer.info);
         }
         Ok(())
     }
@@ -873,8 +876,12 @@ impl VeloBackend {
             .primary_transport
             .entry(instance_id)
             .insert(primary_transport.clone());
-        self.peers.insert(instance_id, peer.clone());
-        let previous_wire = self.peer_wires.insert(instance_id, peer_wire);
+        let registered = RegisteredPeer {
+            info: peer.clone(),
+            wire: peer_wire,
+        };
+        let previous = self.peers.insert(instance_id, registered);
+        let previous_wire = previous.map(|previous| previous.wire);
         // Under the same label, leave the gauge alone: a decrement and an
         // increment would let a scrape between them miss the peer. Two wires
         // can share a label (`other`).
@@ -946,11 +953,10 @@ impl VeloBackend {
         // transport that is closing the peer's connections. The observer is
         // told under the route's entry, as `register_peer` tells it.
         let route = self.primary_transport.entry(instance_id);
-        self.peers.remove(&instance_id);
-        if let Some((_, wire)) = self.peer_wires.remove(&instance_id)
+        if let Some((_, peer)) = self.peers.remove(&instance_id)
             && let Some(metrics) = self.observability.as_ref()
         {
-            metrics.remove_wire_peer(&wire.label());
+            metrics.remove_wire_peer(&peer.wire.label());
         }
         if let Some(observer) = self.peer_observer.get() {
             observer.unregistered(instance_id);
