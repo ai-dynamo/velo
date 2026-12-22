@@ -1225,7 +1225,7 @@ pub(crate) struct AnchorManager {
 
     /// Ends the renewals of every [`ReservationKeeper`] of this manager.
     #[builder(setter(skip), default)]
-    renewals: tokio_util::sync::CancellationToken,
+    renewals: keeper::Renewals,
 }
 
 impl AnchorManagerBuilder {
@@ -1260,9 +1260,11 @@ impl AnchorManagerBuilder {
 }
 
 impl AnchorManager {
-    /// Stop and join mux sends while their messenger transports still exist.
-    /// Readers stay attached until full shutdown withdraws their feeds.
-    pub(crate) async fn stop_mux_sending(&self) {
+    /// End the renewals, and stop and join mux sends, while the messenger's
+    /// transports still exist. Readers stay attached until full shutdown
+    /// withdraws their feeds.
+    pub(crate) async fn stop_sending(&self) {
+        self.renewals.end_and_wait();
         if let Some(mux) = self.mux.get() {
             mux.stop_sending_and_wait().await;
         }
@@ -1376,7 +1378,7 @@ impl AnchorManager {
         self.deadline_queue.stop();
         self.mpsc_deadlines.stop();
         self.heartbeats.stop();
-        self.renewals.cancel();
+        self.renewals.end();
         self.prepare_stop();
         if let Some(mux) = self.mux.get() {
             mux.stop();
@@ -1397,7 +1399,7 @@ impl AnchorManager {
         self.deadline_queue.stop();
         self.mpsc_deadlines.stop();
         self.heartbeats.stop();
-        self.renewals.cancel();
+        self.renewals.end();
         self.prepare_stop();
         if let Some(mux) = self.mux.get() {
             mux.shutdown().await;

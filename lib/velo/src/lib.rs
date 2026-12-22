@@ -1075,7 +1075,7 @@ impl Velo {
         backend.drain(policy).await;
         // A cancelled task can still be in a poll that sends a batch. Join it
         // before transport teardown, but leave ingress for reader detachment.
-        self.inner.anchor_manager.stop_mux_sending().await;
+        self.inner.anchor_manager.stop_sending().await;
         backend.finish_shutdown().await;
 
         // Teardown has returned, so the progress thread has force-unmapped
@@ -1515,6 +1515,11 @@ impl Velo {
     ///
     /// A `worker_total_busy_duration` that grows as fast as the clock means that
     /// the worker is saturated.
+    ///
+    /// tokio adds to that duration when the worker parks, and between batches of
+    /// tasks. A worker that one task holds therefore shows no new busy time until
+    /// the task lets go. Once the runtime has stopped, the counters stay where
+    /// they were, and `num_workers` still gives the configured count.
     pub fn task_runtime_metrics(&self) -> Option<tokio::runtime::RuntimeMetrics> {
         self.inner
             .task_runtime
@@ -1580,9 +1585,11 @@ impl Velo {
     /// Renew held reservations every `interval`, where velo's own tasks run.
     ///
     /// Under [`TaskRuntime::Dedicated`] the renewals go on while the
-    /// application holds all its worker threads. One round can take up to an
-    /// interval, so choose at most a third of the reservations' lifetime. Fails
-    /// if `interval` is zero.
+    /// application holds all its worker threads. Choose at most a third of the
+    /// reservations' lifetime, so that one lost renewal does not end them. Hold
+    /// a reservation as soon as its request arrives: its first renewal comes up
+    /// to one interval later, and does not help one that expires before that.
+    /// Fails if `interval` is zero.
     ///
     /// ```no_run
     /// # use std::time::Duration;
@@ -3193,6 +3200,41 @@ mod tests {
         producer.shutdown(ShutdownPolicy::WaitForever).await;
     }
 
+    /// The renewals of a keeper go on while accepted work drains, and end
+    /// before the transports do: a transport can take long to close.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_sends_no_renewal_after_the_transports_stop() {
+        const INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+        // Room for every renewal, so none waits for the one before.
+        let transport = Stalling::new(1_000, INTERVAL * 20);
+        let velo = Velo::builder()
+            .task_runtime(crate::TaskRuntime::Application)
+            .add_transport(transport.clone())
+            .mux_only()
+            .build()
+            .await
+            .unwrap();
+        let owner = crate::InstanceId::new_v4();
+        velo.register_peer(velo_ext::PeerInfo::new(owner, stalling_address()))
+            .unwrap();
+        let keeper = velo.keep_reservations(INTERVAL).unwrap();
+        let anchor = StreamAnchorHandle::pack(owner.worker_id(), 1);
+        let _held = keeper.hold(crate::streaming::AnchorReservation::new(anchor, None));
+        tokio::time::sleep(INTERVAL * 5).await;
+
+        velo.shutdown(ShutdownPolicy::Timeout(INTERVAL)).await;
+        let sends = transport.sends.load(std::sync::atomic::Ordering::SeqCst);
+        let at_the_hook = *transport.sends_at_shutdown.get().expect("the hook ran");
+        assert!(
+            at_the_hook >= 4,
+            "control: renewals were sent: {at_the_hook}"
+        );
+        assert_eq!(
+            sends, at_the_hook,
+            "sent after the transport's shutdown hook"
+        );
+    }
+
     /// Final Messenger drop runs transport teardown on its own thread. Wait
     /// until the Messenger is gone and that teardown has finished.
     async fn wait_for_final_messenger_drop(
@@ -3636,15 +3678,32 @@ mod tests {
         }
     }
 
-    /// A transport whose peer never reads: its gate holds one frame, and
-    /// every later send waits on admission for as long as the test runs.
-    struct Stalling {
+    /// A transport whose peer reads only what the test takes off `wire`: its
+    /// gate holds `capacity` frames, and every later send waits on admission.
+    pub(crate) struct Stalling {
         gate: velo_ext::AdmissionGate<(bytes::Bytes, bytes::Bytes)>,
-        _rx: flume::Receiver<(bytes::Bytes, bytes::Bytes)>,
+        pub(crate) wire: flume::Receiver<(bytes::Bytes, bytes::Bytes)>,
         /// How many sends reached the transport, admitted or parked.
-        sends: Arc<std::sync::atomic::AtomicUsize>,
+        pub(crate) sends: std::sync::atomic::AtomicUsize,
         /// The adapter `start` was given, so a test can feed inbound frames.
         adapter: std::sync::OnceLock<velo_ext::TransportAdapter>,
+        /// `sends` at the shutdown hook.
+        sends_at_shutdown: std::sync::OnceLock<usize>,
+        /// How long `closed` takes.
+        close_time: std::time::Duration,
+    }
+    impl Stalling {
+        fn new(capacity: usize, close_time: std::time::Duration) -> Arc<Self> {
+            let (tx, wire) = flume::bounded(capacity);
+            Arc::new(Self {
+                gate: velo_ext::AdmissionGate::new(tx, tokio::runtime::Handle::current()),
+                wire,
+                sends: Default::default(),
+                adapter: std::sync::OnceLock::new(),
+                sends_at_shutdown: std::sync::OnceLock::new(),
+                close_time,
+            })
+        }
     }
     fn stalling_address() -> velo_ext::WorkerAddress {
         let entries =
@@ -3684,7 +3743,13 @@ mod tests {
             let _ = self.adapter.set(adapter);
             Box::pin(async { Ok(()) })
         }
-        fn shutdown(&self) {}
+        fn shutdown(&self) {
+            let sends = self.sends.load(std::sync::atomic::Ordering::SeqCst);
+            let _ = self.sends_at_shutdown.set(sends);
+        }
+        fn closed(&self) -> futures::future::BoxFuture<'_, ()> {
+            Box::pin(tokio::time::sleep(self.close_time))
+        }
         fn check_health(
             &self,
             _: velo_ext::InstanceId,
@@ -3706,23 +3771,12 @@ mod tests {
         (messenger, peer)
     }
 
-    /// [`stalled_messenger`], with the count of sends that reached the
-    /// transport.
-    async fn counted_stalled_messenger() -> (
-        Arc<Messenger>,
-        crate::InstanceId,
-        Arc<std::sync::atomic::AtomicUsize>,
-    ) {
-        let (tx, rx) = flume::bounded(1);
-        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let transport = Arc::new(Stalling {
-            gate: velo_ext::AdmissionGate::new(tx, tokio::runtime::Handle::current()),
-            _rx: rx,
-            sends: Arc::clone(&sends),
-            adapter: std::sync::OnceLock::new(),
-        });
+    /// [`stalled_messenger`], with its transport.
+    pub(crate) async fn counted_stalled_messenger()
+    -> (Arc<Messenger>, crate::InstanceId, Arc<Stalling>) {
+        let transport = Stalling::new(1, std::time::Duration::ZERO);
         let messenger = MessengerParts::new()
-            .add_transport(transport)
+            .add_transport(transport.clone())
             .build()
             .await
             .unwrap();
@@ -3730,7 +3784,7 @@ mod tests {
         messenger
             .register_peer(velo_ext::PeerInfo::new(peer_instance, stalling_address()))
             .unwrap();
-        (messenger, peer_instance, sends)
+        (messenger, peer_instance, transport)
     }
 
     /// The detach a dropped lease guard sends must not hold the Messenger
@@ -3773,7 +3827,7 @@ mod tests {
     /// keep the Messenger, and so its transport teardown, alive forever.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stalled_rendezvous_call_does_not_hold_the_messenger() {
-        let (messenger, peer_instance, sends) = counted_stalled_messenger().await;
+        let (messenger, peer_instance, transport) = counted_stalled_messenger().await;
         let rendezvous = Arc::new(RendezvousManager::new(messenger.instance_id().worker_id()));
         rendezvous
             .register_handlers(Arc::clone(&messenger))
@@ -3816,7 +3870,7 @@ mod tests {
         // have reached the transport.
         let calls_parked = calls.len() + 1;
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while sends.load(std::sync::atomic::Ordering::SeqCst) < calls_parked {
+            while transport.sends.load(std::sync::atomic::Ordering::SeqCst) < calls_parked {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         })
@@ -3846,7 +3900,7 @@ mod tests {
     /// reading. The handler task must not hold the Messenger meanwhile.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stalled_decode_error_reply_does_not_hold_the_messenger() {
-        let (messenger, peer_instance, sends) = counted_stalled_messenger().await;
+        let (messenger, peer_instance, transport) = counted_stalled_messenger().await;
         let weak = Arc::downgrade(&messenger);
         let backend = Arc::clone(messenger.backend());
         let handler = crate::Handler::typed_unary("typed", |_: TypedContext<u32>| Ok(0u32)).build();
@@ -3871,7 +3925,7 @@ mod tests {
         // Wait until both replies reached the transport, so the handler
         // tasks are past their upgrade and parked on the stalled peer.
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while sends.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            while transport.sends.load(std::sync::atomic::Ordering::SeqCst) < 2 {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         })
@@ -3899,7 +3953,7 @@ mod tests {
     /// Messenger, or its final drop, and so its teardown, never runs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stalled_ordered_lane_does_not_hold_the_messenger() {
-        let (messenger, peer_instance, sends) = counted_stalled_messenger().await;
+        let (messenger, peer_instance, transport) = counted_stalled_messenger().await;
         let weak = Arc::downgrade(&messenger);
         let backend = Arc::clone(messenger.backend());
         let handler = crate::Handler::typed_unary("ordered", |_: TypedContext<u32>| Ok(0u32))
@@ -3926,7 +3980,7 @@ mod tests {
         // Wait until both replies reached the transport, so the handler
         // tasks are past their upgrade and parked on the stalled peer.
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while sends.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            while transport.sends.load(std::sync::atomic::Ordering::SeqCst) < 2 {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         })
@@ -3979,13 +4033,7 @@ mod tests {
     /// the loop hands the task can end it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_large_payload_resolve_ends_at_final_messenger_drop() {
-        let (tx, rx) = flume::bounded(1);
-        let transport = Arc::new(Stalling {
-            gate: velo_ext::AdmissionGate::new(tx, tokio::runtime::Handle::current()),
-            _rx: rx,
-            sends: Default::default(),
-            adapter: std::sync::OnceLock::new(),
-        });
+        let transport = Stalling::new(1, std::time::Duration::ZERO);
         let messenger = MessengerParts::new()
             .add_transport(transport.clone())
             .build()

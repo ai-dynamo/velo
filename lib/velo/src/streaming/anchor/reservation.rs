@@ -6,6 +6,7 @@
 use super::*;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use velo_ext::WorkerId;
 
 pub(crate) const DEFAULT_UNATTACHED_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const DEFAULT_PREBIND_TIMEOUT: Duration = Duration::from_secs(180);
@@ -66,6 +67,43 @@ impl AnchorReservation {
     }
 }
 
+/// One round's renewals to one owner: a call for each batch.
+pub(super) struct Renewal(Vec<crate::TypedUnaryResult<()>>);
+
+impl Renewal {
+    /// Wait until every batch has left for its owner, or failed.
+    pub(super) async fn sent(mut self) -> anyhow::Result<Self> {
+        let mut outcome = Ok(());
+        // Every batch, also after a failure: none may still wait to be sent
+        // when this returns.
+        for call in &mut self.0 {
+            outcome = outcome.and(call.admitted().await);
+        }
+        outcome.map(|()| self)
+    }
+
+    /// Wait for the owner's answer to every batch.
+    pub(super) async fn answered(self) -> anyhow::Result<()> {
+        for call in self.0 {
+            call.await?;
+        }
+        Ok(())
+    }
+}
+
+/// Send one batch of at most [`RENEW_BATCH`] reservations to `owner`.
+fn send_batch(
+    messenger: &Arc<crate::messenger::Messenger>,
+    owner: WorkerId,
+    batch: &[AnchorReservation],
+) -> anyhow::Result<crate::TypedUnaryResult<()>> {
+    Ok(messenger
+        .typed_unary_streaming::<()>("_anchor_renew")
+        .payload(batch)?
+        .worker(owner)
+        .send())
+}
+
 impl AnchorManager {
     /// Renew held reservations, grouped by owner in batches of at most 256.
     /// Attached, cancelled, expired, or replaced reservations are no-ops.
@@ -78,17 +116,8 @@ impl AnchorManager {
         &self,
         reservations: &[AnchorReservation],
     ) -> anyhow::Result<()> {
-        let mut peers = std::collections::HashMap::<_, Vec<_>>::new();
-        for reservation in reservations {
-            let worker = reservation.handle.unpack().0;
-            if worker == self.worker_id {
-                self.renew_reservations_local(std::slice::from_ref(reservation));
-            } else {
-                peers.entry(worker).or_default().push(*reservation);
-            }
-        }
-        // The messenger `register_handlers` installed, as the attach paths use.
-        let Some(messenger) = self.messenger_lock.get().or(self.messenger.as_ref()) else {
+        let peers = self.renew_own(reservations);
+        let Some(messenger) = self.renewal_messenger() else {
             anyhow::ensure!(peers.is_empty(), "remote renewal requires a messenger");
             return Ok(());
         };
@@ -97,11 +126,7 @@ impl AnchorManager {
             let messenger = Arc::clone(messenger);
             calls.push(async move {
                 for batch in reservations.chunks(RENEW_BATCH) {
-                    messenger
-                        .typed_unary_streaming::<()>("_anchor_renew")
-                        .payload(batch)?
-                        .worker(worker)
-                        .send()
+                    send_batch(&messenger, worker, batch)?
                         .await
                         .with_context(|| format!("renew reservations on {worker}"))?;
                 }
@@ -116,6 +141,56 @@ impl AnchorManager {
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Renew this node's own reservations now, and send the others to their
+    /// owners, except to an owner in `waiting`. It waits for nothing.
+    pub(super) fn send_renewals(
+        &self,
+        reservations: &[AnchorReservation],
+        waiting: &std::collections::HashSet<WorkerId>,
+    ) -> Vec<(WorkerId, anyhow::Result<Renewal>)> {
+        let messenger = self.renewal_messenger();
+        self.renew_own(reservations)
+            .into_iter()
+            .map(|(owner, reservations)| {
+                if waiting.contains(&owner) {
+                    let error = anyhow::anyhow!("the last renewal still waits to be sent");
+                    return (owner, Err(error));
+                }
+                let renewal = messenger
+                    .context("remote renewal requires a messenger")
+                    .and_then(|messenger| {
+                        reservations
+                            .chunks(RENEW_BATCH)
+                            .map(|batch| send_batch(messenger, owner, batch))
+                            .collect()
+                    });
+                (owner, renewal.map(Renewal))
+            })
+            .collect()
+    }
+
+    /// The messenger `register_handlers` installed, as the attach paths use.
+    fn renewal_messenger(&self) -> Option<&Arc<crate::messenger::Messenger>> {
+        self.messenger_lock.get().or(self.messenger.as_ref())
+    }
+
+    /// Renew the reservations of this node, and group the others by owner.
+    fn renew_own(
+        &self,
+        reservations: &[AnchorReservation],
+    ) -> std::collections::HashMap<WorkerId, Vec<AnchorReservation>> {
+        let mut peers = std::collections::HashMap::<_, Vec<_>>::new();
+        for reservation in reservations {
+            let owner = reservation.handle.unpack().0;
+            if owner == self.worker_id {
+                self.renew_reservations_local(std::slice::from_ref(reservation));
+            } else {
+                peers.entry(owner).or_default().push(*reservation);
+            }
+        }
+        peers
     }
 
     pub(crate) fn renew_reservations_local(&self, reservations: &[AnchorReservation]) {
