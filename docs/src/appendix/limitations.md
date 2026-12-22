@@ -181,9 +181,9 @@ The second workaround costs time and CPU where the default kept a unary call on 
 
 **When.** The application holds all of its workers for longer than its peers take to send what its memory can hold. Fire-and-forget messages do it at once. A unary caller waits for its answer, so it adds one message per call in flight.
 
-**Why.** velo spawns one task per message. On `TaskRuntime::Application` the held workers also stop the connection readers, and the transport's flow control then stops the peer. On a dedicated runtime nothing stops them.
+**Why.** velo spawns one task per message. On `TaskRuntime::Application` the held workers also stop the connection readers, and the transport's flow control then stops the peer. On a dedicated runtime nothing stops them. The ZMQ and UCX transports read on threads of their own, so there nothing stops them on either setting.
 
-**Workaround.** Keep blocking work off the application's workers, as in the section above. To bound one handler, register it as ordered, with `OrderedConfig::with_max_queue_depth` and `OverflowPolicy::Reject`: a message over the depth is refused.
+**Workaround.** Keep blocking work off the application's workers, as in the section above. To bound one handler, register it as ordered, with `OrderedConfig::with_max_queue_depth` and `OverflowPolicy::Reject`: a message over the depth is refused. The depth is per sender. `OrderedConfig::global()` makes it one depth for the handler.
 
 **Lifted by.** Nothing yet. A bound needs a limit on the messages that wait for the application, and an answer for the messages over it.
 

@@ -677,9 +677,9 @@ enum Inbound {
 
 /// Row 7: every worker of the application's runtime is held while a peer on
 /// another runtime contacts the node for the first time. The delay is from
-/// the peer's `wait_for_handler` call to its answer, which needs the node's
-/// `_hello` or `_list_handlers` handler to run. Measured on the peer's
-/// runtime, which is never held.
+/// the start of the peer's turn to its answer, which needs the node's `_hello`
+/// or `_list_handlers` handler to run. It counts a peer that starts late, so a
+/// peer that asks only after the hold has ended fails the row.
 async fn first_contact(runtime: TaskRuntime, workers: usize) -> Duration {
     let node = node(runtime, None, None).await;
     node.register_handler(Handler::am_handler("sink", |_ctx: Context| Ok(())).build())
@@ -688,7 +688,7 @@ async fn first_contact(runtime: TaskRuntime, workers: usize) -> Duration {
     let target = node.instance_id();
     let (info_tx, info_rx) = tokio::sync::oneshot::channel();
     let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
-    let (delay_tx, delay_rx) = std::sync::mpsc::channel::<Duration>();
+    let (answered_tx, answered_rx) = std::sync::mpsc::channel::<Instant>();
     let peer = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -705,12 +705,11 @@ async fn first_contact(runtime: TaskRuntime, workers: usize) -> Duration {
             peer.register_peer(node_info).expect("register node");
             info_tx.send(peer.peer_info()).expect("peer info");
             go_rx.await.expect("go");
-            let started = Instant::now();
             tokio::time::timeout(PATIENCE, peer.wait_for_handler(target, "sink"))
                 .await
                 .expect("first contact timed out")
                 .expect("first contact");
-            delay_tx.send(started.elapsed()).expect("delay");
+            answered_tx.send(Instant::now()).expect("answered");
             peer.shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(1)))
                 .await;
         });
@@ -720,8 +719,10 @@ async fn first_contact(runtime: TaskRuntime, workers: usize) -> Duration {
         .expect("register peer");
 
     let mut held = HeldWorkers::all(workers);
+    let asked = Instant::now();
     go_tx.send(()).expect("go");
-    let delay = held.recv(&delay_rx).expect("row 7: no answer");
+    let answered = held.recv(&answered_rx).expect("row 7: no answer");
+    let delay = answered.saturating_duration_since(asked);
     held.end().await;
     tokio::task::spawn_blocking(move || peer.join().expect("peer thread"))
         .await
