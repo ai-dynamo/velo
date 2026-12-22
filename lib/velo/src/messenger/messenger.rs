@@ -35,6 +35,9 @@ pub struct Messenger {
     events: Arc<VeloEvents>,
     observability: Option<Arc<VeloMetrics>>,
     runtime: tokio::runtime::Handle,
+    /// Where velo's own tasks run: `runtime`, or the runtime of
+    /// [`TaskRuntime::Dedicated`](crate::TaskRuntime::Dedicated).
+    task_runtime: tokio::runtime::Handle,
     tracker: tokio_util::task::TaskTracker,
     /// Late-bound large payload resolver for transparent rendezvous (receiver side).
     large_payload_resolver:
@@ -65,6 +68,7 @@ pub(crate) struct MessengerParts {
     discovery: Option<Arc<dyn PeerDiscovery>>,
     metrics: Option<Arc<VeloMetrics>>,
     reply_lookup_timeout: Option<std::time::Duration>,
+    task_runtime: Option<tokio::runtime::Handle>,
 }
 
 impl MessengerParts {
@@ -74,7 +78,15 @@ impl MessengerParts {
             discovery: None,
             metrics: None,
             reply_lookup_timeout: None,
+            task_runtime: None,
         }
+    }
+
+    /// Run the transports, the receive loops and the mux on `runtime`
+    /// instead of the runtime that builds the messenger.
+    pub(crate) fn task_runtime(mut self, runtime: tokio::runtime::Handle) -> Self {
+        self.task_runtime = Some(runtime);
+        self
     }
 
     pub(crate) fn add_transport(mut self, transport: Arc<dyn Transport>) -> Self {
@@ -103,6 +115,7 @@ impl MessengerParts {
             self.discovery,
             self.metrics,
             self.reply_lookup_timeout,
+            self.task_runtime,
         )
         .await
     }
@@ -115,9 +128,14 @@ impl Messenger {
         discovery: Option<Arc<dyn PeerDiscovery>>,
         metrics: Option<Arc<VeloMetrics>>,
         reply_lookup_timeout: Option<std::time::Duration>,
+        task_runtime: Option<tokio::runtime::Handle>,
     ) -> Result<Arc<Self>> {
+        // Handlers run here. velo's own tasks run on `task_runtime`.
+        let runtime = tokio::runtime::Handle::current();
+        let task_runtime = task_runtime.unwrap_or_else(|| runtime.clone());
         // 1. Setup infrastructure
-        let (backend, data_streams) = VeloBackend::new(transports, metrics.clone()).await?;
+        let (backend, data_streams) =
+            VeloBackend::new(transports, metrics.clone(), task_runtime.clone()).await?;
         let backend = Arc::new(backend);
         // Before the dispatcher exists: a request already queued by a
         // transport must find the configured bound, not the default.
@@ -157,7 +175,6 @@ impl Messenger {
                 worker_id.as_u64(),
                 metrics.clone(),
             );
-        let runtime = tokio::runtime::Handle::current();
         let tracker = tokio_util::task::TaskTracker::new();
         // Before the dispatcher exists, as the reply bound is.
         backend.set_reply_tasks(tracker.clone());
@@ -189,6 +206,7 @@ impl Messenger {
             tracker.clone(),
             metrics.clone(),
             large_payload_resolver.clone(),
+            &task_runtime,
         )
         .await;
         let server = Arc::new(server);
@@ -245,6 +263,7 @@ impl Messenger {
             events: events.clone(),
             observability: metrics,
             runtime,
+            task_runtime,
             tracker,
             large_payload_resolver,
             drain_exempt,
@@ -618,6 +637,13 @@ impl Messenger {
 
     pub fn runtime(&self) -> &tokio::runtime::Handle {
         &self.runtime
+    }
+
+    /// Where velo's own tasks run: the transports, the receive loops, the mux
+    /// and its batch lanes. [`runtime`](Self::runtime) unless the instance was
+    /// built with [`TaskRuntime::Dedicated`](crate::TaskRuntime::Dedicated).
+    pub(crate) fn task_runtime(&self) -> &tokio::runtime::Handle {
+        &self.task_runtime
     }
 
     /// Track receive loops, ordering lanes, and application tasks.
