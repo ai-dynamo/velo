@@ -105,6 +105,11 @@ What it buys: an application task that holds its worker thread right after it ca
 
 What it costs: each wake between the application and velo now crosses threads. In velo's own benchmark in November 2026, before the heartbeats, the sweeps and velo's own handlers moved to this runtime, a single caller making one unary call at a time took about 3.5 times as long per call, at about 4 times the CPU. Under concurrency the dedicated runtime did better, and in dynamo's frontend load test the frontend used 6% to 25% less CPU per output token. `TaskRuntime`'s documentation has the setup and the other numbers.
 
+Two more costs follow from the design. Velo has not measured them:
+
+- All of an instance's connections share the one thread: their reads and writes, the decoding, and QUIC's encryption. Before, they could use every worker of the application. ZMQ and UCX still read and write on threads of their own. The lane counts in [QUIC performance](../operations/quic-performance.md) were measured that way. If several connections are busy at once, measure `TaskRuntime::Dedicated { threads: 2 }` and `TaskRuntime::Application` too.
+- Each instance starts a thread. A process that builds many instances, or runs under a tight limit on threads, must allow for them: `build` panics if the operating system refuses one.
+
 To keep the earlier behaviour, opt out:
 
 ```rust,ignore
@@ -122,13 +127,28 @@ Measure your own workload on both settings if its latency rests on velo unary ca
 Also check:
 
 - Tests that pause tokio's clock (`start_paused`, `tokio::time::pause`) control only their own runtime's clock, not velo's. A test that pauses time while velo runs a timer of its own may need `TaskRuntime::Application`.
+- Code that keeps an `Arc<Messenger>` and drops the last `Velo`. The `Messenger` stops working within about a second, because velo's runtime stops with the last `Velo`. Before, it went on. Keep a `Velo` clone instead, or use `TaskRuntime::Application`.
+- An application that holds all its workers while its peers send. velo goes on reading, and nothing bounds the messages that wait for a handler. See [Known limitations](../appendix/limitations.md#a-dedicated-runtime-does-not-bound-the-messages-that-wait-for-a-handler).
+- A transport of your own. `start` now gets the handle of velo's runtime, and what it spawns there must not block.
 - Code that counts the process's threads sees one more, `velo-rt`, per instance, and a short-lived `velo-rt-stop` thread when an instance stops.
-- A NATS transport keeps its I/O where the application connected its `async_nats::Client`. velo does not connect the client itself, because the same client usually serves NATS discovery and queues too. To keep NATS traffic clear of the application's runtime, connect the client on a small runtime of its own, and keep that runtime as long as the client (stop it with `shutdown_background`, because dropping a runtime inside an async task panics):
+- A NATS transport keeps its I/O where the application connected its `async_nats::Client`. velo does not connect the client itself, because the same client usually serves NATS discovery and queues too. To keep NATS traffic clear of the application's runtime, connect the client on a small runtime of its own, and keep that runtime as long as the client. Dropping a runtime inside an async task panics, also when `connect` fails, so let a guard stop it:
 
   ```rust,ignore
-  let nats_rt = tokio::runtime::Builder::new_multi_thread()
+  struct NatsRuntime(Option<tokio::runtime::Runtime>);
+
+  impl Drop for NatsRuntime {
+      fn drop(&mut self) {
+          if let Some(runtime) = self.0.take() {
+              runtime.shutdown_background();
+          }
+      }
+  }
+
+  let runtime = tokio::runtime::Builder::new_multi_thread()
       .worker_threads(1)
       .enable_all()
       .build()?;
-  let client = nats_rt.spawn(async_nats::connect(url)).await??;
+  let connect = runtime.spawn(async_nats::connect(url));
+  let nats_rt = NatsRuntime(Some(runtime));
+  let client = connect.await??;
   ```

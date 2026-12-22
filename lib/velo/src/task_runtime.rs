@@ -95,7 +95,10 @@ use crate::transports::VeloBackend;
 ///
 /// # What it costs
 ///
-/// Each wake between the application and velo becomes a wake across threads.
+/// Each wake between the application and velo becomes a wake across threads. A
+/// unary call crosses four times: to the caller's writer, to the handler, to the
+/// handler's writer, and back to the caller.
+///
 /// Measured in November 2026 on one exclusive 72-core aarch64 node (tokio
 /// 1.54), over loopback TCP with the mux, one dedicated thread against the
 /// application's runtime, before the heartbeats, the sweeps and velo's own
@@ -124,6 +127,11 @@ use crate::transports::VeloBackend;
 /// busy peer lanes than threads: with one busy peer, 1 thread beat 2 and 4 in
 /// throughput and p99. With four busy peers, 2 threads did best and 4 were no
 /// better on streams. CPU per record rose with each thread added.
+///
+/// All of an instance's connections share these threads, for their reads and
+/// writes and for QUIC's encryption. On the application's runtime they can use
+/// all its workers. An instance with several busy connections at once should
+/// measure both.
 ///
 /// If the operating system refuses to start a thread, `build` panics, because
 /// tokio does.

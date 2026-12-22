@@ -208,8 +208,11 @@ pub enum StreamConfig {
 /// clone is the same instance. Share it by cloning; do not wrap it in an
 /// [`Arc`].
 ///
-/// Clones share ownership of streaming services. Final drop cancels them;
-/// a retained [`Arc<Messenger>`] keeps only active messaging available.
+/// Clones share ownership of streaming services, and of the runtime velo's
+/// tasks run on. Final drop cancels the services and stops that runtime, so an
+/// [`Arc<Messenger>`] kept past it stops working within about a second. Keep a
+/// `Velo` clone to keep the messaging. Under [`TaskRuntime::Application`] a kept
+/// `Messenger` goes on with active messaging, without the streaming services.
 /// Use [`Self::shutdown`] to drain work and join owned tasks before dropping.
 #[derive(Clone)]
 pub struct Velo {
@@ -2785,6 +2788,8 @@ mod tests {
         .expect("shutdown retained a runtime manager");
     }
 
+    /// On [`TaskRuntime::Application`]. A dedicated runtime stops with the
+    /// last `Velo`, and a retained `Messenger` with it.
     #[tokio::test]
     async fn final_velo_drop_stops_streaming_but_keeps_a_retained_messenger() {
         use futures::StreamExt;
@@ -2792,13 +2797,15 @@ mod tests {
         async fn node(mux_only: bool) -> (Velo, std::net::SocketAddr) {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
-            let builder = Velo::builder().add_transport(Arc::new(
-                crate::transports::tcp::TcpTransportBuilder::new()
-                    .from_listener(listener)
-                    .unwrap()
-                    .build()
-                    .unwrap(),
-            ));
+            let builder = Velo::builder()
+                .task_runtime(TaskRuntime::Application)
+                .add_transport(Arc::new(
+                    crate::transports::tcp::TcpTransportBuilder::new()
+                        .from_listener(listener)
+                        .unwrap()
+                        .build()
+                        .unwrap(),
+                ));
             // The other arm opts in to the per-stream path, so that final
             // drop is checked with a builder-owned stream listener too.
             let builder = if mux_only {
