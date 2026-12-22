@@ -975,6 +975,12 @@ impl HubClient {
 /// holds or is getting a registration, so the hub removes one the client
 /// never got. It holds the client's state weakly: velo keeping the handler
 /// keeps no registration alive, and a dropped client answers not ok.
+///
+/// It runs where velo's own tasks run, so a peer on a dedicated runtime
+/// answers while its application holds every worker. So nothing in it may
+/// wait for the application. It takes the state lock, which no application
+/// code runs under. The `recovered` watch is different: a write waits for
+/// every borrow, so a task on the application's runtime makes it.
 fn heartbeat_handler(shared: Weak<Shared>) -> Handler {
     Handler::typed_unary_async::<HeartbeatRequest, HeartbeatAck, _, _>(
         HEARTBEAT_HANDLER,
@@ -1005,13 +1011,17 @@ fn heartbeat_handler(shared: Weak<Shared>) -> Handler {
                     (state.answer_ok(), restarted)
                 };
                 if let Some(restarted) = restarted {
-                    shared.publish_recovered(restarted);
+                    let publisher = Arc::clone(&shared);
+                    ctx.msg
+                        .runtime()
+                        .spawn(async move { publisher.publish_recovered(restarted) });
                 }
                 Ok(HeartbeatAck { seq, ok })
             }
         },
     )
     .build()
+    .on_task_runtime()
 }
 
 /// Peer discovery through a hub's public listener. Cheap to clone. Get one

@@ -75,6 +75,10 @@ use crate::transports::VeloBackend;
 /// - the drop of a payload's owner (`Bytes::from_owner`). It must not call
 ///   velo either, because it can run under one of velo's locks.
 ///
+/// A handler registered with
+/// [`Handler::on_task_runtime`](crate::Handler::on_task_runtime) runs there
+/// too, for a node whose workers can all be busy.
+///
 /// # NATS
 ///
 /// A transport built on a client the application connected keeps that

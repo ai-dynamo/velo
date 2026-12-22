@@ -141,7 +141,10 @@ or call back (rule 2).
   release it, then send. To keep order, number each decision and skip a stale
   send. Registration and the heartbeat handler set `HubClient::recovered()`
   under the state lock, and deadlocked an observer that held a borrow and
-  called `ext_typed()`.
+  called `ext_typed()`. On a runtime velo owns, the same wait stops every
+  transport of the instance, so make such a write from the application's
+  runtime (`a_kept_borrow_of_recovered_does_not_hold_velos_thread` in
+  `lib/velo-hub/tests/client_probe.rs`).
 
 **Failure.** A peer-table mutex around route writes deadlocked. An unregister
 held it and waited for the shard that a failing send held, and the send's error
