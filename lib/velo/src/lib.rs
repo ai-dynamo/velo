@@ -1142,7 +1142,7 @@ impl Velo {
     }
 
     /// Check that this node can talk to `peer`, by the velo wire in its address.
-    /// Registers nothing.
+    /// Registers nothing, but counts a refusal in `velo_wire_refusals_total`.
     ///
     /// [`register_peer`](Self::register_peer) makes the same check. Call this
     /// first when a refusal must come before a write of your own.
