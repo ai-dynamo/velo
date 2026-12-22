@@ -691,16 +691,21 @@ async fn create_ack_and_event_handler(
 /// more reschedule for that many.
 struct SharedQueue<T> {
     rx: flume::Receiver<T>,
-    teardown: std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+    /// Resolves when teardown begins. `None` once it has.
+    teardown: Option<futures::future::BoxFuture<'static, ()>>,
     /// Items taken since the last park or yield.
     received: u32,
 }
 
 impl<T> SharedQueue<T> {
     fn new(rx: flume::Receiver<T>, teardown: &tokio_util::sync::CancellationToken) -> Self {
+        Self::until(rx, teardown.clone().cancelled_owned())
+    }
+
+    fn until(rx: flume::Receiver<T>, teardown: impl Future<Output = ()> + Send + 'static) -> Self {
         Self {
             rx,
-            teardown: Box::pin(teardown.clone().cancelled_owned()),
+            teardown: Some(Box::pin(teardown)),
             received: 0,
         }
     }
@@ -722,7 +727,13 @@ impl<T> SharedQueue<T> {
                 return std::task::Poll::Ready(item.ok());
             }
             self.received = 0;
-            self.teardown.as_mut().poll(cx).map(|()| None)
+            if let Some(teardown) = &mut self.teardown {
+                std::task::ready!(teardown.as_mut().poll(cx));
+                self.teardown = None;
+            }
+            // An item that came since the poll above has woken a loop that is
+            // about to end.
+            std::task::Poll::Ready(self.rx.try_recv().ok())
         })
         .await;
         self.received += 1;
@@ -970,6 +981,23 @@ mod tests {
             .expect("the loop outlived teardown")
             .unwrap();
         assert_eq!(taken, QUEUED);
+    }
+
+    /// Another thread can queue a reply after the loop has found its queue empty
+    /// and before it sees that teardown began. That reply still completes.
+    #[tokio::test]
+    async fn a_reply_that_races_with_teardown_is_taken() {
+        let (tx, rx) = flume::unbounded();
+        let mut queue = SharedQueue::until(
+            rx,
+            std::future::poll_fn(move |_| {
+                tx.send(7).unwrap();
+                std::task::Poll::Ready(())
+            }),
+        );
+        let limit = Duration::from_secs(5);
+        assert_eq!(timeout(limit, queue.next()).await, Ok(Some(7)));
+        assert_eq!(timeout(limit, queue.next()).await, Ok(None));
     }
 
     /// A loop that parks for each item has let the runtime's other tasks run
