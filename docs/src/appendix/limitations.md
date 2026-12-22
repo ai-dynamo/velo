@@ -126,6 +126,30 @@ protocol.
 
 **Lifted by.** Not scheduled.
 
+## A process that exits during UCX teardown can crash
+
+**What happens.** The process segfaults, or aborts with "double free or
+corruption", as it exits. The crash is in UCX's cleanup code, after the
+application's own work is done.
+
+**When.** The process uses the UCX transport, drops its `Velo` without
+awaiting `Velo::shutdown`, and then exits. A client that did this crashed in
+2 of 173 runs: the `throughput` example over UCX, with the client and the
+server in two processes on one 20-core aarch64 host.
+
+**Why.** When the last `Velo` handle drops, velo starts its teardown on a
+background thread, `velo-teardown`. That thread stops velo's UCX progress
+thread, which destroys its UCX worker. Nothing makes the process wait for
+either thread. So when `main` returns, the exit handlers can free UCX state
+that `ucp_worker_destroy` still uses. In the core dumps, the UCX progress
+thread was in `ucp_worker_destroy` while the process ran its exit handlers.
+
+**Workaround.** Await `Velo::shutdown` before the process exits. It returns
+after the teardown thread has stopped the UCX progress thread. With that
+change, the same client ran 150 times with no crash.
+
+**Lifted by.** Not scheduled.
+
 ## The teardown grace covers only what is already queued
 
 **What happens.** At teardown, a TCP or UDS writer keeps writing for the
