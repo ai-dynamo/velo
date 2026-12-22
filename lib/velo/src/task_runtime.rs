@@ -47,7 +47,14 @@ use crate::transports::VeloBackend;
 /// peer that velo must look up or ask for its handlers, a handler's reply
 /// that has to look its caller up, a stream send or finalize that finds its
 /// channel full, the RDMA transfer of a `get`, a merge of events, and the
-/// messenger work queue. A held worker can delay these.
+/// messenger work queue, and the release of a lease after a `get_pinned` that
+/// failed. A held worker can delay these.
+///
+/// velo goes on reading while the application's workers are held. Each message
+/// it reads for one of the application's handlers becomes a task that waits for
+/// a worker and keeps the message's payload, and nothing bounds how many wait.
+/// On the application's runtime a hold of every worker stops the reads too, so
+/// the transport's flow control stops the peer.
 ///
 /// So does work that must go on after
 /// [`Velo::shutdown`](crate::Velo::shutdown) has stopped velo's runtime: the
@@ -55,10 +62,16 @@ use crate::transports::VeloBackend;
 ///
 /// # Application code on velo's runtime
 ///
-/// Three kinds of application code can run on velo's runtime, so they must
-/// not block: a [`PeerDiscovery`](crate::discovery::PeerDiscovery) whose lookup one of
-/// velo's own handlers needs, a transport from another crate, and the drop of
-/// a payload's owner (`Bytes::from_owner`).
+/// Some application code can run on velo's runtime, so it must not block:
+///
+/// - a [`PeerDiscovery`](crate::discovery::PeerDiscovery) whose lookup one of
+///   velo's own handlers needs;
+/// - a transport from another crate;
+/// - the error handler and the admission hooks of a send that the application
+///   makes on a transport itself
+///   ([`TransportErrorHandler`](velo_ext::TransportErrorHandler),
+///   [`SendAdmission::on_resolved`](velo_ext::SendAdmission::on_resolved));
+/// - the drop of a payload's owner (`Bytes::from_owner`).
 ///
 /// # NATS
 ///
@@ -100,6 +113,9 @@ use crate::transports::VeloBackend;
 /// busy peer lanes than threads: with one busy peer, 1 thread beat 2 and 4 in
 /// throughput and p99. With four busy peers, 2 threads did best and 4 were no
 /// better on streams. CPU per record rose with each thread added.
+///
+/// If the operating system refuses to start a thread, `build` panics, because
+/// tokio does.
 ///
 /// # Lifetime
 ///
@@ -171,9 +187,9 @@ pub(crate) const THREAD_NAME: &str = "velo-rt";
 /// runtime thread past this keeps that thread, and the stop does not wait for it.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 
-/// How long a stop from a drop waits for the transports' teardown and close.
-/// Each transport bounds its own close (TCP and QUIC: 2.5 s by default).
-const DROP_CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// How long the stop after a failed build waits for the runtime to have no
+/// task left. Nothing else bounds a task that a transport left behind.
+const IDLE_WAIT: Duration = Duration::from_secs(5);
 
 /// A runtime velo built for its own tasks. Owned by `VeloInner`, so by every
 /// clone of one `Velo`.
@@ -260,6 +276,11 @@ impl VeloRuntime {
     /// handle entered, and their close may need its tasks, so the runtime must
     /// outlive it. A runtime shut down first would leave a hook with dead
     /// timer and I/O drivers.
+    ///
+    /// The stop waits for `teardown` for as long as it takes, as
+    /// [`Velo::shutdown`](crate::Velo::shutdown) waits for the same close. Each
+    /// transport bounds its own ([`Transport::closed`](velo_ext::Transport::closed)),
+    /// and an application can set that bound.
     pub(crate) fn stop_detached(&mut self, teardown: BoxFuture<'static, ()>) {
         if let State::Running(runtime) = std::mem::replace(self.state.get_mut(), State::Stopped) {
             stop_on_thread(runtime, Some(teardown), None);
@@ -310,7 +331,13 @@ impl Drop for BuildingRuntime {
             // have run their shutdown hooks, and may still be closing on tasks
             // of their own (an abandoned start spawns its close there). Stop
             // once the runtime is idle.
-            None => Box::pin(idle(runtime.handle.clone())),
+            None => {
+                let idle = idle(runtime.handle.clone());
+                // Built inside the future: its timer needs the context.
+                Box::pin(async move {
+                    let _ = tokio::time::timeout(IDLE_WAIT, idle).await;
+                })
+            }
         };
         runtime.stop_detached(teardown);
     }
@@ -332,10 +359,8 @@ fn stop_on_thread(
     let stop = move || {
         if let Some(runtime) = slot.0.take() {
             if let Some(teardown) = teardown {
-                // A thread outside any runtime may block on this one. The
-                // timeout is built inside it: its timer needs the context.
-                let _ = runtime
-                    .block_on(async { tokio::time::timeout(DROP_CLOSE_WAIT, teardown).await });
+                // A thread outside any runtime may block on this one.
+                runtime.block_on(teardown);
             }
             runtime.shutdown_timeout(STOP_GRACE);
         }
@@ -547,6 +572,43 @@ mod tests {
         assert!(
             !returned_early,
             "the second stop returned while the first stop still held a runtime worker"
+        );
+    }
+
+    /// A transport bounds its own close, and an application can set that bound
+    /// above [`IDLE_WAIT`]. A stop from a drop must not cut such a close short.
+    #[test]
+    fn a_stop_from_a_drop_waits_for_a_long_close() {
+        let (mut runtime, handle) = VeloRuntime::build(1).unwrap();
+        let (closed_tx, closed) = std::sync::mpsc::channel();
+        runtime.stop_detached(Box::pin(async move {
+            // On the runtime, as a transport's close is.
+            let close = handle.spawn(async move {
+                tokio::time::sleep(IDLE_WAIT + Duration::from_millis(500)).await;
+                let _ = closed_tx.send(());
+            });
+            let _ = close.await;
+        }));
+        closed
+            .recv_timeout(IDLE_WAIT * 4)
+            .expect("the stop cut the close short");
+    }
+
+    /// Nothing bounds a task that a transport left behind on the runtime, so
+    /// the wait for an idle runtime has a bound of its own.
+    #[test]
+    fn a_failed_build_does_not_wait_for_ever_for_an_idle_runtime() {
+        let (runtime, handle) = VeloRuntime::build(1).unwrap();
+        let (held, task_dropped) = std::sync::mpsc::channel::<()>();
+        handle.spawn(async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        });
+        drop(BuildingRuntime::new(Some(runtime)));
+        assert_eq!(
+            task_dropped.recv_timeout(IDLE_WAIT * 4),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+            "the runtime never stopped"
         );
     }
 }

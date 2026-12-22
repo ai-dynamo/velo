@@ -32,6 +32,7 @@ struct MockTransport {
     /// Set by `closed()`, after a delay, so a test can tell whether graceful
     /// shutdown waited for it.
     closed: Arc<AtomicBool>,
+    close: Close,
     send_count: AtomicUsize,
     /// The lane of the last send, as the backend handed it over.
     last_lane: AtomicUsize,
@@ -46,6 +47,17 @@ struct MockTransport {
     unregistered: std::sync::Mutex<Vec<InstanceId>>,
     /// The runtime current while the `start` future ran.
     start_context: OnceLock<tokio::runtime::Id>,
+}
+
+/// How `closed()` ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Close {
+    /// After a delay, which needs a timer and so a driven runtime.
+    Later,
+    /// On its first poll, as the default `Transport::closed` does.
+    AtOnce,
+    /// With a panic, after the delay.
+    Panics,
 }
 
 impl MockTransport {
@@ -72,6 +84,7 @@ impl MockTransport {
             shutdown_panics: false,
             shutdown_calls: AtomicUsize::new(0),
             closed: Arc::new(AtomicBool::new(false)),
+            close: Close::Later,
             send_count: AtomicUsize::new(0),
             last_lane: AtomicUsize::new(usize::MAX),
             saturating: false,
@@ -104,6 +117,7 @@ impl MockTransport {
             shutdown_panics: false,
             shutdown_calls: AtomicUsize::new(0),
             closed: Arc::new(AtomicBool::new(false)),
+            close: Close::Later,
             send_count: AtomicUsize::new(0),
             last_lane: AtomicUsize::new(usize::MAX),
             saturating: true,
@@ -214,8 +228,12 @@ impl Transport for MockTransport {
         assert!(self.start_completed.load(Ordering::Relaxed));
         assert!(self.shutdown_complete.load(Ordering::Acquire));
         let closed = self.closed.clone();
+        let close = self.close;
         Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if close != Close::AtOnce {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_ne!(close, Close::Panics, "a test close panics");
             closed.store(true, Ordering::Relaxed);
         })
     }
@@ -881,6 +899,57 @@ async fn failed_start_closes_all_transports_already_started() {
     assert!(failing.started.load(Ordering::Relaxed));
     assert!(!failing.shut_down.load(Ordering::Relaxed));
     assert!(!failing.closed.load(Ordering::Relaxed));
+}
+
+/// `Handle::block_on` polls a build but does not drive a current-thread
+/// runtime. A start that fails there must still return its error when no
+/// transport's close has anything to wait for.
+#[test]
+fn a_failed_start_returns_on_a_runtime_nobody_drives() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for first_started in [false, true] {
+        let mut transports: Vec<Arc<dyn Transport>> = Vec::new();
+        if first_started {
+            let mut first = MockTransport::new("first", true);
+            Arc::get_mut(&mut first).unwrap().close = Close::AtOnce;
+            transports.push(first);
+        }
+        let mut failing = MockTransport::new("failing", true);
+        Arc::get_mut(&mut failing).unwrap().fail_start = true;
+        transports.push(failing);
+
+        let handle = runtime.handle().clone();
+        let (done, returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = VeloBackend::new(transports, None, handle.clone());
+            let _ = done.send(handle.block_on(start).is_err());
+        });
+        assert_eq!(
+            returned.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "the failed start did not return, first started: {first_started}"
+        );
+    }
+}
+
+/// A close that panics is a defect of its transport. A failed start reports
+/// it as a panic of the build, and does not hide it behind the start's error.
+#[tokio::test]
+async fn a_close_that_panics_after_a_failed_start_reaches_the_caller() {
+    let mut first = MockTransport::new("first", true);
+    Arc::get_mut(&mut first).unwrap().close = Close::Panics;
+    let mut failing = MockTransport::new("failing", true);
+    Arc::get_mut(&mut failing).unwrap().fail_start = true;
+    let start = VeloBackend::new(
+        vec![first as Arc<dyn Transport>, failing as Arc<dyn Transport>],
+        None,
+        tokio::runtime::Handle::current(),
+    );
+    let ended = tokio::spawn(async move { start.await.map(|_| ()) }).await;
+    assert!(ended.is_err_and(|error| error.is_panic()));
 }
 
 #[tokio::test]

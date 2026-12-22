@@ -260,14 +260,34 @@ impl StartupTransports {
         stop_transports(&shutdown, &self.transports)
     }
 
-    /// Each started transport's close, on a task of the runtime they started
-    /// on, so a caller that stops waiting (a cancelled build) does not cut it
-    /// short. A dedicated runtime that stops once it is idle waits for it.
-    fn spawn_close(&self) -> tokio::task::JoinHandle<()> {
+    /// Each started transport's close.
+    fn closing(&self) -> impl Future<Output = ()> + Send + 'static {
         let transports: Vec<_> = self.transports.values().cloned().collect();
-        self.runtime.spawn(async move {
+        async move {
             futures::future::join_all(transports.iter().map(|t| t.closed())).await;
-        })
+        }
+    }
+
+    /// Waits until each started transport has closed.
+    ///
+    /// A close that has something to wait for goes on on a task of the runtime
+    /// the transports started on, so a caller that stops waiting (a cancelled
+    /// build) does not cut it short, and a dedicated runtime that stops once it
+    /// is idle waits for it. A close with nothing to wait for ends here: a
+    /// caller under `Handle::block_on` does not drive a current-thread runtime,
+    /// so a task there would never run.
+    async fn close(&self) {
+        let mut closing = Box::pin(self.closing());
+        let closed = {
+            let _runtime = self.runtime.enter();
+            futures::FutureExt::now_or_never(closing.as_mut())
+        };
+        if closed.is_none()
+            && let Err(error) = self.runtime.spawn(closing).await
+            && let Ok(panic) = error.try_into_panic()
+        {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     fn finish(mut self) -> HashMap<TransportKey, Arc<dyn Transport>> {
@@ -313,11 +333,11 @@ fn stop_transports(
 
 /// Reached with transports still to stop only when the start was abandoned
 /// (its future dropped). A drop cannot wait for them to close, so their close
-/// runs on a task of its own (see `spawn_close`).
+/// runs on a task of its own (see `close`).
 impl Drop for StartupTransports {
     fn drop(&mut self) {
         if self.shutdown.is_some() && self.stop().is_ok() && !self.transports.is_empty() {
-            drop(self.spawn_close());
+            drop(self.runtime.spawn(self.closing()));
         }
     }
 }
@@ -403,7 +423,7 @@ impl VeloBackend {
                 // waits on, so wait only after a clean teardown, as
                 // `finish_shutdown` does.
                 if started.stop().is_ok() {
-                    let _ = started.spawn_close().await;
+                    started.close().await;
                 }
                 return Err(error);
             }
