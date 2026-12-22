@@ -67,24 +67,24 @@ impl ActiveMessageServer {
         );
 
         tracker.spawn_on(
-            public_tracker.track_future(teardown.clone().run_until_cancelled_owned(
-                create_response_handler(response_manager.clone(), response_rx),
+            public_tracker.track_future(create_response_handler(
+                response_manager.clone(),
+                SharedQueue::new(response_rx, &teardown),
             )),
             runtime,
         );
         tracker.spawn_on(
-            public_tracker.track_future(teardown.clone().run_until_cancelled_owned(
-                create_ack_and_event_handler(response_manager.clone(), event_rx),
+            public_tracker.track_future(create_ack_and_event_handler(
+                response_manager.clone(),
+                SharedQueue::new(event_rx, &teardown),
             )),
             runtime,
         );
         tracker.spawn_on(
-            public_tracker.track_future(
-                teardown.run_until_cancelled_owned(create_shutdown_handler(
-                    response_manager,
-                    shutdown_rx,
-                )),
-            ),
+            public_tracker.track_future(create_shutdown_handler(
+                response_manager,
+                SharedQueue::new(shutdown_rx, &teardown),
+            )),
             runtime,
         );
         Self { tracker, hub }
@@ -593,9 +593,8 @@ async fn resolve_within(
 /// Creates a task that handles responses from the response channel.
 async fn create_response_handler(
     response_manager: ResponseManager,
-    response_rx: flume::Receiver<(Bytes, Bytes)>,
+    mut queue: SharedQueue<(Bytes, Bytes)>,
 ) -> anyhow::Result<()> {
-    let mut queue = SharedQueue::new(response_rx);
     while let Some((header, payload)) = queue.next().await {
         match decode_response_header(header) {
             Ok((response_id, outcome, _headers)) => match outcome {
@@ -626,9 +625,8 @@ async fn create_response_handler(
 /// `complete_outcome` tolerates.
 async fn create_shutdown_handler(
     response_manager: ResponseManager,
-    shutdown_rx: flume::Receiver<(Bytes, Bytes)>,
+    mut queue: SharedQueue<(Bytes, Bytes)>,
 ) -> anyhow::Result<()> {
-    let mut queue = SharedQueue::new(shutdown_rx);
     while let Some((header, _payload)) = queue.next().await {
         match decode_response_id_from_request_header(&header) {
             Some(response_id) => {
@@ -657,9 +655,8 @@ async fn create_shutdown_handler(
 /// Creates a task that handles events and acks from the event channel.
 async fn create_ack_and_event_handler(
     response_manager: ResponseManager,
-    event_rx: flume::Receiver<(Bytes, Bytes)>,
+    mut queue: SharedQueue<(Bytes, Bytes)>,
 ) -> anyhow::Result<()> {
-    let mut queue = SharedQueue::new(event_rx);
     while let Some((header, payload)) = queue.next().await {
         let event_type = decode_event_header(header);
         match event_type {
@@ -690,26 +687,46 @@ async fn create_ack_and_event_handler(
 /// A flume receive uses none of tokio's cooperative budget, so a loop over a
 /// queue that never drains would never return to the runtime, and the
 /// heartbeats, the mux and the transports on that thread would stop. This
-/// yields once every [`BURST`] items: at most one more reschedule for that
-/// many.
+/// yields once every [`BURST`] items that it takes without a park: at most one
+/// more reschedule for that many.
 struct SharedQueue<T> {
     rx: flume::Receiver<T>,
+    teardown: std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+    /// Items taken since the last park or yield.
     received: u32,
 }
 
 impl<T> SharedQueue<T> {
-    fn new(rx: flume::Receiver<T>) -> Self {
-        Self { rx, received: 0 }
+    fn new(rx: flume::Receiver<T>, teardown: &tokio_util::sync::CancellationToken) -> Self {
+        Self {
+            rx,
+            teardown: Box::pin(teardown.clone().cancelled_owned()),
+            received: 0,
+        }
     }
 
-    /// The next item, or `None` once every sender is gone.
+    /// The next item, or `None` once every sender is gone, or once teardown
+    /// has begun and the queue is empty.
+    ///
+    /// Teardown is looked at only where the queue would park: a caller waits
+    /// for each reply on the queue, and nothing else completes it. A wrapper
+    /// that ends the loop at teardown would end it at the yield too.
     async fn next(&mut self) -> Option<T> {
         if self.received == BURST {
             self.received = 0;
             tokio::task::yield_now().await;
         }
+        let mut recv = std::pin::pin!(self.rx.recv_async());
+        let item = std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(item) = recv.as_mut().poll(cx) {
+                return std::task::Poll::Ready(item.ok());
+            }
+            self.received = 0;
+            self.teardown.as_mut().poll(cx).map(|()| None)
+        })
+        .await;
         self.received += 1;
-        self.rx.recv_async().await.ok()
+        item
     }
 }
 
@@ -876,6 +893,7 @@ mod tests {
             adapter.shutdown_stream.send(bad()).unwrap();
         }
         let responses = ResponseManager::new(1);
+        let teardown = streams.shutdown_state.teardown_token();
         let taken = [
             (
                 "messages",
@@ -894,27 +912,82 @@ mod tests {
                 "responses",
                 taken_in_one_poll(
                     &streams.response_stream,
-                    create_response_handler(responses.clone(), streams.response_stream.clone()),
+                    create_response_handler(
+                        responses.clone(),
+                        SharedQueue::new(streams.response_stream.clone(), teardown),
+                    ),
                 ),
             ),
             (
                 "acks and events",
                 taken_in_one_poll(
                     &streams.event_stream,
-                    create_ack_and_event_handler(responses.clone(), streams.event_stream.clone()),
+                    create_ack_and_event_handler(
+                        responses.clone(),
+                        SharedQueue::new(streams.event_stream.clone(), teardown),
+                    ),
                 ),
             ),
             (
                 "drain rejections",
                 taken_in_one_poll(
                     &streams.shutdown_stream,
-                    create_shutdown_handler(responses.clone(), streams.shutdown_stream.clone()),
+                    create_shutdown_handler(
+                        responses.clone(),
+                        SharedQueue::new(streams.shutdown_stream.clone(), teardown),
+                    ),
                 ),
             ),
         ];
         for (queue, taken) in taken {
             assert_eq!(taken, BURST as usize, "{queue}");
         }
+    }
+
+    /// Replies that were on the queue when teardown began still complete their
+    /// callers, also those past the first yield. Then the loop ends.
+    #[tokio::test]
+    async fn teardown_leaves_no_reply_on_the_queue() {
+        const QUEUED: usize = 2 * BURST as usize + 1;
+        let (tx, rx) = flume::unbounded();
+        let teardown = tokio_util::sync::CancellationToken::new();
+        let mut queue = SharedQueue::new(rx, &teardown);
+        let taken = tokio::spawn(async move {
+            let mut taken = 0;
+            while queue.next().await.is_some() {
+                taken += 1;
+            }
+            taken
+        });
+        // The loop parks, and next runs when all of this has happened.
+        tokio::task::yield_now().await;
+        for item in 0..QUEUED {
+            tx.send(item).unwrap();
+        }
+        teardown.cancel();
+        let taken = timeout(Duration::from_secs(5), taken)
+            .await
+            .expect("the loop outlived teardown")
+            .unwrap();
+        assert_eq!(taken, QUEUED);
+    }
+
+    /// A loop that parks for each item has let the runtime's other tasks run
+    /// each time, so it owes no yield before the next item.
+    #[tokio::test]
+    async fn a_loop_that_parks_starts_a_new_burst() {
+        let (tx, rx) = flume::unbounded();
+        let teardown = tokio_util::sync::CancellationToken::new();
+        let mut queue = SharedQueue::new(rx, &teardown);
+        for item in 0..BURST {
+            let mut next = std::pin::pin!(queue.next());
+            assert!(futures::poll!(next.as_mut()).is_pending());
+            tx.send(item).unwrap();
+            assert_eq!(next.await, Some(item));
+        }
+        tx.send(BURST).unwrap();
+        let next = futures::FutureExt::now_or_never(queue.next());
+        assert_eq!(next, Some(Some(BURST)), "the loop yielded");
     }
 
     /// A queue that never drains must not keep the messenger alive: once its
@@ -962,7 +1035,10 @@ mod tests {
         let response_manager = ResponseManager::new(worker_id);
         let (tx, rx) = flume::bounded(1);
 
-        let handler = tokio::spawn(create_ack_and_event_handler(response_manager.clone(), rx));
+        let handler = tokio::spawn(create_ack_and_event_handler(
+            response_manager.clone(),
+            SharedQueue::new(rx, &Default::default()),
+        ));
 
         let mut awaiter = response_manager.register_outcome()?;
         let response_id = awaiter.response_id();
@@ -986,7 +1062,10 @@ mod tests {
 
         let response_manager = ResponseManager::new(7);
         let (tx, rx) = flume::bounded(1);
-        let handler = tokio::spawn(create_shutdown_handler(response_manager.clone(), rx));
+        let handler = tokio::spawn(create_shutdown_handler(
+            response_manager.clone(),
+            SharedQueue::new(rx, &Default::default()),
+        ));
 
         let mut awaiter = response_manager.register_outcome()?;
         let response_id = awaiter.response_id();
