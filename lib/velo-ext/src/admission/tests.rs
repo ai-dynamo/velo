@@ -464,20 +464,38 @@ fn a_stopped_runtime_fails_every_queued_ticket() {
 }
 
 /// A completion hook that panics ends the driver. The tickets behind the one
-/// it ran for must still resolve, and the gate must take new frames.
+/// it ran for must still resolve, also when the hook of one of them panics,
+/// and the gate must take new frames.
 #[tokio::test]
 async fn a_panicking_hook_does_not_strand_the_tickets_behind_it() {
     let (tx, rx) = flume::bounded(1);
     let gate = AdmissionGate::new(tx, Handle::current());
     admitted(gate.send("A"));
     let _b = pending(gate.send("B")).on_resolved(|_| panic!("a test hook panics"));
-    let c = pending(gate.send("C"));
+    let _c = pending(gate.send("C")).on_resolved(|_| panic!("a second test hook panics"));
+    let d = pending(gate.send("D"));
     assert_eq!(recv(&rx).await, "A");
     assert_eq!(recv(&rx).await, "B");
     assert_eq!(
-        timeout(LIMIT, c).await.expect("the ticket was stranded"),
+        timeout(LIMIT, d).await.expect("the ticket was stranded"),
         Err(AdmissionError::ChannelClosed)
     );
-    admitted(gate.send("D"));
-    assert_eq!(recv(&rx).await, "D");
+    admitted(gate.send("E"));
+    assert_eq!(recv(&rx).await, "E");
+}
+
+/// The same when the runtime stops, where no driver unwinds.
+#[test]
+fn a_panicking_hook_does_not_strand_tickets_when_the_runtime_stops() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (tx, _rx) = flume::bounded(1);
+    let gate = AdmissionGate::new(tx, rt.handle().clone());
+    admitted(gate.send("A"));
+    let _b = pending(gate.send("B")).on_resolved(|_| panic!("a test hook panics"));
+    let c = pending(gate.send("C"));
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rt)));
+    assert!(stopped.is_ok(), "the hook's panic left the runtime's stop");
+    assert_eq!(c.state(), AdmissionState::Failed);
 }

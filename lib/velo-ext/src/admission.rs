@@ -105,9 +105,10 @@ pub enum AdmissionError {
     #[error("connection was replaced before the frame was admitted")]
     ConnectionReplaced,
 
-    /// The transport's send channel was closed (receiver dropped), or the
-    /// runtime that drains the gate's queue stopped, before the frame could be
-    /// enqueued.
+    /// The transport's send channel was closed (receiver dropped) before the
+    /// frame could be enqueued, or the runtime that drains the gate's queue
+    /// stopped. In the second case the transport may have taken the frame
+    /// already.
     #[error("transport send channel closed before the frame was admitted")]
     ChannelClosed,
 
@@ -690,7 +691,12 @@ impl<T: Send + 'static> Drop for Driver<T> {
             std::mem::take(&mut state.queue)
         };
         for frame in orphaned {
-            frame.ticket.resolve(Err(AdmissionError::ChannelClosed));
+            // Each on its own: a hook that panics must not skip the tickets
+            // behind it, and this may already run in an unwind, where a second
+            // panic would abort the process. The panic hook has reported it.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                frame.ticket.resolve(Err(AdmissionError::ChannelClosed));
+            }));
         }
     }
 }
