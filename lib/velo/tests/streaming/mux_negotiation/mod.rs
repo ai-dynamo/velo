@@ -27,7 +27,7 @@ use velo::streaming::{MpscFrame, MuxConfig, ReservationConfig};
 use velo::test_helpers::{AnchorAttachResponse, MpscAnchorAttachResponse, StreamCancelHandle};
 use velo::transports::tcp::TcpTransportBuilder;
 use velo::{StreamAnchorHandle, StreamFrame};
-use velo::{Velo, VeloBuilder};
+use velo::{TaskRuntime, Velo, VeloBuilder};
 use velo_ext::WorkerId;
 
 /// The streaming transport a `Velo` node runs when nothing else is configured.
@@ -166,9 +166,18 @@ async fn node(mux: Option<MuxConfig>) -> Node {
 }
 
 async fn node_with_reservations(mux: Option<MuxConfig>, reservations: ReservationConfig) -> Node {
+    node_on(TaskRuntime::default(), mux, reservations).await
+}
+
+async fn node_on(
+    runtime: TaskRuntime,
+    mux: Option<MuxConfig>,
+    reservations: ReservationConfig,
+) -> Node {
     let registry = Registry::new();
     let metrics = Arc::new(VeloMetrics::register(&registry).expect("register metrics"));
     let mut builder: VeloBuilder = Velo::builder()
+        .task_runtime(runtime)
         .add_transport(tcp_transport())
         .stream_bind_addr(std::net::Ipv4Addr::LOCALHOST.into())
         .metrics(metrics)
@@ -196,7 +205,10 @@ async fn pair_with_reservations(
     reservations: ReservationConfig,
 ) -> (Node, Node) {
     let consumer = node_with_reservations(consumer, reservations).await;
-    let producer = node(producer).await;
+    introduce(consumer, node(producer).await).await
+}
+
+async fn introduce(consumer: Node, producer: Node) -> (Node, Node) {
     consumer
         .velo
         .register_peer(producer.velo.peer_info())

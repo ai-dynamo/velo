@@ -407,8 +407,8 @@ impl LoopbackTransport {
         self.adapter.get().expect("transport was never started")
     }
 
-    /// The runtime of the instance's inbound loop: the instance's runtime
-    /// under `TaskRuntime::Application`, velo's own under `Dedicated`.
+    /// The runtime of the instance's inbound loop: velo's own runtime by
+    /// default, the instance's runtime under `TaskRuntime::Application`.
     /// Freezing it is what parks the loop.
     fn runtime(&self) -> &tokio::runtime::Handle {
         self.runtime.get().expect("transport was never started")
@@ -520,9 +520,9 @@ impl Transport for LoopbackTransport {
 /// Starving the consumer is the whole trick: it dispatches within microseconds
 /// of a message landing, so the only way to still *have* a backlog at teardown
 /// is to stop it running. The consumer runs on the runtime the transport's
-/// `start` was given, which has one worker: the instance's single-worker
-/// runtime under `TaskRuntime::Application`, velo's own one-thread runtime
-/// under `TaskRuntime::Dedicated`. A task blocking on a channel freezes that
+/// `start` was given, which has one worker: velo's own one-thread runtime by
+/// default (the instance's single-worker runtime under
+/// `TaskRuntime::Application`). A task blocking on a channel freezes that
 /// worker. Admission and the shutdown driver both run on the test's runtime,
 /// so neither freezes with it — which is exactly the interleaving the fix has
 /// to survive.

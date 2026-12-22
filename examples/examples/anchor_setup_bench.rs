@@ -21,6 +21,7 @@ use clap::Parser;
 use futures::StreamExt;
 use velo::Velo;
 use velo::StreamFrame;
+use velo::TaskRuntime;
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -82,13 +83,18 @@ fn runtime(threads: usize) -> Result<tokio::runtime::Runtime> {
 }
 
 /// One node on a loopback TCP transport. The transport carries nothing
-/// here: a `Velo` needs one to build.
+/// here: a `Velo` needs one to build. Velo's tasks run on the bench's own
+/// runtime, whose alive tasks the bench counts.
 async fn node() -> Result<Velo> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let tcp = velo::transports::tcp::TcpTransportBuilder::new()
         .from_listener(listener)?
         .build()?;
-    Velo::builder().add_transport(Arc::new(tcp)).build().await
+    Velo::builder()
+        .task_runtime(TaskRuntime::Application)
+        .add_transport(Arc::new(tcp))
+        .build()
+        .await
 }
 
 fn main() -> Result<()> {

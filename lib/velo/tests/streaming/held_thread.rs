@@ -3,7 +3,8 @@
 
 //! On [`TaskRuntime::Application`], a task that holds its tokio worker thread
 //! right after it wakes a velo task stalls that velo task until it lets go.
-//! A dedicated runtime avoids this (`stall_rows.rs` holds the live tests); these tests build with `Application` because they are about
+//! The default, a dedicated runtime, avoids this (`stall_rows.rs` holds the
+//! live tests); these tests build with `Application` because they are about
 //! the rule its users must follow.
 //!
 //! On a multi-thread runtime, tokio puts a parked task woken from a worker

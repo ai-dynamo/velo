@@ -114,7 +114,7 @@ pub(crate) trait ActiveMessageDispatcher: Send + Sync {
     /// The same handler, run on velo's task runtime rather than the
     /// messenger's. Chosen once, when velo registers one of its own handlers,
     /// so dispatch pays nothing for the choice. Never for application
-    /// handlers: a runtime of velo's own can have one thread, and application
+    /// handlers: velo's runtime has one thread by default, and application
     /// work there would stall velo.
     fn on_task_runtime(self: Arc<Self>) -> Arc<dyn ActiveMessageDispatcher>;
 }
@@ -260,8 +260,10 @@ impl<H: ActiveMessageHandler + 'static, const ON_TASK_RUNTIME: bool> ActiveMessa
             return;
         }
         // On the messenger's runtime, not the current one: this runs on the
-        // inbound loop, which may be on velo's own runtime. From a worker of
-        // the messenger's runtime it is the same local push as `tokio::spawn`.
+        // inbound loop, which is on velo's own runtime by default, so the
+        // spawn is a remote push to the application's runtime. Under
+        // `TaskRuntime::Application` the loop runs on a worker of the
+        // messenger's runtime, and it is the same local push as `tokio::spawn`.
         system.runtime().spawn(async move {
             run_handler(&*handler, ctx, DispatchFailure::HandlerPanic).await;
         });

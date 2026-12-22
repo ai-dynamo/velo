@@ -208,8 +208,11 @@ pub enum StreamConfig {
 /// clone is the same instance. Share it by cloning; do not wrap it in an
 /// [`Arc`].
 ///
-/// Clones share ownership of streaming services. Final drop cancels them;
-/// a retained [`Arc<Messenger>`] keeps only active messaging available.
+/// Clones share ownership of streaming services, and of the runtime velo's
+/// tasks run on. Final drop cancels the services and stops that runtime, so an
+/// [`Arc<Messenger>`] kept past it stops working within about a second. Keep a
+/// `Velo` clone to keep the messaging. Under [`TaskRuntime::Application`] a kept
+/// `Messenger` goes on with active messaging, without the streaming services.
 /// Use [`Self::shutdown`] to drain work and join owned tasks before dropping.
 #[derive(Clone)]
 pub struct Velo {
@@ -542,12 +545,14 @@ impl VeloBuilder {
     /// application's handlers run on the runtime that calls
     /// [`build`](Self::build) either way.
     ///
-    /// The default, [`TaskRuntime::Application`], runs them on that runtime
-    /// too. [`TaskRuntime::Dedicated`] runs them on a runtime this instance
-    /// builds and shuts down, so an application task that holds its worker
-    /// thread cannot stall them; [`TaskRuntime`] gives what that costs.
-    /// [`build`](Self::build) fails if `Dedicated` asks for other than 1 or 2
-    /// threads.
+    /// The default, [`TaskRuntime::Dedicated`] with one thread, runs them on a
+    /// runtime this instance builds and shuts down, so an application task
+    /// that holds its worker thread cannot stall them.
+    /// [`TaskRuntime::Application`] runs them on the runtime that calls
+    /// `build`: a single caller's unary calls are faster there, but the
+    /// application must not hold a worker right after it calls velo.
+    /// [`TaskRuntime`] gives what each costs. [`build`](Self::build) fails if
+    /// `Dedicated` asks for other than 1 or 2 threads.
     pub fn task_runtime(mut self, runtime: TaskRuntime) -> Self {
         self.task_runtime = runtime;
         self
@@ -2783,6 +2788,8 @@ mod tests {
         .expect("shutdown retained a runtime manager");
     }
 
+    /// On [`TaskRuntime::Application`]. A dedicated runtime stops with the
+    /// last `Velo`, and a retained `Messenger` with it.
     #[tokio::test]
     async fn final_velo_drop_stops_streaming_but_keeps_a_retained_messenger() {
         use futures::StreamExt;
@@ -2790,13 +2797,15 @@ mod tests {
         async fn node(mux_only: bool) -> (Velo, std::net::SocketAddr) {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
-            let builder = Velo::builder().add_transport(Arc::new(
-                crate::transports::tcp::TcpTransportBuilder::new()
-                    .from_listener(listener)
-                    .unwrap()
-                    .build()
-                    .unwrap(),
-            ));
+            let builder = Velo::builder()
+                .task_runtime(TaskRuntime::Application)
+                .add_transport(Arc::new(
+                    crate::transports::tcp::TcpTransportBuilder::new()
+                        .from_listener(listener)
+                        .unwrap()
+                        .build()
+                        .unwrap(),
+                ));
             // The other arm opts in to the per-stream path, so that final
             // drop is checked with a builder-owned stream listener too.
             let builder = if mux_only {
@@ -3478,12 +3487,13 @@ mod tests {
     /// waits for the mux's tasks. Streams must already be off their slots and
     /// their anchors removed by then; a dropped future that had withdrawn the
     /// feeds but not removed the anchors would leave their readers waiting on
-    /// nothing. The runtime is single-threaded, so the mux's own tasks have
-    /// not run and its join is still pending at the first poll.
+    /// nothing. The mux's own tasks share the test's one thread, so they have
+    /// not run and the join is still pending at the first poll.
     #[tokio::test(flavor = "current_thread")]
     async fn abandoning_anchor_shutdown_still_removes_every_anchor() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let velo = Velo::builder()
+            .task_runtime(TaskRuntime::Application)
             .add_transport(Arc::new(
                 crate::transports::tcp::TcpTransportBuilder::new()
                     .from_listener(listener)

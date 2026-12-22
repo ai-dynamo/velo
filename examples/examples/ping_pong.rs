@@ -7,9 +7,9 @@
 //! instances running in the same process on separate single-threaded tokio
 //! runtimes.
 //!
-//! One caller making one call at a time is the shape where a runtime of
-//! velo's own costs the most: with `--task-runtime dedicated`, each call
-//! crosses to velo's thread and back. By default the call stays on the
+//! One caller making one call at a time is the shape where velo's default
+//! task runtime costs the most: each call crosses to velo's own thread and
+//! back. `--task-runtime application` opts out, so the call stays on the
 //! caller's runtime. Run both to see the difference on your machine.
 
 use std::time::{Duration, Instant};
@@ -30,7 +30,7 @@ struct Args {
     rounds: u32,
 
     /// Where velo runs its own tasks.
-    #[arg(long, value_enum, default_value_t = RuntimeArg::Application)]
+    #[arg(long, value_enum, default_value_t = RuntimeArg::Dedicated)]
     task_runtime: RuntimeArg,
 
     #[command(flatten)]
@@ -39,16 +39,16 @@ struct Args {
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 enum RuntimeArg {
-    /// The runtime that builds the instance.
-    Application,
-    /// A runtime velo owns, with one thread.
+    /// The default: a runtime velo owns, with one thread.
     Dedicated,
+    /// The opt-out: the runtime that builds the instance.
+    Application,
 }
 
 impl From<RuntimeArg> for TaskRuntime {
     fn from(arg: RuntimeArg) -> Self {
         match arg {
-            RuntimeArg::Dedicated => TaskRuntime::dedicated(),
+            RuntimeArg::Dedicated => TaskRuntime::default(),
             RuntimeArg::Application => TaskRuntime::Application,
         }
     }
