@@ -857,13 +857,13 @@ async fn cancelling_a_failed_start_during_close_preserves_the_close() {
         wait_for_threads(1);
         if cancel {
             drop(build);
+            // Time for a stop that does not wait for the close to cut it short.
+            std::thread::sleep(Duration::from_millis(100));
+            release.send(()).unwrap();
         } else {
             release.send(()).unwrap();
             let error = build.await.err().expect("duplicate key must fail");
             assert!(error.to_string().contains("Duplicate transport key"));
-        }
-        if cancel {
-            release.send(()).unwrap();
         }
         wait_for_threads(0);
         assert!(
