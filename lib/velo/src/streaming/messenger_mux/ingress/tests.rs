@@ -1064,6 +1064,31 @@ fn a_payload_refusal_replaces_a_terminal_waiting_in_the_hold() {
     );
 }
 
+/// A terminal can overflow the hold itself. It has spent the terminal reserve
+/// and is not in the hold, so the close has no `Dropped` to send and the
+/// consumer gets neither. `docs/src/appendix/limitations.md` lists this limit;
+/// a fix changes what this test asserts.
+#[test]
+fn a_terminal_that_overflows_the_hold_sends_the_consumer_nothing() {
+    let (registry, consumer, config) = bound();
+    let id = slot(0, 0);
+    open(&registry, &config, id, 1);
+    // Seq 1 never arrives, and seq 2 fills the hold to the byte.
+    let full = vec![0; config.slot_byte_budget as usize];
+    let payload = batch(1, 1, |encoder| encoder.push_data(id, 2, &full).unwrap());
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    assert_eq!(outcome.closed, 0, "a full hold is within its budget");
+
+    let payload = batch(1, 2, |encoder| {
+        encoder.push_data(id, 3, cached_finalized()).unwrap();
+    });
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+
+    assert_eq!(outcome.closed, 1, "the terminal overflowed the hold");
+    assert_eq!(consumer.pump(), Vec::<Vec<u8>>::new());
+    assert!(consumer.rx.is_disconnected());
+}
+
 /// A refusal waiting for its own open still ends its stream when another
 /// peer named the same session first. Keeping only the first refusal would
 /// let that peer block it.

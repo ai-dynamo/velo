@@ -230,10 +230,9 @@ async fn discovery_refuses_a_peer_outside_the_window() {
     .await
     .expect("the refusal must fail the send, not time it out");
     let error = sent.expect_err("discovery found a peer outside the window");
-    assert!(
-        format!("{error:#}").contains("speaks velo wire 25"),
-        "the send fails with the refusal: {error:#}"
-    );
+    // Typed, so a caller can tell a permanent refusal from a discovery
+    // failure that a retry can fix.
+    assert_incompatible(&error, target.instance_id(), 25, 24);
     assert!(
         !local
             .messenger()
@@ -328,6 +327,27 @@ async fn the_gauge_counts_registered_peers_by_wire() {
     local.unregister_peer(unmarked.instance_id());
     local.unregister_peer(newer.instance_id());
     assert_eq!(counts(&registry), [0.0, 0.0, 0.0]);
+
+    close(&[&local, &other]).await;
+}
+
+/// A peer that registers again with another wire moves to that wire's series,
+/// and unregistering it leaves neither behind.
+#[tokio::test]
+async fn a_peer_that_changes_its_wire_moves_between_series() {
+    let (local, registry) = node_with_metrics().await;
+    let other = node(None, false).await;
+    let id = other.instance_id();
+    let own = WIRE.to_string();
+    let counts = || [own.as_str(), "24"].map(|wire| wire_peers(&registry, wire));
+
+    let newer = with_marker(&other.peer_info(), id, Some(marker(24, 23)));
+    local.register_peer(newer).unwrap();
+    assert_eq!(counts(), [0.0, 1.0]);
+    local.register_peer(other.peer_info()).unwrap();
+    assert_eq!(counts(), [1.0, 0.0]);
+    local.unregister_peer(id);
+    assert_eq!(counts(), [0.0, 0.0]);
 
     close(&[&local, &other]).await;
 }

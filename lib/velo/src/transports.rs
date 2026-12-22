@@ -106,7 +106,7 @@ pub use transport::{
 /// Errors returned by [`VeloBackend`] operations.
 ///
 /// Non-exhaustive: a patch release may add a variant.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum VeloBackendError {
     /// No transport could accept the peer's address.
@@ -192,14 +192,18 @@ pub struct VeloBackend {
     teardown_outcome: teardown::Outcome,
     runtime: tokio::runtime::Handle,
     observability: Option<Arc<VeloMetrics>>,
-    /// Each registered peer's `PeerInfo`, so that an observer installed
-    /// late hears of it. Written under the peer's `primary_transport` entry.
-    peers: DashMap<InstanceId, PeerInfo>,
-    /// Each registered peer's wire, for `velo_wire_peers` and to warn once
-    /// per peer. Written under the peer's `primary_transport` entry.
-    peer_wires: DashMap<InstanceId, wire::PeerWire>,
+    /// Written under the peer's `primary_transport` entry.
+    peers: DashMap<InstanceId, RegisteredPeer>,
     peer_observer: OnceLock<Arc<dyn PeerTableObserver>>,
     advertised: OnceLock<PeerInfo>,
+}
+
+/// What the backend keeps of a registered peer, beside its routes.
+struct RegisteredPeer {
+    /// For an observer installed after the peer registered.
+    info: PeerInfo,
+    /// For `velo_wire_peers`, and to warn once per peer.
+    wire: wire::PeerWire,
 }
 
 /// Told when the backend's peer table changes.
@@ -286,8 +290,8 @@ impl Drop for VeloBackend {
         // Nothing unregisters the peers left at shutdown, and the gauge can
         // outlive this backend in a shared registry.
         if let Some(metrics) = self.observability.as_ref() {
-            for entry in self.peer_wires.iter() {
-                metrics.remove_wire_peer(&entry.value().label());
+            for peer in self.peers.iter() {
+                metrics.remove_wire_peer(&peer.wire.label());
             }
         }
     }
@@ -384,7 +388,6 @@ impl VeloBackend {
                 runtime,
                 observability,
                 peers: DashMap::new(),
-                peer_wires: DashMap::new(),
                 peer_observer: OnceLock::new(),
                 advertised: OnceLock::new(),
             },
@@ -451,7 +454,7 @@ impl VeloBackend {
         // holds each shard while it calls, so a register or an unregister of
         // that peer comes after it.
         for peer in self.peers.iter() {
-            observer.registered(peer.value());
+            observer.registered(&peer.info);
         }
         Ok(())
     }
@@ -832,31 +835,7 @@ impl VeloBackend {
     /// worker repeats the discovery on each send.
     pub fn register_peer(&self, peer: PeerInfo) -> Result<(), VeloBackendError> {
         let instance_id = peer.instance_id();
-        let peer_wire = wire::PeerWire::of(peer.worker_address()).map_err(|error| {
-            if let Some(metrics) = self.observability.as_ref() {
-                metrics.record_wire_refusal("invalid_marker");
-            }
-            let error = VeloBackendError::InvalidWireMarker {
-                peer: instance_id,
-                reason: error.to_string(),
-            };
-            tracing::debug!(%error, "Refused peer");
-            error
-        })?;
-        if !peer_wire.is_compatible() {
-            if let Some(metrics) = self.observability.as_ref() {
-                metrics.record_wire_refusal("incompatible");
-            }
-            let error = VeloBackendError::IncompatibleWire {
-                peer: instance_id,
-                peer_wire: peer_wire.wire,
-                peer_oldest: peer_wire.oldest,
-                wire: wire::WIRE,
-                oldest: wire::OLDEST,
-            };
-            tracing::debug!(%error, "Refused peer");
-            return Err(error);
-        }
+        let peer_wire = self.check_wire(&peer)?;
         let mut compatible_transports = Vec::new();
         let mut failures = Vec::new();
         for (key, transport) in self.transports.iter() {
@@ -897,8 +876,12 @@ impl VeloBackend {
             .primary_transport
             .entry(instance_id)
             .insert(primary_transport.clone());
-        self.peers.insert(instance_id, peer.clone());
-        let previous_wire = self.peer_wires.insert(instance_id, peer_wire);
+        let registered = RegisteredPeer {
+            info: peer.clone(),
+            wire: peer_wire,
+        };
+        let previous = self.peers.insert(instance_id, registered);
+        let previous_wire = previous.map(|previous| previous.wire);
         // Under the same label, leave the gauge alone: a decrement and an
         // increment would let a scrape between them miss the peer. Two wires
         // can share a label (`other`).
@@ -927,6 +910,38 @@ impl VeloBackend {
         Ok(())
     }
 
+    /// The peer's wire, if this node and the peer can talk. A refusal is
+    /// counted in `velo_wire_refusals_total`.
+    pub(crate) fn check_wire(&self, peer: &PeerInfo) -> Result<wire::PeerWire, VeloBackendError> {
+        let instance_id = peer.instance_id();
+        let peer_wire = wire::PeerWire::of(peer.worker_address()).map_err(|error| {
+            if let Some(metrics) = self.observability.as_ref() {
+                metrics.record_wire_refusal("invalid_marker");
+            }
+            let error = VeloBackendError::InvalidWireMarker {
+                peer: instance_id,
+                reason: error.to_string(),
+            };
+            tracing::debug!(%error, "Refused peer");
+            error
+        })?;
+        if !peer_wire.is_compatible() {
+            if let Some(metrics) = self.observability.as_ref() {
+                metrics.record_wire_refusal("incompatible");
+            }
+            let error = VeloBackendError::IncompatibleWire {
+                peer: instance_id,
+                peer_wire: peer_wire.wire,
+                peer_oldest: peer_wire.oldest,
+                wire: wire::WIRE,
+                oldest: wire::OLDEST,
+            };
+            tracing::debug!(%error, "Refused peer");
+            return Err(error);
+        }
+        Ok(peer_wire)
+    }
+
     /// Forget a peer that [`register_peer`](Self::register_peer) added.
     ///
     /// Drops the peer's routes, then has every transport drop its state for
@@ -938,11 +953,10 @@ impl VeloBackend {
         // transport that is closing the peer's connections. The observer is
         // told under the route's entry, as `register_peer` tells it.
         let route = self.primary_transport.entry(instance_id);
-        self.peers.remove(&instance_id);
-        if let Some((_, wire)) = self.peer_wires.remove(&instance_id)
+        if let Some((_, peer)) = self.peers.remove(&instance_id)
             && let Some(metrics) = self.observability.as_ref()
         {
-            metrics.remove_wire_peer(&wire.label());
+            metrics.remove_wire_peer(&peer.wire.label());
         }
         if let Some(observer) = self.peer_observer.get() {
             observer.unregistered(instance_id);

@@ -1141,6 +1141,22 @@ impl Velo {
         self.inner.messenger.register_peer_inner(peer_info)
     }
 
+    /// Check that this node can talk to `peer`, by the velo wire in its address.
+    /// Registers nothing, but counts a refusal in `velo_wire_refusals_total`.
+    ///
+    /// [`register_peer`](Self::register_peer) makes the same check. Call this
+    /// first when a refusal must come before a write of your own.
+    ///
+    /// # Errors
+    ///
+    /// - [`IncompatibleWire`](transports::VeloBackendError::IncompatibleWire) if
+    ///   the two nodes do not share a wire.
+    /// - [`InvalidWireMarker`](transports::VeloBackendError::InvalidWireMarker)
+    ///   if the marker does not decode.
+    pub fn check_peer_wire(&self, peer: &PeerInfo) -> Result<(), transports::VeloBackendError> {
+        self.inner.messenger.backend().check_wire(peer).map(drop)
+    }
+
     /// Forget a peer that [`register_peer`](Self::register_peer) added.
     ///
     /// A long-lived node whose peers come and go calls this when a peer
