@@ -3,10 +3,10 @@
 
 //! This checkout against a released velo, in two processes.
 //!
-//! Every other wire test here has the new code on both ends, so a change that
-//! breaks an encoding the same way on both sides passes them all. These tests
-//! put the released velo that `compat/peer` pins on one end, once as Dynamo's
-//! frontend and once as its worker. Two processes, not one: both versions link
+//! The other wire tests check one type at a time, some against bytes recorded
+//! from velo 0.22.1. None of them runs a stream between two versions. These
+//! tests put the released velo that `compat/peer` pins on one end, once as
+//! Dynamo's frontend and once as its worker. Two processes, not one: both versions link
 //! `ucx-rs`, and Cargo allows one such package in a binary.
 //!
 //! The tests that need the released velo are ignored, because they need its

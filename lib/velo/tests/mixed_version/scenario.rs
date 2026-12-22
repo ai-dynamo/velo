@@ -20,6 +20,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
 use futures::StreamExt;
+use futures::future::try_join_all;
 use prometheus::Registry;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
@@ -43,8 +44,11 @@ const MARK: &str = "@velo ";
 /// A streaming key no release has.
 const LATER_KEY: &str = "messenger-mux-v99";
 
+/// Streams that `many-streams` keeps open at once.
+const STREAMS: usize = 16;
+
 /// Every case, in the order the frontend runs them.
-const CASES: [&str; 12] = [
+const CASES: [&str; 13] = [
     "items",
     "credit",
     "idle",
@@ -57,6 +61,7 @@ const CASES: [&str; 12] = [
     "ticket-with-later-fields",
     "attach-offers-later-key",
     "ticket-with-only-a-later-key",
+    "many-streams",
 ];
 
 /// The transport that must carry the traffic.
@@ -86,6 +91,7 @@ fn sizes(case: &str) -> Vec<usize> {
         }
         // More items than the window, so the worker needs credit back.
         "credit" => vec![64; 200],
+        "many-streams" => vec![64, 64, 300_000, 64, 64, 64, 64, 64],
         _ => vec![10, 10],
     }
 }
@@ -192,7 +198,11 @@ pub async fn run_frontend(
 
     let mut failures = Vec::new();
     for case in CASES {
-        if let Err(error) = frontend_case(&node, &mut link, case).await {
+        let done = match case {
+            "many-streams" => frontend_many(&node, &mut link, lane).await,
+            _ => frontend_case(&node, &mut link, case).await,
+        };
+        if let Err(error) = done {
             failures.push(format!("{case}: {error:#}"));
         }
     }
@@ -223,6 +233,7 @@ pub async fn run_worker(
         let done = match case {
             "hello" => hello(&node, &message).await,
             "path" => check_path(&registry, lane).and_then(|()| check_staged(&registry)),
+            "many-streams" => worker_many(&node, &message).await,
             _ => worker_case(&node, case, &message).await,
         };
         let error = done.err().map(|error| format!("{error:#}"));
@@ -236,16 +247,7 @@ async fn frontend_case<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     link: &mut Link<R, W>,
     case: &str,
 ) -> Result<()> {
-    let mut anchor = node.create_anchor_with_config::<Bytes>(AnchorConfig {
-        heartbeat_interval: Some(HEARTBEAT),
-        ..Default::default()
-    });
-    let mut ticket = Value::Null;
-    if !case.starts_with("attach") {
-        let prebound = node.prebind_anchor(anchor.handle()).context("no ticket")?;
-        ticket = serde_json::to_value(prebound)?;
-        ensure!(ticket["streaming_transport_key"] == MESSENGER_MUX_KEY);
-    }
+    let (mut anchor, mut ticket) = anchor(node, !case.starts_with("attach"))?;
     match case {
         "ticket-with-later-fields" => {
             ticket["stream_frame"] = json!([1, 2]);
@@ -261,6 +263,84 @@ async fn frontend_case<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         (Err(read), Err(answer)) => bail!("frontend: {read:#}; {answer:#}"),
         (read, answer) => read.context("frontend").and(answer),
     }
+}
+
+/// An anchor, and its ticket when `prebind` is set.
+fn anchor(node: &Velo, prebind: bool) -> Result<(StreamAnchor<Bytes>, Value)> {
+    let anchor = node.create_anchor_with_config::<Bytes>(AnchorConfig {
+        heartbeat_interval: Some(HEARTBEAT),
+        ..Default::default()
+    });
+    if !prebind {
+        return Ok((anchor, Value::Null));
+    }
+    let ticket = node.prebind_anchor(anchor.handle()).context("no ticket")?;
+    let ticket = serde_json::to_value(ticket)?;
+    ensure!(ticket["streaming_transport_key"] == MESSENGER_MUX_KEY);
+    Ok((anchor, ticket))
+}
+
+/// Many streams at once, half of them opened by ticket and half by attach.
+///
+/// A stream takes the least loaded lane, and a tie goes to lane 0. So a stream
+/// that runs alone is always on lane 0, and only this case uses the others.
+async fn frontend_many<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    node: &Velo,
+    link: &mut Link<R, W>,
+    lane: Lane,
+) -> Result<()> {
+    let case = "many-streams";
+    let mut anchors = Vec::new();
+    let mut streams = Vec::new();
+    for stream in 0..STREAMS {
+        let (anchor, ticket) = anchor(node, stream % 2 == 0)?;
+        streams.push(json!({"anchor": anchor.handle(), "ticket": ticket}));
+        anchors.push(anchor);
+    }
+    let mut lanes = streams.iter().map(|stream| &stream["ticket"]["lane"]);
+    ensure!(
+        lane != Lane::Tcp || lanes.any(|lane| lane.as_u64() > Some(0)),
+        "every ticket is on lane 0"
+    );
+    link.send(json!({"case": case, "streams": streams})).await?;
+    let reads = anchors
+        .iter_mut()
+        .enumerate()
+        .map(async |(stream, anchor)| {
+            for (index, size) in sizes(case).into_iter().enumerate() {
+                let read = item(anchor, stream + index, size).await;
+                read.with_context(|| format!("stream {stream}"))?;
+            }
+            finalized(anchor).await
+        });
+    let (read, answer) = tokio::join!(try_join_all(reads), link.answer(case));
+    read.context("frontend").and(answer)
+}
+
+/// Open every stream, then send on all of them at once.
+async fn worker_many(node: &Velo, message: &Value) -> Result<()> {
+    let streams = message["streams"].as_array().context("no streams")?;
+    let opens = streams.iter().map(async |stream| {
+        let anchor = serde_json::from_value(stream["anchor"].clone())?;
+        open(node, anchor, &stream["ticket"]).await
+    });
+    let senders = try_join_all(opens).await?;
+    let sends = senders
+        .into_iter()
+        .enumerate()
+        .map(async |(stream, sender)| {
+            for (index, size) in sizes("many-streams").into_iter().enumerate() {
+                // The stream number is in the contents, so a record that arrives
+                // on the wrong stream fails.
+                let sent = sender.send_bytes(payload(stream + index, size));
+                tokio::time::timeout(WAIT, sent)
+                    .await
+                    .with_context(|| format!("stream {stream}: send {index} is stuck"))??;
+            }
+            anyhow::Ok(sender.finalize()?)
+        });
+    try_join_all(sends).await?;
+    Ok(())
 }
 
 /// What the frontend must see for `case`.
@@ -306,6 +386,10 @@ async fn read_case(anchor: &mut StreamAnchor<Bytes>, case: &str) -> Result<()> {
         }
         item(anchor, index, size).await?;
     }
+    finalized(anchor).await
+}
+
+async fn finalized(anchor: &mut StreamAnchor<Bytes>) -> Result<()> {
     let end = next(anchor).await?;
     ensure!(
         matches!(end, Some(Ok(StreamFrame::Finalized))),

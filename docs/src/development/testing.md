@@ -68,7 +68,7 @@ CI links with `mold` (`RUSTFLAGS="-C linker=clang -C link-arg=-fuse-ld=mold"`). 
 
 ## Against a released velo
 
-A test with this checkout on both ends cannot see a wire break: both ends change together. The `mixed_version` test puts a released velo on one end, in its own process. Each version takes a turn as the frontend and as the worker, in the way that Dynamo uses velo.
+`wire::tests` checks one wire type at a time. A stream test with this checkout on both ends cannot see a wire break, because both ends change together. The `mixed_version` test puts a released velo on one end, in its own process. Each version takes a turn as the frontend and as the worker, in the way that Dynamo uses velo.
 
 ```bash
 cargo build --locked --manifest-path compat/peer/Cargo.toml
@@ -76,7 +76,7 @@ VELO_COMPAT_PEER=$PWD/compat/peer/target/debug/velo-compat-peer \
   timeout 300 cargo test -p velo --no-default-features --features ucx --test mixed_version -- --include-ignored
 ```
 
-The cases are the `_hello` round trip, a stream opened by ticket and by attach, inline and staged items, credit, a stream that stays idle past the heartbeat deadline, a soft error, a stop, a cancel, a finalize, a detach, and a dropped sender. Three more cases send what a later release could send: extra ticket fields, an attach that also offers a newer streaming key, and a ticket with only a newer key. Each run also checks that the transport under test carried every frame.
+The cases are the `_hello` round trip, a stream opened by ticket and by attach, inline and staged items, credit, 16 streams at once across the TCP lanes, a stream that stays idle past the heartbeat deadline, a soft error, a stop, a cancel, a finalize, a detach, and a dropped sender. Three more cases send what a later release could send: extra ticket fields, an attach that also offers a newer streaming key, and a ticket with only a newer key. Each run also checks that the transport under test carried every frame.
 
 The test does not cover events, work queues, NATS, gRPC, QUIC, ZMQ, or RDMA.
 
