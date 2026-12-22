@@ -38,7 +38,8 @@ that test asserts.
 consumer's node closes the stream as a protocol error and counts it in
 `velo_streaming_mux_hold_overflow_total`. On a consumer that runs velo 0.22,
 the stream can also hang: if its terminal came before the overflow or caused
-it, the consumer gets no terminal and no error, and waits for ever.
+it, the consumer gets no terminal and no error, and waits for ever. The same
+hang follows when the producer's node restarts while the terminal waits.
 
 **When.** A stream item over the eager budget (256 KiB by default) is staged,
 and its fetch is slow. The items behind it that arrive first add up to more
@@ -210,7 +211,8 @@ and the slowest peer's read rate, and give the drain its own time through
 down when nobody fetches and releases it, and nothing gives it a deadline.
 
 **When.** The message of a send without a `.timeout` never reaches a
-receiver, or the receiver stops before it releases the payload. Also a fetch
+receiver, or the receiver stops before it releases the payload, or its fetch
+fails after the sender granted a lease. Also a fetch
 that gives up against a sender from before the `_rv_lease_ms` header.
 
 **Why.** Only the receiver's `release` frees a transparently staged payload.
@@ -338,7 +340,8 @@ no chunks. A velo 0.23 reader never asks for a GET, so it reads that slot by
 chunks.
 
 **Why.** An owner on velo 0.22 or older always sends 512 KiB chunks, and it
-only logs a reply that UCX refused.
+only logs a reply that UCX refused. Over NATS, a `max_payload` below 512 KiB
+plus the headers has the same effect.
 
 **Workaround.** Keep `eager_max` at its 1 MiB default on every node while a
 node on velo 0.22 or older can send large messages or register data. The

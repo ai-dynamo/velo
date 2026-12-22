@@ -160,6 +160,10 @@ External authors depend only on `velo-ext` and implement `Transport` against it.
 velo-ext = "0.5"  # exact pin tracked by velo's workspace
 ```
 
+## Wire compatibility
+
+Read "Wire compatibility rules" in `docs/src/concepts/transports.md` before you change a type that leaves the process. Add each new wire type to `lib/velo/src/wire/tests.rs`.
+
 ## Code Style
 
 - Rust edition 2024 with let-chains (`if let ... && let ...`) preferred over nested `if let`

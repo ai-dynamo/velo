@@ -829,7 +829,7 @@ impl VeloBackend {
     /// Every way a node learns a peer comes here: `Velo::register_peer`,
     /// `_hello`, and discovery when a send names an unknown worker. A refused
     /// peer reaches no transport, and is counted in `velo_wire_refusals_total`.
-    /// The refusal is logged at DEBUG only: a direct or discovery caller gets
+    /// The refusal is logged here at DEBUG: a direct or discovery caller gets
     /// the error, and `_hello` answers when this node can route back to the
     /// sender (otherwise the sender gets no answer). A send to a refused
     /// worker repeats the discovery on each send.
