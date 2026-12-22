@@ -238,9 +238,6 @@ where
         }
 
         let task = LaneTask {
-            rx,
-            consumer: Arc::clone(&self.consumer),
-            idle_ttl: self.config.idle_ttl,
             exit: LaneExitGuard {
                 key,
                 state,
@@ -250,6 +247,9 @@ where
                 lanes: Arc::downgrade(&self.lanes),
                 observer: self.config.observer.clone(),
             },
+            rx,
+            consumer: Arc::clone(&self.consumer),
+            idle_ttl: self.config.idle_ttl,
         };
 
         // `track_future` + `Handle::spawn` rather than `TaskTracker::spawn`, so
@@ -264,14 +264,18 @@ where
     K: Eq + Hash + Clone + Debug + Send + Sync + 'static,
     T: Send + 'static,
 {
-    rx: flume::Receiver<T>,
-    consumer: Consumer<T>,
-    idle_ttl: Option<Duration>,
     /// Removes this lane's map entry however the task ends: a reap, router
     /// teardown, a panic in the loop, or a runtime that drops the task, also
     /// before its first poll. Without it a dead task would leave its sender in
     /// the map, silently black-holing every subsequent item for the key.
+    ///
+    /// Declared before `rx`, so it drops first: while the map has the entry,
+    /// the lane has a receiver. With the other order `route` could find a lane
+    /// that refuses its item, and drop the item under the shard's lock.
     exit: LaneExitGuard<K, T>,
+    rx: flume::Receiver<T>,
+    consumer: Consumer<T>,
+    idle_ttl: Option<Duration>,
 }
 
 impl<K, T> LaneTask<K, T>
@@ -560,6 +564,81 @@ mod tests {
             );
             assert!(router.config.tracker.is_empty(), "{case}");
         }
+    }
+
+    /// A runtime that stops drops a lane's task while other threads route to
+    /// it. Until the lane has left the map it must take their items: an item it
+    /// refuses drops inside `route`, under the shard's lock.
+    #[test]
+    fn a_lane_takes_items_until_it_has_left_the_map() {
+        type Late = Box<dyn FnOnce() + Send>;
+        /// Routes one more item from the exit guard's own lookup of the key,
+        /// which is before the guard takes the shard's lock.
+        #[derive(Clone)]
+        struct Key(Arc<Mutex<Option<Late>>>);
+        impl std::fmt::Debug for Key {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("Key")
+            }
+        }
+        impl PartialEq for Key {
+            fn eq(&self, _: &Self) -> bool {
+                true
+            }
+        }
+        impl Eq for Key {}
+        impl Hash for Key {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                let late = self.0.lock().take();
+                if let Some(late) = late {
+                    late();
+                }
+                0u8.hash(state);
+            }
+        }
+        /// Reports, as it drops, whether the map's shard was locked.
+        struct Item(
+            std::sync::Weak<LaneRouter<Key, Item>>,
+            Arc<Mutex<Vec<bool>>>,
+        );
+        impl Drop for Item {
+            fn drop(&mut self) {
+                if let Some(router) = self.0.upgrade() {
+                    let locked = router.lanes.try_get(&Key(Arc::default())).is_locked();
+                    self.1.lock().push(locked);
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let router = Arc::new(LaneRouter::<Key, Item>::new(
+            Arc::new(|_| Box::pin(async {})),
+            LaneRouterConfig {
+                idle_ttl: None,
+                runtime: rt.handle().clone(),
+                tracker: TaskTracker::new(),
+                observer: None,
+            },
+        ));
+        let key = Key(Arc::default());
+        let locked = Arc::new(Mutex::new(Vec::new()));
+        let item = || Item(Arc::downgrade(&router), Arc::clone(&locked));
+        assert!(router.route(key.clone(), item(), None).is_ok());
+        let late = {
+            let (router, item) = (Arc::clone(&router), item());
+            move || {
+                let _ = router.route(Key(Arc::default()), item, None);
+            }
+        };
+        *key.0.lock() = Some(Box::new(late));
+        drop(rt);
+
+        assert!(key.0.lock().is_none(), "the late item was never routed");
+        assert_eq!(router.lane_count(), 0);
+        assert_eq!(*locked.lock(), [false, false]);
     }
 
     /// `route` makes the lane before it checks the capacity, so a refusal can
