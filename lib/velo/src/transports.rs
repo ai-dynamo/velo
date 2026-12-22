@@ -268,31 +268,60 @@ impl StartupTransports {
         }
     }
 
-    /// Waits until each started transport has closed.
-    ///
-    /// A close that has something to wait for goes on on a task of the runtime
-    /// the transports started on, so a caller that stops waiting (a cancelled
-    /// build) does not cut it short, and a dedicated runtime that stops once it
-    /// is idle waits for it. A close with nothing to wait for ends here: a
-    /// caller under `Handle::block_on` does not drive a current-thread runtime,
-    /// so a task there would never run.
-    async fn close(&self) {
-        let mut closing = Box::pin(self.closing());
-        let closed = {
-            let _runtime = self.runtime.enter();
-            futures::FutureExt::now_or_never(closing.as_mut())
-        };
-        if closed.is_none()
-            && let Err(error) = self.runtime.spawn(closing).await
-            && let Ok(panic) = error.try_into_panic()
-        {
-            std::panic::resume_unwind(panic);
+    /// Resolves when each started transport has closed.
+    fn close(&self) -> Closing {
+        Closing {
+            rest: Some(Box::pin(self.closing())),
+            runtime: self.runtime.clone(),
         }
     }
 
     fn finish(mut self) -> HashMap<TransportKey, Arc<dyn Transport>> {
         self.shutdown = None;
         std::mem::take(&mut self.transports)
+    }
+}
+
+/// The close of a failed start's transports, polled by the build itself: a
+/// caller under `Handle::block_on` does not drive a current-thread runtime, so
+/// a task there would never run.
+///
+/// A caller that stops waiting (a cancelled build) does not cut the close
+/// short: the rest of it goes on on a task of the runtime the transports
+/// started on. A dedicated runtime waits for that task before it stops, for at
+/// most `IDLE_WAIT`.
+struct Closing {
+    rest: Option<futures::future::BoxFuture<'static, ()>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Future for Closing {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        // Taken for the poll, so a close that panics is not polled again.
+        let Some(mut rest) = self.rest.take() else {
+            return std::task::Poll::Ready(());
+        };
+        let polled = {
+            let _runtime = self.runtime.enter();
+            rest.as_mut().poll(cx)
+        };
+        if polled.is_pending() {
+            self.rest = Some(rest);
+        }
+        polled
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        if let Some(rest) = self.rest.take() {
+            drop(self.runtime.spawn(rest));
+        }
     }
 }
 
@@ -337,7 +366,7 @@ fn stop_transports(
 impl Drop for StartupTransports {
     fn drop(&mut self) {
         if self.shutdown.is_some() && self.stop().is_ok() && !self.transports.is_empty() {
-            drop(self.runtime.spawn(self.closing()));
+            drop(self.close());
         }
     }
 }

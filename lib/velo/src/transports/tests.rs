@@ -58,6 +58,8 @@ enum Close {
     AtOnce,
     /// With a panic, after the delay.
     Panics,
+    /// When a thread outside any runtime says so. Needs no timer.
+    OnSignal,
 }
 
 impl MockTransport {
@@ -230,8 +232,19 @@ impl Transport for MockTransport {
         let closed = self.closed.clone();
         let close = self.close;
         Box::pin(async move {
-            if close != Close::AtOnce {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            match close {
+                Close::AtOnce => {}
+                Close::Later | Close::Panics => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Close::OnSignal => {
+                    let (signal, signalled) = tokio::sync::oneshot::channel();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(50));
+                        let _ = signal.send(());
+                    });
+                    signalled.await.unwrap();
+                }
             }
             assert_ne!(close, Close::Panics, "a test close panics");
             closed.store(true, Ordering::Relaxed);
@@ -902,19 +915,19 @@ async fn failed_start_closes_all_transports_already_started() {
 }
 
 /// `Handle::block_on` polls a build but does not drive a current-thread
-/// runtime. A start that fails there must still return its error when no
-/// transport's close has anything to wait for.
+/// runtime. A start that fails there must still return its error when the
+/// transports' close needs nothing from that runtime.
 #[test]
 fn a_failed_start_returns_on_a_runtime_nobody_drives() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    for first_started in [false, true] {
+    for first_close in [None, Some(Close::AtOnce), Some(Close::OnSignal)] {
         let mut transports: Vec<Arc<dyn Transport>> = Vec::new();
-        if first_started {
+        if let Some(close) = first_close {
             let mut first = MockTransport::new("first", true);
-            Arc::get_mut(&mut first).unwrap().close = Close::AtOnce;
+            Arc::get_mut(&mut first).unwrap().close = close;
             transports.push(first);
         }
         let mut failing = MockTransport::new("failing", true);
@@ -930,7 +943,7 @@ fn a_failed_start_returns_on_a_runtime_nobody_drives() {
         assert_eq!(
             returned.recv_timeout(Duration::from_secs(5)),
             Ok(true),
-            "the failed start did not return, first started: {first_started}"
+            "the failed start did not return, first close: {first_close:?}"
         );
     }
 }

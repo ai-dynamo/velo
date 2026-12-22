@@ -848,15 +848,10 @@ async fn cancelling_a_failed_start_during_close_preserves_the_close() {
                 .build(),
         );
         assert!(futures::poll!(build.as_mut()).is_pending());
-        // The close runs on a task of velo's runtime, not inside this poll.
-        let deadline = Instant::now() + PATIENCE;
-        while !transport.closing.load(Ordering::SeqCst) {
-            assert!(
-                Instant::now() < deadline,
-                "the rollback never began to close"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        assert!(
+            transport.closing.load(Ordering::SeqCst),
+            "the rollback never began to close"
+        );
         if cancel {
             drop(build);
         } else {
