@@ -1064,6 +1064,50 @@ fn a_payload_refusal_replaces_a_terminal_waiting_in_the_hold() {
     );
 }
 
+/// A terminal can overflow the hold itself. It has spent the terminal reserve
+/// and is not in the hold. Without a `Dropped` in its place, the consumer
+/// waits for ever: the watchdog stops when the slot closes.
+#[test]
+fn a_terminal_that_overflows_the_hold_ends_the_stream() {
+    let (registry, consumer, config) = bound();
+    let id = slot(0, 0);
+    open(&registry, &config, id, 1);
+    // Seq 1 never arrives, and seq 2 fills the hold to the byte.
+    let full = vec![0; config.slot_byte_budget as usize];
+    let payload = batch(1, 1, |encoder| encoder.push_data(id, 2, &full).unwrap());
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+    assert_eq!(outcome.closed, 0, "a full hold is within its budget");
+
+    let payload = batch(1, 2, |encoder| {
+        encoder.push_data(id, 3, cached_finalized()).unwrap();
+    });
+    let outcome = handle_batch(&registry, &config, None, peer(), &payload);
+
+    assert_eq!(outcome.closed, 1, "the terminal overflowed the hold");
+    assert_eq!(consumer.pump(), vec![cached_dropped().clone()]);
+    assert!(consumer.rx.is_disconnected());
+}
+
+/// The peer's epoch can die, as on a restart, while a terminal waits in the
+/// hold. The terminal is lost with the slot, so the consumer gets `Dropped`.
+#[test]
+fn an_epoch_that_dies_with_a_terminal_in_the_hold_ends_the_stream() {
+    let (registry, consumer, config) = bound();
+    let id = slot(0, 0);
+    open(&registry, &config, id, 1);
+    let payload = batch(1, 1, |encoder| {
+        encoder.push_data(id, 2, cached_finalized()).unwrap();
+    });
+    handle_batch(&registry, &config, None, peer(), &payload);
+    assert!(consumer.pump().is_empty(), "seq 1 has not resolved");
+
+    handle_batch(&registry, &config, None, peer(), &batch(2, 0, |_| {}));
+
+    assert_eq!(registry.live_slots(peer()), 0);
+    assert_eq!(consumer.pump(), vec![cached_dropped().clone()]);
+    assert!(consumer.rx.is_disconnected());
+}
+
 /// A refusal waiting for its own open still ends its stream when another
 /// peer named the same session first. Keeping only the first refusal would
 /// let that peer block it.
@@ -1310,7 +1354,11 @@ fn a_wrapped_slot_id_never_mixes_two_streams_waiting_on_rendezvous() {
         encoder.push_data(wrapped, 1, &item(1)).unwrap();
     }));
 
-    assert_eq!(a_consumer.pump(), Vec::<Vec<u8>>::new(), "A got B's record");
+    assert_eq!(
+        a_consumer.pump(),
+        vec![cached_dropped().clone()],
+        "A is failed, and gets neither record"
+    );
     assert_eq!(b_consumer.pump(), Vec::<Vec<u8>>::new(), "B got A's record");
     assert_eq!(
         b_open.replies,

@@ -127,6 +127,9 @@ pub(super) struct IngressSlot {
     /// Applying the close on arrival would drop the mux-side sender early and
     /// hand the consumer `Dropped` where it should have seen `Finalized`.
     pending_close: Option<(u32, CloseReason)>,
+    /// Sequence of a terminal that came early. It spent the terminal reserve,
+    /// but the consumer has it only once `next_seq` is past this.
+    early_terminal: Option<u32>,
 }
 
 /// Why a record could not be handed to the consumer.
@@ -172,6 +175,7 @@ impl IngressSlot {
             hold_bytes: ByteBudget::new(u64::from(slot_byte_budget)),
             touched: false,
             pending_close: None,
+            early_terminal: None,
         }
     }
 
@@ -341,8 +345,13 @@ impl IngressSlot {
     /// Spends the terminal reserve, which is also the guard against a second
     /// one: a slot that already delivered a terminal has none left, so a close
     /// arriving behind a `Finalized` cannot append a spurious `Dropped`.
+    ///
+    /// A terminal that came early has spent the reserve too, but it is lost
+    /// with the slot. `Dropped` is sent in its place, or the consumer would
+    /// wait for ever. The buffer has room, as in [`Self::inject_error`].
     pub(super) fn inject_dropped(&mut self) -> bool {
-        if self.account.admit(CreditClass::Terminal).is_err() {
+        let lost_terminal = self.early_terminal.is_some_and(|seq| seq >= self.next_seq);
+        if self.account.admit(CreditClass::Terminal).is_err() && !lost_terminal {
             return false;
         }
         self.frame_tx.try_send(cached_dropped().clone()).is_ok()
@@ -361,6 +370,7 @@ impl IngressSlot {
     /// follows appends no `Dropped` behind the error.
     pub(super) fn inject_error(&mut self, frame: Vec<u8>) -> bool {
         let _ = self.account.admit(CreditClass::Terminal);
+        self.early_terminal = None;
         self.frame_tx.try_send(frame).is_ok()
     }
 
@@ -373,6 +383,9 @@ impl IngressSlot {
         let class = classify(&body);
         if let Err(fault) = self.admit(class) {
             return fault_reason(&fault);
+        }
+        if matches!(class, CreditClass::Terminal) {
+            self.early_terminal = Some(frame_seq);
         }
         if try_reserve_pair(peer_bytes, &mut self.hold_bytes, body.len()).is_err() {
             return Applied::Fault(CloseReason::ProtocolError);

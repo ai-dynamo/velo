@@ -32,6 +32,41 @@ consumer's own acknowledgement before shutting down.
 `lib/velo/tests/streaming/retired.rs` pins the behaviour. A fix changes what
 that test asserts.
 
+## Items that overtake a staged stream item can end the stream
+
+**What happens.** A stream over the messenger mux ends with
+`StreamError::SenderDropped`, though its producer did nothing wrong. The
+consumer's node closes the stream as a protocol error and counts it in
+`velo_streaming_mux_hold_overflow_total`. On a consumer that runs velo 0.22,
+the stream can also hang: if its terminal came before the overflow or caused
+it, the consumer gets no terminal and no error, and waits for ever.
+
+**When.** A stream item over the eager budget (256 KiB by default) is staged,
+and its fetch is slow. The items behind it that arrive first add up to more
+than `slot_byte_budget` (1 MiB by default), and staged items count at their
+full size. One staged item over 1 MiB that is fetched before an earlier one
+is enough. The same happens when the items held for all the streams from one
+peer add up to more than `peer_byte_budget` (8 MiB by default). The hold
+works the same way in velo 0.22.1.
+
+**Why.** A staged item leaves the producer as a handle, and the consumer's
+node fetches each one in a task of its own. Fetches finish in any order, so
+later items can arrive first and wait in the reorder hold. The hold counts
+every waiting item against both budgets, so that a gap that never closes
+cannot keep more than that.
+
+**Workaround.** Raise `slot_byte_budget` and `peer_byte_budget` in the
+consumer's `MuxConfig`. Only the consumer's settings decide the overflow. The
+sender adopts the consumer's `slot_byte_budget`, so more bytes can queue per
+stream on both nodes. The slot budget also decides when the consumer stops
+granting credit, so raising it changes backpressure on every stream. Or keep
+stream items under the eager budget.
+
+**Lifted by.** Not scheduled. The test
+`staged_items_over_the_byte_budget_behind_a_stalled_item_end_the_stream` in
+`lib/velo/tests/streaming/mux_rendezvous.rs` pins the behaviour. A fix changes
+what it asserts.
+
 ## QUIC discards queued frames at teardown
 
 **What happens.** A frame the QUIC transport admitted but had not yet written
