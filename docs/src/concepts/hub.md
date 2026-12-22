@@ -108,7 +108,8 @@ The hub checks the graph before it binds a socket. These are errors: two bundles
 
 ```text
 handler   spawn the transaction task, and wait for it
-task      decode payloads; check registration_requires; admit           400
+task      decode payloads; check the wire and registration_requires;
+          admit                                                        400
           take the lock (503 after lock_timeout_ms); begin               401, 409 busy
           prepare each extension, each under step_timeout_ms
             failure: abort; the prior registration is not changed
@@ -129,7 +130,7 @@ A failure before the store write leaves the prior registration exactly as it was
 
 If an extension panics, the hub settles the owner. Before the write, it aborts. After the write, it refuses the credential and queues the removal of the entry.
 
-When the hub runs velo, it decodes the peer's address before it takes the lock and answers 400 if the address is not valid. Without velo, the hub stores the address and does not read it.
+When the hub runs velo, it checks the peer's address and [wire marker](transports.md#peer-routing) before it takes the lock. It answers 400 if the address is not valid or the two nodes do not share a wire, and the prior registration stays. Without velo, the hub stores the address and does not read it.
 
 ## Removal
 
