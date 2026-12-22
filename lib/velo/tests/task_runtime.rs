@@ -852,6 +852,9 @@ async fn cancelling_a_failed_start_during_close_preserves_the_close() {
             transport.closing.load(Ordering::SeqCst),
             "the rollback never began to close"
         );
+        // A new thread has the name of the one that started it until it first runs,
+        // so a count of none proves nothing before this.
+        wait_for_threads(1);
         if cancel {
             drop(build);
         } else {

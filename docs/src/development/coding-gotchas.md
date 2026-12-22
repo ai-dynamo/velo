@@ -556,3 +556,18 @@ every time. Search the scripts for it, with any options.
 
 Test: `(pipe) a here-string check survives output a pipe check fails on`
 (`scripts/check-semver.test.sh`).
+
+## 15. See a thread start before you wait for it to end
+
+**Rule.** A test that waits until no thread has some name must first wait until
+one has it.
+
+**Failure.** A new thread sets its own name when it first runs. Until then it has
+the name of the thread that started it. A test that dropped a build at once, and
+then waited for the last `velo-rt` thread to exit, counted none while one was
+starting. It looked at its result too early, and failed in about one run of ten.
+
+**Test.** Repeat the test 100 times or more, a few copies at once.
+
+Test: `cancelling_a_failed_start_during_close_preserves_the_close`
+(`lib/velo/tests/task_runtime.rs`).
