@@ -56,31 +56,95 @@ use velo::transports::tcp::TcpTransportBuilder;
 use velo::{Context, Handler, StreamFrame, TaskRuntime, Velo};
 
 const PATIENCE: Duration = Duration::from_secs(10);
+/// How long the application task of rows 1 to 4 holds its worker.
 const HOLD: Duration = Duration::from_millis(300);
+/// How long [`HeldWorkers`] holds every worker of rows 5, 7 and 8 when the work
+/// it must not delay waits for it. A row that passes releases them at once.
+const LONG_HOLD: Duration = Duration::from_secs(2);
 /// Long enough that no watchdog fires during a hold.
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const SETTLE: Duration = Duration::from_millis(20);
 /// Runs per row and test. Loop the binary for more.
 const RUNS: usize = 3;
 
-fn waited(delay: Duration) -> bool {
-    delay >= HOLD / 2
-}
-
 /// Every run kept clear of the hold.
-fn assert_none_waited(row: &str, delays: &[Duration]) {
+fn assert_none_waited(row: &str, hold: Duration, delays: &[Duration]) {
     assert!(
-        !delays.iter().copied().any(waited),
+        delays.iter().all(|delay| *delay < hold / 2),
         "{row}: velo's task waited for a hold on the application's runtime: {delays:?}"
     );
 }
 
 /// Every run waited for the hold.
-fn assert_all_waited(row: &str, delays: &[Duration]) {
+fn assert_all_waited(row: &str, hold: Duration, delays: &[Duration]) {
     assert!(
-        delays.iter().copied().all(waited),
+        delays.iter().all(|delay| *delay >= hold / 2),
         "{row}: no stall this time (tokio's scheduling decides): {delays:?}"
     );
+}
+
+/// Every worker of the test's runtime, held until the test releases it.
+///
+/// The hold ends when the work it must not delay has been seen, or [`LONG_HOLD`]
+/// after that work was asked for. A hold with a fixed end can end before a slow
+/// machine has asked, and the row then passes wherever velo's tasks run.
+struct HeldWorkers {
+    /// Dropped to release the workers.
+    held: Option<flume::Sender<()>>,
+    holders: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl HeldWorkers {
+    /// Call it from the test's own thread, which is not a worker: the tasks
+    /// then go to the shared queue, and each idle worker takes one. Returns
+    /// once every worker is held.
+    fn all(workers: usize) -> Self {
+        let (held, release) = flume::bounded(0);
+        let (started, starts) = std::sync::mpsc::channel();
+        let holders = (0..workers)
+            .map(|_| {
+                let (release, started) = (release.clone(), started.clone());
+                tokio::spawn(async move {
+                    started.send(()).expect("started");
+                    // Ends with the sender. The limit is for a test that fails
+                    // before it releases.
+                    let _ = release.recv_timeout(PATIENCE);
+                })
+            })
+            .collect();
+        for _ in 0..workers {
+            starts
+                .recv_timeout(PATIENCE)
+                .expect("the holders never started");
+        }
+        Self {
+            held: Some(held),
+            holders,
+        }
+    }
+
+    fn release(&mut self) {
+        self.held = None;
+    }
+
+    /// Waits for `answer` while the workers are held, for at most [`LONG_HOLD`],
+    /// then releases them and waits on.
+    fn recv<T>(
+        &mut self,
+        answer: &std::sync::mpsc::Receiver<T>,
+    ) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+        answer.recv_timeout(LONG_HOLD).or_else(|_| {
+            self.release();
+            answer.recv_timeout(PATIENCE)
+        })
+    }
+
+    async fn end(mut self) {
+        self.release();
+        for holder in self.holders {
+            holder.await.expect("holder");
+        }
+    }
 }
 
 fn tcp() -> Arc<velo::transports::tcp::TcpTransport> {
@@ -384,6 +448,7 @@ async fn buffered_read(runtime: TaskRuntime) -> Vec<Duration> {
     };
     let mut delays = Vec::new();
     for _ in 0..RUNS {
+        let before = received(&registry);
         let mut anchor = consumer.create_anchor_with_config::<u32>(AnchorConfig {
             heartbeat_interval: Some(HEARTBEAT),
             ..AnchorConfig::default()
@@ -412,16 +477,21 @@ async fn buffered_read(runtime: TaskRuntime) -> Vec<Duration> {
         let reader = tokio::spawn({
             let registry = Arc::clone(&registry);
             async move {
-                // Item 0 arrives while this task sleeps.
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                // Item 0 arrives while this task sleeps. Item 1 cannot leave
+                // before item 0 is read, so the count then stands still.
+                loop {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    if received(&registry) > before {
+                        break;
+                    }
+                }
+                let base = received(&registry);
                 tokio::task::yield_now().await;
                 match anchor.next().await {
                     Some(Ok(StreamFrame::Item(0))) => {}
                     other => panic!("row 4: item 0: {other:?}"),
                 }
-                // The read posted the drain. Take the count now: item 1 has
-                // not left the producer without that credit.
-                let base = received(&registry);
+                // The read posted the drain.
                 mark_tx.send((Instant::now(), base)).expect("mark");
                 std::thread::sleep(HOLD);
                 loop {
@@ -567,25 +637,9 @@ async fn inbound_read(
     .await
     .expect("warm message never arrived");
 
-    // Hold every worker. Spawned from this thread, which is not a worker, so
-    // the tasks go to the shared queue and each idle worker takes one.
-    let started = Arc::new(AtomicUsize::new(0));
-    let holders: Vec<_> = (0..workers)
-        .map(|_| {
-            let started = Arc::clone(&started);
-            tokio::spawn(async move {
-                started.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(HOLD);
-            })
-        })
-        .collect();
     // Blocking waits from here on: an await would hand this thread back to
     // the runtime, which cannot run anything while its workers are held.
-    let deadline = Instant::now() + PATIENCE;
-    while started.load(Ordering::SeqCst) < workers {
-        assert!(Instant::now() < deadline, "the holders never started");
-        std::thread::sleep(Duration::from_micros(100));
-    }
+    let mut held = HeldWorkers::all(workers);
     let base = accepted(&registry);
     go_tx.send(()).expect("go");
     let sent = sent_rx.recv_timeout(PATIENCE).expect("peer sent");
@@ -594,11 +648,12 @@ async fn inbound_read(
             break sent.elapsed();
         }
         assert!(sent.elapsed() < PATIENCE, "row 5: no message arrived");
+        if sent.elapsed() >= LONG_HOLD {
+            held.release();
+        }
         std::thread::sleep(Duration::from_micros(100));
     };
-    for holder in holders {
-        holder.await.expect("holder");
-    }
+    held.end().await;
     let _ = done_tx.send(());
     tokio::task::spawn_blocking(move || peer.join().expect("peer thread"))
         .await
@@ -664,27 +719,10 @@ async fn first_contact(runtime: TaskRuntime, workers: usize) -> Duration {
     node.register_peer(info_rx.await.expect("peer info"))
         .expect("register peer");
 
-    // Hold every worker, as row 5 does. This thread is not a worker.
-    let started = Arc::new(AtomicUsize::new(0));
-    let holders: Vec<_> = (0..workers)
-        .map(|_| {
-            let started = Arc::clone(&started);
-            tokio::spawn(async move {
-                started.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(HOLD);
-            })
-        })
-        .collect();
-    let deadline = Instant::now() + PATIENCE;
-    while started.load(Ordering::SeqCst) < workers {
-        assert!(Instant::now() < deadline, "the holders never started");
-        std::thread::sleep(Duration::from_micros(100));
-    }
+    let mut held = HeldWorkers::all(workers);
     go_tx.send(()).expect("go");
-    let delay = delay_rx.recv_timeout(PATIENCE).expect("row 7: no answer");
-    for holder in holders {
-        holder.await.expect("holder");
-    }
+    let delay = held.recv(&delay_rx).expect("row 7: no answer");
+    held.end().await;
     tokio::task::spawn_blocking(move || peer.join().expect("peer thread"))
         .await
         .expect("join");
@@ -742,35 +780,19 @@ async fn stop_and_cancel(runtime: TaskRuntime, workers: usize) -> Vec<Duration> 
     attach_tx.send(()).expect("attach");
     attached_rx.await.expect("attached");
 
-    // Hold every worker, as row 7 does. This thread is not a worker.
-    let started = Arc::new(AtomicUsize::new(0));
-    let holders: Vec<_> = (0..workers)
-        .map(|_| {
-            let started = Arc::clone(&started);
-            tokio::spawn(async move {
-                started.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(HOLD);
-            })
-        })
-        .collect();
-    let deadline = Instant::now() + PATIENCE;
-    while started.load(Ordering::SeqCst) < workers {
-        assert!(Instant::now() < deadline, "the holders never started");
-        std::thread::sleep(Duration::from_micros(100));
-    }
     let requests: [fn(&velo::StreamController); 2] = [
         velo::StreamController::request_stop,
         velo::StreamController::cancel,
     ];
     let mut delays = Vec::new();
     for request in requests {
+        // A hold for each: the first notice ends the first one when it waits.
+        let mut held = HeldWorkers::all(workers);
         let asked = Instant::now();
         request(&controller);
-        let seen = seen_rx.recv_timeout(PATIENCE).expect("row 8: no notice");
+        let seen = held.recv(&seen_rx).expect("row 8: no notice");
         delays.push(seen.saturating_duration_since(asked));
-    }
-    for holder in holders {
-        holder.await.expect("holder");
+        held.end().await;
     }
     tokio::task::spawn_blocking(move || producer.join().expect("producer thread"))
         .await
@@ -894,63 +916,71 @@ async fn idle_stream_held(runtime: TaskRuntime, workers: usize) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dedicated_stream_send_never_waits_for_a_held_thread() {
-    assert_none_waited("row 1", &stream_send(TaskRuntime::dedicated()).await);
+    assert_none_waited("row 1", HOLD, &stream_send(TaskRuntime::dedicated()).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dedicated_unary_call_never_waits_for_a_held_thread() {
-    assert_none_waited("row 2", &unary_call(TaskRuntime::dedicated()).await);
+    assert_none_waited("row 2", HOLD, &unary_call(TaskRuntime::dedicated()).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dedicated_handler_response_never_waits_for_a_held_thread() {
-    assert_none_waited("row 3", &handler_response(TaskRuntime::dedicated()).await);
+    assert_none_waited(
+        "row 3",
+        HOLD,
+        &handler_response(TaskRuntime::dedicated()).await,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dedicated_credit_sweep_never_waits_for_a_held_thread() {
-    assert_none_waited("row 4", &buffered_read(TaskRuntime::dedicated()).await);
+    assert_none_waited(
+        "row 4",
+        HOLD,
+        &buffered_read(TaskRuntime::dedicated()).await,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_transport_reads_while_every_worker_is_held() {
     let delay = inbound_read(tcp_dyn, TaskRuntime::dedicated(), 2, Inbound::Message).await;
-    assert_none_waited("row 5", &[delay]);
+    assert_none_waited("row 5", LONG_HOLD, &[delay]);
 }
 
 /// The mux's batch lanes are velo's ingress and run on its runtime too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_mux_delivers_while_every_worker_is_held() {
     let delay = inbound_read(tcp_dyn, TaskRuntime::dedicated(), 2, Inbound::Record).await;
-    assert_none_waited("row 5, records", &[delay]);
+    assert_none_waited("row 5, records", LONG_HOLD, &[delay]);
 }
 
 #[cfg(feature = "quic")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_quic_transport_reads_while_every_worker_is_held() {
     let delay = inbound_read(quic, TaskRuntime::dedicated(), 2, Inbound::Message).await;
-    assert_none_waited("row 5, QUIC", &[delay]);
+    assert_none_waited("row 5, QUIC", LONG_HOLD, &[delay]);
 }
 
 #[cfg(feature = "grpc")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_grpc_transport_reads_while_every_worker_is_held() {
     let delay = inbound_read(grpc, TaskRuntime::dedicated(), 2, Inbound::Message).await;
-    assert_none_waited("row 5, gRPC", &[delay]);
+    assert_none_waited("row 5, gRPC", LONG_HOLD, &[delay]);
 }
 
 #[cfg(feature = "zmq")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_zmq_transport_reads_while_every_worker_is_held() {
     let delay = inbound_read(zmq, TaskRuntime::dedicated(), 2, Inbound::Message).await;
-    assert_none_waited("row 5, ZMQ", &[delay]);
+    assert_none_waited("row 5, ZMQ", LONG_HOLD, &[delay]);
 }
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_ucx_transport_reads_while_every_worker_is_held() {
     let delay = inbound_read(ucx, TaskRuntime::dedicated(), 2, Inbound::Message).await;
-    assert_none_waited("row 5, UCX", &[delay]);
+    assert_none_waited("row 5, UCX", LONG_HOLD, &[delay]);
 }
 
 /// Row 7: velo's own handlers run on its runtime, so a peer's first contact
@@ -958,14 +988,14 @@ async fn dedicated_ucx_transport_reads_while_every_worker_is_held() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_first_contact_is_answered_while_every_worker_is_held() {
     let delay = first_contact(TaskRuntime::dedicated(), 2).await;
-    assert_none_waited("row 7", &[delay]);
+    assert_none_waited("row 7", LONG_HOLD, &[delay]);
 }
 
 /// A consumer that gives up is heard while its application is busy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_stop_and_cancel_are_sent_while_every_worker_is_held() {
     let delays = stop_and_cancel(TaskRuntime::dedicated(), 2).await;
-    assert_none_waited("row 8", &delays);
+    assert_none_waited("row 8", LONG_HOLD, &delays);
 }
 
 /// Row 6: the producer's heartbeats run on velo's runtime, so a hold of
@@ -987,6 +1017,7 @@ async fn dedicated_idle_stream_survives_every_worker_held() {
 async fn dedicated_two_threads_stream_send_never_waits_for_a_held_thread() {
     assert_none_waited(
         "row 1, 2 threads",
+        HOLD,
         &stream_send(TaskRuntime::Dedicated { threads: 2 }).await,
     );
 }
@@ -996,32 +1027,40 @@ async fn dedicated_two_threads_stream_send_never_waits_for_a_held_thread() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "demonstration: tokio's scheduling decides whether the batcher is in the held worker's LIFO slot (book, Coding gotchas); run with --ignored to see the stall"]
 async fn application_stream_send_waits_for_a_held_thread() {
-    assert_all_waited("row 1", &stream_send(TaskRuntime::Application).await);
+    assert_all_waited("row 1", HOLD, &stream_send(TaskRuntime::Application).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "demonstration: tokio's scheduling decides whether the writer is in the held worker's LIFO slot (book, Coding gotchas); run with --ignored to see the stall"]
 async fn application_unary_call_waits_for_a_held_thread() {
-    assert_all_waited("row 2", &unary_call(TaskRuntime::Application).await);
+    assert_all_waited("row 2", HOLD, &unary_call(TaskRuntime::Application).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "demonstration: tokio's scheduling decides whether the writer is in the held worker's LIFO slot (book, Coding gotchas); run with --ignored to see the stall"]
 async fn application_handler_response_waits_for_a_held_thread() {
-    assert_all_waited("row 3", &handler_response(TaskRuntime::Application).await);
+    assert_all_waited(
+        "row 3",
+        HOLD,
+        &handler_response(TaskRuntime::Application).await,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "demonstration: tokio's scheduling decides whether the sweep is in the held worker's LIFO slot (book, Coding gotchas); run with --ignored to see the stall"]
 async fn application_credit_sweep_waits_for_a_held_thread() {
-    assert_all_waited("row 4", &buffered_read(TaskRuntime::Application).await);
+    assert_all_waited(
+        "row 4",
+        HOLD,
+        &buffered_read(TaskRuntime::Application).await,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "demonstration: on the application's runtime the reader waits for any hold of every worker; run with --ignored to see it"]
 async fn application_transport_waits_while_every_worker_is_held() {
     let delay = inbound_read(tcp_dyn, TaskRuntime::Application, 2, Inbound::Message).await;
-    assert_all_waited("row 5", &[delay]);
+    assert_all_waited("row 5", LONG_HOLD, &[delay]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1038,7 +1077,7 @@ async fn application_idle_stream_is_dropped_when_every_worker_is_held() {
 #[ignore = "demonstration: on the application's runtime velo's own handlers wait for any hold of every worker; run with --ignored to see it"]
 async fn application_first_contact_waits_while_every_worker_is_held() {
     let delay = first_contact(TaskRuntime::Application, 2).await;
-    assert_all_waited("row 7", &[delay]);
+    assert_all_waited("row 7", LONG_HOLD, &[delay]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1046,5 +1085,5 @@ async fn application_first_contact_waits_while_every_worker_is_held() {
 async fn application_stop_waits_while_every_worker_is_held() {
     // The cancel is asked for after the stop arrived, so after the hold.
     let delays = stop_and_cancel(TaskRuntime::Application, 2).await;
-    assert_all_waited("row 8", &delays[..1]);
+    assert_all_waited("row 8", LONG_HOLD, &delays[..1]);
 }
