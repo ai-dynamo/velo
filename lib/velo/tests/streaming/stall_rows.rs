@@ -27,14 +27,16 @@
 //! Row 5 runs over every transport velo has: each must read on the runtime
 //! its `start` was given, not on a runtime the application holds.
 //!
-//! On [`TaskRuntime::Dedicated`] every row is a live test: the woken velo task
-//! and the reader run on velo's own runtime, which the application cannot
-//! hold, so no run may wait for the hold.
+//! On the default, [`TaskRuntime::Dedicated`] with one thread, every row is a
+//! live test: the woken velo task and the reader run on velo's own runtime,
+//! which the application cannot hold, so no run may wait for the hold. The
+//! live rows build with [`TaskRuntime::default`], so they also guard the
+//! default.
 //!
-//! On [`TaskRuntime::Application`] every row is an ignored demonstration. A
-//! test cannot force a tokio scheduling outcome by arranging wakes: another
-//! wake can reach the velo task first (book, "Coding gotchas"). Run them with
-//! `--ignored` to see the stall.
+//! On [`TaskRuntime::Application`], the opt-out, every row is an ignored
+//! demonstration. A test cannot force a tokio scheduling outcome by arranging
+//! wakes: another wake can reach the velo task first (book, "Coding gotchas").
+//! Run them with `--ignored` to see the stall.
 //!
 //! A run "waited for the hold" when the woken work took at least half of it.
 //! A run that waited took the whole hold, so the threshold leaves half the
@@ -917,16 +919,16 @@ async fn idle_stream_held(runtime: TaskRuntime, workers: usize) -> Vec<String> {
     frames
 }
 
-// --- On a dedicated runtime: live -----------------------------------------
+// --- On the default, a dedicated runtime: live ----------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dedicated_stream_send_never_waits_for_a_held_thread() {
-    assert_none_waited("row 1", HOLD, &stream_send(TaskRuntime::dedicated()).await);
+    assert_none_waited("row 1", HOLD, &stream_send(TaskRuntime::default()).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dedicated_unary_call_never_waits_for_a_held_thread() {
-    assert_none_waited("row 2", HOLD, &unary_call(TaskRuntime::dedicated()).await);
+    assert_none_waited("row 2", HOLD, &unary_call(TaskRuntime::default()).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -934,57 +936,53 @@ async fn dedicated_handler_response_never_waits_for_a_held_thread() {
     assert_none_waited(
         "row 3",
         HOLD,
-        &handler_response(TaskRuntime::dedicated()).await,
+        &handler_response(TaskRuntime::default()).await,
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dedicated_credit_sweep_never_waits_for_a_held_thread() {
-    assert_none_waited(
-        "row 4",
-        HOLD,
-        &buffered_read(TaskRuntime::dedicated()).await,
-    );
+    assert_none_waited("row 4", HOLD, &buffered_read(TaskRuntime::default()).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_transport_reads_while_every_worker_is_held() {
-    let delay = inbound_read(tcp_dyn, TaskRuntime::dedicated(), 2, Inbound::Message).await;
+    let delay = inbound_read(tcp_dyn, TaskRuntime::default(), 2, Inbound::Message).await;
     assert_none_waited("row 5", LONG_HOLD, &[delay]);
 }
 
 /// The mux's batch lanes are velo's ingress and run on its runtime too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_mux_delivers_while_every_worker_is_held() {
-    let delay = inbound_read(tcp_dyn, TaskRuntime::dedicated(), 2, Inbound::Record).await;
+    let delay = inbound_read(tcp_dyn, TaskRuntime::default(), 2, Inbound::Record).await;
     assert_none_waited("row 5, records", LONG_HOLD, &[delay]);
 }
 
 #[cfg(feature = "quic")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_quic_transport_reads_while_every_worker_is_held() {
-    let delay = inbound_read(quic, TaskRuntime::dedicated(), 2, Inbound::Message).await;
+    let delay = inbound_read(quic, TaskRuntime::default(), 2, Inbound::Message).await;
     assert_none_waited("row 5, QUIC", LONG_HOLD, &[delay]);
 }
 
 #[cfg(feature = "grpc")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_grpc_transport_reads_while_every_worker_is_held() {
-    let delay = inbound_read(grpc, TaskRuntime::dedicated(), 2, Inbound::Message).await;
+    let delay = inbound_read(grpc, TaskRuntime::default(), 2, Inbound::Message).await;
     assert_none_waited("row 5, gRPC", LONG_HOLD, &[delay]);
 }
 
 #[cfg(feature = "zmq")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_zmq_transport_reads_while_every_worker_is_held() {
-    let delay = inbound_read(zmq, TaskRuntime::dedicated(), 2, Inbound::Message).await;
+    let delay = inbound_read(zmq, TaskRuntime::default(), 2, Inbound::Message).await;
     assert_none_waited("row 5, ZMQ", LONG_HOLD, &[delay]);
 }
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_ucx_transport_reads_while_every_worker_is_held() {
-    let delay = inbound_read(ucx, TaskRuntime::dedicated(), 2, Inbound::Message).await;
+    let delay = inbound_read(ucx, TaskRuntime::default(), 2, Inbound::Message).await;
     assert_none_waited("row 5, UCX", LONG_HOLD, &[delay]);
 }
 
@@ -992,14 +990,14 @@ async fn dedicated_ucx_transport_reads_while_every_worker_is_held() {
 /// is answered while every application worker is held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_first_contact_is_answered_while_every_worker_is_held() {
-    let delay = first_contact(TaskRuntime::dedicated(), 2).await;
+    let delay = first_contact(TaskRuntime::default(), 2).await;
     assert_none_waited("row 7", LONG_HOLD, &[delay]);
 }
 
 /// A consumer that gives up is heard while its application is busy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_stop_and_cancel_are_sent_while_every_worker_is_held() {
-    let delays = stop_and_cancel(TaskRuntime::dedicated(), 2).await;
+    let delays = stop_and_cancel(TaskRuntime::default(), 2).await;
     assert_none_waited("row 8", LONG_HOLD, &delays);
 }
 
@@ -1008,7 +1006,7 @@ async fn dedicated_stop_and_cancel_are_sent_while_every_worker_is_held() {
 /// stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedicated_idle_stream_survives_every_worker_held() {
-    let frames = idle_stream_held(TaskRuntime::dedicated(), 2).await;
+    let frames = idle_stream_held(TaskRuntime::default(), 2).await;
     assert_eq!(
         frames,
         ["item 1", "finalized"],
@@ -1027,7 +1025,7 @@ async fn dedicated_two_threads_stream_send_never_waits_for_a_held_thread() {
     );
 }
 
-// --- On the application's runtime: ignored demonstrations ------------------
+// --- On TaskRuntime::Application, the opt-out: ignored demonstrations ------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "demonstration: tokio's scheduling decides whether the batcher is in the held worker's LIFO slot (book, Coding gotchas); run with --ignored to see the stall"]
