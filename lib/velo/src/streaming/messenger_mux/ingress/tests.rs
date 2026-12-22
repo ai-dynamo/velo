@@ -1108,6 +1108,25 @@ fn an_epoch_that_dies_with_a_terminal_in_the_hold_ends_the_stream() {
     assert!(consumer.rx.is_disconnected());
 }
 
+/// A terminal that came early and was then delivered from the hold is not
+/// lost. The slot ending later adds no `Dropped` behind it.
+#[test]
+fn an_early_terminal_that_was_delivered_is_the_only_one() {
+    let (registry, consumer, config) = bound();
+    let id = slot(0, 0);
+    open(&registry, &config, id, 1);
+    let payload = batch(1, 1, |encoder| {
+        encoder.push_data(id, 2, cached_finalized()).unwrap();
+        encoder.push_data(id, 1, &item(1)).unwrap();
+    });
+    handle_batch(&registry, &config, None, peer(), &payload);
+
+    handle_batch(&registry, &config, None, peer(), &batch(2, 0, |_| {}));
+
+    assert_eq!(registry.live_slots(peer()), 0);
+    assert_eq!(consumer.pump(), vec![item(1), cached_finalized().clone()]);
+}
+
 /// A refusal waiting for its own open still ends its stream when another
 /// peer named the same session first. Keeping only the first refusal would
 /// let that peer block it.
@@ -1257,6 +1276,7 @@ fn a_new_epoch_retires_a_predecessor_still_waiting_on_rendezvous() {
     assert_eq!(outcome.closed, 2);
     assert_eq!(registry.live_slots(peer()), 0);
     assert_eq!(registry.peer_bytes_used(peer().peer), 0);
+    assert_eq!(old_consumer.pump(), vec![cached_dropped().clone()]);
     assert!(old_consumer.rx.is_disconnected());
     assert_eq!(new_consumer.pump(), vec![item(7), cached_dropped().clone()]);
 }
