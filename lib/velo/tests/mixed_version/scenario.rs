@@ -82,13 +82,15 @@ impl Lane {
     }
 }
 
-/// Item sizes for `case`. The 1 MiB and 3 MiB items are over the 256 KiB staging
-/// threshold and the others are inline, so one stream has both.
+/// Item sizes for `case`. An item over 256 KiB is staged; the others go inline.
+///
+/// No stream has two staged items. When one over 1 MiB is fetched before an
+/// earlier one, the stream stalls, in velo 0.22.1 too: "Items that overtake a
+/// staged stream item can end the stream" in the book's known limitations.
 fn sizes(case: &str) -> Vec<usize> {
     match case {
-        "items" | "attach" | "ticket-with-later-fields" => {
-            vec![100, 4096, 200_000, 1 << 20, 3 << 20, 10]
-        }
+        "items" => vec![100, 4096, 200_000, 3 << 20, 10],
+        "attach" | "ticket-with-later-fields" => vec![100, 1 << 20, 10],
         // More items than the window, so the worker needs credit back.
         "credit" => vec![64; 200],
         "many-streams" => vec![64, 64, 300_000, 64, 64, 64, 64, 64],
@@ -390,7 +392,7 @@ async fn read_case(anchor: &mut StreamAnchor<Bytes>, case: &str) -> Result<()> {
 }
 
 async fn finalized(anchor: &mut StreamAnchor<Bytes>) -> Result<()> {
-    let end = next(anchor).await?;
+    let end = next(anchor).await.context("the end")?;
     ensure!(
         matches!(end, Some(Ok(StreamFrame::Finalized))),
         "expected Finalized, got {end:?}"
@@ -407,7 +409,8 @@ async fn next(anchor: &mut StreamAnchor<Bytes>) -> Result<Next> {
 }
 
 async fn item(anchor: &mut StreamAnchor<Bytes>, index: usize, size: usize) -> Result<()> {
-    match next(anchor).await? {
+    let frame = next(anchor).await;
+    match frame.with_context(|| format!("item {index}"))? {
         Some(Ok(StreamFrame::Item(bytes))) => ensure!(
             bytes == payload(index, size),
             "item {index}: {} bytes, or wrong contents; expected {size} bytes",
@@ -534,8 +537,9 @@ async fn attach_with_a_later_offer(node: &Velo, anchor: StreamAnchorHandle) -> R
     Ok(())
 }
 
-/// Sum of a counter's series whose labels include every pair in `labels`.
-pub fn counter(registry: &Registry, name: &str, labels: &[(&str, &str)]) -> f64 {
+/// Sum of the series of the counter or gauge `name` whose labels `keep`
+/// accepts, each as a name and a value.
+pub fn total(registry: &Registry, name: &str, keep: impl Fn(&str, &str) -> bool) -> f64 {
     let families = registry.gather();
     let series = families
         .iter()
@@ -543,10 +547,8 @@ pub fn counter(registry: &Registry, name: &str, labels: &[(&str, &str)]) -> f64 
         .flat_map(|family| family.get_metric());
     series
         .filter(|metric| {
-            labels.iter().all(|(key, value)| {
-                let mut found = metric.get_label().iter();
-                found.any(|label| label.name() == *key && label.value() == *value)
-            })
+            let mut labels = metric.get_label().iter();
+            labels.all(|label| keep(label.name(), label.value()))
         })
         .map(|metric| metric.get_counter().value() + metric.get_gauge().value())
         .sum()
@@ -556,13 +558,23 @@ pub fn counter(registry: &Registry, name: &str, labels: &[(&str, &str)]) -> f64 
 ///
 /// A UCX run that fell back to TCP would pass every case and prove nothing.
 fn check_path(registry: &Registry, lane: Lane) -> Result<()> {
-    let frames = |labels: &[(&str, &str)]| counter(registry, "velo_transport_frames_total", labels);
     for direction in ["outbound", "inbound"] {
-        let own = frames(&[("transport", lane.name()), ("direction", direction)]);
-        let all = frames(&[("direction", direction)]);
+        // Frames still arrive between the two sums, so do not compare them.
+        let frames = |own: bool| {
+            total(
+                registry,
+                "velo_transport_frames_total",
+                |label, value| match label {
+                    "transport" => (value == lane.name()) == own,
+                    "direction" => value == direction,
+                    _ => true,
+                },
+            )
+        };
+        let (own, other) = (frames(true), frames(false));
         ensure!(
-            own > 0.0 && own == all,
-            "{} carried {own} of {all} {direction} frames",
+            own > 0.0 && other == 0.0,
+            "{} carried {own} {direction} frames, and other transports {other}",
             lane.name()
         );
     }
@@ -571,11 +583,10 @@ fn check_path(registry: &Registry, lane: Lane) -> Result<()> {
 
 /// The large items were staged, so the pull path ran.
 fn check_staged(registry: &Registry) -> Result<()> {
-    let staged = counter(
-        registry,
-        "velo_streaming_mux_rendezvous_singletons_total",
-        &[],
+    let name = "velo_streaming_mux_rendezvous_singletons_total";
+    ensure!(
+        total(registry, name, |_, _| true) > 0.0,
+        "no item was staged"
     );
-    ensure!(staged > 0.0, "no item was staged");
     Ok(())
 }

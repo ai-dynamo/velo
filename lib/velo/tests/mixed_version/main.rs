@@ -25,7 +25,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use prometheus::Registry;
-use scenario::{Lane, counter, run_frontend, run_worker};
+use scenario::{Lane, run_frontend, run_worker, total};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// Limit on one run. Most of a run is the idle case, about four seconds.
@@ -60,11 +60,9 @@ const PEER_WIRE: &str = "none";
 /// The other end really was the released velo. Needs the node still up: a node
 /// that stops counts its peers out.
 fn assert_peer_is_old(registry: &Registry) {
-    assert_eq!(
-        counter(registry, "velo_wire_peers", &[("wire", PEER_WIRE)]),
-        1.0
-    );
-    assert_eq!(counter(registry, "velo_wire_peers", &[]), 1.0);
+    let peers = |keep: fn(&str) -> bool| total(registry, "velo_wire_peers", |_, wire| keep(wire));
+    assert_eq!(peers(|wire| wire == PEER_WIRE), 1.0);
+    assert_eq!(peers(|wire| wire != PEER_WIRE), 0.0);
 }
 
 async fn new_frontend_old_worker(lane: Lane) {
