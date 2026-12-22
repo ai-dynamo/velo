@@ -30,6 +30,7 @@ pub mod observability;
 pub mod queue;
 pub mod rendezvous;
 pub mod streaming;
+mod task_runtime;
 pub mod transports;
 
 #[cfg(feature = "simulation")]
@@ -78,6 +79,7 @@ pub use crate::messenger::handlers::{
     UnifiedResponse,
 };
 pub use crate::messenger::messenger::Messenger;
+pub use crate::task_runtime::TaskRuntime;
 
 // Events
 #[cfg(feature = "services")]
@@ -271,7 +273,43 @@ struct VeloInner {
     /// running. It would free arena pages the NIC may still have. Every clone
     /// reaches the same `VeloInner`, so every clone contends on the same lock.
     shutdown: ShutdownOnce,
+    /// The runtime velo's own tasks run on, under [`TaskRuntime::Dedicated`].
+    task_runtime: Option<crate::task_runtime::VeloRuntime>,
 }
+
+/// Under [`TaskRuntime::Dedicated`], the last drop stops velo's runtime, on a
+/// background thread so the drop never blocks. The order is the default
+/// runtime's, with the runtime kept running until the end:
+///
+/// 1. The fields below drop. Dropping the streams tells remote producers
+///    their streams ended, through the transports, which are still up.
+/// 2. The `Messenger`'s own drop starts the transports' teardown. Mux tasks
+///    on velo's runtime hold the `Messenger`, so this waits for them to end.
+///    A `Messenger` that is still held after [`MESSENGER_DROP_WAIT`] (an
+///    application kept a clone) does not hold the teardown back.
+/// 3. The teardown and each transport's close run, as in [`Velo::shutdown`].
+/// 4. The runtime stops.
+///
+/// Stopping the runtime first would drop the mux tasks before the teardown
+/// started, and the shutdown hooks would then find its drivers shut down.
+impl Drop for VeloInner {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.task_runtime.as_mut() {
+            let backend = Arc::clone(self.messenger.backend());
+            runtime.stop_detached(Box::pin(async move {
+                let deadline = tokio::time::Instant::now() + MESSENGER_DROP_WAIT;
+                while !backend.teardown_requested() && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                backend.teardown_and_close().await;
+            }));
+        }
+    }
+}
+
+/// How long the last drop of a `Velo` on a dedicated runtime waits for the
+/// `Messenger`'s own drop to start the teardown. See `VeloInner`'s drop.
+const MESSENGER_DROP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Makes the messenger half of [`Velo::shutdown`] run exactly once, and makes
 /// concurrent callers wait for the run rather than start their own.
@@ -333,6 +371,8 @@ pub struct VeloBuilder {
     mux_config: Option<crate::streaming::MuxConfig>,
     reservation_config: crate::streaming::ReservationConfig,
     mux_only: bool,
+    /// See [`task_runtime`](Self::task_runtime).
+    task_runtime: TaskRuntime,
     metrics: Option<Arc<VeloMetrics>>,
     /// See [`staged_payload_max`](Self::staged_payload_max).
     staged_payload_max: Option<usize>,
@@ -363,6 +403,7 @@ impl VeloBuilder {
             mux_config: None,
             reservation_config: Default::default(),
             mux_only: false,
+            task_runtime: TaskRuntime::default(),
             metrics: None,
             staged_payload_max: None,
             staged_fetch_timeout: None,
@@ -495,6 +536,23 @@ impl VeloBuilder {
         self
     }
 
+    /// Choose where velo runs its own tasks: the transports, the inbound loop,
+    /// the messenger mux and its batch lanes, the streams' heartbeats,
+    /// watchdogs and deadline sweeps, and velo's own handlers. The
+    /// application's handlers run on the runtime that calls
+    /// [`build`](Self::build) either way.
+    ///
+    /// The default, [`TaskRuntime::Application`], runs them on that runtime
+    /// too. [`TaskRuntime::Dedicated`] runs them on a runtime this instance
+    /// builds and shuts down, so an application task that holds its worker
+    /// thread cannot stall them; [`TaskRuntime`] gives what that costs.
+    /// [`build`](Self::build) fails if `Dedicated` asks for other than 1 or 2
+    /// threads.
+    pub fn task_runtime(mut self, runtime: TaskRuntime) -> Self {
+        self.task_runtime = runtime;
+        self
+    }
+
     /// Set the peer discovery backend.
     pub fn discovery(mut self, discovery: Arc<dyn PeerDiscovery>) -> Self {
         self.inner = self.inner.discovery(discovery);
@@ -602,6 +660,7 @@ impl VeloBuilder {
             "mux_only cannot be combined with stream_config or stream_bind_addr"
         );
         self.reservation_config.validate()?;
+        self.task_runtime.validate()?;
         let mode = if self.mux_only {
             StreamMode::MuxOnly
         } else if self.stream_config.is_some() {
@@ -616,7 +675,18 @@ impl VeloBuilder {
             messenger_mux_disabled_by_env(),
             mode,
         )?;
-        let messenger = self.inner.build().await?;
+        // Built before the messenger, so the transports start on it. A failed
+        // build stops it without blocking (see `BuildingRuntime`).
+        let (runtime, parts) = match self.task_runtime {
+            TaskRuntime::Application => (None, self.inner),
+            TaskRuntime::Dedicated { threads } => {
+                let (runtime, handle) = crate::task_runtime::VeloRuntime::build(threads)?;
+                (Some(runtime), self.inner.task_runtime(handle))
+            }
+        };
+        let mut task_runtime = crate::task_runtime::BuildingRuntime::new(runtime);
+        let messenger = parts.build().await?;
+        task_runtime.started(messenger.backend());
         let worker_id = messenger.instance_id().worker_id();
         let mux = if config.enabled {
             let mux = crate::streaming::messenger_mux::MessengerMuxTransport::new(
@@ -647,7 +717,13 @@ impl VeloBuilder {
             }
             Some(StreamConfig::Tcp(tcp_cfg)) => {
                 let bind_addr = tcp_cfg.unwrap_or_default().bind_addr;
-                let tcp = crate::streaming::TcpFrameTransport::new(bind_addr).await?;
+                // Built with velo's task runtime entered: its listener and its
+                // tasks take the runtime current here.
+                let tcp = crate::task_runtime::entered(
+                    messenger.task_runtime(),
+                    crate::streaming::TcpFrameTransport::new(bind_addr),
+                )
+                .await?;
                 if let Some(metrics) = &self.metrics {
                     tcp.set_metrics(Arc::clone(metrics));
                 }
@@ -656,11 +732,12 @@ impl VeloBuilder {
             #[cfg(feature = "grpc")]
             Some(StreamConfig::Grpc(grpc_cfg)) => {
                 let bind_addr = grpc_cfg.unwrap_or_default().bind_addr;
-                let grpc = crate::streaming::GrpcFrameTransport::new(bind_addr)
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!("Failed to start gRPC streaming transport: {e}")
-                    })?;
+                let grpc = crate::task_runtime::entered(
+                    messenger.task_runtime(),
+                    crate::streaming::GrpcFrameTransport::new(bind_addr),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to start gRPC streaming transport: {e}"))?;
                 if let Some(metrics) = &self.metrics {
                     grpc.set_metrics(Arc::clone(metrics));
                 }
@@ -793,6 +870,7 @@ impl VeloBuilder {
                     lock: tokio::sync::Mutex::new(()),
                     done: std::sync::atomic::AtomicBool::new(false),
                 },
+                task_runtime: task_runtime.finish(),
             }),
         })
     }
@@ -1115,6 +1193,22 @@ impl Velo {
     /// purpose. Velo will not tell a caller to free pages it cannot establish
     /// were released.
     ///
+    /// # A dedicated task runtime
+    ///
+    /// Under [`TaskRuntime::Dedicated`] this stops velo's runtime last, after
+    /// the transports have closed, and returns once its threads have exited.
+    /// A task that blocks one of them gets 2 seconds; the thread is then left
+    /// behind. Calls and streams on a clone fail from then on, as they do
+    /// after shutdown on the application's runtime.
+    ///
+    /// # Where to call it
+    ///
+    /// Not from a handler of this instance, and not from a task a handler
+    /// waits for. The handler's own message is work in flight, so
+    /// [`ShutdownPolicy::WaitForever`] would wait for itself. Not from a task on
+    /// velo's own runtime either, such as one that a transport from another
+    /// crate spawned there: the stop drops that task before this returns.
+    ///
     /// # Called once, even from clones
     ///
     /// [`Velo`] is `Clone`, so concurrent callers are possible. They are
@@ -1153,6 +1247,11 @@ impl Velo {
             transport.shutdown().await;
         }
         self.inner.messenger.closed().await;
+        // Last: the transports have closed, and nothing above still needs a
+        // task on this runtime.
+        if let Some(runtime) = &self.inner.task_runtime {
+            runtime.stop().await;
+        }
     }
 
     /// Get the instance ID of this system.
@@ -2180,6 +2279,76 @@ impl Velo {
 mod tests {
     use super::*;
     use crate::rendezvous::RendezvousManager;
+
+    /// Under `TaskRuntime::Dedicated` the builder's per-stream transport runs
+    /// on velo's runtime too: built with it entered and dialing with it
+    /// entered, so its sockets and pumps do not need the application's
+    /// runtime to move a frame.
+    #[test]
+    fn a_dedicated_per_stream_writer_runs_without_the_application() {
+        use crate::streaming::transport::FrameTransport;
+        use std::time::Duration;
+
+        let application = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let peer_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let peer = peer_runtime
+            .block_on(crate::streaming::TcpFrameTransport::new(
+                std::net::Ipv4Addr::LOCALHOST.into(),
+            ))
+            .unwrap();
+        let received = peer_runtime.block_on(peer.bind(17, 23)).unwrap().rx;
+        let peer_info = PeerInfo::new(InstanceId::new_v4(), peer.address());
+        let (velo, sender) = application.block_on(async {
+            let velo = Velo::builder()
+                .task_runtime(TaskRuntime::dedicated())
+                .stream_bind_addr(std::net::Ipv4Addr::LOCALHOST.into())
+                .messenger_mux(crate::streaming::MuxConfig {
+                    enabled: false,
+                    ..Default::default()
+                })
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let Some(OwnedStreamTransport::Tcp(transport)) = &velo.inner.stream_owner.transport
+            else {
+                panic!("the builder did not install its TCP streaming transport");
+            };
+            transport.register(&peer_info).unwrap();
+            let sender = transport
+                .connect(peer_info.worker_id(), 17, 23, None)
+                .await
+                .unwrap()
+                .tx;
+            sender.send(b"warm".to_vec()).unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), received.recv_async())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                b"warm"
+            );
+            (velo, sender)
+        });
+
+        // A current-thread runtime runs nothing outside block_on.
+        sender.send(b"held".to_vec()).unwrap();
+        let during_hold = received.recv_timeout(Duration::from_secs(1));
+        application.block_on(velo.shutdown(ShutdownPolicy::WaitForever));
+        peer_runtime.block_on(peer.shutdown());
+        assert_eq!(
+            during_hold,
+            Ok(b"held".to_vec()),
+            "the builder-owned per-stream writer still needs the application's runtime"
+        );
+    }
 
     /// Every mode against both kill-switch forms, the config field and the
     /// environment variable. Only a node that opted in to the per-stream path

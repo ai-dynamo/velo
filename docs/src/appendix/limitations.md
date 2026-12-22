@@ -162,13 +162,30 @@ that time.
 
 **What happens.** An application task wakes a parked velo task, then holds its tokio worker thread without yielding. The velo task can then not run until the thread is free. For a stream over the mux, no record and no heartbeat leaves on that peer's lane, from this stream or any other (with the default single lane, that is every mux stream to the peer). While the sender holds data credit, the consumer's watchdog then ends the stream with `Dropped` after three to four heartbeat intervals of silence, though the producer is alive. For a unary or typed call, later messages to that peer on the same connection wait for the hold. A handler that returns its response and then holds its thread delays that connection's writer the same way. A consumer that reads items and then holds its thread delays the node-wide credit sweep, so credit returns that wait for the sweep are late for every peer; a batch that arrives can still return credit on its own.
 
-**When.** velo runs on the application's multi-thread runtime, which is the default, and the task blocks or computes without yielding right after it calls velo: `std::thread::sleep`, a blocking call, a long encode or decode.
+**When.** velo runs its tasks on the application's multi-thread runtime, which is the default (`TaskRuntime::Application`), and the task blocks or computes without yielding right after it calls velo: `std::thread::sleep`, a blocking call, a long encode or decode. If every worker of that runtime is held at once, velo also stops reading from its connections, because its readers and their sockets belong to that runtime, and a producer whose workers are all held for a few heartbeat intervals sends no heartbeat, so the consumer's watchdog ends its streams with `Dropped`.
 
 **Why.** The call wakes the velo task (the peer's batcher, a connection's writer, the credit sweep) from the application's worker. tokio puts a task woken there in that worker's LIFO slot, unless it has turned the slot off for the rest of a tick after three LIFO polls in a row, and no other worker steals from the slot. tokio 1.51.0 made the slot stealable, and 1.51.2 and 1.52.2 reverted it for its cost; `disable_lifo_slot` needs `tokio_unstable`.
 
-**Workaround.** Keep blocking work off the task that calls velo. Run it in `tokio::task::spawn_blocking`, or wrap it in `tokio::task::block_in_place`, which hands the worker's queued tasks, the LIFO slot included, to another worker before it blocks.
+**Workaround.** Either of two:
 
-**Lifted by.** Not scheduled. Running velo's own tasks on a runtime the application cannot hold would lift it; what that costs per message is not measured. `lib/velo/tests/streaming/held_thread.rs` tests the workaround, and shows the stall in an ignored test (`--ignored`): no test setup can force the stall, because another wake can reach the velo task first.
+1. Keep blocking work off the task that calls velo. Run it in `tokio::task::spawn_blocking`, or wrap it in `tokio::task::block_in_place`, which hands the worker's queued tasks, the LIFO slot included, to another worker before it blocks. This costs nothing in velo.
+2. Build the instance with `VeloBuilder::task_runtime(TaskRuntime::Dedicated { threads: 1 })` (or `threads: 2`). velo then runs its transports, its inbound loop, the mux and the mux's batch lanes, the streams' heartbeats, watchdogs and deadline sweeps, and its own handlers on a runtime it builds and shuts down, and the application cannot hold that runtime's threads. A hold of every application worker then ends no stream. The application's handlers still run on the application's runtime. A NATS transport's I/O runs where the application connected its `async_nats::Client`: connect the client on a small runtime of its own to keep it clear.
+
+The second workaround costs time and CPU where the default kept a unary call on one worker, because each of the wakes above then crosses threads. Measured in November 2026 on one exclusive 72-core aarch64 node, over loopback TCP with the mux, with one velo thread against the default (tokio 1.54), before the heartbeats, the sweeps and velo's own handlers moved to that runtime: about 3.5 times the round trip and 4 times the CPU for a single unary caller, and about 29% more CPU per token in a paced serving shape (2 hosts, 8 engines). Under concurrency the dedicated runtime did better: 40% more records per second at 64 streams. `TaskRuntime` gives more of the numbers.
+
+**Lifted by.** The second workaround lifts it for an instance that sets it. `lib/velo/tests/streaming/held_thread.rs` tests the first workaround. `lib/velo/tests/streaming/stall_rows.rs` holds a live test for each stall on the dedicated runtime, and an ignored demonstration of each on the default (`--ignored`): no test setup can force the stall, because another wake can reach the velo task first.
+
+## A dedicated runtime does not bound the messages that wait for a handler
+
+**What happens.** While every worker of the application's runtime is held, an instance built with `TaskRuntime::Dedicated` goes on reading. Each message for one of the application's handlers becomes a task on the application's runtime, and keeps its payload and its drain guard until a worker runs it. Memory grows with what the peers send. `velo_messenger_inbound_dequeued_total` counts these messages as taken, so the queue depth derived from it stays near zero.
+
+**When.** The application holds all of its workers for longer than its peers take to send what its memory can hold. Fire-and-forget messages do it at once. A unary caller waits for its answer, so it adds one message per call in flight.
+
+**Why.** velo spawns one task per message. On `TaskRuntime::Application` the held workers also stop the connection readers, and the transport's flow control then stops the peer. On a dedicated runtime nothing stops them. The ZMQ and UCX transports read on threads of their own, so there nothing stops them on either setting.
+
+**Workaround.** Keep blocking work off the application's workers, as in the section above. To bound one handler, register it as ordered, with `OrderedConfig::with_max_queue_depth` and `OverflowPolicy::Reject`: a message over the depth is refused. The depth is per sender. `OrderedConfig::global()` makes it one depth for the handler.
+
+**Lifted by.** Nothing yet. A bound needs a limit on the messages that wait for the application, and an answer for the messages over it.
 
 ## No RDMA rendezvous over a TCP-only lane
 

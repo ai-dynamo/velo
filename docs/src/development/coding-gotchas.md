@@ -173,6 +173,20 @@ and end work that cannot finish while what it needs exists.
   reached this side's buffer, and a read on a closed connection returns the
   buffered bytes, then the end. So when the peer closes (`accept_bi` fails),
   let each reader finish, or frames the dialer counts as delivered are lost.
+- A future that is dropped part way (a cancelled `build` or `shutdown`) drops
+  what it was awaiting. Work that must finish anyway, such as a transport's
+  close or the join of a runtime, runs on a task, and the future only awaits
+  that task. Stop a runtime last: the last drop of an instance with a dedicated
+  runtime waits for the teardown and each transport's close, and a second
+  caller waits for a stop in flight. Otherwise a hook runs on a runtime whose
+  timer and I/O drivers are gone, and its close never finishes.
+- If anyone waits for what a task does, the task's drop must end that wait. A
+  runtime that stops drops its tasks, also one it never polled, and a runtime
+  that has already stopped drops the task inside `spawn`. So put the cleanup in
+  a value that the future owns before `spawn`, not in a guard that the async
+  body builds: that body may never run. Hold no lock across `spawn` that the
+  cleanup takes. With velo's tasks on a runtime of their own, this happens at
+  each last drop, while the application still holds an awaiter.
 - A UCX flush close waits for a request that waits for its peer, and after the
   close nothing can cancel it: a second close, FORCE or not, is refused.
   `ucp_worker_destroy` does not purge it, so its callback never runs, and its
@@ -197,8 +211,23 @@ run again: UCX 1.22 can call `ucs_fatal` on a GET request from a gone puller,
 or fail an assertion while it discards an endpoint with queued replies. Run it
 in a child process.
 
+For a cancelled caller, drop the `build` or `shutdown` future after one poll,
+with a transport whose close is held on a channel, and check that the close
+still finishes. A panic on a `velo-rt` or teardown thread never reaches the
+test's `JoinHandle`, so count panics with a process-wide panic hook.
+
+For a dropped task, spawn it on a current-thread runtime that nothing drives,
+and drop that runtime: once before `spawn`, once before the first poll, and once
+after it parks.
+
 Test: `transports::quic::transport::tests::teardown_closes_the_connection_before_child_readers_stop_streams`
-(`lib/velo/src/transports/quic/tests.rs`).
+(`lib/velo/src/transports/quic/tests.rs`) and
+`cancelling_a_failed_start_during_close_preserves_the_close`
+(`lib/velo/tests/task_runtime.rs`),
+`a_stopped_runtime_fails_every_queued_ticket`
+(`lib/velo-ext/src/admission/tests.rs`),
+`a_lane_whose_runtime_stops_releases_its_items`
+(`lib/velo/src/messenger/server/lanes.rs`).
 
 ## 5. Measure a time span from the event that starts it
 
@@ -321,7 +350,10 @@ work, a short timeout, or an arranged wake.
   its poll runs: tokio marks it notified, and it runs on another worker. So
   on a multi-worker runtime, arranged wakes cannot force a stall behind the
   LIFO slot. Assert the workaround. `lib/velo/tests/streaming/held_thread.rs`
-  keeps the stall as an ignored test.
+  keeps the stall as an ignored test. A test may assert what holds whatever
+  tokio decides: nothing on a held runtime runs while every one of its workers
+  is held, and work on another runtime does not wait for the hold. The
+  `dedicated_*` tests in `lib/velo/tests/streaming/stall_rows.rs` do so.
 - A blocking wait on a tokio worker, such as a condvar in a test pause, goes in
   `tokio::task::block_in_place`. A task the paused code woke can sit in that
   worker's LIFO slot, where no other worker takes it (see "A task that holds
@@ -524,3 +556,18 @@ every time. Search the scripts for it, with any options.
 
 Test: `(pipe) a here-string check survives output a pipe check fails on`
 (`scripts/check-semver.test.sh`).
+
+## 15. See a thread start before you wait for it to end
+
+**Rule.** A test that waits until no thread has some name must first wait until
+one has it.
+
+**Failure.** A new thread sets its own name when it first runs. Until then it has
+the name of the thread that started it. A test that dropped a build at once, and
+then waited for the last `velo-rt` thread to exit, counted none while one was
+starting. It looked at its result too early, and failed in about one run of ten.
+
+**Test.** Repeat the test 100 times or more, a few copies at once.
+
+Test: `cancelling_a_failed_start_during_close_preserves_the_close`
+(`lib/velo/tests/task_runtime.rs`).
