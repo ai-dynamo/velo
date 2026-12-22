@@ -180,6 +180,13 @@ and end work that cannot finish while what it needs exists.
   runtime waits for the teardown and each transport's close, and a second
   caller waits for a stop in flight. Otherwise a hook runs on a runtime whose
   timer and I/O drivers are gone, and its close never finishes.
+- If anyone waits for what a task does, the task's drop must end that wait. A
+  runtime that stops drops its tasks, also one it never polled, and a runtime
+  that has already stopped drops the task inside `spawn`. So put the cleanup in
+  a value that the future owns before `spawn`, not in a guard that the async
+  body builds: that body may never run. Hold no lock across `spawn` that the
+  cleanup takes. With velo's tasks on a runtime of their own, this happens at
+  each last drop, while the application still holds an awaiter.
 - A UCX flush close waits for a request that waits for its peer, and after the
   close nothing can cancel it: a second close, FORCE or not, is refused.
   `ucp_worker_destroy` does not purge it, so its callback never runs, and its
@@ -209,10 +216,18 @@ with a transport whose close is held on a channel, and check that the close
 still finishes. A panic on a `velo-rt` or teardown thread never reaches the
 test's `JoinHandle`, so count panics with a process-wide panic hook.
 
+For a dropped task, spawn it on a current-thread runtime that nothing drives,
+and drop that runtime: once before `spawn`, once before the first poll, and once
+after it parks.
+
 Test: `transports::quic::transport::tests::teardown_closes_the_connection_before_child_readers_stop_streams`
 (`lib/velo/src/transports/quic/tests.rs`) and
 `cancelling_a_failed_start_during_close_preserves_the_close`
-(`lib/velo/tests/task_runtime.rs`).
+(`lib/velo/tests/task_runtime.rs`),
+`a_stopped_runtime_fails_every_queued_ticket`
+(`lib/velo-ext/src/admission/tests.rs`),
+`a_lane_whose_runtime_stops_releases_its_items`
+(`lib/velo/src/messenger/server/lanes.rs`).
 
 ## 5. Measure a time span from the event that starts it
 
