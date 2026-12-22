@@ -25,7 +25,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use prometheus::Registry;
-use scenario::{Lane, run_frontend, run_worker, total};
+use scenario::{Lane, run_frontend, run_worker, stop, total};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// Limit on one run. Most of a run is the idle case, about four seconds.
@@ -68,18 +68,20 @@ fn assert_peer_is_old(registry: &Registry) {
 async fn new_frontend_old_worker(lane: Lane) {
     let (mut child, output, input) = released("worker", lane);
     // `input` drops when the run ends, and the worker exits at end of file.
-    let (_node, registry) = limited(run_frontend(lane, output, input)).await.unwrap();
+    let (node, registry) = limited(run_frontend(lane, output, input)).await.unwrap();
     assert_peer_is_old(&registry);
+    limited(stop(node)).await;
     assert!(limited(child.wait()).await.unwrap().success());
 }
 
 async fn old_frontend_new_worker(lane: Lane) {
     let (mut child, output, input) = released("frontend", lane);
-    let (_node, registry) = limited(run_worker(lane, output, input)).await.unwrap();
+    let (node, registry) = limited(run_worker(lane, output, input)).await.unwrap();
     // The frontend prints the failed cases to stderr.
     let status = limited(child.wait()).await.unwrap();
     assert!(status.success(), "the released frontend failed: {status}");
     assert_peer_is_old(&registry);
+    limited(stop(node)).await;
 }
 
 /// The control: a failure here is in the scenario or in this checkout alone.
@@ -93,8 +95,9 @@ async fn new_frontend_new_worker(lane: Lane) {
         )
     })
     .await;
-    frontend.unwrap();
-    worker.unwrap();
+    let (frontend, _) = frontend.unwrap();
+    let (worker, _) = worker.unwrap();
+    limited(async { tokio::join!(stop(frontend), stop(worker)) }).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

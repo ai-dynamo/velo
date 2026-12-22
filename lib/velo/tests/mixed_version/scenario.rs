@@ -31,11 +31,12 @@ use velo::streaming::{
     StreamAnchorHandle, StreamError, StreamFrame, StreamSender,
 };
 use velo::transports::tcp::TcpTransportBuilder;
-use velo::{PeerInfo, Velo, WorkerAddress};
+use velo::{PeerInfo, ShutdownPolicy, Velo, WorkerAddress};
 
 /// Limit on each wait. Loopback answers in milliseconds.
 const WAIT: Duration = Duration::from_secs(15);
-/// Dynamo's response heartbeat.
+/// Dynamo's response heartbeat. Only the `idle` case sets it: three missed ones
+/// end a stream, and a loaded host can stall the others for that long.
 const HEARTBEAT: Duration = Duration::from_secs(1);
 /// Dynamo's response credit window.
 const CREDIT: u32 = 32;
@@ -219,6 +220,12 @@ pub async fn run_frontend(
     Ok((node, registry))
 }
 
+/// Stop `node` before its process exits. Otherwise its teardown thread can
+/// still be in UCX when the exit handlers run, and the process crashes.
+pub async fn stop(node: Arc<Velo>) {
+    node.shutdown(ShutdownPolicy::Timeout(WAIT)).await;
+}
+
 /// Serve the frontend until it closes the link. Returns the node, still up, and
 /// its metrics.
 ///
@@ -249,7 +256,8 @@ async fn frontend_case<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     link: &mut Link<R, W>,
     case: &str,
 ) -> Result<()> {
-    let (mut anchor, mut ticket) = anchor(node, !case.starts_with("attach"))?;
+    let heartbeat = (case == "idle").then_some(HEARTBEAT);
+    let (mut anchor, mut ticket) = anchor(node, !case.starts_with("attach"), heartbeat)?;
     match case {
         "ticket-with-later-fields" => {
             ticket["stream_frame"] = json!([1, 2]);
@@ -268,9 +276,13 @@ async fn frontend_case<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 }
 
 /// An anchor, and its ticket when `prebind` is set.
-fn anchor(node: &Velo, prebind: bool) -> Result<(StreamAnchor<Bytes>, Value)> {
+fn anchor(
+    node: &Velo,
+    prebind: bool,
+    heartbeat_interval: Option<Duration>,
+) -> Result<(StreamAnchor<Bytes>, Value)> {
     let anchor = node.create_anchor_with_config::<Bytes>(AnchorConfig {
-        heartbeat_interval: Some(HEARTBEAT),
+        heartbeat_interval,
         ..Default::default()
     });
     if !prebind {
@@ -295,7 +307,7 @@ async fn frontend_many<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let mut anchors = Vec::new();
     let mut streams = Vec::new();
     for stream in 0..STREAMS {
-        let (anchor, ticket) = anchor(node, stream % 2 == 0)?;
+        let (anchor, ticket) = anchor(node, stream % 2 == 0, None)?;
         streams.push(json!({"anchor": anchor.handle(), "ticket": ticket}));
         anchors.push(anchor);
     }
