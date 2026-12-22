@@ -49,6 +49,8 @@ Each wire type stays in the module that uses it, and `lib/velo/src/wire/tests.rs
 - **Send a new enum variant only to a peer that supports it.** Serde enums refuse unknown variants, so a new variant goes only to a peer that advertised it, for example in the `velo.wire` `caps` or in a request offer.
 - **List every wire type in `wire::tests`.** The tests check that each type encodes as a map or an object, ignores unknown keys, and decodes the smallest payload a velo 0.22.1 node sends. The stream handles and a lane-0 ticket are checked against bytes recorded from velo 0.22.1.
 
+CI also runs a response stream between this code and a released velo, over TCP and UCX. See [Against a released velo](../development/testing.md#against-a-released-velo).
+
 ## The transport contract
 
 Every transport implements the `Transport` trait from `velo-ext`. The runtime relies on these rules:
