@@ -170,3 +170,21 @@ fn a_kept_reservation_is_renewed_while_every_worker_is_held() {
     application.block_on(shut_down(velo));
     assert!(renewed, "the renewals waited for the application");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_dedicated_runtime_has_metrics_of_its_own() {
+    for (runtime, threads) in [
+        (crate::TaskRuntime::Application, None),
+        (crate::TaskRuntime::Dedicated { threads: 1 }, Some(1)),
+        (crate::TaskRuntime::Dedicated { threads: 2 }, Some(2)),
+    ] {
+        let velo = crate::Velo::builder()
+            .task_runtime(runtime)
+            .build()
+            .await
+            .unwrap();
+        let metrics = velo.task_runtime_metrics();
+        assert_eq!(metrics.map(|metrics| metrics.num_workers()), threads);
+        shut_down(velo).await;
+    }
+}

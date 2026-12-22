@@ -1510,7 +1510,20 @@ impl Velo {
         self.inner.messenger.list_local_handlers()
     }
 
-    /// Get the tokio runtime handle.
+    /// The metrics of the runtime velo runs its own tasks on, or `None` under
+    /// [`TaskRuntime::Application`], where they share the application's.
+    ///
+    /// A `worker_total_busy_duration` that grows as fast as the clock means that
+    /// the worker is saturated.
+    pub fn task_runtime_metrics(&self) -> Option<tokio::runtime::RuntimeMetrics> {
+        self.inner
+            .task_runtime
+            .as_ref()
+            .map(|runtime| runtime.metrics())
+    }
+
+    /// The runtime that built this instance. The application's handlers run
+    /// on it.
     pub fn runtime(&self) -> &tokio::runtime::Handle {
         self.inner.messenger.runtime()
     }

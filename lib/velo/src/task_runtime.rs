@@ -120,6 +120,8 @@ use crate::transports::VeloBackend;
 /// busy peer lanes than threads: with one busy peer, 1 thread beat 2 and 4 in
 /// throughput and p99. With four busy peers, 2 threads did best and 4 were no
 /// better on streams. CPU per record rose with each thread added.
+/// [`Velo::task_runtime_metrics`](crate::Velo::task_runtime_metrics) shows how
+/// busy they are.
 ///
 /// If the operating system refuses to start a thread, `build` panics, because
 /// tokio does.
@@ -254,6 +256,10 @@ impl VeloRuntime {
             },
             handle,
         ))
+    }
+
+    pub(crate) fn metrics(&self) -> tokio::runtime::RuntimeMetrics {
+        self.handle.metrics()
     }
 
     /// Stops the runtime and waits until its threads have exited, or for
