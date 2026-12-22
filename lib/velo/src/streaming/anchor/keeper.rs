@@ -259,8 +259,8 @@ mod tests {
         drop(held);
     }
 
-    /// The task holds the second reference to the held set, so one left means
-    /// that it ended.
+    /// With no guard alive, the task holds the second reference to the held set,
+    /// so one left means that it ended.
     fn task_lives(keeper: &ReservationKeeper) -> bool {
         Arc::strong_count(&keeper.held) == 2
     }
@@ -340,14 +340,42 @@ mod tests {
             renewals.end_and_wait();
             assert!(sent.load(Ordering::SeqCst), "it left a round half sent");
         });
-        assert!(renewals.send_unless_ended(|| ()).is_none());
+        let refused = renewals.send_unless_ended(|| panic!("a round after the end"));
+        assert!(refused.is_none());
+    }
+
+    /// A keeper can wait its turn when the renewals end. Its turn comes after
+    /// that, so it sends nothing.
+    #[test]
+    fn a_round_that_waits_when_the_renewals_end_is_not_sent() {
+        let renewals = Renewals::default();
+        let (started, starts) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                renewals.send_unless_ended(move || {
+                    started.send(()).expect("the test waits");
+                    held.recv().expect("the test releases the round");
+                })
+            });
+            starts.recv().expect("a round");
+            let waits = scope.spawn(|| renewals.send_unless_ended(|| ()));
+            // Time for the second round to come to the first one's lock.
+            std::thread::sleep(Duration::from_millis(50));
+            renewals.end();
+            release.send(()).expect("the round waits");
+            assert!(waits.join().expect("no panic").is_none(), "it was sent");
+        });
     }
 
     #[tokio::test(start_paused = true)]
     async fn an_interval_past_the_end_of_the_clock_is_a_long_one() {
-        let (manager, _anchor, _reservation) = waiting_anchor().await;
+        let (manager, anchor, reservation) = waiting_anchor().await;
         let keeper = ReservationKeeper::start(&manager, Duration::MAX).expect("keeper");
-        tokio::time::sleep(INTERVAL).await;
+        let held = keeper.hold(reservation);
+        tokio::time::sleep(LIFETIME * 2).await;
+        assert!(!alive(&manager, &anchor), "the interval was short");
+        drop(held);
         assert!(task_lives(&keeper), "the renewal task panicked");
     }
 
