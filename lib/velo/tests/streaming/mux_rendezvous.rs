@@ -271,11 +271,10 @@ async fn staged_items_over_the_byte_budget_behind_a_stalled_item_end_the_stream(
 }
 
 /// When the hold overflows while the stream's terminal waits in it, the
-/// close sends the consumer nothing, and the heartbeat watchdog does not end
-/// the stream either. `docs/src/appendix/limitations.md` lists this limit; a
-/// fix changes what this test asserts.
+/// consumer still gets an end. The heartbeat watchdog stops when the slot
+/// closes, so without a `Dropped` from the close the consumer waits for ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_overflow_with_the_terminal_in_the_hold_sends_the_consumer_nothing() {
+async fn an_overflow_with_the_terminal_in_the_hold_ends_the_stream() {
     /// One staged item over the stream's byte budget.
     const OVER_BUDGET: usize = 2 * 1024 * 1024;
     /// The watchdog ends a silent stream after three missed heartbeats.
@@ -323,10 +322,12 @@ async fn an_overflow_with_the_terminal_in_the_hold_sends_the_consumer_nothing() 
     .expect("the second item overflowed the hold");
     first.gate.add_permits(1);
 
-    let read = tokio::time::timeout(15 * HEARTBEAT, next(&mut anchor)).await;
+    let read = tokio::time::timeout(15 * HEARTBEAT, next(&mut anchor))
+        .await
+        .expect("the stream ended")
+        .map(|item| item.map(|bytes| bytes.len()));
     assert!(
-        read.is_err(),
-        "the consumer got {:?}",
-        read.map(|read| read.map(|item| item.map(|bytes| bytes.len())))
+        matches!(&read, Err(error) if error.contains("SenderDropped")),
+        "{read:?}"
     );
 }
