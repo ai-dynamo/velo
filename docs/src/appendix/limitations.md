@@ -37,9 +37,9 @@ that test asserts.
 `StreamError::SenderDropped`, though its producer did nothing wrong. The
 consumer's node closes the stream as a protocol error and counts it in
 `velo_streaming_mux_hold_overflow_total`. If the stream's terminal already
-waits in the consumer's hold, the consumer receives no more items, no terminal
-and no error, and waits for ever. The heartbeat watchdog does not end that
-stream.
+waits in the consumer's hold, or is itself the record that overflows it, the
+consumer receives no more items, no terminal and no error, and waits for ever.
+The heartbeat watchdog does not end that stream.
 
 **When.** A stream item over the eager budget (256 KiB by default) is staged,
 and its fetch is slow. The items behind it that arrive first add up to more
@@ -53,8 +53,9 @@ works the same way in velo 0.22.1.
 node fetches each one in a task of its own. Fetches finish in any order, so
 later items can arrive first and wait in the reorder hold. The hold counts
 every waiting item against both budgets, so that a gap that never closes
-cannot keep more than that. A close sends the consumer nothing when the
-stream's terminal already waits in the hold.
+cannot keep more than that. A stream has credit for one terminal. A terminal
+that reaches the hold early spends that credit, so a close that follows cannot
+send the consumer a terminal of its own.
 
 **Workaround.** Raise `slot_byte_budget` and `peer_byte_budget` in the
 consumer's `MuxConfig`. Only the consumer's settings decide the overflow. The
@@ -66,8 +67,9 @@ stream items under the eager budget.
 **Lifted by.** Not scheduled. The tests
 `staged_items_over_the_byte_budget_behind_a_stalled_item_end_the_stream` and
 `an_overflow_with_the_terminal_in_the_hold_sends_the_consumer_nothing` in
-`lib/velo/tests/streaming/mux_rendezvous.rs` pin the behaviour; a fix changes
-what they assert.
+`lib/velo/tests/streaming/mux_rendezvous.rs`, and the unit test
+`a_terminal_that_overflows_the_hold_sends_the_consumer_nothing`, pin the
+behaviour. A fix changes what they assert.
 
 ## QUIC discards queued frames at teardown
 
