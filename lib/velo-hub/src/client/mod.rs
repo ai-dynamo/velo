@@ -980,7 +980,8 @@ impl HubClient {
 /// answers while its application holds every worker. So nothing in it may
 /// wait for the application. It takes the state lock, which no application
 /// code runs under. The `recovered` watch is different: a write waits for
-/// every borrow, so a task on the application's runtime makes it.
+/// every borrow, so a task on the application's runtime makes it. That task
+/// can wait long for a worker, so it holds the state weakly too.
 fn heartbeat_handler(shared: Weak<Shared>) -> Handler {
     Handler::typed_unary_async::<HeartbeatRequest, HeartbeatAck, _, _>(
         HEARTBEAT_HANDLER,
@@ -1011,10 +1012,12 @@ fn heartbeat_handler(shared: Weak<Shared>) -> Handler {
                     (state.answer_ok(), restarted)
                 };
                 if let Some(restarted) = restarted {
-                    let publisher = Arc::clone(&shared);
-                    ctx.msg
-                        .runtime()
-                        .spawn(async move { publisher.publish_recovered(restarted) });
+                    let publisher = Arc::downgrade(&shared);
+                    ctx.msg.runtime().spawn(async move {
+                        if let Some(shared) = publisher.upgrade() {
+                            shared.publish_recovered(restarted);
+                        }
+                    });
                 }
                 Ok(HeartbeatAck { seq, ok })
             }

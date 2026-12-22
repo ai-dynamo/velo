@@ -6,9 +6,8 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use common::*;
 use tokio::runtime::Runtime;
@@ -34,12 +33,11 @@ struct Fixture {
     application: Runtime,
     hub_side: Runtime,
     hub: Hub,
-    client: HubClient,
     node: Velo,
 }
 
 impl Fixture {
-    fn start() -> Self {
+    fn start() -> (Self, HubClient) {
         let hub_side = runtime();
         let application = runtime();
         let hub = hub_side.block_on(async {
@@ -70,13 +68,35 @@ impl Fixture {
                 .expect("register");
             node
         });
-        Self {
+        let fixture = Self {
             application,
             hub_side,
             hub,
-            client,
             node,
+        };
+        (fixture, client)
+    }
+
+    /// Hold every application worker until the returned senders drop. A test
+    /// that fails drops them as it unwinds, so its runtime can still end.
+    #[must_use]
+    fn hold_workers(&self) -> Vec<mpsc::Sender<()>> {
+        let (started, starts) = mpsc::channel();
+        let holds: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                let (hold, released) = mpsc::channel();
+                let started = started.clone();
+                self.application.spawn(async move {
+                    let _ = started.send(());
+                    let _ = released.recv();
+                });
+                hold
+            })
+            .collect();
+        for _ in 0..WORKERS {
+            starts.recv_timeout(PATIENCE).expect("a holder started");
         }
+        holds
     }
 
     /// One probe over velo, as the hub sends it. `None` when no answer comes
@@ -99,12 +119,10 @@ impl Fixture {
     }
 
     fn stop(self) {
-        self.application.block_on(async {
-            self.client.unregister().await.expect("unregister");
+        self.application.block_on(
             self.node
-                .shutdown(velo_hub::velo::ShutdownPolicy::Timeout(PATIENCE))
-                .await;
-        });
+                .shutdown(velo_hub::velo::ShutdownPolicy::Timeout(PATIENCE)),
+        );
         self.hub_side
             .block_on(self.hub.shutdown())
             .expect("stop hub");
@@ -113,26 +131,11 @@ impl Fixture {
 
 #[test]
 fn a_probe_is_answered_while_every_application_worker_is_held() {
-    let fixture = Fixture::start();
-    let held = Arc::new(AtomicUsize::new(0));
-    let release = Arc::new(Barrier::new(WORKERS + 1));
-    for _ in 0..WORKERS {
-        let (held, release) = (Arc::clone(&held), Arc::clone(&release));
-        fixture.application.spawn(async move {
-            held.fetch_add(1, Ordering::SeqCst);
-            release.wait();
-        });
-    }
-    let deadline = Instant::now() + PATIENCE;
-    while held.load(Ordering::SeqCst) < WORKERS {
-        assert!(Instant::now() < deadline, "the holders never started");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-
+    let (fixture, client) = Fixture::start();
+    let held = fixture.hold_workers();
     let answers: Vec<_> = (1..=3).map(|seq| fixture.probe(seq, None)).collect();
-    let last = fixture.client.last_hub_heartbeat().map(|(seq, _)| seq);
-    // Before the asserts: a failure must not leave the workers held.
-    release.wait();
+    let last = client.last_hub_heartbeat().map(|(seq, _)| seq);
+    drop(held);
     fixture.stop();
 
     for (seq, answer) in (1..).zip(answers) {
@@ -147,8 +150,8 @@ fn a_probe_is_answered_while_every_application_worker_is_held() {
 /// velo's thread.
 #[test]
 fn a_kept_borrow_of_recovered_does_not_hold_velos_thread() {
-    let fixture = Fixture::start();
-    let watch = fixture.client.recovered();
+    let (fixture, client) = Fixture::start();
+    let watch = client.recovered();
     let borrow = watch.borrow();
     assert!(!*borrow, "control: the hub did not restart");
 
@@ -166,4 +169,26 @@ fn a_kept_borrow_of_recovered_does_not_hold_velos_thread() {
     assert!(restarted.is_some(), "the probe waited for the borrow");
     assert!(next.is_some(), "the next probe waited for the borrow");
     assert!(raised, "the flag was never raised");
+}
+
+/// The write to `recovered()` waits for an application worker. Dropping the
+/// client meanwhile still ends the watch, as it does with no write waiting.
+#[test]
+fn a_waiting_recovery_write_does_not_keep_a_dropped_clients_watch_open() {
+    let (fixture, client) = Fixture::start();
+    let watch = client.recovered();
+    let held = fixture.hold_workers();
+    let restarted = fixture.probe(1, Some(HubId::new()));
+    let open = watch.has_changed();
+    drop(client);
+    let ended = watch.has_changed();
+    drop(held);
+    fixture.stop();
+
+    assert!(restarted.is_some(), "the probe waited for the application");
+    assert!(
+        matches!(open, Ok(false)),
+        "control: the write was not waiting: {open:?}"
+    );
+    assert!(ended.is_err(), "the watch outlived its client: {ended:?}");
 }
