@@ -78,6 +78,28 @@ pub fn stall_fetches(owner: &Velo, stall: &Stall) {
         .unwrap();
 }
 
+/// Answer every later fetch of a payload that `owner` staged at once, as the
+/// real handler does. A fetch that [`stall_fetches`] already holds stays held,
+/// so the fetches after it finish first.
+// Reads the owner's store directly. The store has no `Velo` form.
+#[allow(deprecated)]
+pub fn serve_fetches(owner: &Velo) {
+    let store = Arc::clone(owner.rendezvous_manager().data_store());
+    owner
+        .messenger()
+        .register_streaming_handler(
+            Handler::typed_unary_async(
+                "_rv_acquire",
+                move |ctx: TypedContext<RvAcquireRequest>| {
+                    let store = Arc::clone(&store);
+                    async move { acquire_lease(&store, &ctx.input, ctx.headers.as_ref()) }
+                },
+            )
+            .build(),
+        )
+        .unwrap();
+}
+
 /// Whether `owner` still holds the staged payload `local_id`.
 // Reads the owner's store directly. The store has no `Velo` form.
 #[allow(deprecated)]
