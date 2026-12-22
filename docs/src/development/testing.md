@@ -59,11 +59,30 @@ CI links with `mold` (`RUSTFLAGS="-C linker=clang -C link-arg=-fuse-ld=mold"`). 
 | Cargo Deny | license and ban checks |
 | Tests | `cargo test --locked --all-features --all-targets`, with NATS and etcd services |
 | Core configuration | TCP and UCX tests with default features disabled |
+| Mixed versions | this checkout against a released velo, over TCP and UCX. See below. |
 | Coverage | `cargo llvm-cov` over the same set |
 | Examples | builds all examples and runs the short ones, including `rendezvous_rdma_two_proc` with `UCX_TLS=tcp` |
 | Soak smoke | `scripts/soak-smoke.sh` |
 | Semver Check | `scripts/check-semver.sh` |
 | Book | builds this book and checks its links |
+
+## Against a released velo
+
+A test with this checkout on both ends cannot see a wire break: both ends change together. The `mixed_version` test puts a released velo on one end, in its own process. Each version takes a turn as the frontend and as the worker, in the way that Dynamo uses velo.
+
+```bash
+cargo build --locked --manifest-path compat/peer/Cargo.toml
+VELO_COMPAT_PEER=$PWD/compat/peer/target/debug/velo-compat-peer \
+  timeout 300 cargo test -p velo --no-default-features --features ucx --test mixed_version -- --include-ignored
+```
+
+The cases are the `_hello` round trip, a stream opened by ticket and by attach, inline and staged items, credit, a stream that stays idle past the heartbeat deadline, a soft error, a stop, a cancel, a finalize, a detach, and a dropped sender. Three more cases send what a later release could send: extra ticket fields, an attach that also offers a newer streaming key, and a ticket with only a newer key. Each run also checks that the transport under test carried every frame.
+
+The test does not cover events, work queues, NATS, gRPC, QUIC, ZMQ, or RDMA.
+
+`compat/peer/Cargo.toml` pins the released velo. When a release drops support for that version, change the pin to the oldest version that the release supports, and change `PEER_WIRE` in the test.
+
+If a mixed pair fails and the pair with this checkout on both ends passes, this checkout broke the wire. Fix the encoding. Do not change the scenario to make it pass.
 
 ## Rules for tests
 

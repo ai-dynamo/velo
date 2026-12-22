@@ -1,0 +1,497 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! A response stream between a frontend and a worker, driven the way Dynamo
+//! drives velo.
+//!
+//! Two crates compile this file: the `mixed_version` test, against this
+//! checkout, and `compat/peer`, against the released velo it pins. So it uses
+//! only API that both versions have.
+//!
+//! The two sides talk over a control link of JSON lines, which stands in for
+//! Dynamo's request plane. The frontend's address crosses it and the worker's
+//! does not: the frontend learns the worker only from its `_hello`, so a broken
+//! hello fails the run. The worker stays up until the link closes, because the
+//! frontend pulls a staged item after the worker has finalized.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use bytes::Bytes;
+use futures::StreamExt;
+use prometheus::Registry;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
+use velo::observability::VeloMetrics;
+use velo::streaming::control::DETECTION_MULTIPLIER;
+use velo::streaming::{
+    AnchorConfig, AutoFlush, FlushPolicy, MESSENGER_MUX_KEY, MuxConfig, StreamAnchor,
+    StreamAnchorHandle, StreamError, StreamFrame, StreamSender,
+};
+use velo::transports::tcp::TcpTransportBuilder;
+use velo::{PeerInfo, Velo, WorkerAddress};
+
+/// Limit on each wait. Loopback answers in milliseconds.
+const WAIT: Duration = Duration::from_secs(15);
+/// Dynamo's response heartbeat.
+const HEARTBEAT: Duration = Duration::from_secs(1);
+/// Dynamo's response credit window.
+const CREDIT: u32 = 32;
+/// Marks a control line. UCX also writes its log to stdout.
+const MARK: &str = "@velo ";
+/// A streaming key no release has.
+const LATER_KEY: &str = "messenger-mux-v99";
+
+/// Every case, in the order the frontend runs them.
+const CASES: [&str; 12] = [
+    "items",
+    "credit",
+    "idle",
+    "soft-error",
+    "dropped",
+    "stop",
+    "cancel",
+    "attach",
+    "attach-then-detach",
+    "ticket-with-later-fields",
+    "attach-offers-later-key",
+    "ticket-with-only-a-later-key",
+];
+
+/// The transport that must carry the traffic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    Tcp,
+    #[cfg(all(target_os = "linux", feature = "ucx"))]
+    Ucx,
+}
+
+impl Lane {
+    pub fn name(self) -> &'static str {
+        match self {
+            Lane::Tcp => "tcp",
+            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            Lane::Ucx => "ucx",
+        }
+    }
+}
+
+/// Item sizes for `case`. The 1 MiB and 3 MiB items are over the 256 KiB staging
+/// threshold and the others are inline, so one stream has both.
+fn sizes(case: &str) -> Vec<usize> {
+    match case {
+        "items" | "attach" | "ticket-with-later-fields" => {
+            vec![100, 4096, 200_000, 1 << 20, 3 << 20, 10]
+        }
+        // More items than the window, so the worker needs credit back.
+        "credit" => vec![64; 200],
+        _ => vec![10, 10],
+    }
+}
+
+/// One end of the control link.
+struct Link<R, W> {
+    lines: Lines<BufReader<R>>,
+    output: W,
+}
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
+    fn new(input: R, output: W) -> Self {
+        Self {
+            lines: BufReader::new(input).lines(),
+            output,
+        }
+    }
+
+    async fn send(&mut self, message: Value) -> Result<()> {
+        // The leading newline ends any partial line a log has left on stdout.
+        let line = format!("\n{MARK}{message}\n");
+        self.output.write_all(line.as_bytes()).await?;
+        Ok(self.output.flush().await?)
+    }
+
+    /// The next message, or `None` once the other side has closed the link.
+    async fn next(&mut self) -> Result<Option<Value>> {
+        while let Some(line) = self.lines.next_line().await? {
+            if let Some(message) = line.strip_prefix(MARK) {
+                return Ok(Some(serde_json::from_str(message)?));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The worker's answer for `case`. Skips a late answer for an earlier one.
+    async fn answer(&mut self, case: &str) -> Result<()> {
+        let answer = async {
+            loop {
+                let message = self.next().await?.context("the worker closed the link")?;
+                if message["case"] == case {
+                    return match message["error"].as_str() {
+                        Some(error) => Err(anyhow!("worker: {error}")),
+                        None => Ok(()),
+                    };
+                }
+            }
+        };
+        // Longer than one wait: the worker may itself be reporting a timeout.
+        tokio::time::timeout(WAIT * 2, answer)
+            .await
+            .context("no answer from the worker")?
+    }
+}
+
+/// A node built as Dynamo 1.8 builds its response service: UCX first, so it is
+/// preferred, and TCP always.
+async fn node(lane: Lane) -> Result<(Arc<Velo>, Registry)> {
+    let registry = Registry::new();
+    let builder = Velo::builder()
+        .metrics(Arc::new(VeloMetrics::register(&registry)?))
+        .mux_only()
+        .messenger_mux(MuxConfig {
+            enabled: true,
+            initial_credit: CREDIT,
+            flush_policy: FlushPolicy::Auto(AutoFlush {
+                on_admission: false,
+                max_linger: Some(Duration::from_millis(2)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+    let builder = match lane {
+        Lane::Tcp => builder,
+        #[cfg(all(target_os = "linux", feature = "ucx"))]
+        Lane::Ucx => {
+            let ucx = velo::transports::ucx::UcxTransportBuilder::new().tls("tcp");
+            builder.add_transport(Arc::new(ucx.build()?))
+        }
+    };
+    let tcp = TcpTransportBuilder::new()
+        .bind_addr("127.0.0.1:0".parse()?)
+        .lanes(4)
+        .build()?;
+    let node = builder.add_transport(Arc::new(tcp)).build().await?;
+    Ok((Arc::new(node), registry))
+}
+
+/// Run every case as the frontend. Returns the node, still up, and its metrics.
+pub async fn run_frontend(
+    lane: Lane,
+    input: impl AsyncRead + Unpin,
+    output: impl AsyncWrite + Unpin,
+) -> Result<(Arc<Velo>, Registry)> {
+    let (node, registry) = node(lane).await?;
+    let mut link = Link::new(input, output);
+    link.send(json!({
+        "case": "hello",
+        "peer": node.instance_id(),
+        "address": node.peer_info().worker_address().as_bytes(),
+    }))
+    .await?;
+    link.answer("hello").await.context("hello")?;
+
+    let mut failures = Vec::new();
+    for case in CASES {
+        if let Err(error) = frontend_case(&node, &mut link, case).await {
+            failures.push(format!("{case}: {error:#}"));
+        }
+    }
+    link.send(json!({"case": "path"})).await?;
+    if let Err(error) = link.answer("path").await {
+        failures.push(format!("path: {error:#}"));
+    }
+    if let Err(error) = check_path(&registry, lane) {
+        failures.push(format!("path: frontend: {error:#}"));
+    }
+    ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok((node, registry))
+}
+
+/// Serve the frontend until it closes the link. Returns the node, still up, and
+/// its metrics.
+///
+/// A failed case goes back to the frontend, which reports it.
+pub async fn run_worker(
+    lane: Lane,
+    input: impl AsyncRead + Unpin,
+    output: impl AsyncWrite + Unpin,
+) -> Result<(Arc<Velo>, Registry)> {
+    let (node, registry) = node(lane).await?;
+    let mut link = Link::new(input, output);
+    while let Some(message) = link.next().await? {
+        let case = message["case"].as_str().context("no case")?;
+        let done = match case {
+            "hello" => hello(&node, &message).await,
+            "path" => check_path(&registry, lane).and_then(|()| check_staged(&registry)),
+            _ => worker_case(&node, case, &message).await,
+        };
+        let error = done.err().map(|error| format!("{error:#}"));
+        link.send(json!({"case": case, "error": error})).await?;
+    }
+    Ok((node, registry))
+}
+
+async fn frontend_case<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    node: &Velo,
+    link: &mut Link<R, W>,
+    case: &str,
+) -> Result<()> {
+    let mut anchor = node.create_anchor_with_config::<Bytes>(AnchorConfig {
+        heartbeat_interval: Some(HEARTBEAT),
+        ..Default::default()
+    });
+    let mut ticket = Value::Null;
+    if !case.starts_with("attach") {
+        let prebound = node.prebind_anchor(anchor.handle()).context("no ticket")?;
+        ticket = serde_json::to_value(prebound)?;
+        ensure!(ticket["streaming_transport_key"] == MESSENGER_MUX_KEY);
+    }
+    match case {
+        "ticket-with-later-fields" => {
+            ticket["stream_frame"] = json!([1, 2]);
+            ticket["offers"] = json!([{"streaming_transport_key": LATER_KEY}]);
+        }
+        "ticket-with-only-a-later-key" => ticket["streaming_transport_key"] = json!(LATER_KEY),
+        _ => {}
+    }
+    let request = json!({"case": case, "anchor": anchor.handle(), "ticket": ticket});
+    link.send(request).await?;
+    let (read, answer) = tokio::join!(read_case(&mut anchor, case), link.answer(case));
+    match (read, answer) {
+        (Err(read), Err(answer)) => bail!("frontend: {read:#}; {answer:#}"),
+        (read, answer) => read.context("frontend").and(answer),
+    }
+}
+
+/// What the frontend must see for `case`.
+async fn read_case(anchor: &mut StreamAnchor<Bytes>, case: &str) -> Result<()> {
+    let sizes = sizes(case);
+    match case {
+        "attach-offers-later-key" | "ticket-with-only-a-later-key" => return Ok(()),
+        "cancel" => {
+            item(anchor, 0, sizes[0]).await?;
+            anchor.controller().cancel();
+            return Ok(());
+        }
+        "dropped" => {
+            item(anchor, 0, sizes[0]).await?;
+            let end = next(anchor).await?;
+            ensure!(
+                matches!(end, Some(Err(StreamError::SenderDropped))),
+                "expected SenderDropped, got {end:?}"
+            );
+            return Ok(());
+        }
+        "attach-then-detach" => {
+            item(anchor, 0, sizes[0]).await?;
+            let end = next(anchor).await?;
+            ensure!(
+                matches!(end, Some(Ok(StreamFrame::Detached))),
+                "expected Detached, got {end:?}"
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+    for (index, size) in sizes.into_iter().enumerate() {
+        if case == "soft-error" && index == 1 {
+            let error = next(anchor).await?;
+            ensure!(
+                matches!(&error, Some(Err(StreamError::SenderError(text))) if text == "soft"),
+                "expected the soft error, got {error:?}"
+            );
+        }
+        if case == "stop" && index == 1 {
+            anchor.controller().request_stop();
+        }
+        item(anchor, index, size).await?;
+    }
+    let end = next(anchor).await?;
+    ensure!(
+        matches!(end, Some(Ok(StreamFrame::Finalized))),
+        "expected Finalized, got {end:?}"
+    );
+    Ok(())
+}
+
+type Next = Option<Result<StreamFrame<Bytes>, StreamError>>;
+
+async fn next(anchor: &mut StreamAnchor<Bytes>) -> Result<Next> {
+    tokio::time::timeout(WAIT, anchor.next())
+        .await
+        .context("no frame in time")
+}
+
+async fn item(anchor: &mut StreamAnchor<Bytes>, index: usize, size: usize) -> Result<()> {
+    match next(anchor).await? {
+        Some(Ok(StreamFrame::Item(bytes))) => ensure!(
+            bytes == payload(index, size),
+            "item {index}: {} bytes, or wrong contents; expected {size} bytes",
+            bytes.len()
+        ),
+        Some(Ok(_)) => bail!("item {index}: a frame that is not an item"),
+        Some(Err(error)) => bail!("item {index}: {error}"),
+        None => bail!("item {index}: the stream ended"),
+    }
+    Ok(())
+}
+
+fn payload(index: usize, size: usize) -> Bytes {
+    Bytes::from(vec![index as u8; size])
+}
+
+/// Register the frontend and wait for its handler list, as Dynamo's worker does
+/// before its first response. This is the `_hello` round trip.
+async fn hello(node: &Velo, message: &Value) -> Result<()> {
+    let peer = serde_json::from_value(message["peer"].clone())?;
+    let address: Vec<u8> = serde_json::from_value(message["address"].clone())?;
+    node.register_peer(PeerInfo::new(peer, WorkerAddress::from_encoded(address)))?;
+    tokio::time::timeout(WAIT, node.wait_for_handler(peer, "_stream_stop"))
+        .await
+        .context("no hello in time")?
+}
+
+async fn worker_case(node: &Velo, case: &str, message: &Value) -> Result<()> {
+    let anchor: StreamAnchorHandle = serde_json::from_value(message["anchor"].clone())?;
+    match case {
+        "attach-offers-later-key" => return attach_with_a_later_offer(node, anchor).await,
+        "ticket-with-only-a-later-key" => {
+            let refusal = open(node, anchor, &message["ticket"]).await;
+            let error = refusal.err().context("opened a stream it cannot speak")?;
+            let text = format!("{error:#}");
+            ensure!(
+                text.contains(LATER_KEY),
+                "refused for another reason: {text}"
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+    let sender = open(node, anchor, &message["ticket"]).await?;
+    for (index, size) in sizes(case).into_iter().enumerate() {
+        if index == 1 {
+            match case {
+                "idle" => {
+                    tokio::time::sleep(HEARTBEAT * (u32::from(DETECTION_MULTIPLIER) + 1)).await;
+                }
+                "soft-error" => sender.send_err("soft").await?,
+                "dropped" => return Ok(()),
+                "attach-then-detach" => return sender.detach().map(drop).map_err(Into::into),
+                "stop" => signal(sender.stop_token(), "stop").await?,
+                "cancel" => return signal(sender.cancellation_token(), "cancel").await,
+                _ => {}
+            }
+        }
+        let sent = sender.send_bytes(payload(index, size));
+        tokio::time::timeout(WAIT, sent)
+            .await
+            .with_context(|| format!("send {index} is stuck"))??;
+    }
+    if case == "stop" {
+        ensure!(
+            !sender.cancellation_token().is_cancelled(),
+            "a stop arrived as a cancel"
+        );
+    }
+    sender.finalize()?;
+    Ok(())
+}
+
+async fn signal(token: tokio_util::sync::CancellationToken, name: &str) -> Result<()> {
+    tokio::time::timeout(WAIT, token.cancelled())
+        .await
+        .with_context(|| format!("no {name} in time"))
+}
+
+/// Open by `ticket`, or by an attach round trip when there is none.
+async fn open(
+    node: &Velo,
+    anchor: StreamAnchorHandle,
+    ticket: &Value,
+) -> Result<StreamSender<Bytes>> {
+    let opened = async {
+        match ticket {
+            Value::Null => anyhow::Ok(node.attach_anchor::<Bytes>(anchor).await?),
+            ticket => {
+                let ticket = serde_json::from_value(ticket.clone())?;
+                Ok(node.open_anchor_stream::<Bytes>(anchor, ticket).await?)
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, opened)
+        .await
+        .context("no answer to the open")?
+}
+
+/// The attach a later release would send: it lists a newer key first. The
+/// anchor must pick the key it knows.
+async fn attach_with_a_later_offer(node: &Velo, anchor: StreamAnchorHandle) -> Result<()> {
+    let own = node.instance_id().worker_id().as_u64();
+    let request = json!({
+        "handle": anchor,
+        "session_id": 1,
+        "stream_cancel_handle": {"hi": own, "lo": 1},
+        "supported_transport_keys": [LATER_KEY, MESSENGER_MUX_KEY],
+        "stream_frame": [1, 2],
+    });
+    let sent = node
+        .messenger()
+        .typed_unary_streaming::<Value>("_anchor_attach")
+        .payload(&request)?
+        .worker(anchor.unpack().0)
+        .send();
+    let answer = tokio::time::timeout(WAIT, sent)
+        .await
+        .context("no answer to the attach")??;
+    ensure!(
+        answer["Ok"]["streaming_transport_key"] == MESSENGER_MUX_KEY,
+        "answered {answer}"
+    );
+    Ok(())
+}
+
+/// Sum of a counter's series whose labels include every pair in `labels`.
+pub fn counter(registry: &Registry, name: &str, labels: &[(&str, &str)]) -> f64 {
+    let families = registry.gather();
+    let series = families
+        .iter()
+        .filter(|family| family.name() == name)
+        .flat_map(|family| family.get_metric());
+    series
+        .filter(|metric| {
+            labels.iter().all(|(key, value)| {
+                let mut found = metric.get_label().iter();
+                found.any(|label| label.name() == *key && label.value() == *value)
+            })
+        })
+        .map(|metric| metric.get_counter().value() + metric.get_gauge().value())
+        .sum()
+}
+
+/// `lane` carried every frame, in both directions.
+///
+/// A UCX run that fell back to TCP would pass every case and prove nothing.
+fn check_path(registry: &Registry, lane: Lane) -> Result<()> {
+    let frames = |labels: &[(&str, &str)]| counter(registry, "velo_transport_frames_total", labels);
+    for direction in ["outbound", "inbound"] {
+        let own = frames(&[("transport", lane.name()), ("direction", direction)]);
+        let all = frames(&[("direction", direction)]);
+        ensure!(
+            own > 0.0 && own == all,
+            "{} carried {own} of {all} {direction} frames",
+            lane.name()
+        );
+    }
+    Ok(())
+}
+
+/// The large items were staged, so the pull path ran.
+fn check_staged(registry: &Registry) -> Result<()> {
+    let staged = counter(
+        registry,
+        "velo_streaming_mux_rendezvous_singletons_total",
+        &[],
+    );
+    ensure!(staged > 0.0, "no item was staged");
+    Ok(())
+}

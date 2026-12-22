@@ -226,6 +226,53 @@ jobs:
           exit 1
         fi
 
+  mixed-versions:
+    name: Mixed versions
+    runs-on: prod-velo-default-v1
+    container:
+      image: ${{ vars.RUNNERS_REGISTRY }}/dynamo-ci/aws/dynamo/actions-runner/velo/default:0.0.3
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    env:
+      UCX_TLS: tcp
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
+    steps:
+    - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 #v6.0.1
+    - name: Rust setup
+      uses: ./.github/actions/rust-setup
+    - name: sccache setup
+      uses: ./.github/actions/sccache-setup
+      with:
+        bucket: ${{ secrets.SCCACHE_S3_BUCKET }}
+    # The released velo does not change, so its binary is built once. The
+    # workflow file is in the key because it names the runner image.
+    - name: Cache the released velo
+      id: peer
+      uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 #v5.0.4
+      with:
+        path: compat/peer/target/debug/velo-compat-peer
+        key: ${{ runner.os }}-${{ runner.arch }}-compat-peer-${{ hashFiles('compat/peer/Cargo.toml', 'compat/peer/Cargo.lock', 'compat/peer/src/**', 'lib/velo/tests/mixed_version/scenario.rs', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}
+    - name: Build the released velo
+      if: steps.peer.outputs.cache-hit != 'true'
+      run: |
+        rustup component add rustfmt clippy
+        cargo fmt --manifest-path compat/peer/Cargo.toml --check
+        cargo clippy --locked --manifest-path compat/peer/Cargo.toml -- -D warnings
+        cargo build --locked --manifest-path compat/peer/Cargo.toml
+    - name: Build the test
+      run: cargo test --locked -p velo --no-default-features --features ucx --test mixed_version --no-run
+    - name: Run this checkout against the released velo
+      timeout-minutes: 5
+      run: |
+        export VELO_COMPAT_PEER="$PWD/compat/peer/target/debug/velo-compat-peer"
+        cargo test --locked -p velo --no-default-features --features ucx --test mixed_version -- --include-ignored
+    - name: sccache stats
+      if: always()
+      run: /tmp/use-sccache.sh show-stats "mixed-versions" || true
+
   soak-smoke:
     name: Soak smoke
     needs: test
@@ -421,7 +468,7 @@ jobs:
     runs-on: prod-velo-default-v1
     container:
       image: ${{ vars.RUNNERS_REGISTRY }}/dynamo-ci/aws/dynamo/actions-runner/velo/default:0.0.3
-    needs: [pr-metadata, fmt, clippy, deny, test, core-configurations, soak-smoke, coverage, examples, book, semver]
+    needs: [pr-metadata, fmt, clippy, deny, test, core-configurations, mixed-versions, soak-smoke, coverage, examples, book, semver]
     if: always()
     steps:
     - name: Check all jobs
