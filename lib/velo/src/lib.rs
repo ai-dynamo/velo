@@ -1564,6 +1564,30 @@ impl Velo {
             .await
     }
 
+    /// Renew held reservations every `interval`, where velo's own tasks run.
+    ///
+    /// Under [`TaskRuntime::Dedicated`] the renewals go on while the
+    /// application holds all its worker threads. Choose an interval well below
+    /// the reservations' lifetime. Fails if `interval` is zero.
+    ///
+    /// ```no_run
+    /// # use std::time::Duration;
+    /// # use velo::streaming::AnchorReservation;
+    /// # fn wait_for_a_worker(velo: &velo::Velo, reply: velo::StreamAnchorHandle) -> anyhow::Result<()> {
+    /// let keeper = velo.keep_reservations(Duration::from_secs(30))?;
+    /// let held = keeper.hold(AnchorReservation::new(reply, None));
+    /// // The request waits for a worker. When its stream is attached:
+    /// drop(held);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn keep_reservations(
+        &self,
+        interval: std::time::Duration,
+    ) -> Result<streaming::ReservationKeeper> {
+        streaming::ReservationKeeper::start(&self.inner.anchor_manager, interval)
+    }
+
     /// Attach a sender to an existing anchor.
     ///
     /// A handle whose anchor lives on another worker attaches over the

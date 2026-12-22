@@ -15,11 +15,13 @@
 //!   creation so that whichever cleanup path fires first cancels the token; subsequent
 //!   cancellations are no-ops.
 
+mod keeper;
 mod reservation;
 use crate::streaming::deadline::deadline_after;
 use crate::streaming::sweep::{
     DeadlineSweep, Due, Expiring, ManagerDeadlines, SweepTarget, expire_due,
 };
+pub use keeper::{HeldReservation, ReservationKeeper};
 use reservation::DEFAULT_UNATTACHED_TIMEOUT;
 pub use reservation::{AnchorReservation, ReservationConfig};
 
@@ -1220,6 +1222,10 @@ pub(crate) struct AnchorManager {
     /// The unattached deadlines of this manager's MPSC anchors.
     #[builder(setter(skip), default)]
     pub(crate) mpsc_deadlines: ManagerDeadlines<crate::streaming::mpsc::anchor::MpscAnchorEntry>,
+
+    /// Ends the renewals of every [`ReservationKeeper`] of this manager.
+    #[builder(setter(skip), default)]
+    renewals: tokio_util::sync::CancellationToken,
 }
 
 impl AnchorManagerBuilder {
@@ -1370,6 +1376,7 @@ impl AnchorManager {
         self.deadline_queue.stop();
         self.mpsc_deadlines.stop();
         self.heartbeats.stop();
+        self.renewals.cancel();
         self.prepare_stop();
         if let Some(mux) = self.mux.get() {
             mux.stop();
@@ -1390,6 +1397,7 @@ impl AnchorManager {
         self.deadline_queue.stop();
         self.mpsc_deadlines.stop();
         self.heartbeats.stop();
+        self.renewals.cancel();
         self.prepare_stop();
         if let Some(mux) = self.mux.get() {
             mux.shutdown().await;

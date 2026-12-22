@@ -119,3 +119,54 @@ async fn staging_threshold_is_the_one_the_send_path_uses() {
     assert!(inline, "a payload of exactly the threshold goes inline");
     assert!(staged, "a payload over the threshold is staged");
 }
+
+/// Under `TaskRuntime::Dedicated` the keeper's renewals do not need an
+/// application worker: with every one held, the deadline still moves.
+#[test]
+fn a_kept_reservation_is_renewed_while_every_worker_is_held() {
+    const WORKERS: usize = 2;
+    let application = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(WORKERS)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (velo, anchor, keeper) = application.block_on(async {
+        let velo = crate::Velo::builder()
+            .task_runtime(crate::TaskRuntime::dedicated())
+            .build()
+            .await
+            .unwrap();
+        let anchor = velo.create_anchor::<u32>();
+        let keeper = velo.keep_reservations(Duration::from_millis(20)).unwrap();
+        (velo, anchor, keeper)
+    });
+    let id = anchor.handle().unpack().1;
+    let expires = || {
+        let manager = &velo.inner.anchor_manager;
+        manager.registry.get(&id).unwrap().expires.unwrap()
+    };
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let release = Arc::new(std::sync::Barrier::new(WORKERS + 1));
+    for _ in 0..WORKERS {
+        let (held_tx, release) = (held_tx.clone(), Arc::clone(&release));
+        application.spawn(async move {
+            held_tx.send(()).unwrap();
+            release.wait();
+        });
+    }
+    for _ in 0..WORKERS {
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    let before = expires();
+    let held = keeper.hold(AnchorReservation::new(anchor.handle(), None));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while expires() == before && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let renewed = expires() > before;
+    release.wait();
+    drop((held, keeper, anchor));
+    application.block_on(shut_down(velo));
+    assert!(renewed, "the renewals waited for the application");
+}
