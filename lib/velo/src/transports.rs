@@ -832,31 +832,7 @@ impl VeloBackend {
     /// worker repeats the discovery on each send.
     pub fn register_peer(&self, peer: PeerInfo) -> Result<(), VeloBackendError> {
         let instance_id = peer.instance_id();
-        let peer_wire = wire::PeerWire::of(peer.worker_address()).map_err(|error| {
-            if let Some(metrics) = self.observability.as_ref() {
-                metrics.record_wire_refusal("invalid_marker");
-            }
-            let error = VeloBackendError::InvalidWireMarker {
-                peer: instance_id,
-                reason: error.to_string(),
-            };
-            tracing::debug!(%error, "Refused peer");
-            error
-        })?;
-        if !peer_wire.is_compatible() {
-            if let Some(metrics) = self.observability.as_ref() {
-                metrics.record_wire_refusal("incompatible");
-            }
-            let error = VeloBackendError::IncompatibleWire {
-                peer: instance_id,
-                peer_wire: peer_wire.wire,
-                peer_oldest: peer_wire.oldest,
-                wire: wire::WIRE,
-                oldest: wire::OLDEST,
-            };
-            tracing::debug!(%error, "Refused peer");
-            return Err(error);
-        }
+        let peer_wire = self.check_wire(&peer)?;
         let mut compatible_transports = Vec::new();
         let mut failures = Vec::new();
         for (key, transport) in self.transports.iter() {
@@ -925,6 +901,38 @@ impl VeloBackend {
             .insert(instance_id, alternative_transport_keys);
         self.workers.insert(instance_id.worker_id(), instance_id);
         Ok(())
+    }
+
+    /// The peer's wire, if this node and the peer can talk. A refusal is
+    /// counted in `velo_wire_refusals_total`.
+    pub(crate) fn check_wire(&self, peer: &PeerInfo) -> Result<wire::PeerWire, VeloBackendError> {
+        let instance_id = peer.instance_id();
+        let peer_wire = wire::PeerWire::of(peer.worker_address()).map_err(|error| {
+            if let Some(metrics) = self.observability.as_ref() {
+                metrics.record_wire_refusal("invalid_marker");
+            }
+            let error = VeloBackendError::InvalidWireMarker {
+                peer: instance_id,
+                reason: error.to_string(),
+            };
+            tracing::debug!(%error, "Refused peer");
+            error
+        })?;
+        if !peer_wire.is_compatible() {
+            if let Some(metrics) = self.observability.as_ref() {
+                metrics.record_wire_refusal("incompatible");
+            }
+            let error = VeloBackendError::IncompatibleWire {
+                peer: instance_id,
+                peer_wire: peer_wire.wire,
+                peer_oldest: peer_wire.oldest,
+                wire: wire::WIRE,
+                oldest: wire::OLDEST,
+            };
+            tracing::debug!(%error, "Refused peer");
+            return Err(error);
+        }
+        Ok(peer_wire)
     }
 
     /// Forget a peer that [`register_peer`](Self::register_peer) added.

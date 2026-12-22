@@ -4,7 +4,8 @@
 //! The registration transaction, and unregistration.
 //!
 //! ```text
-//! handler: decode payloads, check registration_requires, admit   (400)
+//! handler: decode payloads, check the wire and registration_requires,
+//!          admit                                                  (400)
 //!          spawn the transaction task and await it; a client that
 //!          disconnects cannot abandon it
 //! task:    lock (503 on timeout) -> begin (401/409 Busy/503)
@@ -147,14 +148,18 @@ fn decode(
         }
         payloads.push(payload);
     }
-    // The hub's velo instance must be able to decode the address; without
-    // velo the address is opaque and only stored.
-    if shared.velo.is_some()
-        && let Err(error) = peer.worker_address().available_transports()
-    {
-        return Err(HubError::bad_request(format!(
-            "peer address does not decode: {error}"
-        )));
+    // The hub's velo instance must be able to decode the address and speak the
+    // peer's wire; without velo the address is opaque and only stored. Checked
+    // here, because a refusal after the store write drops the prior
+    // registration too.
+    if let Some(velo) = &shared.velo {
+        if let Err(error) = peer.worker_address().available_transports() {
+            return Err(HubError::bad_request(format!(
+                "peer address does not decode: {error}"
+            )));
+        }
+        velo.check_peer_wire(&peer)
+            .map_err(|error| HubError::bad_request(error.to_string()))?;
     }
     let view = RegistrationView {
         peer: &peer,
