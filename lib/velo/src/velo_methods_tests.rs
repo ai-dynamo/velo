@@ -13,8 +13,13 @@ use std::time::Duration;
 use crate::streaming::{AnchorConfig, AnchorReservation};
 
 async fn tcp_node() -> crate::Velo {
+    tcp_node_on(crate::TaskRuntime::default()).await
+}
+
+async fn tcp_node_on(task_runtime: crate::TaskRuntime) -> crate::Velo {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     crate::Velo::builder()
+        .task_runtime(task_runtime)
         .add_transport(Arc::new(
             crate::transports::tcp::TcpTransportBuilder::new()
                 .from_listener(listener)
@@ -118,4 +123,97 @@ async fn staging_threshold_is_the_one_the_send_path_uses() {
     );
     assert!(inline, "a payload of exactly the threshold goes inline");
     assert!(staged, "a payload over the threshold is staged");
+}
+
+/// Under `TaskRuntime::Dedicated` the keeper's renewals do not need an
+/// application worker: with every one held, the deadlines still move, on this
+/// node and on a peer.
+#[test]
+fn a_kept_reservation_is_renewed_while_every_worker_is_held() {
+    const WORKERS: usize = 2;
+    let application = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(WORKERS)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (nodes, anchors, keeper) = application.block_on(async {
+        let nodes = [
+            tcp_node_on(crate::TaskRuntime::dedicated()).await,
+            tcp_node_on(crate::TaskRuntime::dedicated()).await,
+        ];
+        nodes[0].register_peer(nodes[1].peer_info()).unwrap();
+        nodes[1].register_peer(nodes[0].peer_info()).unwrap();
+        // Off the held path: the test is about the renewals, not the first
+        // contact.
+        nodes[0]
+            .wait_for_handler(nodes[1].instance_id(), "_anchor_renew")
+            .await
+            .unwrap();
+        let anchors = nodes.each_ref().map(|node| node.create_anchor::<u32>());
+        let keeper = nodes[0]
+            .keep_reservations(Duration::from_millis(20))
+            .unwrap();
+        (nodes, anchors, keeper)
+    });
+    let expires = || -> [_; 2] {
+        std::array::from_fn(|i| {
+            let id = anchors[i].handle().unpack().1;
+            let manager = &nodes[i].inner.anchor_manager;
+            manager.registry.get(&id).unwrap().expires.unwrap()
+        })
+    };
+    let (started, starts) = std::sync::mpsc::channel();
+    // Each holder waits for its sender to drop. A failed assert drops them as
+    // it unwinds, so the runtime can still end.
+    let workers: Vec<_> = (0..WORKERS)
+        .map(|_| {
+            let (hold, released) = std::sync::mpsc::channel::<()>();
+            let started = started.clone();
+            application.spawn(async move {
+                let _ = started.send(());
+                let _ = released.recv();
+            });
+            hold
+        })
+        .collect();
+    for _ in 0..WORKERS {
+        starts.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    let before = expires();
+    let held = anchors
+        .each_ref()
+        .map(|anchor| keeper.hold(AnchorReservation::new(anchor.handle(), None)));
+    let moved = || -> [bool; 2] { std::array::from_fn(|i| expires()[i] > before[i]) };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while moved() != [true; 2] && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let renewed = moved();
+    drop(workers);
+    drop((held, keeper, anchors));
+    application.block_on(async {
+        for node in nodes {
+            shut_down(node).await;
+        }
+    });
+    assert_eq!(renewed, [true; 2], "[own anchor, the peer's anchor]");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_dedicated_runtime_has_metrics_of_its_own() {
+    for (runtime, threads) in [
+        (crate::TaskRuntime::Application, None),
+        (crate::TaskRuntime::Dedicated { threads: 1 }, Some(1)),
+        (crate::TaskRuntime::Dedicated { threads: 2 }, Some(2)),
+    ] {
+        let velo = crate::Velo::builder()
+            .task_runtime(runtime)
+            .build()
+            .await
+            .unwrap();
+        let metrics = velo.task_runtime_metrics();
+        assert_eq!(metrics.map(|metrics| metrics.num_workers()), threads);
+        shut_down(velo).await;
+    }
 }

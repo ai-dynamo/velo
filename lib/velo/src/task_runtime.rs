@@ -75,6 +75,11 @@ use crate::transports::VeloBackend;
 /// - the drop of a payload's owner (`Bytes::from_owner`). It must not call
 ///   velo either, because it can run under one of velo's locks.
 ///
+/// Two kinds of the application's work can run there too, for a node whose
+/// workers can all be busy: a handler registered with
+/// [`Handler::on_task_runtime`](crate::Handler::on_task_runtime), and the
+/// renewals of [`Velo::keep_reservations`](crate::Velo::keep_reservations).
+///
 /// # NATS
 ///
 /// A transport built on a client the application connected keeps that
@@ -115,6 +120,8 @@ use crate::transports::VeloBackend;
 /// busy peer lanes than threads: with one busy peer, 1 thread beat 2 and 4 in
 /// throughput and p99. With four busy peers, 2 threads did best and 4 were no
 /// better on streams. CPU per record rose with each thread added.
+/// [`Velo::task_runtime_metrics`](crate::Velo::task_runtime_metrics) shows how
+/// busy they are.
 ///
 /// If the operating system refuses to start a thread, `build` panics, because
 /// tokio does.
@@ -249,6 +256,10 @@ impl VeloRuntime {
             },
             handle,
         ))
+    }
+
+    pub(crate) fn metrics(&self) -> tokio::runtime::RuntimeMetrics {
+        self.handle.metrics()
     }
 
     /// Stops the runtime and waits until its threads have exited, or for

@@ -15,11 +15,13 @@
 //!   creation so that whichever cleanup path fires first cancels the token; subsequent
 //!   cancellations are no-ops.
 
+mod keeper;
 mod reservation;
 use crate::streaming::deadline::deadline_after;
 use crate::streaming::sweep::{
     DeadlineSweep, Due, Expiring, ManagerDeadlines, SweepTarget, expire_due,
 };
+pub use keeper::{HeldReservation, ReservationKeeper};
 use reservation::DEFAULT_UNATTACHED_TIMEOUT;
 pub use reservation::{AnchorReservation, ReservationConfig};
 
@@ -1220,6 +1222,10 @@ pub(crate) struct AnchorManager {
     /// The unattached deadlines of this manager's MPSC anchors.
     #[builder(setter(skip), default)]
     pub(crate) mpsc_deadlines: ManagerDeadlines<crate::streaming::mpsc::anchor::MpscAnchorEntry>,
+
+    /// Ends the renewals of every [`ReservationKeeper`] of this manager.
+    #[builder(setter(skip), default)]
+    renewals: keeper::Renewals,
 }
 
 impl AnchorManagerBuilder {
@@ -1254,9 +1260,11 @@ impl AnchorManagerBuilder {
 }
 
 impl AnchorManager {
-    /// Stop and join mux sends while their messenger transports still exist.
-    /// Readers stay attached until full shutdown withdraws their feeds.
-    pub(crate) async fn stop_mux_sending(&self) {
+    /// End the renewals, and stop and join mux sends, while the messenger's
+    /// transports still exist. Readers stay attached until full shutdown
+    /// withdraws their feeds.
+    pub(crate) async fn stop_sending(&self) {
+        self.renewals.end_and_wait();
         if let Some(mux) = self.mux.get() {
             mux.stop_sending_and_wait().await;
         }
@@ -1370,6 +1378,7 @@ impl AnchorManager {
         self.deadline_queue.stop();
         self.mpsc_deadlines.stop();
         self.heartbeats.stop();
+        self.renewals.end();
         self.prepare_stop();
         if let Some(mux) = self.mux.get() {
             mux.stop();
@@ -1390,6 +1399,7 @@ impl AnchorManager {
         self.deadline_queue.stop();
         self.mpsc_deadlines.stop();
         self.heartbeats.stop();
+        self.renewals.end();
         self.prepare_stop();
         if let Some(mux) = self.mux.get() {
             mux.shutdown().await;

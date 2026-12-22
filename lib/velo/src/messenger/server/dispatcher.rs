@@ -112,10 +112,10 @@ pub(crate) trait ActiveMessageDispatcher: Send + Sync {
     fn dispatch(&self, call: InboundCall, system: &Arc<Messenger>);
 
     /// The same handler, run on velo's task runtime rather than the
-    /// messenger's. Chosen once, when velo registers one of its own handlers,
-    /// so dispatch pays nothing for the choice. Never for application
-    /// handlers: a runtime of velo's own can have one thread, and application
-    /// work there would stall velo.
+    /// messenger's. Chosen once, before the handler is registered, so dispatch
+    /// pays nothing for the choice. For velo's own handlers and for those a
+    /// caller asked for with `Handler::on_task_runtime`. No other: a runtime
+    /// of velo's own can have one thread, and work there can stall velo.
     fn on_task_runtime(self: Arc<Self>) -> Arc<dyn ActiveMessageDispatcher>;
 }
 

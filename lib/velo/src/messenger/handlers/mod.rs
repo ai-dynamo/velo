@@ -64,9 +64,21 @@ impl Handler {
         self.dispatcher.as_ref().name()
     }
 
-    /// The same handler, run on velo's task runtime. Only for velo's own
-    /// handlers; see [`ActiveMessageDispatcher::on_task_runtime`].
-    pub(crate) fn on_task_runtime(self) -> Self {
+    /// The same handler, run where velo's own tasks run: on velo's runtime
+    /// under [`TaskRuntime::Dedicated`](crate::TaskRuntime::Dedicated), and
+    /// on the application's under `Application`, as without this call.
+    ///
+    /// For a handler that must answer while the application holds all its
+    /// worker threads, such as a liveness probe. It shares one or two threads
+    /// with velo's transports, so it must be short and must never block: a
+    /// handler that holds the thread stops all of this instance's traffic.
+    ///
+    /// Inside it, [`tokio::spawn`] and `Handle::current()` reach velo's runtime
+    /// too. Start longer work on a handle that the application kept. Velo's
+    /// runtime ends with [`Velo::shutdown`](crate::Velo::shutdown), and drops
+    /// the tasks it still has: a handler that outlasts a timed drain does not
+    /// finish, as it can on the application's runtime.
+    pub fn on_task_runtime(self) -> Self {
         Self {
             dispatcher: self.dispatcher.on_task_runtime(),
         }
