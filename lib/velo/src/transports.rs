@@ -71,6 +71,9 @@ pub mod quic;
 pub(crate) mod teardown;
 mod transport;
 
+/// The wire marker each node carries in its address.
+pub(crate) mod wire;
+
 use std::sync::OnceLock;
 use std::{collections::HashMap, sync::Arc};
 
@@ -101,7 +104,10 @@ pub use transport::{
 };
 
 /// Errors returned by [`VeloBackend`] operations.
+///
+/// Non-exhaustive: a patch release may add a variant.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum VeloBackendError {
     /// No transport could accept the peer's address.
     #[error("No compatible transports found")]
@@ -122,6 +128,35 @@ pub enum VeloBackendError {
     /// The priority list does not match the set of available transports.
     #[error("Invalid transport priority: {0}")]
     InvalidTransportPriority(String),
+
+    /// The peer speaks a velo wire that this node does not talk to, or this
+    /// node speaks one that the peer does not talk to. Two nodes talk when
+    /// each one's wire is at or above the other's oldest.
+    #[error(
+        "peer {peer} speaks velo wire {peer_wire} and talks to wire {peer_oldest} and up; \
+         this node speaks wire {wire} and talks to wire {oldest} and up"
+    )]
+    IncompatibleWire {
+        /// The refused peer.
+        peer: InstanceId,
+        /// The wire the peer speaks.
+        peer_wire: u32,
+        /// The oldest wire the peer talks to.
+        peer_oldest: u32,
+        /// The wire this node speaks.
+        wire: u32,
+        /// The oldest wire this node talks to.
+        oldest: u32,
+    },
+
+    /// The peer's address has a wire marker that does not decode.
+    #[error("peer {peer} has a velo wire marker that does not decode: {reason}")]
+    InvalidWireMarker {
+        /// The refused peer.
+        peer: InstanceId,
+        /// Why the marker did not decode.
+        reason: String,
+    },
 }
 
 /// One frame on its way to a transport.
@@ -167,6 +202,9 @@ pub struct VeloBackend {
     /// Each registered peer's `PeerInfo`, so that an observer installed
     /// late hears of it. Written under the peer's `primary_transport` entry.
     peers: DashMap<InstanceId, PeerInfo>,
+    /// Each registered peer's wire, for `velo_wire_peers` and to warn once
+    /// per peer. Written under the peer's `primary_transport` entry.
+    peer_wires: DashMap<InstanceId, wire::PeerWire>,
     peer_observer: OnceLock<Arc<dyn PeerTableObserver>>,
     advertised: OnceLock<PeerInfo>,
 }
@@ -250,6 +288,18 @@ fn stop_transports(
     failure.map_or(Ok(()), Err)
 }
 
+impl Drop for VeloBackend {
+    fn drop(&mut self) {
+        // Nothing unregisters the peers left at shutdown, and the gauge can
+        // outlive this backend in a shared registry.
+        if let Some(metrics) = self.observability.as_ref() {
+            for entry in self.peer_wires.iter() {
+                metrics.remove_wire_peer(&entry.value().label());
+            }
+        }
+    }
+}
+
 impl Drop for StartupTransports {
     fn drop(&mut self) {
         let _ = self.stop();
@@ -271,6 +321,9 @@ impl VeloBackend {
         // build worker address
         let mut priorities = Vec::new();
         let mut builder = WorkerAddressBuilder::new();
+        // First, so that a transport that claims the key fails the build
+        // with `KeyExists("velo.wire")`.
+        builder.add_entry(wire::MARKER_KEY, wire::Marker::local().encode())?;
         let mut transport_metrics = HashMap::new();
 
         let (adapter, data_streams) = transport::make_channels();
@@ -338,6 +391,7 @@ impl VeloBackend {
                 runtime,
                 observability,
                 peers: DashMap::new(),
+                peer_wires: DashMap::new(),
                 peer_observer: OnceLock::new(),
                 advertised: OnceLock::new(),
             },
@@ -791,10 +845,49 @@ impl VeloBackend {
     /// Register a remote peer with all compatible transports.
     ///
     /// The highest-priority compatible transport becomes the peer's *primary*.
-    /// Returns [`VeloBackendError::NoCompatibleTransports`] if no transport
-    /// can accept the peer's address.
+    ///
+    /// # Errors
+    ///
+    /// - [`VeloBackendError::IncompatibleWire`] if the peer's wire marker is
+    ///   outside this node's window, or this node is outside the peer's.
+    /// - [`VeloBackendError::InvalidWireMarker`] if the marker does not decode.
+    /// - [`VeloBackendError::NoCompatibleTransports`] if no transport can accept
+    ///   the peer's address.
+    ///
+    /// Every way a node learns a peer comes here: `Velo::register_peer`,
+    /// `_hello`, and discovery when a send names an unknown worker. A refused
+    /// peer reaches no transport, and is counted in `velo_wire_refusals_total`.
+    /// The refusal is logged at DEBUG only: a direct or discovery caller gets
+    /// the error, and `_hello` answers when this node can route back to the
+    /// sender (otherwise the sender gets no answer). A send to a refused
+    /// worker repeats the discovery on each send.
     pub fn register_peer(&self, peer: PeerInfo) -> Result<(), VeloBackendError> {
         let instance_id = peer.instance_id();
+        let peer_wire = wire::PeerWire::of(peer.worker_address()).map_err(|error| {
+            if let Some(metrics) = self.observability.as_ref() {
+                metrics.record_wire_refusal("invalid_marker");
+            }
+            let error = VeloBackendError::InvalidWireMarker {
+                peer: instance_id,
+                reason: error.to_string(),
+            };
+            tracing::debug!(%error, "Refused peer");
+            error
+        })?;
+        if !peer_wire.is_compatible() {
+            if let Some(metrics) = self.observability.as_ref() {
+                metrics.record_wire_refusal("incompatible");
+            }
+            let error = VeloBackendError::IncompatibleWire {
+                peer: instance_id,
+                peer_wire: peer_wire.wire,
+                peer_oldest: peer_wire.oldest,
+                wire: wire::WIRE,
+                oldest: wire::OLDEST,
+            };
+            tracing::debug!(%error, "Refused peer");
+            return Err(error);
+        }
         let mut compatible_transports = Vec::new();
         let mut failures = Vec::new();
         for (key, transport) in self.transports.iter() {
@@ -836,10 +929,29 @@ impl VeloBackend {
             .entry(instance_id)
             .insert(primary_transport.clone());
         self.peers.insert(instance_id, peer.clone());
+        let previous_wire = self.peer_wires.insert(instance_id, peer_wire);
+        // Under the same label, leave the gauge alone: a decrement and an
+        // increment would let a scrape between them miss the peer. Two wires
+        // can share a label (`other`).
+        if previous_wire != Some(peer_wire)
+            && let Some(metrics) = self.observability.as_ref()
+        {
+            let label = peer_wire.label();
+            let previous = previous_wire.map(|previous| previous.label());
+            if previous.as_ref() != Some(&label) {
+                if let Some(previous) = previous {
+                    metrics.remove_wire_peer(&previous);
+                }
+                metrics.add_wire_peer(&label);
+            }
+        }
         if let Some(observer) = self.peer_observer.get() {
             observer.registered(&peer);
         }
         drop(route);
+        if previous_wire.is_none() {
+            peer_wire.warn_on_first_sight(instance_id);
+        }
         self.alternative_transports
             .insert(instance_id, alternative_transport_keys);
         self.workers.insert(instance_id.worker_id(), instance_id);
@@ -858,6 +970,11 @@ impl VeloBackend {
         // told under the route's entry, as `register_peer` tells it.
         let route = self.primary_transport.entry(instance_id);
         self.peers.remove(&instance_id);
+        if let Some((_, wire)) = self.peer_wires.remove(&instance_id)
+            && let Some(metrics) = self.observability.as_ref()
+        {
+            metrics.remove_wire_peer(&wire.label());
+        }
         if let Some(observer) = self.peer_observer.get() {
             observer.unregistered(instance_id);
         }

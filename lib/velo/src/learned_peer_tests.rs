@@ -46,7 +46,7 @@ impl PeerDiscovery for OnePeer {
     }
 }
 
-fn tcp_transport() -> Arc<crate::transports::tcp::TcpTransport> {
+pub(crate) fn tcp_transport() -> Arc<crate::transports::tcp::TcpTransport> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     Arc::new(
         crate::transports::tcp::TcpTransportBuilder::new()
@@ -58,7 +58,7 @@ fn tcp_transport() -> Arc<crate::transports::tcp::TcpTransport> {
 }
 
 /// A node with a loopback per-stream TCP listener, the mux on or off.
-async fn node(discovery: Option<PeerInfo>, mux: bool) -> Velo {
+pub(crate) async fn node(discovery: Option<PeerInfo>, mux: bool) -> Velo {
     let mut builder = Velo::builder()
         .add_transport(tcp_transport())
         .stream_bind_addr(std::net::Ipv4Addr::LOCALHOST.into())
@@ -77,7 +77,7 @@ async fn node(discovery: Option<PeerInfo>, mux: bool) -> Velo {
 /// and advertises messenger endpoints only, which is what every 0.22.0 node
 /// sends in `_hello`.
 #[allow(deprecated)] // Messenger::builder is deprecated in 0.22.1; a 0.22.0-style node needs it.
-async fn messenger_only() -> Arc<Messenger> {
+pub(crate) async fn messenger_only() -> Arc<Messenger> {
     Messenger::builder()
         .add_transport(tcp_transport())
         .build()
@@ -86,14 +86,14 @@ async fn messenger_only() -> Arc<Messenger> {
 }
 
 /// Whether `node`'s per-stream transport has an endpoint for `peer`.
-fn stream_knows(node: &Velo, peer: InstanceId) -> bool {
+pub(crate) fn stream_knows(node: &Velo, peer: InstanceId) -> bool {
     match &node.inner.stream_owner.transport {
         Some(OwnedStreamTransport::Tcp(transport)) => transport.knows_peer(peer.worker_id()),
         _ => unreachable!("these tests build per-stream TCP nodes"),
     }
 }
 
-async fn ping(from: &Velo, to: &Velo, by_worker: bool) {
+pub(crate) async fn ping(from: &Velo, to: &Velo, by_worker: bool) {
     to.register_handler(Handler::unary_handler("ping", |_| Ok(Some(Bytes::new()))).build())
         .unwrap();
     let builder = from.unary("ping").unwrap().raw_payload(Bytes::new());
@@ -108,7 +108,7 @@ async fn ping(from: &Velo, to: &Velo, by_worker: bool) {
         .expect("ping failed");
 }
 
-async fn close(nodes: &[&Velo]) {
+pub(crate) async fn close(nodes: &[&Velo]) {
     for node in nodes {
         node.shutdown(ShutdownPolicy::Timeout(Duration::from_secs(2)))
             .await;

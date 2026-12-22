@@ -572,3 +572,28 @@ endpoint is closed.
 Tests: `transports::ucx::transport::tests::an_endpoint_is_not_reaped_while_its_peer_sets_up`
 and `transports::ucx::transport::tests::an_endpoint_whose_peer_never_sends_is_reaped_after_the_setup_bound`
 (`lib/velo/src/transports/ucx/tests.rs`).
+
+## Check a log line in a process of its own
+
+**Rule.** Do not capture logs with `tracing::subscriber::set_default` in a
+shared test binary. Use `tracing::subscriber::set_global_default` in a child
+process (`logs_in_child` reruns the test with `--exact`) or a binary of its
+own. Check that the child ran one test (`1 passed`) before you accept its
+exit status.
+
+`tracing` decides once per callsite, for the whole process, whether a
+subscriber wants it. A `set_default` subscriber is seen only on its own
+thread. When another test's thread with no subscriber registers the callsite
+while one dispatcher exists, `tracing` caches "never" for the whole process,
+and even a second dispatcher with `rebuild_interest_cache()` races a thread
+already inside `DefaultCallsite::register`.
+
+**Failure.** `an_old_peer_is_warned_about_once` captured no warning in 2 of
+10 runs of the `wire_compat_tests` group when `a_peer_without_a_marker_is_admitted`
+registered the `warn!` callsite first on a thread with no subscriber.
+
+**Test.** Change the warning's text: `an_old_peer_is_warned_about_once` must
+fail in its child process.
+
+Test: `wire_compat_tests::an_old_peer_is_warned_about_once`
+(`lib/velo/src/wire_compat_tests.rs`).

@@ -37,6 +37,8 @@ mod learned_peer_tests;
 pub(crate) mod test_alloc;
 #[cfg(test)]
 mod velo_methods_tests;
+#[cfg(test)]
+mod wire_compat_tests;
 
 // ── Convenience re-exports for the most-used public types ──────────────────
 
