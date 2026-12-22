@@ -175,6 +175,18 @@ The second workaround costs time and CPU where the default kept a unary call on 
 
 **Lifted by.** The second workaround lifts it for an instance that sets it. `lib/velo/tests/streaming/held_thread.rs` tests the first workaround. `lib/velo/tests/streaming/stall_rows.rs` holds a live test for each stall on the dedicated runtime, and an ignored demonstration of each on the default (`--ignored`): no test setup can force the stall, because another wake can reach the velo task first.
 
+## A dedicated runtime does not bound the messages that wait for a handler
+
+**What happens.** While every worker of the application's runtime is held, an instance built with `TaskRuntime::Dedicated` goes on reading. Each message for one of the application's handlers becomes a task on the application's runtime, and keeps its payload and its drain guard until a worker runs it. Memory grows with what the peers send. `velo_messenger_inbound_dequeued_total` counts these messages as taken, so the queue depth derived from it stays near zero.
+
+**When.** The application holds all of its workers for longer than its peers take to send what its memory can hold. Fire-and-forget messages do it at once. A unary caller waits for its answer, so it adds one message per call in flight.
+
+**Why.** velo spawns one task per message. On `TaskRuntime::Application` the held workers also stop the connection readers, and the transport's flow control then stops the peer. On a dedicated runtime nothing stops them.
+
+**Workaround.** Keep blocking work off the application's workers, as in the section above. To bound one handler, register it as ordered, with `OrderedConfig::with_max_queue_depth` and `OverflowPolicy::Reject`: a message over the depth is refused.
+
+**Lifted by.** Nothing yet. A bound needs a limit on the messages that wait for the application, and an answer for the messages over it.
+
 ## No RDMA rendezvous over a TCP-only lane
 
 **What happens.** A rendezvous transfer to a peer that UCX reaches only over

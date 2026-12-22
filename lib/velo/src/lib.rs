@@ -1201,6 +1201,14 @@ impl Velo {
     /// behind. Calls and streams on a clone fail from then on, as they do
     /// after shutdown on the application's runtime.
     ///
+    /// # Where to call it
+    ///
+    /// Not from a handler of this instance, and not from a task a handler
+    /// waits for. The handler's own message is work in flight, so
+    /// [`ShutdownPolicy::WaitForever`] would wait for itself. Not from a task on
+    /// velo's own runtime either, such as one that a transport from another
+    /// crate spawned there: the stop drops that task before this returns.
+    ///
     /// # Called once, even from clones
     ///
     /// [`Velo`] is `Clone`, so concurrent callers are possible. They are

@@ -27,6 +27,8 @@ sequenceDiagram
 
 `Velo` is `Clone`. If two clones call `shutdown` at the same time, the first runs the four phases and the second waits for it. Each then runs the streaming step, and the second run returns.
 
+Do not await `shutdown` in a handler of the same instance: the handler's own message is in flight, so `WaitForever` waits for itself. Signal a task outside the handlers and let that task call it. With a dedicated runtime, that task must not be on velo's runtime, because the stop drops it.
+
 Shutdown does not remove handlers. A handler that holds a `Velo` clone of its own instance keeps that instance alive, so its final drop never runs. A handler that needs its own instance holds a `WeakVelo` from `Velo::downgrade` and calls `upgrade` on each request.
 
 Work that was accepted before the drain keeps flowing through it. The messenger mux sends its records and its credit as active messages, so the gate lets through the handlers that serve accepted work:
