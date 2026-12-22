@@ -91,7 +91,8 @@ fn assert_all_waited(row: &str, hold: Duration, delays: &[Duration]) {
 struct HeldWorkers {
     /// Dropped to release the workers.
     held: Option<flume::Sender<()>>,
-    holders: Vec<tokio::task::JoinHandle<()>>,
+    /// Each returns whether it held its worker until the release.
+    holders: Vec<tokio::task::JoinHandle<bool>>,
 }
 
 impl HeldWorkers {
@@ -108,7 +109,7 @@ impl HeldWorkers {
                     started.send(()).expect("started");
                     // Ends with the sender. The limit is for a test that fails
                     // before it releases.
-                    let _ = release.recv_timeout(PATIENCE);
+                    release.recv_timeout(PATIENCE) == Err(flume::RecvTimeoutError::Disconnected)
                 })
             })
             .collect();
@@ -142,7 +143,10 @@ impl HeldWorkers {
     async fn end(mut self) {
         self.release();
         for holder in self.holders {
-            holder.await.expect("holder");
+            assert!(
+                holder.await.expect("holder"),
+                "a worker was free before the test released it"
+            );
         }
     }
 }

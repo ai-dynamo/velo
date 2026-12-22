@@ -481,7 +481,11 @@ async fn a_panicking_hook_does_not_strand_the_tickets_behind_it() {
         Err(AdmissionError::ChannelClosed)
     );
     admitted(gate.send("E"));
+    // The channel is full, so this one needs a new driver.
+    let f = pending(gate.send("F"));
     assert_eq!(recv(&rx).await, "E");
+    assert_eq!(recv(&rx).await, "F");
+    assert_eq!(timeout(LIMIT, f).await.expect("no driver runs"), Ok(()));
 }
 
 /// The same when the runtime stops, where no driver unwinds.

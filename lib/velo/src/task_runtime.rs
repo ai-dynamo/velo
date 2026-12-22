@@ -146,10 +146,11 @@ pub enum TaskRuntime {
     /// velo. See the type's documentation.
     ///
     /// Call [`Velo::shutdown`](crate::Velo::shutdown) before this runtime
-    /// stops. If the runtime stops first, the waits for remote events and the
-    /// sends that wait for a full channel end with an error. A call made after
-    /// that may wait for ever, and so may the drain of a later `shutdown` with
-    /// `ShutdownPolicy::WaitForever`.
+    /// stops. If the runtime stops first, two kinds of wait end with an error:
+    /// for a remote event, and of a transport's send for room in its queue
+    /// ([`SendAdmission`](velo_ext::SendAdmission)). Any other call, in progress
+    /// or made later, may wait for ever, and so may the drain of a later
+    /// `shutdown` with `ShutdownPolicy::WaitForever`.
     Application,
     /// Run velo's tasks on a multi-thread runtime that velo builds and shuts
     /// down, with `threads` worker threads named `velo-rt`. `threads` must be

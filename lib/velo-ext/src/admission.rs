@@ -198,7 +198,10 @@ impl SendAdmission {
     ///
     /// The hook runs on whichever task resolves the ticket, normally the gate's
     /// driver, so keep it short: a slow hook delays the next frame on this
-    /// target. It must not call back into the same gate.
+    /// target. It must not call back into the same gate. Once the gate's runtime
+    /// has stopped, it can run inside a later [`AdmissionGate::send`], on that
+    /// caller's thread, so it must not take a lock that a caller holds across a
+    /// send. It must not panic: the hooks registered after it are then lost.
     ///
     /// There is no hook for [`SendOutcome::Admitted`] because there is nothing
     /// to wait for — that variant *is* the synchronous notification, and a
