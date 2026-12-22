@@ -60,6 +60,9 @@ pub struct VeloEvents {
     owner_subscribers: DashMap<RemoteEventKey, DashMap<InstanceId, u32>>,
     response_manager: ResponseManager,
     tasks: TaskTracker,
+    /// Where every task here runs: velo's task runtime. `closed` waits for
+    /// them, and must not need the application's runtime.
+    runtime: tokio::runtime::Handle,
 }
 
 /// The teardown watcher holds a weak reference, so after final Messenger drop
@@ -76,6 +79,7 @@ impl VeloEvents {
         local_base: Arc<EventSystemBase>,
         backend: Arc<VeloBackend>,
         response_manager: ResponseManager,
+        runtime: tokio::runtime::Handle,
     ) -> Arc<Self> {
         const DEFAULT_COMPLETED_CACHE_SIZE: usize = 1000;
 
@@ -117,15 +121,17 @@ impl VeloEvents {
             owner_subscribers: DashMap::new(),
             response_manager,
             tasks: TaskTracker::new(),
+            runtime,
         });
         let weak = Arc::downgrade(&events);
         let teardown = events.backend.shutdown_state().teardown_token().clone();
-        events.tasks.spawn(async move {
+        let watch = async move {
             teardown.cancelled().await;
             if let Some(events) = weak.upgrade() {
                 events.fail_remote_waits();
             }
-        });
+        };
+        events.tasks.spawn_on(watch, &events.runtime);
         events
     }
 
@@ -139,7 +145,8 @@ impl VeloEvents {
     fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
         let teardown = self.backend.shutdown_state().teardown_token().clone();
         if !teardown.is_cancelled() {
-            self.tasks.spawn(teardown.run_until_cancelled_owned(future));
+            self.tasks
+                .spawn_on(teardown.run_until_cancelled_owned(future), &self.runtime);
         }
     }
 
@@ -1408,6 +1415,7 @@ mod tests {
             local_base,
             Arc::clone(&backend),
             ResponseManager::new(worker_id.as_u64()),
+            tokio::runtime::Handle::current(),
         );
         let other = crate::messenger::MessengerParts::new()
             .build()

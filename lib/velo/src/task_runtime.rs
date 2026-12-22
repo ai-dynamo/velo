@@ -17,10 +17,10 @@ use crate::transports::VeloBackend;
 
 /// Where velo runs its own tasks: the transports, the inbound loop, the
 /// messenger mux and the mux's batch lanes, the streams' heartbeats,
-/// watchdogs and deadline sweeps, and velo's own handlers (stream attach and
-/// control, rendezvous, events, first contact). The application's handlers
-/// always run on the application's runtime, the one that calls
-/// [`VeloBuilder::build`].
+/// watchdogs and deadline sweeps, the messages of remote events, and velo's
+/// own handlers (stream attach and control, rendezvous, events, first
+/// contact). The application's handlers always run on the application's
+/// runtime, the one that calls [`VeloBuilder::build`].
 ///
 /// Set it with [`VeloBuilder::task_runtime`].
 ///
@@ -46,8 +46,8 @@ use crate::transports::VeloBackend;
 /// Work that serves one of the application's own calls: a first send to a
 /// peer that velo must look up or ask for its handlers, a handler's reply
 /// that has to look its caller up, a stream send or finalize that finds its
-/// channel full, the RDMA transfer of a `get`, the messages of an event wait
-/// or trigger, and the messenger work queue. A held worker can delay these.
+/// channel full, the RDMA transfer of a `get`, a merge of events, and the
+/// messenger work queue. A held worker can delay these.
 ///
 /// So does work that must go on after
 /// [`Velo::shutdown`](crate::Velo::shutdown) has stopped velo's runtime: the

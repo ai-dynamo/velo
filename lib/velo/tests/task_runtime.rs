@@ -1012,3 +1012,44 @@ fn a_nats_client_runs_where_the_application_connected_it() {
         "the dedicated NATS transport still needs the application's runtime to write"
     );
 }
+
+/// velo's event tasks run on velo's runtime: a trigger is sent, and
+/// `shutdown` returns, while the runtime that built the instance does not run.
+#[cfg(feature = "services")]
+#[test]
+fn events_and_shutdown_do_not_need_the_application_runtime() {
+    let test = tokio::runtime::Runtime::new().expect("test runtime");
+    let _serial = test.block_on(serial());
+    let application = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("application runtime");
+    let peer = test.block_on(node(TaskRuntime::Application));
+    let event = peer
+        .event_manager()
+        .new_event()
+        .expect("event")
+        .into_handle();
+    let velo = application.block_on(async {
+        let velo = node(TaskRuntime::dedicated()).await;
+        introduce(&velo, &peer).await;
+        velo.event_manager().trigger(event).expect("trigger");
+        velo
+    });
+    // Nothing polls `application` from here on.
+    test.block_on(async {
+        let triggered = peer.event_manager().awaiter(event).expect("awaiter");
+        tokio::time::timeout(PATIENCE / 2, triggered)
+            .await
+            .expect("the trigger waited for the application's runtime")
+            .expect("triggered");
+        tokio::time::timeout(
+            PATIENCE / 2,
+            velo.shutdown(ShutdownPolicy::Timeout(Duration::from_millis(100))),
+        )
+        .await
+        .expect("shutdown waited for a task on the application's runtime");
+        peer.shutdown(ShutdownPolicy::WaitForever).await;
+    });
+    wait_for_threads(0);
+}
