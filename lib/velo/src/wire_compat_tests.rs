@@ -234,6 +234,10 @@ async fn discovery_refuses_a_peer_outside_the_window() {
     // failure that a retry can fix.
     assert_incompatible(&error, target.instance_id(), 25, 24);
     assert!(
+        error.to_string().starts_with("Discovery failed: peer "),
+        "{error}"
+    );
+    assert!(
         !local
             .messenger()
             .backend()

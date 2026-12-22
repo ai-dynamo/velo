@@ -4,8 +4,8 @@
 //! The codecs for velo's wire types, and the contract tests that hold those
 //! types to the bytes a velo 0.22.1 node sends.
 //!
-//! Each wire type stays in the module that uses it. `wire::tests` lists every
-//! one. The rules, enforced by `lib/velo/clippy.toml` and `wire::tests`:
+//! Each wire type stays in the module that uses it, and `wire::tests` lists
+//! them. The rules, enforced by `lib/velo/clippy.toml` and `wire::tests`:
 //! 1. MessagePack writes go through [`encode_msgpack`] (`to_vec_named`), never
 //!    positional arrays. `rmp_serde::to_vec`, `to_vec_named`, `encode::write*`
 //!    and `Serializer::new` are disallowed outside tests. In this release the

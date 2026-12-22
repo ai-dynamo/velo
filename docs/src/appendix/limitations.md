@@ -380,7 +380,9 @@ NATS and ZMQ were not measured.
 **Why.** A reply always travels in one frame. Only a request or a message
 over 256 KiB is staged and fetched by its receiver. The gRPC and ZMQ
 transports report no frame limit, so the handler's node cannot check a reply
-against one. A handler on velo 0.22 or older sends no error in place of a
+against one. UCX also limits the header alone (`max_am_header`), and the check
+does not cover that: a reply that echoes request headers over that limit is
+lost, and the caller waits. A handler on velo 0.22 or older sends no error in place of a
 reply that its transport refused, and its caller waits.
 
 **Workaround.** Keep each reply under the limits above. For example, send

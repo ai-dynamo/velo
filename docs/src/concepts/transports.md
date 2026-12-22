@@ -41,13 +41,13 @@ let transports: Vec<TransportKey> = address
 
 ### Wire compatibility rules
 
-Each wire type stays in the module that uses it, and `lib/velo/src/wire/tests.rs` lists every one. The hub's HTTP types are in `lib/velo-hub-ext/`. Five rules keep a node readable by the release before it and the release after it:
+Each wire type stays in the module that uses it, and `lib/velo/src/wire/tests.rs` lists them. The hub's HTTP types are in `lib/velo-hub-ext/`. Five rules keep a node readable by the release before it and the release after it:
 
 - **Named maps through one helper.** MessagePack writes go through `crate::wire::encode_msgpack` (`rmp_serde::to_vec_named`). `lib/velo/clippy.toml` disallows direct `rmp_serde::to_vec`, `to_vec_named`, `encode::write*` and `Serializer::new` calls outside tests. Work-queue items (`serialize` in `queue/sender.rs`) keep the positional encoding, because the application owns the type. In velo 0.23 the `streaming` module is exempt and keeps the writes of velo 0.22.1: stream items, and the address entries of the TCP and gRPC stream transports, stay positional. A positional reader refuses an extra field, so `InterfaceEndpoint` must not gain one while those entries are positional.
 - **Ignore unknown keys.** Wire structs do not use `#[serde(deny_unknown_fields)]`, so an older node ignores a field that a newer release adds.
 - **Default to the earlier behavior.** A field added to a wire struct carries `#[serde(default)]`, and its default means what the protocol did before the field existed. `StreamOpenTicket`'s core fields are the exception: a missing one means a corrupt envelope.
 - **Send a new enum variant only to a peer that supports it.** Serde enums refuse unknown variants, so a new variant goes only to a peer that advertised it, for example in the `velo.wire` `caps` or in a request offer.
-- **List every wire type in `wire::tests`.** The tests check that each type encodes as a map or an object, ignores unknown keys, and decodes a payload with its optional fields left out. Each JSON type must also keep every key and value that velo 0.22.1 wrote, recorded in `wire/v0_22_1.json`. The stream handles and a lane-0 ticket are checked against bytes recorded from velo 0.22.1. The list leaves out stream frames, the `_rv` headers, and `DataHandle` and `EventHandle`, which are bare numbers.
+- **List each new wire type in `wire::tests`.** The tests check that each type encodes as a map or an object, ignores unknown keys, and decodes a payload with its optional fields left out. Each JSON type must also keep every key and value that velo 0.22.1 wrote, recorded in `wire/v0_22_1.json`. The stream handles and a lane-0 ticket are checked against bytes recorded from velo 0.22.1. The list leaves out stream frames, the `_rv` headers, the files of filesystem discovery, and `DataHandle` and `EventHandle`, which are bare numbers.
 
 CI also runs a response stream between this code and a released velo, over TCP and UCX. See [Against a released velo](../development/testing.md#against-a-released-velo).
 
