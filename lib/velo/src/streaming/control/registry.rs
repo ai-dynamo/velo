@@ -255,7 +255,9 @@ impl SenderRegistry {
     }
 }
 
-/// Route cancellation on the messenger runtime, including calls from plain threads.
+/// Tell a remote sender that its stream is cancelled. The message is sent on
+/// velo's task runtime: a call from a plain thread works, and a busy
+/// application does not delay it.
 pub(crate) fn request_sender_cancel(
     handle: StreamCancelHandle,
     local_worker: velo_ext::WorkerId,
@@ -268,7 +270,7 @@ pub(crate) fn request_sender_cancel(
         return;
     }
     if let Some(messenger) = messenger {
-        let rt = messenger.runtime().clone();
+        let rt = messenger.task_runtime().clone();
         let payload =
             serde_json::to_vec(&StreamCancelRequest { sender_stream_id }).expect("stream identity");
         // Built here, so the task holds the client and not the Messenger. A
@@ -327,10 +329,10 @@ pub(crate) fn request_sender_stop(
     }
     // Stream IDs are local to a worker. Do not cancel an unrelated local sender.
     if let Some(messenger) = messenger {
-        // On the messenger's runtime, not the caller's: `request_stop` is
+        // On velo's task runtime, not the caller's: `request_stop` is
         // synchronous and can run on a thread with no runtime, where the stop
         // would be dropped after the anchor had already recorded it.
-        let rt = messenger.runtime().clone();
+        let rt = messenger.task_runtime().clone();
         let payload =
             serde_json::to_vec(&StreamCancelRequest { sender_stream_id }).expect("stream identity");
         // Built here, so the task holds the client and not the Messenger, for

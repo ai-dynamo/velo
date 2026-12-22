@@ -41,13 +41,26 @@ use crate::transports::VeloBackend;
 /// no heartbeat, and the consumer's watchdog ends the stream as if the
 /// producer had died.
 ///
-/// Some of velo's work stays on the application's runtime, because it serves
-/// the application's own call or must outlive velo's runtime: a stream `send`
-/// that finds its channel full waits in a task on the caller's runtime, a
-/// handler's reply that has to look its caller up waits in a task on the
-/// handler's runtime, and the rendezvous store's time-to-live sweep and the
-/// RDMA lease reaper keep running after
-/// [`Velo::shutdown`](crate::Velo::shutdown) has stopped velo's runtime.
+/// # What stays on the application's runtime
+///
+/// Work that serves one of the application's own calls: a first send to a
+/// peer that velo must look up or ask for its handlers, a handler's reply
+/// that has to look its caller up, a stream send or finalize that finds its
+/// channel full, the RDMA transfer of a `get`, the messages of an event wait
+/// or trigger, and the messenger work queue. A held worker can delay these.
+///
+/// So does work that must go on after
+/// [`Velo::shutdown`](crate::Velo::shutdown) has stopped velo's runtime: the
+/// rendezvous store's time-to-live sweep and the RDMA lease reaper.
+///
+/// # Application code on velo's runtime
+///
+/// Three kinds of application code can run on velo's runtime, so they must
+/// not block: a [`PeerDiscovery`](crate::discovery::PeerDiscovery) whose lookup one of
+/// velo's own handlers needs, a transport from another crate, and the drop of
+/// a payload's owner (`Bytes::from_owner`).
+///
+/// # NATS
 ///
 /// A transport built on a client the application connected keeps that
 /// client's I/O where the application connected it: the NATS transport takes
@@ -56,6 +69,8 @@ use crate::transports::VeloBackend;
 /// the same client usually serves NATS discovery and queues too. To keep
 /// NATS clear of the application, connect the client on a small runtime of
 /// its own and keep that runtime for as long as the client.
+///
+/// # Tests that pause the clock
 ///
 /// A paused tokio clock (`start_paused`, `tokio::time::pause`) stops only the
 /// runtime it is on. A test that pauses time while velo runs a timer needs

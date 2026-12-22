@@ -13,6 +13,7 @@
 //! | 5 | every application worker is held | nothing: a peer sends | the transport's read of the frames, and the mux's delivery of records |
 //! | 6 | every worker of the producer's application runtime is held, for longer than the stream watchdog's limit, while a stream is idle | nothing | the producer's heartbeats, so the consumer's watchdog ends the stream as `Dropped` |
 //! | 7 | every application worker is held | nothing: a peer contacts the node for the first time | velo's own handlers (`_hello`, `_list_handlers`), so the peer's `wait_for_handler` |
+//! | 8 | every application worker of a consumer is held | nothing: another thread asks for a stop, then for a cancel | the message that tells the producer |
 //!
 //! Rows 1 to 4 stall on the application's runtime when tokio has put the
 //! woken velo task in the held worker's LIFO slot, which no other worker
@@ -20,7 +21,8 @@
 //! socket belong to the held runtime. Row 6 fails there because the
 //! producer's heartbeat sweep is on the held runtime, while the consumer's
 //! watchdog, on a runtime nobody holds, counts the silent windows. Row 7
-//! stalls there because velo's own handlers are on the held runtime.
+//! stalls there because velo's own handlers are on the held runtime, and row 8
+//! because the message is sent from there.
 //!
 //! Row 5 runs over every transport velo has: each must read on the runtime
 //! its `start` was given, not on a runtime the application holds.
@@ -691,6 +693,94 @@ async fn first_contact(runtime: TaskRuntime, workers: usize) -> Duration {
     delay
 }
 
+/// Row 8: a consumer's stop and cancel reach the producer while every
+/// application worker of the consumer is held. Returns how long each took.
+async fn stop_and_cancel(runtime: TaskRuntime, workers: usize) -> Vec<Duration> {
+    let consumer = node(runtime, None, None).await;
+    let consumer_info = consumer.peer_info();
+    // A remote attach, so the notices are messages to the producer's worker.
+    let anchor = consumer.create_anchor::<u32>();
+    let controller = anchor.controller();
+    let handle = anchor.handle();
+    let (info_tx, info_rx) = tokio::sync::oneshot::channel();
+    let (attach_tx, attach_rx) = tokio::sync::oneshot::channel::<()>();
+    let (attached_tx, attached_rx) = tokio::sync::oneshot::channel();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Instant>();
+    let producer = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("producer runtime");
+        rt.block_on(async move {
+            let producer = Velo::builder()
+                .add_transport(tcp())
+                .mux_only()
+                .build()
+                .await
+                .expect("producer");
+            producer.register_peer(consumer_info).expect("register");
+            info_tx.send(producer.peer_info()).expect("producer info");
+            attach_rx.await.expect("attach");
+            let sender = producer.attach_anchor::<u32>(handle).await.expect("attach");
+            attached_tx.send(()).expect("attached");
+            for token in [sender.stop_token(), sender.cancellation_token()] {
+                tokio::time::timeout(PATIENCE, token.cancelled())
+                    .await
+                    .expect("row 8: no notice");
+                seen_tx.send(Instant::now()).expect("seen");
+            }
+            drop(sender);
+            producer
+                .shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(1)))
+                .await;
+        });
+    });
+    consumer
+        .register_peer(info_rx.await.expect("producer info"))
+        .expect("register producer");
+    attach_tx.send(()).expect("attach");
+    attached_rx.await.expect("attached");
+
+    // Hold every worker, as row 7 does. This thread is not a worker.
+    let started = Arc::new(AtomicUsize::new(0));
+    let holders: Vec<_> = (0..workers)
+        .map(|_| {
+            let started = Arc::clone(&started);
+            tokio::spawn(async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(HOLD);
+            })
+        })
+        .collect();
+    let deadline = Instant::now() + PATIENCE;
+    while started.load(Ordering::SeqCst) < workers {
+        assert!(Instant::now() < deadline, "the holders never started");
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    let requests: [fn(&velo::StreamController); 2] = [
+        velo::StreamController::request_stop,
+        velo::StreamController::cancel,
+    ];
+    let mut delays = Vec::new();
+    for request in requests {
+        let asked = Instant::now();
+        request(&controller);
+        let seen = seen_rx.recv_timeout(PATIENCE).expect("row 8: no notice");
+        delays.push(seen.saturating_duration_since(asked));
+    }
+    for holder in holders {
+        holder.await.expect("holder");
+    }
+    tokio::task::spawn_blocking(move || producer.join().expect("producer thread"))
+        .await
+        .expect("join");
+    consumer
+        .shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(1)))
+        .await;
+    delays
+}
+
 /// The heartbeat of row 6: short, so that the hold spans many windows.
 const IDLE_HEARTBEAT: Duration = Duration::from_millis(50);
 /// Twelve heartbeat windows. The watchdog ends a silent stream that holds
@@ -871,6 +961,13 @@ async fn dedicated_first_contact_is_answered_while_every_worker_is_held() {
     assert_none_waited("row 7", &[delay]);
 }
 
+/// A consumer that gives up is heard while its application is busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dedicated_stop_and_cancel_are_sent_while_every_worker_is_held() {
+    let delays = stop_and_cancel(TaskRuntime::dedicated(), 2).await;
+    assert_none_waited("row 8", &delays);
+}
+
 /// Row 6: the producer's heartbeats run on velo's runtime, so a hold of
 /// every worker of the producer's application runtime does not end an idle
 /// stream.
@@ -942,4 +1039,12 @@ async fn application_idle_stream_is_dropped_when_every_worker_is_held() {
 async fn application_first_contact_waits_while_every_worker_is_held() {
     let delay = first_contact(TaskRuntime::Application, 2).await;
     assert_all_waited("row 7", &[delay]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "demonstration: on the application's runtime the stop message waits for any hold of every worker; run with --ignored to see it"]
+async fn application_stop_waits_while_every_worker_is_held() {
+    // The cancel is asked for after the stop arrived, so after the hold.
+    let delays = stop_and_cancel(TaskRuntime::Application, 2).await;
+    assert_all_waited("row 8", &delays[..1]);
 }
