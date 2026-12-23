@@ -354,6 +354,31 @@ without comparing with the last item, and check that the test fails.
 Test: `messenger::server::lanes::tests::lane_is_not_reaped_while_items_keep_arriving`
 (`lib/velo/src/messenger/server/lanes.rs`).
 
+## Before a test moves its clock, wait for the work that reads it
+
+**Rule.** When a test moves a clock by hand, first wait for the work in
+flight that reads that clock, such as a completion callback that stamps a
+time. Wait for a count that the work moves, then for the pass that runs it to
+end. Work that runs after the move reads the moved time, so the state the
+test checks starts later than the test thinks.
+
+**Failure.** `an_endpoint_whose_peer_never_sends_is_reaped_after_the_setup_bound`
+froze A's reaper clock and sent one Message from A to B. Then it moved the
+clock to the 5 s setup bound and one timeout past it, and expected a reap. On
+a new endpoint over the tcp lane, A's send can complete after B has the
+frame. In 2 of 320 runs (16 copies on two busy CPUs), A ran the completion
+after the first move and stamped the endpoint as used at 5 s. At 5.5 s the
+endpoint had been idle for exactly the timeout, not more, so the reaper kept
+it, as it should.
+
+**Test.** Make the completion late: in a scratch build, sleep 300 ms at the
+start of `send_trampoline`. The old test then fails 10 runs of 10. The new
+test waits for `inflight_ops` to reach 0 and then for two more passes
+(`sends_completed`), and passes 10 of 10.
+
+Test: `transports::ucx::transport::tests::an_endpoint_whose_peer_never_sends_is_reaped_after_the_setup_bound`
+(`lib/velo/src/transports/ucx/tests.rs`).
+
 ## A port you closed is free for any other test to take
 
 **Rule.** A test that needs a peer which never answers must hold that peer's
