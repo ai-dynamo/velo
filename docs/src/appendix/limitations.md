@@ -38,8 +38,7 @@ that test asserts.
 consumer's node closes the stream as a protocol error and counts it in
 `velo_streaming_mux_hold_overflow_total`. On a consumer that runs velo 0.22,
 the stream can also hang: if its terminal came before the overflow or caused
-it, the consumer gets no terminal and no error, and waits for ever. The same
-hang follows when the producer's node restarts while the terminal waits.
+it, the consumer gets no terminal and no error, and waits for ever.
 
 **When.** A stream item over the eager budget (256 KiB by default) is staged,
 and its fetch is slow. The items behind it that arrive first add up to more
@@ -212,8 +211,8 @@ down when nobody fetches and releases it, and nothing gives it a deadline.
 
 **When.** The message of a send without a `.timeout` never reaches a
 receiver, or the receiver stops before it releases the payload, or its fetch
-fails after the sender granted a lease. Also a fetch
-that gives up against a sender from before the `_rv_lease_ms` header.
+fails. Also a fetch that gives up against a sender from before the
+`_rv_lease_ms` header.
 
 **Why.** Only the receiver's `release` frees a transparently staged payload.
 A time-to-live comes only from a call's `.timeout`, and a chunked lease gets a
