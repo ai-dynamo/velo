@@ -941,9 +941,10 @@ async fn a_named_send_refused_for_a_staging_header_names_the_header() {
 ///
 /// The panic was in the arguments of a `debug!` line, which run only when a
 /// subscriber wants that line. So the test runs again in a child process,
-/// alone, with a global subscriber at the debug level: a per-thread
-/// subscriber in this shared binary may never see the line (see "Check a
-/// log line in a process of its own" in the coding gotchas).
+/// alone, with a global subscriber at the debug level. A per-thread
+/// subscriber in this shared binary may never see the line: `tracing`
+/// decides once per call site, for the whole process, whether a subscriber
+/// wants it, and another test's thread can reach the site first.
 #[tokio::test]
 async fn a_reply_to_an_origin_that_is_no_transport_goes_over_the_primary() {
     const CHILD: &str = "VELO_TEST_UNKNOWN_ORIGIN_CHILD";
