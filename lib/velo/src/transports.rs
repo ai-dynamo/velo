@@ -136,6 +136,7 @@ pub enum VeloBackendError {
         "peer {peer} speaks velo wire {peer_wire} and talks to wire {peer_oldest} and up; \
          this node speaks wire {wire} and talks to wire {oldest} and up"
     )]
+    #[non_exhaustive]
     IncompatibleWire {
         /// The refused peer.
         peer: InstanceId,
@@ -151,6 +152,7 @@ pub enum VeloBackendError {
 
     /// The peer's address has a wire marker that does not decode.
     #[error("peer {peer} has a velo wire marker that does not decode: {reason}")]
+    #[non_exhaustive]
     InvalidWireMarker {
         /// The refused peer.
         peer: InstanceId,
