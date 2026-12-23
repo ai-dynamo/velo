@@ -339,8 +339,8 @@ impl IngressSlot {
     ///
     /// Deliberately `Dropped` and not `TransportError`: this reproduces
     /// `pump_frames`' existing behaviour and keeps the consumer-visible
-    /// `StreamError::SenderDropped` byte-identical. `TransportError` stays
-    /// reserved for protocol violations.
+    /// `StreamError::SenderDropped` byte-identical. `TransportError` is for a
+    /// record this node could not fetch ([`Self::inject_error`]).
     ///
     /// Spends the terminal reserve, which is also the guard against a second
     /// one: a slot that already delivered a terminal has none left, so a close

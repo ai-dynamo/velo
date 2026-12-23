@@ -52,16 +52,19 @@ pub(super) type AdmissionReport = std::result::Result<(), SendFailure>;
 #[derive(Debug)]
 pub(super) enum SendFailure {
     Message(String),
-    /// Kept typed, so the caller can downcast to it. Boxed, so that a result
-    /// stays the size it is with a `String`.
-    Backend(Box<VeloBackendError>),
+    /// The message, and the error it is about, so the caller can downcast to
+    /// it. Boxed, so that a result stays the size it is with a `String`.
+    Backend(Box<(String, VeloBackendError)>),
 }
 
 impl SendFailure {
     fn to_error(&self) -> anyhow::Error {
         match self {
             Self::Message(reason) => anyhow!("{reason}"),
-            Self::Backend(error) => anyhow::Error::new((**error).clone()),
+            Self::Backend(failure) => {
+                let (reason, error) = (**failure).clone();
+                anyhow::Error::new(error).context(reason)
+            }
         }
     }
 }

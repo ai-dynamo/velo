@@ -29,6 +29,7 @@ use crate::rendezvous::protocol::{
     RvHandleWire, RvLeaseRenewRequest, RvMetadataRequest, RvPullRequest, RvRefRequest,
     RvReleaseRequest,
 };
+use crate::streaming::AnchorReservation;
 use crate::streaming::control::{
     AnchorAbortAttachRequest, AnchorAttachRequest, AnchorAttachResponse, AnchorCancelRequest,
     AnchorDetachRequest, AnchorFinalizeRequest, StreamCancelHandle, StreamCancelRequest,
@@ -230,15 +231,61 @@ macro_rules! check_msgpack_types {
 
 macro_rules! check_json_types {
     ($($name:ident : ($shape:ident, $expr:expr, $base:expr)),+ $(,)?) => {{
-        $( assert_json_contract(stringify!($name), Json::$shape, &$expr, $base); )+
+        $(
+            let sample = $expr;
+            assert_json_contract(stringify!($name), Json::$shape, &sample, $base);
+            assert_keeps_v0_22_1_json(stringify!($name), &sample);
+        )+
     }};
+}
+
+/// Whether `now` has every key of `before`, with the same value.
+fn keeps(now: &serde_json::Value, before: &serde_json::Value) -> bool {
+    match (now, before) {
+        (serde_json::Value::Object(now), serde_json::Value::Object(before)) => before
+            .iter()
+            .all(|(key, before)| now.get(key).is_some_and(|now| keeps(now, before))),
+        _ => now == before,
+    }
+}
+
+/// Assert that `sample` still has every key velo 0.22.1 wrote for it, and that
+/// each value 0.22.1 wrote is read back.
+///
+/// The minimal baseline leaves out the optional fields, so it still decodes
+/// after one of them is renamed. An older node would then read `None`: it
+/// would complete a poisoned event as triggered. `v0_22_1.json` has every
+/// field. It was recorded with the message types' source unchanged from tag
+/// `v0.22.1`. Never record it again: add a new release's file beside it.
+fn assert_keeps_v0_22_1_json<T>(name: &str, sample: &T)
+where
+    T: Serialize + DeserializeOwned,
+{
+    let recorded: serde_json::Value = serde_json::from_str(include_str!("v0_22_1.json")).unwrap();
+    let before = recorded
+        .get(name)
+        .unwrap_or_else(|| panic!("{name} has no entry in v0_22_1.json"));
+    let now = serde_json::to_value(sample).unwrap();
+    assert!(
+        keeps(&now, before),
+        "{name}: velo 0.22.1 wrote {before}, this writes {now}"
+    );
+    let read: T = serde_json::from_value(before.clone())
+        .unwrap_or_else(|e| panic!("{name} rejected {before} from 0.22.1: {e}"));
+    let read = serde_json::to_value(&read).unwrap();
+    assert!(
+        keeps(&read, before),
+        "{name}: velo 0.22.1 wrote {before}, this reads it as {read}"
+    );
 }
 
 fn sample_peer_info() -> PeerInfo {
     let mut map = std::collections::HashMap::new();
     map.insert("tcp".to_string(), b"127.0.0.1:9000".to_vec());
     let addr = WorkerAddress::from_encoded(super::encode_msgpack(&map).unwrap());
-    PeerInfo::new(InstanceId::new_v4(), addr)
+    // Fixed, because `v0_22_1.json` has it.
+    let id: InstanceId = serde_json::from_str(r#""6f1c1f0e-3f5a-4b8e-9c55-0d1f2a3b4c5d""#).unwrap();
+    PeerInfo::new(id, addr)
 }
 
 fn sample_interface_endpoint() -> InterfaceEndpoint {
@@ -482,6 +529,11 @@ fn every_json_wire_type_round_trips_and_ignores_unknown_keys() {
             },
             br#"{"handle":{"hi":5,"lo":19},"stream_cancel_handle":{"hi":5,"lo":21}}"#
         ),
+        AnchorReservation: (
+            Struct,
+            AnchorReservation::new(stream_handle, Some(&ticket_v0_22())),
+            br#"{"handle":{"hi":5,"lo":19}}"#
+        ),
         StreamOpenTicketJson: (
             Struct,
             StreamOpenTicket {
@@ -490,7 +542,7 @@ fn every_json_wire_type_round_trips_and_ignores_unknown_keys() {
                 routing_session_id: 8,
                 initial_credit: 32,
                 slot_byte_budget: 1 << 20,
-                lane: 0,
+                lane: 3,
             },
             br#"{"streaming_transport_key":"messenger-mux-v2","heartbeat_interval_ms":5000,"routing_session_id":8,"initial_credit":32,"slot_byte_budget":1048576}"#
         ),
@@ -501,7 +553,7 @@ fn every_json_wire_type_round_trips_and_ignores_unknown_keys() {
                 session_id: 1,
                 stream_cancel_handle: cancel_handle,
                 supported_transport_keys: vec![TransportKey::from("messenger-mux-v2")],
-                lane_key: None,
+                lane_key: Some(4),
             },
             br#"{"handle":{"hi":5,"lo":19},"session_id":1,"stream_cancel_handle":{"hi":5,"lo":21}}"#
         ),
@@ -514,7 +566,7 @@ fn every_json_wire_type_round_trips_and_ignores_unknown_keys() {
                 routing_session_id: 8,
                 initial_credit: 32,
                 slot_byte_budget: 1 << 20,
-                lane: 0,
+                lane: 3,
             },
             br#"{"Ok":{"streaming_transport_key":"tcp-stream","heartbeat_interval_ms":5000,"sender_id":1}}"#
         ),
@@ -662,7 +714,7 @@ fn every_json_wire_type_round_trips_and_ignores_unknown_keys() {
                 handle: 1,
                 requester_worker: 2,
                 requester_instance: id,
-                poisoned: None,
+                poisoned: Some("fault".to_string()),
                 response_id: Some(99),
             },
             format!(r#"{{"handle":1,"requester_worker":2,"requester_instance":{id_str}}}"#).as_bytes()
@@ -685,7 +737,7 @@ fn every_json_wire_type_round_trips_and_ignores_unknown_keys() {
             Variant,
             QueueRpcRequest::RecvPoll {
                 queue: "jobs".to_string(),
-                capacity: None,
+                capacity: Some(16),
                 poll_timeout_ms: 250,
             },
             br#"{"RecvPoll":{"queue":"jobs","poll_timeout_ms":250}}"#

@@ -100,9 +100,9 @@ pub(crate) struct RefusedPayload<'a> {
 }
 
 /// Run when a payload staged for a handler cannot be fetched: it is over this
-/// node's limit, the receiver's own bound ran out, or the fetch failed. A
-/// fire-and-forget message has no reply to carry the failure, so without a
-/// hook its handler would never learn that a message was lost.
+/// node's limit, or the fetch failed. A fire-and-forget message has no reply to
+/// carry the failure, so without a hook its handler would never learn that a
+/// message was lost.
 pub(crate) type RefusalHook = std::sync::Arc<dyn Fn(&RefusedPayload<'_>) + Send + Sync>;
 
 /// Header key for the time the receiver has to fetch a staged payload, in

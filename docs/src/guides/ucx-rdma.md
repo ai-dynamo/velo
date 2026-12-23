@@ -157,7 +157,7 @@ The current version is 2, from velo 0.15.0. Version 2 starts every frame header 
 
 ## Run the two-process example
 
-The example stages 8 MiB on an owner and pulls it on a consumer, with a TCP control plane and UCX beside it. The consumer exits non-zero if the transfer did not take the RDMA path.
+The example stages 8 MiB on an owner and pulls it on a consumer, with a TCP control plane and UCX beside it. In velo 0.23 the RDMA path is off, so the transfer moves by chunks, and either side exits non-zero if it used RDMA.
 
 On one host, over TCP, with UCX's software GET turned back on (velo leaves it off, see [No RDMA rendezvous over a TCP-only lane](../appendix/limitations.md#no-rdma-rendezvous-over-a-tcp-only-lane)):
 

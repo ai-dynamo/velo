@@ -482,7 +482,7 @@ impl SlowPath {
                 // A refusal by this node's own backend keeps its type: the
                 // caller must tell it from a lookup that a retry can fix.
                 Err(match e.downcast::<VeloBackendError>() {
-                    Ok(refusal) => SendFailure::Backend(Box::new(refusal)),
+                    Ok(refusal) => SendFailure::Backend(Box::new((reason, refusal))),
                     Err(_) => reason.into(),
                 })
             }

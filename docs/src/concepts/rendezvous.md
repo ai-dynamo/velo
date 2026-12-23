@@ -79,7 +79,7 @@ sequenceDiagram
 
 Both answers end in the same `detach` or `release`. The owner checks the registration again at every acquire, so no cross-node invalidation protocol exists.
 
-The owner picks `chunk_size` for each transfer. It is 512 KiB (`DEFAULT_CHUNK_SIZE`), or less when the transport that carries the owner's replies carries less in one message. Over UCX, that limit is the pair's `eager_max`, and the chunk is the limit less the reply header. The owner refuses an acquire when the limit leaves less than 160 bytes after the header, the most that a chunked answer needs. An owner on velo 0.22 or older always picks 512 KiB ([the limitation](../appendix/limitations.md#a-read-over-ucx-waits-forever-for-a-chunk-larger-than-eager_max)).
+The owner picks `chunk_size` for each transfer. It is 512 KiB (`DEFAULT_CHUNK_SIZE`), or less when the transport that carries the owner's replies carries less in one message. Over UCX, that limit is the pair's `eager_max`, and the chunk is the limit less the reply header and 1 KiB for trace headers. A smaller limit gives trace headers at most half of the room. The owner refuses an acquire when the limit leaves less than 160 bytes after the header, the most that a chunked answer needs. An owner on velo 0.22 or older always picks 512 KiB ([the limitation](../appendix/limitations.md#a-read-over-ucx-waits-forever-for-a-chunk-larger-than-eager_max)).
 
 ## When the owner answers RDMA
 
@@ -116,10 +116,11 @@ One more fact can stop the offer: a GET to the owner was refused because UCX has
 
 ## Fallback is a routing decision
 
-After the owner sends a descriptor, four failures can occur on the consumer. They map to three reason labels:
+After the owner sends a descriptor, five failures can occur on the consumer. They map to four reason labels:
 
 | Failure | Reason label |
 |---|---|
+| The RDMA path is off on this consumer, but the owner sent a descriptor. | `kill_switch` |
 | The descriptor does not decode, or it names a backend this consumer does not have. | `decode_error` |
 | The consumer cannot get a registered destination buffer. | `pool_exhausted` |
 | The GET fails, or UCX refuses it because no native GET reaches the owner. | `get_failed` |
@@ -168,7 +169,7 @@ The receiver fetches the payload with its own calls to the sender (`_rv_acquire`
 The fetch now ends at the first of two bounds:
 
 - **The caller's.** A sync or unary call with `.timeout` sends what is left of it with the handle, in the `_rv_budget_ms` header, rounded up from nanoseconds to whole milliseconds. The receiver starts the bound when it takes the message off its queue, so it does not end before the caller's own timer. How much later it ends depends on transit, queueing and scheduling, which nothing bounds. When it runs out, the receiver drops the fetch and sends no reply: the caller has its `RequestTimeout` already, and a reply that raced the caller's timer would replace that with a different error.
-- **The receiver's.** `VeloBuilder::staged_fetch_timeout` bounds every fetch on this instance. It covers what carries no bound: fire-and-forget sends, calls without a timeout, and senders from before the header. When it runs out, a sync or unary caller gets an error reply that says the fetch did not finish in time. It does not apply to the items of a stream. A stream item over the threshold is a fire-and-forget batch, so a dropped fetch lost the item with no word to the stream. Its consumer got `SenderDropped` from the stream watchdog about 15 s later, while the producer was still attached.
+- **The receiver's.** `VeloBuilder::staged_fetch_timeout` bounds every fetch on this instance. It covers what carries no bound: fire-and-forget sends, calls without a timeout, and senders from before the header. When it runs out, a sync or unary caller gets an error reply that says the fetch did not finish in time. It does not apply to the items of a stream. Giving up a stream item would end a stream whose producer is still attached. The stream watchdog ends a stream whose producer has gone.
 
 The bound is a duration and not an instant, because the two nodes do not share a clock. It is its own header because a receiver from before it reads the `_rv` value as a bare number. Such a receiver ignores the new header.
 
@@ -400,7 +401,7 @@ See [Shutdown and drain](shutdown.md) for the messenger half.
 | `retain_arena_bytes` | `RdmaPoolConfig` | 64 MiB | Warm floor that reclamation keeps. |
 | `shutdown_timeout` | `RdmaConfig` | 30 s | Sweep bound under `WaitForever`. |
 | `drop_dereg_timeout` | `RdmaConfig` | 30 s | Bound on a dropped guard's background deregistration. |
-| `eager_max` | `UcxTransportBuilder` | 1 MiB | Largest UCX Active Message. A chunk over UCX is at most this, less the reply header. Not related to the RDMA path. |
+| `eager_max` | `UcxTransportBuilder` | 1 MiB | Largest UCX Active Message. A chunk over UCX is at most this, less the reply header and 1 KiB for trace headers. Not related to the RDMA path. |
 | `ep_idle_timeout` | `UcxTransportBuilder` | `None` | Endpoint idle reaper. Floor 500 ms. |
 | `eager_endpoints` | `UcxTransportBuilder` | `false` | Wire up endpoints at `register()`. |
 
@@ -428,7 +429,7 @@ The switch acts on both roles. An owner with it on never answers `Rdma` and stag
 Both sides record into `path_total`, at different points:
 
 - The owner records at staging time, when `register_data_pinned` falls back (`kill_switch`, `budget`, `pool_exhausted`). It also records at each acquire (`no_offer`, `not_configured`, `kill_switch`, `not_pinned`, `below_min`, `draining`, `ok`).
-- The consumer records when it builds its offer (`not_configured`, `kill_switch`, `no_offer`, `no_native_get`), after a failure (`decode_error`, `pool_exhausted`, `get_failed`), and when a GET completes (`ok`).
+- The consumer records when it builds its offer (`not_configured`, `kill_switch`, `no_offer`, `no_native_get`), after a failure (`kill_switch`, `decode_error`, `pool_exhausted`, `get_failed`), and when a GET completes (`ok`).
 
 The series counts decisions, not transfers. With the owner's kill switch on, one slot adds `kill_switch` once at staging and again at each acquire. A fallback acquire carries no offer, so the owner also counts `no_offer` for a consumer whose GET failed. The owner counts `ok` when it sends a descriptor, before the GET runs. The consumer's `ok` is the proof that a GET completed.
 

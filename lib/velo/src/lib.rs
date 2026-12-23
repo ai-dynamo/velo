@@ -516,9 +516,9 @@ impl VeloBuilder {
     /// the handler does not run, and a sync or unary caller gets an error
     /// reply.
     ///
-    /// It does not apply to the items of a stream. Dropping one would lose it
-    /// with no word to the stream, whose consumer would see its sender as
-    /// gone; the stream's own watchdog decides that.
+    /// It does not apply to the items of a stream. Giving one up would end a
+    /// stream whose sender is still there; the stream's own watchdog decides
+    /// when a sender is gone.
     ///
     /// Unset by default: the fetch then has only the sender's bound, if any.
     pub fn staged_fetch_timeout(mut self, timeout: std::time::Duration) -> Self {
@@ -1129,8 +1129,9 @@ impl Velo {
     ///
     /// Fans out to every messenger transport and to the streaming transport,
     /// so each can extract its own entry from the peer's [`WorkerAddress`]
-    /// and cache the resolved endpoint. Fails only if no messenger transport
-    /// accepts the peer. A streaming endpoint this node cannot use is logged
+    /// and cache the resolved endpoint. Fails if the peer does not pass
+    /// [`check_peer_wire`](Self::check_peer_wire), or if no messenger transport
+    /// accepts it. A streaming endpoint this node cannot use is logged
     /// as a warning; the peer can still be messaged, and an attach to it
     /// fails as one to a peer never registered.
     ///
@@ -1145,7 +1146,8 @@ impl Velo {
     /// Registers nothing, but counts a refusal in `velo_wire_refusals_total`.
     ///
     /// [`register_peer`](Self::register_peer) makes the same check. Call this
-    /// first when a refusal must come before a write of your own.
+    /// first when a refusal must come before a write of your own. An address
+    /// that does not decode passes here, and `register_peer` refuses it.
     ///
     /// # Errors
     ///

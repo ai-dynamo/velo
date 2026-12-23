@@ -57,7 +57,7 @@ pub(crate) struct Marker {
     pub wire: u32,
     /// The oldest wire the node talks to.
     pub oldest: u32,
-    /// The node's crate version, for logs. Not used in any decision.
+    /// The node's crate version. Not used in any decision.
     #[serde(default)]
     pub release: String,
     /// Features that depend on the node's configuration. None yet.
@@ -81,10 +81,20 @@ impl Marker {
         crate::wire::encode_msgpack(self).expect("a marker of plain fields always encodes")
     }
 
-    /// Read a peer's marker. Keys this release does not know are ignored.
+    /// Read a whole marker. A peer's is read as a [`Window`] instead.
+    #[cfg(test)]
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, rmp_serde::decode::Error> {
         rmp_serde::from_slice(bytes)
     }
+}
+
+/// The part of a peer's marker that this release reads. It leaves out the rest,
+/// so a later release that changes the type of `release` or `caps` is still
+/// admitted.
+#[derive(Deserialize)]
+struct Window {
+    wire: u32,
+    oldest: u32,
 }
 
 /// What this node knows of a peer's wire.
@@ -114,10 +124,10 @@ impl PeerWire {
     pub(crate) fn of(address: &WorkerAddress) -> Result<Self, rmp_serde::decode::Error> {
         match address.get_entry(MARKER_KEY) {
             Ok(Some(bytes)) => {
-                let marker = Marker::decode(&bytes)?;
+                let Window { wire, oldest } = rmp_serde::from_slice(&bytes)?;
                 Ok(Self {
-                    wire: marker.wire,
-                    oldest: marker.oldest,
+                    wire,
+                    oldest,
                     marked: true,
                 })
             }
@@ -335,6 +345,30 @@ mod tests {
         let marker = Marker::decode(&bytes).unwrap();
         assert_eq!((marker.wire, marker.oldest), (25, 24));
         assert_eq!(marker.caps, ["velo.mux/3"]);
+    }
+
+    /// A 0.23 node in the field cannot be changed, so the entries it does not
+    /// use must never decide whether it admits a peer. A later release can
+    /// give `caps` or `release` another type, and its window still decides.
+    #[test]
+    fn a_later_type_for_release_or_caps_does_not_refuse_the_peer() {
+        #[derive(Serialize)]
+        struct Later {
+            wire: u32,
+            oldest: u32,
+            release: Option<String>,
+            caps: std::collections::BTreeMap<&'static str, u32>,
+        }
+        let bytes = rmp_serde::to_vec_named(&Later {
+            wire: 24,
+            oldest: 23,
+            release: None,
+            caps: [("velo.mux", 3)].into(),
+        })
+        .unwrap();
+        let peer = PeerWire::of(&address(&[("tcp", b"endpoint"), (MARKER_KEY, &bytes)])).unwrap();
+        assert_eq!((peer.wire, peer.oldest), (24, 23));
+        assert!(peer.is_compatible());
     }
 
     /// A marker without `release` or `caps` still decodes. Without `wire` or

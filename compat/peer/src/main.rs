@@ -10,7 +10,7 @@
 mod scenario;
 
 use anyhow::{Result, bail};
-use scenario::{Lane, run_frontend, run_worker};
+use scenario::{Lane, run_frontend, run_worker, stop};
 use tokio::io::{stdin, stdout};
 
 #[tokio::main(worker_threads = 2)]
@@ -32,10 +32,11 @@ async fn run() -> Result<()> {
         [role, "ucx"] => (role, Lane::Ucx),
         _ => bail!("usage: velo-compat-peer <frontend|worker> <tcp|ucx>"),
     };
-    match role {
+    let (node, _registry) = match role {
         "frontend" => run_frontend(lane, stdin(), stdout()).await?,
         "worker" => run_worker(lane, stdin(), stdout()).await?,
         _ => bail!("no such role: {role}"),
     };
+    stop(node).await;
     Ok(())
 }

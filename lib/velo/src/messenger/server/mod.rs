@@ -302,9 +302,9 @@ async fn create_message_handler(
                 if let Some(staging) = staging {
                     if let Some(resolver) = large_payload_resolver.get() {
                         // The receiver's own bound skips a stream batch.
-                        // Dropping one loses its records with no word to the
-                        // mux, and the stream watchdog already ends a stream
-                        // whose sender has gone.
+                        // Giving one up would end a stream whose sender is
+                        // still there, and the stream watchdog already ends
+                        // one whose sender has gone.
                         let own = resolver.fetch_timeout().filter(|_| {
                             !crate::streaming::messenger_mux::is_batch_handler(
                                 &message.metadata.handler_name,

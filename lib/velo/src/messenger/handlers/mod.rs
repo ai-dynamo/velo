@@ -1017,11 +1017,14 @@ pub(crate) async fn send_reply(
             Ok(outcome) => return await_admission(outcome).await,
             Err(error) => error,
         };
-    if let Some(too_large) = error.downcast_ref::<ReplyTooLarge>()
-        && let Err(second) =
+    if let Some(too_large) = error.downcast_ref::<ReplyTooLarge>() {
+        // The handler adapters log a failed reply at DEBUG only.
+        error!(%worker, "Reply not sent: {too_large}");
+        if let Err(second) =
             send_too_large_reply(backend, response_id, message_type, too_large, on_error()).await
-    {
-        error!("Failed to tell the caller that its reply was not sent: {second}");
+        {
+            error!("Failed to tell the caller that its reply was not sent: {second}");
+        }
     }
     Err(error)
 }

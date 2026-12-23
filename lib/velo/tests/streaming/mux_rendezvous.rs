@@ -277,8 +277,9 @@ async fn staged_items_over_the_byte_budget_behind_a_stalled_item_end_the_stream(
 async fn an_overflow_with_the_terminal_in_the_hold_ends_the_stream() {
     /// One staged item over the stream's byte budget.
     const OVER_BUDGET: usize = 2 * 1024 * 1024;
-    /// The watchdog ends a silent stream after three missed heartbeats.
-    const HEARTBEAT: Duration = Duration::from_millis(200);
+    /// The watchdog ends a silent stream after three missed heartbeats, long
+    /// after this test has failed. So only the close can end the stream here.
+    const HEARTBEAT: Duration = Duration::from_secs(60);
     let consumer = node(Velo::builder()).await;
     let producer = node(Velo::builder()).await;
     introduce(&producer, &consumer).await;
@@ -322,12 +323,47 @@ async fn an_overflow_with_the_terminal_in_the_hold_ends_the_stream() {
     .expect("the second item overflowed the hold");
     first.gate.add_permits(1);
 
-    let read = tokio::time::timeout(15 * HEARTBEAT, next(&mut anchor))
+    let read = next(&mut anchor)
         .await
-        .expect("the stream ended")
         .map(|item| item.map(|bytes| bytes.len()));
     assert!(
         matches!(&read, Err(error) if error.contains("SenderDropped")),
+        "{read:?}"
+    );
+}
+
+/// A staged item whose fetch fails ends its stream at once, with the reason.
+/// The heartbeat is too long for the watchdog to end it first. A consumer that
+/// heard of the failure only from the watchdog waited about 15 s for it, and
+/// got `SenderDropped` for a producer that was still there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_item_whose_fetch_fails_ends_the_stream_with_the_reason() {
+    let consumer = node(Velo::builder()).await;
+    let producer = node(Velo::builder()).await;
+    introduce(&producer, &consumer).await;
+    let stall = Stall::new();
+    stall_fetches(&producer.velo, &stall);
+    // The producer answers each fetch with an error.
+    stall.gate.close();
+
+    let mut anchor = consumer
+        .velo
+        .create_anchor_with_config::<Vec<u8>>(AnchorConfig {
+            heartbeat_interval: Some(Duration::from_secs(60)),
+            ..Default::default()
+        });
+    let tx = producer
+        .velo
+        .attach_anchor::<Vec<u8>>(transfer(anchor.handle()))
+        .await
+        .expect("attach");
+    tx.send(vec![0; STAGED]).await.expect("send the item");
+
+    let read = next(&mut anchor)
+        .await
+        .map(|item| item.map(|bytes| bytes.len()));
+    assert!(
+        matches!(&read, Err(error) if error.contains("TransportError") && error.contains("semaphore closed")),
         "{read:?}"
     );
 }

@@ -2089,10 +2089,9 @@ impl Node {
 /// A chunked read over UCX completes when the pair's `eager_max` is below the
 /// default chunk.
 ///
-/// UCX refuses a send over the pair's `eager_max`, and the owner only logs a
-/// reply that its transport refused. A reader whose owner answers a pull with
-/// a chunk that does not fit therefore waits for that reply forever. The owner
-/// sizes each chunk to fit one reply instead. The consumer has the RDMA path
+/// UCX refuses a send over the pair's `eager_max`. A pull answered with a
+/// chunk that does not fit fails the read, or, with an owner on velo 0.22,
+/// leaves the reader waiting forever. The owner sizes each chunk to fit one reply instead. The consumer has the RDMA path
 /// off, so the heap-staged slot and the pinned slot are both read by pulls.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chunked_read_fits_a_small_eager_limit() {
@@ -2103,7 +2102,19 @@ async fn a_chunked_read_fits_a_small_eager_limit() {
     let len = 1024 * 1024;
 
     let heap = pair.owner.velo.register_data(Bytes::from(pattern(len)));
-    let pinned = pair.owner.velo.register_data_pinned(&pattern(len)).await;
+    // `register_data_pinned` stages in plain memory on this line.
+    let region = pair
+        .owner
+        .velo
+        .register_owned(pattern(len).into_boxed_slice())
+        .await
+        .map_err(|e| e.cause)
+        .expect("register the memory");
+    let pinned = pair
+        .owner
+        .velo
+        .register_data_in_region(&region, 0..len as u64)
+        .expect("stage the region");
     for handle in [heap, pinned] {
         let (data, lease) = tokio::time::timeout(T, pair.consumer.velo.get(handle))
             .await

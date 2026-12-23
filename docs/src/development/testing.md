@@ -78,7 +78,7 @@ VELO_COMPAT_PEER=$PWD/compat/peer/target/debug/velo-compat-peer \
 
 The cases are the `_hello` round trip, a stream opened by ticket and by attach, inline and staged items, credit, 16 streams at once across the TCP lanes, a stream that stays idle past the heartbeat deadline, a soft error, a stop, a cancel, a finalize, a detach, and a dropped sender. Three more cases send what a later release could send: extra ticket fields, an attach that also offers a newer streaming key, and a ticket with only a newer key. Each run also checks that the transport under test carried every frame.
 
-The test does not cover events, work queues, NATS, gRPC, QUIC, ZMQ, or RDMA.
+The test does not cover MPSC streams, the TCP and gRPC stream transports, events, work queues, discovery, UDS, NATS, gRPC, QUIC, ZMQ, or RDMA.
 
 `compat/peer/Cargo.toml` pins the released velo. When a release drops support for that version, change the pin to the oldest version that the release supports, and change `PEER_WIRE` in the test.
 
