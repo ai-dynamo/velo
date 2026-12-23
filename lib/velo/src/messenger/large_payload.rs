@@ -22,13 +22,14 @@
 //! receiver's response slot and the request's drain guard until it answers
 //! again, or until the receiver tears down.
 //!
-//! **The two staging headers belong to the send that staged.** The sender
-//! writes both ([`write_staging`]), and the receiver takes both out of the
-//! message before its handler runs ([`take_staging`]). A handler therefore
-//! never sees them, and cannot pass them on in a send of its own: a forwarded
-//! handle would make the next receiver fetch a payload that is not its
-//! message's, and a forwarded budget would make it give up at another call's
-//! deadline.
+//! **The staging headers belong to the send that staged.** The sender writes
+//! its handle and budget ([`write_staging`]), and the receiver takes them out
+//! of the message before its handler runs ([`take_staging`]). A handler
+//! therefore never sees them, and cannot pass them on in a send of its own: a
+//! forwarded handle would make the next receiver fetch a payload that is not
+//! its message's, and a forwarded budget would make it give up at another
+//! call's deadline. The receiver also drops any other header that starts with
+//! [`RV_HEADER_PREFIX`], because a later velo can add one.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -125,6 +126,10 @@ pub(crate) type RefusalHook = std::sync::Arc<dyn Fn(&RefusedPayload<'_>) + Send 
 /// that does not set it) uses only its own bound.
 pub const RV_BUDGET_HEADER_KEY: &str = "_rv_budget_ms";
 
+/// The start of every staging header but [`RV_HEADER_KEY`] itself. It is
+/// velo's: [`take_staging`] drops the ones this release does not know.
+const RV_HEADER_PREFIX: &str = "_rv_";
+
 /// The budget to send for a call that gives up `left` from now: whole
 /// milliseconds, rounded up from nanoseconds, so the receiver's bound cannot
 /// end before the caller's. Saturates at `u64::MAX` milliseconds, the most a
@@ -171,10 +176,15 @@ pub(crate) struct Staging {
 /// headers are left empty gets `None`, as an eager message without headers
 /// has. One map lookup for a message that was not staged, as a read of the
 /// handle would cost.
+///
+/// A staged message also loses each `_rv_` header this release does not know,
+/// so a handler here cannot pass a later velo's header on with another
+/// payload.
 pub(crate) fn take_staging(headers: &mut Option<HashMap<String, String>>) -> Option<Staging> {
     let map = headers.as_mut()?;
     let handle = map.remove(RV_HEADER_KEY)?;
     let budget = map.remove(RV_BUDGET_HEADER_KEY);
+    map.retain(|key, _| !key.starts_with(RV_HEADER_PREFIX));
     if map.is_empty() {
         *headers = None;
     }
@@ -283,11 +293,11 @@ mod tests {
             .collect()
     }
 
-    /// The receiver takes both staging headers out, leaves the caller's own,
-    /// and leaves a message without a handle as it is: a budget alone means
-    /// nothing and is an ordinary header.
+    /// The receiver takes every staging header out, also one it does not know,
+    /// leaves the caller's own, and leaves a message without a handle as it
+    /// is: a budget alone means nothing and is an ordinary header.
     #[test]
-    fn take_staging_takes_both_staging_headers_and_nothing_else() {
+    fn take_staging_takes_every_staging_header_and_nothing_else() {
         let mut none = None;
         assert_eq!(take_staging(&mut none), None);
 
@@ -299,6 +309,8 @@ mod tests {
         let mut headers = Some(map(&[
             (RV_HEADER_KEY, "42"),
             (RV_BUDGET_HEADER_KEY, "7"),
+            ("_rv_future", "1"),
+            ("_rvx", "x"),
             ("trace", "t"),
         ]));
         assert_eq!(
@@ -308,7 +320,7 @@ mod tests {
                 budget: Some("7".into()),
             })
         );
-        assert_eq!(headers, Some(map(&[("trace", "t")])));
+        assert_eq!(headers, Some(map(&[("_rvx", "x"), ("trace", "t")])));
 
         let mut headers = Some(map(&[(RV_HEADER_KEY, "42")]));
         assert_eq!(
