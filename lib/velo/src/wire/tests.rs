@@ -24,6 +24,7 @@ use crate::messenger::events::messages::{
 use crate::messenger::server::system_handlers::{HandlersResponse, HelloRequest};
 #[cfg(feature = "queue-messenger")]
 use crate::queue::backends::messenger::{QueueRpcRequest, QueueRpcResponse};
+use crate::rendezvous::DataHandle;
 use crate::rendezvous::protocol::{
     AcquireResponse, DataMetadata, RdmaOffer, RvAcquireRequest, RvDetachRequest, RvError,
     RvHandleWire, RvLeaseRenewRequest, RvMetadataRequest, RvPullRequest, RvRefRequest,
@@ -392,9 +393,9 @@ fn every_msgpack_wire_struct_is_a_named_map_and_ignores_unknown_keys() {
     }
 }
 
-/// The stream handles and a lane-0 ticket decode from the bytes velo 0.22.1
-/// writes, in every encoding an application may carry them in, and this
-/// release writes the same bytes.
+/// The stream handles, a data handle and a lane-0 ticket decode from the bytes
+/// velo 0.22.1 writes, in every encoding an application may carry them in, and
+/// this release writes the same bytes.
 #[test]
 fn handles_and_a_lane_zero_ticket_keep_the_bytes_of_velo_0_22_1() {
     fn check<T>(name: &str, value: &T, rmp: &[u8], named: &[u8], json: &[u8])
@@ -427,6 +428,14 @@ fn handles_and_a_lane_zero_ticket_keep_the_bytes_of_velo_0_22_1() {
     check(
         "StreamAnchorHandle",
         &StreamAnchorHandle::pack(WorkerId::from_u64(9), 42),
+        v0_22_1::HANDLE_RMP,
+        v0_22_1::HANDLE_NAMED,
+        v0_22_1::HANDLE_JSON,
+    );
+    // The same two fields as a stream handle, so the same bytes.
+    check(
+        "DataHandle",
+        &DataHandle::pack(WorkerId::from_u64(9), 42),
         v0_22_1::HANDLE_RMP,
         v0_22_1::HANDLE_NAMED,
         v0_22_1::HANDLE_JSON,
