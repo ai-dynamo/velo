@@ -319,6 +319,8 @@ not for a fixed time or a quiet spell, so a passing run stays short.
   stall gives quinn an RTT sample that includes the stall, and the close's
   draining period then outlasts 2 s.
 - A rendezvous lease of 2 s left 1 s for a renewal, and the owner reaped it.
+- A hub evicted a healthy peer after three 100 ms probes went unanswered. The
+  test checks the store's TTL, which had not run out.
 - The TCP stream pump test took over 30 s to encode its frames, and the
   socket's `TCP_USER_TIMEOUT` aborted the connection to a peer that never
   reads.
