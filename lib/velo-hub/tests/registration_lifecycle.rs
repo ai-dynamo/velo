@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::*;
+use velo_hub::protocol::ErrorCode;
 use velo_hub::store::testing::{FaultStore, PutFault};
 use velo_hub::store::{HubStore, RegistrationRecord};
 use velo_hub::velo::{PeerDiscovery, PeerInfo, WorkerAddress};
@@ -44,6 +45,54 @@ async fn registry_write_failure_restores_prior_registration_credential() {
         unregister_status(&hub, peer.instance_id(), Some(&credential)).await,
         204
     );
+}
+
+/// `peer` with `marker` as the `velo.wire` entry of its address.
+fn with_wire_marker(peer: &PeerInfo, marker: Vec<u8>) -> PeerInfo {
+    let mut entries: HashMap<String, Vec<u8>> =
+        rmp_serde::from_slice(peer.worker_address().as_bytes()).unwrap();
+    entries.insert("velo.wire".to_string(), marker);
+    let address = WorkerAddress::from_encoded(rmp_serde::to_vec(&entries).unwrap());
+    PeerInfo::new(peer.instance_id(), address)
+}
+
+/// A replacement that the hub's velo refuses for its wire is refused before
+/// the store write. The store write replaces the prior registration, so a
+/// refusal after it would drop a node that still works, and answer
+/// `register_again` to every retry.
+#[tokio::test]
+async fn a_refused_wire_marker_leaves_the_prior_registration() {
+    #[derive(serde::Serialize)]
+    struct Marker {
+        wire: u32,
+        oldest: u32,
+    }
+    let too_new = rmp_serde::to_vec_named(&Marker {
+        wire: 1000,
+        oldest: 999,
+    });
+    for (what, marker) in [
+        ("incompatible", too_new.unwrap()),
+        ("malformed", vec![0xc1]),
+    ] {
+        let store = Arc::new(FaultStore::default());
+        let hub = start_custom(&store, true).await;
+        let node = new_velo().await;
+        let peer = node.peer_info();
+        let credential = register_plain(&hub, &peer, None).await.credential;
+
+        let replacement = with_wire_marker(&peer, marker);
+        let refused = post_register(&hub, &request(&replacement), Some(&credential)).await;
+        assert_eq!(refused.status(), 400, "{what}");
+        assert_eq!(error_code(refused).await, ErrorCode::BadRequest, "{what}");
+
+        assert!(store.contains(peer.instance_id()), "{what}");
+        assert_eq!(
+            unregister_status(&hub, peer.instance_id(), Some(&credential)).await,
+            204,
+            "{what}: the prior credential still owns the registration"
+        );
+    }
 }
 
 #[tokio::test]

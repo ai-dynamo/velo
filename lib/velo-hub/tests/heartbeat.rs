@@ -178,6 +178,9 @@ async fn a_hung_store_touch_does_not_stop_the_heartbeat_or_hang_shutdown() {
     ));
     let mut config = config();
     config.server.heartbeat_interval = Duration::from_millis(100);
+    // Only the TTL can evict the peer here. At the default, three late
+    // answers on a stalled CI runner evict it first.
+    config.server.heartbeat_max_failures = 1000;
     config.server.step_timeout = Duration::from_millis(200);
     config.server.shutdown_timeout = Duration::from_millis(500);
     let hub = Hub::builder(config)

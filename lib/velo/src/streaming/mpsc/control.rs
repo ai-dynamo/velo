@@ -115,8 +115,8 @@ pub struct MpscAnchorCancelRequest {
 /// close with no explicit terminal) it injects a `Dropped` sentinel for
 /// **this sender only** — not for the whole anchor — and removes the sender
 /// slot from the MPSC entry. Explicit in-band terminal sentinels
-/// (`Detached`, `Dropped`, `Finalized`) are treated as authoritative and are
-/// forwarded exactly once.
+/// (`Detached`, `Dropped`, `Finalized`, `TransportError`) are treated as
+/// authoritative and are forwarded exactly once.
 ///
 /// Heartbeat loss is watched with one timer per sender: armed once before the
 /// loop, pushed forward from the receive arm only once it is inside half a
@@ -168,9 +168,8 @@ pub(crate) async fn mpsc_reader_pump(
             received = transport_rx.recv_async() => {
                 match received {
                     Ok(bytes) => {
-                        let explicit_terminal = bytes == *crate::streaming::sender::cached_detached()
-                            || bytes == *crate::streaming::sender::cached_dropped()
-                            || bytes == *crate::streaming::sender::cached_finalized();
+                        let explicit_terminal =
+                            crate::streaming::sender::is_terminal_sentinel(&bytes);
                         // Raced against the cancel: over the mux a consumer
                         // that stopped reading leaves this forward blocked on
                         // a full anchor channel, and its cancel must still end
@@ -672,6 +671,39 @@ mod tests {
         );
 
         drop(transport_tx);
+    }
+
+    /// A `TransportError` ends its sender, so the pump must not add a `Dropped`
+    /// behind it. The mux ends a stream this way when it cannot fetch a staged
+    /// item, and closes the channel next. A consumer that counts sender exits
+    /// would count that sender twice.
+    #[tokio::test]
+    async fn a_transport_error_is_the_senders_only_exit() {
+        let (transport_tx, transport_rx) = flume::bounded::<Vec<u8>>(4);
+        let (frame_tx, frame_rx) = flume::bounded::<(u64, Vec<u8>)>(4);
+        let error = rmp_serde::to_vec(&crate::streaming::frame::StreamFrame::<()>::TransportError(
+            "the fetch failed".into(),
+        ))
+        .unwrap();
+        transport_tx.send(error.clone()).unwrap();
+        drop(transport_tx);
+
+        mpsc_reader_pump(
+            7,
+            transport_rx,
+            frame_tx,
+            CancellationToken::new(),
+            Arc::new(DashMap::new()),
+            PumpContext {
+                local_id: 1,
+                heartbeat_deadline: Duration::from_secs(3600),
+                drain: None,
+                release: None,
+            },
+        )
+        .await;
+
+        assert_eq!(frame_rx.drain().collect::<Vec<_>>(), [(7, error)]);
     }
 
     /// The MPSC half of `streaming::control`'s

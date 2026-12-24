@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 //! # Velo
 //!
 //! Active messaging runtime for Velo distributed systems. Wraps [`Messenger`]
@@ -25,8 +27,12 @@ pub mod observability;
 #[cfg(feature = "services")]
 pub mod queue;
 pub mod rendezvous;
+// Streaming keeps the writers of velo 0.22.1 in this release, so the stream code
+// does not change. See "Wire compatibility rules" in docs/src/concepts/transports.md.
+#[allow(clippy::disallowed_methods)]
 pub mod streaming;
 pub mod transports;
+pub(crate) mod wire;
 
 #[cfg(feature = "simulation")]
 pub mod simulation;
@@ -37,6 +43,8 @@ mod learned_peer_tests;
 pub(crate) mod test_alloc;
 #[cfg(test)]
 mod velo_methods_tests;
+#[cfg(test)]
+mod wire_compat_tests;
 
 // ── Convenience re-exports for the most-used public types ──────────────────
 
@@ -384,6 +392,9 @@ impl VeloBuilder {
 
     /// Tune the RDMA registration layer: arena sizing, the registered-bytes
     /// budget, and the shutdown budgets. Ignored without a UCX transport.
+    ///
+    /// On the 0.23 line `build` forces `rendezvous.enabled` off, whatever this
+    /// config says. See [`RdmaRendezvousConfig::enabled`](crate::RdmaRendezvousConfig::enabled).
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub fn rdma_config(mut self, config: crate::rendezvous::rdma::RdmaConfig) -> Self {
         self.rdma_config = Some(config);
@@ -505,9 +516,9 @@ impl VeloBuilder {
     /// the handler does not run, and a sync or unary caller gets an error
     /// reply.
     ///
-    /// It does not apply to the items of a stream. Dropping one would lose it
-    /// with no word to the stream, whose consumer would see its sender as
-    /// gone; the stream's own watchdog decides that.
+    /// It does not apply to the items of a stream. Giving one up would end a
+    /// stream whose sender is still there; the stream's own watchdog decides
+    /// when a sender is gone.
     ///
     /// Unset by default: the fetch then has only the sender's bound, if any.
     pub fn staged_fetch_timeout(mut self, timeout: std::time::Duration) -> Self {
@@ -676,18 +687,22 @@ impl VeloBuilder {
         let rdma = match self.ucx_transport.as_ref() {
             Some(transport) => {
                 let mut config = self.rdma_config.clone().unwrap_or_default();
-                // The kill switch (D6), read once at build. An environment
-                // variable rather than only a config field so a rollback is a
-                // restart rather than a rebuild, and applied here rather than
-                // at each decision point so one process cannot answer half its
-                // acquires one way and half the other.
-                if rdma_rendezvous_disabled_by_env() {
-                    tracing::info!(
-                        "VELO_RDMA_RENDEZVOUS_DISABLE is set: the rendezvous RDMA path is off. \
-                         Staged data is still readable — every slot answers the chunked path."
-                    );
-                    config.rendezvous.enabled = false;
+                // Rendezvous RDMA is off on the 0.23 line, with no way to turn
+                // it on: a GET that outlives its lease can return another
+                // slot's bytes as `Ok`. Off, this node never offers RDMA as a
+                // reader and never grants it as an owner, so every read it
+                // takes part in moves by chunks. WARN only for a caller that
+                // asked for RDMA, so a default UCX node does not warn at each
+                // start.
+                const RDMA_OFF: &str = "rendezvous RDMA is off in velo 0.23: an RDMA read \
+                    that outlives its lease can return another payload's bytes. Reads move \
+                    by chunks over the messenger. RDMA reads return in velo 0.24.";
+                if self.rdma_config.is_some() && config.rendezvous.enabled {
+                    tracing::warn!("{RDMA_OFF}");
+                } else {
+                    tracing::info!("{RDMA_OFF}");
                 }
+                config.rendezvous.enabled = false;
                 let rendezvous_config = config.rendezvous.clone();
                 let registry = Arc::new(crate::rendezvous::rdma::RdmaRegistry::new(
                     crate::rendezvous::rdma::UcxBackend::new(transport.rdma_endpoint()),
@@ -734,17 +749,6 @@ impl Default for VeloBuilder {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Whether `VELO_RDMA_RENDEZVOUS_DISABLE` asks for the rendezvous RDMA path to
-/// be switched off (D6). Parsed by [`kill_switch_set`].
-#[cfg(all(target_os = "linux", feature = "ucx"))]
-fn rdma_rendezvous_disabled_by_env() -> bool {
-    kill_switch_set(
-        std::env::var("VELO_RDMA_RENDEZVOUS_DISABLE")
-            .ok()
-            .as_deref(),
-    )
 }
 
 fn resolve_mux_config(
@@ -1125,8 +1129,9 @@ impl Velo {
     ///
     /// Fans out to every messenger transport and to the streaming transport,
     /// so each can extract its own entry from the peer's [`WorkerAddress`]
-    /// and cache the resolved endpoint. Fails only if no messenger transport
-    /// accepts the peer. A streaming endpoint this node cannot use is logged
+    /// and cache the resolved endpoint. Fails if the peer does not pass
+    /// [`check_peer_wire`](Self::check_peer_wire), or if no messenger transport
+    /// accepts it. A streaming endpoint this node cannot use is logged
     /// as a warning; the peer can still be messaged, and an attach to it
     /// fails as one to a peer never registered.
     ///
@@ -1135,6 +1140,23 @@ impl Velo {
     /// messenger's own `register_peer`.
     pub fn register_peer(&self, peer_info: PeerInfo) -> Result<()> {
         self.inner.messenger.register_peer_inner(peer_info)
+    }
+
+    /// Check that this node can talk to `peer`, by the velo wire in its address.
+    /// Registers nothing, but counts a refusal in `velo_wire_refusals_total`.
+    ///
+    /// [`register_peer`](Self::register_peer) makes the same check. Call this
+    /// first when a refusal must come before a write of your own. An address
+    /// that does not decode passes here, and `register_peer` refuses it.
+    ///
+    /// # Errors
+    ///
+    /// - [`IncompatibleWire`](transports::VeloBackendError::IncompatibleWire) if
+    ///   the two nodes do not share a wire.
+    /// - [`InvalidWireMarker`](transports::VeloBackendError::InvalidWireMarker)
+    ///   if the marker does not decode.
+    pub fn check_peer_wire(&self, peer: &PeerInfo) -> Result<(), transports::VeloBackendError> {
+        self.inner.messenger.backend().check_wire(peer).map(drop)
     }
 
     /// Forget a peer that [`register_peer`](Self::register_peer) added.
@@ -1443,6 +1465,9 @@ impl Velo {
     /// switched-off kill switch and an instance with no UCX transport all stage
     /// the data in plain memory instead. See
     /// [`RendezvousManager::register_data_pinned`] for the full contract.
+    ///
+    /// On the 0.23 line rendezvous RDMA is off, so this always stages in plain
+    /// memory.
     pub async fn register_data_pinned(&self, data: &[u8]) -> DataHandle {
         self.inner
             .rendezvous_manager
@@ -1484,6 +1509,9 @@ impl Velo {
     /// Returns `(buffer, lease_id)`. Dropping the buffer returns its space to
     /// the pool. See [`RendezvousManager::get_pinned`] for what the lease does
     /// and does not cover.
+    ///
+    /// On the 0.23 line rendezvous RDMA is off, so the data moves by chunks and
+    /// is copied into the buffer.
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     pub async fn get_pinned(&self, handle: DataHandle) -> Result<(PinnedBuf, u64)> {
         self.inner.rendezvous_manager.get_pinned(handle).await
@@ -1760,8 +1788,7 @@ mod tests {
     /// The asymmetry is deliberate and worth pinning down: a switch that fired
     /// on a typo would silently cost performance in production, while one that
     /// misses a misspelling shows up the moment anybody reads the feature's
-    /// signal: `velo_rendezvous_rdma_path_total` for RDMA, and
-    /// `StreamSender::negotiated_transport()` for the mux.
+    /// signal: `StreamSender::negotiated_transport()` for the mux.
     #[test]
     fn the_kill_switches_read_only_affirmatives() {
         for on in [

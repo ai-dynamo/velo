@@ -123,7 +123,7 @@ Each slot buffer holds `initial_credit + 1` records. The byte budgets, not the r
 
 `slot_byte_budget` sets how far a producer can run ahead of its consumer before its `send` waits. A larger cap absorbs longer bursts, and costs that much memory per slot on the producer's node. A smaller cap makes the producer wait sooner.
 
-If one peer carries many slots with large records, increase `peer_byte_budget`. It bounds only the receive side.
+If one peer carries many slots with large records, increase `peer_byte_budget`. It bounds only the receive side. Both budgets count a staged item that waits in the reorder hold at its full size, so a large one can end its stream ([the limitation](../appendix/limitations.md#items-that-overtake-a-staged-stream-item-can-end-the-stream)).
 
 Read [Stream saturation](../operations/saturation.md) before you change either budget.
 

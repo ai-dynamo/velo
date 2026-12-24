@@ -2,7 +2,9 @@
 
 Rendezvous moves a large payload by handle. One worker (the *owner*) stages the bytes and gets a compact `DataHandle`. The owner passes the handle to consumers by any means: a message field, an event, or a typed response. Each consumer then pulls the bytes from the owner. The consumer drives every transfer. The owner only answers.
 
-The bytes move on one of two paths. The **chunked path** works everywhere and pulls the payload in 512 KiB messages. The **RDMA path** lets the consumer's NIC read the owner's memory with one UCX `ucp_get_nbx` call. The owner decides the path for each transfer, and a caller writes the same code for both.
+The bytes move on one of two paths. The **chunked path** works everywhere and pulls the payload in messages of at most 512 KiB, each small enough for one reply. The **RDMA path** lets the consumer's NIC read the owner's memory with one UCX `ucp_get_nbx` call. The owner decides the path for each transfer, and a caller writes the same code for both.
+
+In velo 0.23 the RDMA path is off, and every transfer takes the chunked path. See [No rendezvous RDMA in velo 0.23](../appendix/limitations.md#no-rendezvous-rdma-in-velo-023).
 
 The RDMA path needs the `ucx` feature on Linux. See [Run rendezvous over RDMA](../guides/ucx-rdma.md) for the build and the runtime setup. See [RDMA performance](../operations/rdma-performance.md) for measured numbers, and [RDMA design](../development/rdma-design.md) for why the design has this shape.
 
@@ -77,6 +79,8 @@ sequenceDiagram
 
 Both answers end in the same `detach` or `release`. The owner checks the registration again at every acquire, so no cross-node invalidation protocol exists.
 
+The owner picks `chunk_size` for each transfer. It is 512 KiB (`DEFAULT_CHUNK_SIZE`), or less when the transport that carries the owner's replies carries less in one message. Over UCX, that limit is the pair's `eager_max`, and the chunk is the limit less the reply header and 1 KiB for trace headers. A smaller limit gives trace headers at most half of the room. The owner refuses an acquire when the limit leaves less than 160 bytes after the header, the most that a chunked answer needs. An owner on velo 0.22 or older always picks 512 KiB ([the limitation](../appendix/limitations.md#a-read-over-ucx-waits-forever-for-a-chunk-larger-than-eager_max)).
+
 ## When the owner answers RDMA
 
 The owner answers `AcquireResponse::Rdma` only if every check below passes. The checks run in this order. Each refusal increments `velo_rendezvous_rdma_path_total{path="chunked", reason=...}` on the owner.
@@ -106,16 +110,17 @@ The consumer builds its offer from three local facts. It asks the owner nothing.
 
 The GET uses this consumer's own UCX endpoint to the owner. So "UCX is registered for that peer" is the whole condition. UCX does not have to be the primary transport. The expected deployment is a TCP control plane with UCX beside it.
 
-The rule has a cold-start effect. A peer that is not registered yet translates to nothing. The first `get` to an unknown owner therefore offers nothing and pulls chunks. Later gets take the RDMA path.
+The rule has a cold-start effect. A peer that is not registered yet translates to nothing. The first `get` to an unknown owner therefore offers nothing and pulls chunks. Later gets can send an offer. The owner answers it with RDMA only when every check in [When the owner answers RDMA](#when-the-owner-answers-rdma) passes.
 
 One more fact can stop the offer: a GET to the owner was refused because UCX has no native GET to it, as over a TCP-only lane (`no_native_get`). See [No RDMA rendezvous over a TCP-only lane](../appendix/limitations.md#no-rdma-rendezvous-over-a-tcp-only-lane).
 
 ## Fallback is a routing decision
 
-After the owner sends a descriptor, four failures can occur on the consumer. They map to three reason labels:
+After the owner sends a descriptor, five failures can occur on the consumer. They map to four reason labels:
 
 | Failure | Reason label |
 |---|---|
+| The RDMA path is off on this consumer, but the owner sent a descriptor. | `kill_switch` |
 | The descriptor does not decode, or it names a backend this consumer does not have. | `decode_error` |
 | The consumer cannot get a registered destination buffer. | `pool_exhausted` |
 | The GET fails, or UCX refuses it because no native GET reaches the owner. | `get_failed` |
@@ -151,7 +156,7 @@ Chunked reads of an external slot never form a Rust reference into the region. A
 
 ### Transparent staging
 
-The messenger stages any payload above 256 KiB through rendezvous and replaces it in the frame with a handle. The receiver resolves the handle before the handler runs, so handler code never sees the difference.
+The messenger stages any request or message payload above 256 KiB through rendezvous and replaces it in the frame with a handle. The receiver resolves the handle before the handler runs, so handler code never sees the difference. A reply is never staged ([the limitation](../appendix/limitations.md#a-reply-larger-than-one-frame-is-not-sent)).
 
 The transparent stager runs inside the synchronous `send_message`. It uses only arenas that the pool has already mapped. It never maps a new arena, because mapping is an `ibv_reg_mr` whose cost is linear in size. A send must not stall on that.
 
@@ -164,7 +169,7 @@ The receiver fetches the payload with its own calls to the sender (`_rv_acquire`
 The fetch now ends at the first of two bounds:
 
 - **The caller's.** A sync or unary call with `.timeout` sends what is left of it with the handle, in the `_rv_budget_ms` header, rounded up from nanoseconds to whole milliseconds. The receiver starts the bound when it takes the message off its queue, so it does not end before the caller's own timer. How much later it ends depends on transit, queueing and scheduling, which nothing bounds. When it runs out, the receiver drops the fetch and sends no reply: the caller has its `RequestTimeout` already, and a reply that raced the caller's timer would replace that with a different error.
-- **The receiver's.** `VeloBuilder::staged_fetch_timeout` bounds every fetch on this instance. It covers what carries no bound: fire-and-forget sends, calls without a timeout, and senders from before the header. When it runs out, a sync or unary caller gets an error reply that says the fetch did not finish in time. It does not apply to the items of a stream. A stream item over the threshold is a fire-and-forget batch, so a dropped fetch lost the item with no word to the stream. Its consumer got `SenderDropped` from the stream watchdog about 15 s later, while the producer was still attached.
+- **The receiver's.** `VeloBuilder::staged_fetch_timeout` bounds every fetch on this instance. It covers what carries no bound: fire-and-forget sends, calls without a timeout, and senders from before the header. When it runs out, a sync or unary caller gets an error reply that says the fetch did not finish in time. It does not apply to the items of a stream. Giving up a stream item would end a stream whose producer is still attached. The stream watchdog ends a stream whose producer has gone.
 
 The bound is a duration and not an instant, because the two nodes do not share a clock. It is its own header because a receiver from before it reads the `_rv` value as a bare number. Such a receiver ignores the new header.
 
@@ -172,7 +177,9 @@ The bound is a duration and not an instant, because the two nodes do not share a
 
 The receiver takes `_rv` and `_rv_budget_ms` out of a staged message before its handler runs, so a handler never sees them. A handler that passes its headers on in a send of its own therefore passes neither. A forwarded handle made the next receiver fetch a payload that was not its message's. A forwarded budget made it give up at another call's deadline.
 
-A staged send writes both headers itself, after the tracing propagator, so the ones on the wire are its own. A budget without a handle means nothing to a receiver, so an eager send needs no such care. An encoder that owned the budget key was rejected: it compared every header key of every send with `_rv_budget_ms`, and it left a forwarded `_rv` in place.
+The prefix `_rv_` belongs to velo. The receiver also drops each `_rv_` header that it does not know from a staged message, and a staged send drops each one that its headers already carry. A later release can therefore add a staging header, and a node of this release does not send it beside another payload. An application must not use the prefix for its own headers. velo 0.22.1 and earlier pass an unknown one on.
+
+A staged send drops and writes these headers after the tracing propagator, so the ones on the wire are its own. A budget without a handle means nothing to a receiver, so an eager send needs no such care. An encoder that owned the budget key was rejected: it compared every header key of every send with `_rv_budget_ms`, and it left a forwarded `_rv` in place.
 
 #### What a fetch that gives up leaves behind
 
@@ -193,7 +200,7 @@ A payload over the limit is refused:
 
 - The consumer releases the handle, so the owner frees the staged copy. Transparent handles are single-use, and a detached one would stay on the owner with nobody left to read it.
 - A request that expects a reply fails with an error that names both sizes. Its handler never runs.
-- A stream item on the messenger mux ends its own stream with a `TransportError` that names both sizes, and the producer is told to stop ([Batched streaming](batched-streaming.md#a-record-refused-for-its-size)). Other streams from the same peer go on.
+- A stream item on the messenger mux ends its own stream with a `TransportError` that names both sizes, and the producer is told to stop ([Batched streaming](batched-streaming.md#a-record-whose-fetch-fails)). Other streams from the same peer go on. A stream item whose fetch fails for another reason ends its stream the same way, with that error.
 - Any other fire-and-forget message is lost, and the refusal is logged.
 
 The limit does not bound a payload under the staging threshold. Such a payload travels inline, in one transport frame, and the frame limit bounds it.
@@ -383,10 +390,10 @@ See [Shutdown and drain](shutdown.md) for the messenger half.
 |---|---|---|---|
 | `DEFAULT_THRESHOLD` | constant (the `Velo` builder uses it) | 256 KiB | Messenger payloads above this go through rendezvous. |
 | `staged_fetch_timeout` | `VeloBuilder` | `None` | The longest the receiver fetches a staged payload. A call's `.timeout` bounds it too. Stream items are exempt. |
-| `DEFAULT_CHUNK_SIZE` | constant | 512 KiB | Chunk size of the chunked path. |
+| `DEFAULT_CHUNK_SIZE` | constant | 512 KiB | Largest chunk of the chunked path. |
 | `staged_payload_max` | `VeloBuilder` | `None` | The largest payload this node takes from a peer by rendezvous. Checked before anything of its size is allocated. |
 | `rdma_min_bytes` | `RdmaRendezvousConfig` | 64 KiB | Pinned slots below this answer chunked. |
-| `enabled` | `RdmaRendezvousConfig` | `true` | The kill switch. |
+| `enabled` | `RdmaRendezvousConfig` | `true` | The kill switch. `VeloBuilder::build` forces it off in velo 0.23. |
 | `lease_timeout` | `RdmaRendezvousConfig` | 30 s | RDMA lease deadline. Clamped to at least 1 ms. |
 | `initial_arena_bytes` | `RdmaPoolConfig` | 64 MiB | First pooled arena. |
 | `max_arena_bytes` | `RdmaPoolConfig` | 1 GiB | Largest pooled arena. |
@@ -396,19 +403,19 @@ See [Shutdown and drain](shutdown.md) for the messenger half.
 | `retain_arena_bytes` | `RdmaPoolConfig` | 64 MiB | Warm floor that reclamation keeps. |
 | `shutdown_timeout` | `RdmaConfig` | 30 s | Sweep bound under `WaitForever`. |
 | `drop_dereg_timeout` | `RdmaConfig` | 30 s | Bound on a dropped guard's background deregistration. |
-| `eager_max` | `UcxTransportBuilder` | 1 MiB | Largest UCX Active Message. Not related to the RDMA path. |
+| `eager_max` | `UcxTransportBuilder` | 1 MiB | Largest UCX Active Message. A chunk over UCX is at most this, less the reply header and 1 KiB for trace headers. Not related to the RDMA path. |
 | `ep_idle_timeout` | `UcxTransportBuilder` | `None` | Endpoint idle reaper. Floor 500 ms. |
 | `eager_endpoints` | `UcxTransportBuilder` | `false` | Wire up endpoints at `register()`. |
 
 Pass `RdmaConfig` with `VeloBuilder::rdma_config`. It has no effect without `VeloBuilder::add_ucx_transport`. A UCX transport added with `add_transport` gives full messaging and no RDMA registry.
 
-The defaults keep the order `rdma_min_bytes <= DEFAULT_THRESHOLD < DEFAULT_CHUNK_SIZE` (64 KiB, 256 KiB, 512 KiB). A transparently staged payload is then large enough for the RDMA path from its first byte over the threshold. If `rdma_min_bytes` is above the transparent threshold, a band of payloads sits in pinned memory and never uses it.
+The defaults keep the order `rdma_min_bytes <= DEFAULT_THRESHOLD < DEFAULT_CHUNK_SIZE` (64 KiB, 256 KiB, 512 KiB). A transparently staged payload is then large enough for the RDMA path from its first byte over the threshold. If `rdma_min_bytes` is above the transparent threshold, a band of payloads sits in pinned memory and never uses it. In velo 0.23 the path is off, and these payloads are staged in plain memory.
 
 ### The kill switch
 
-`VELO_RDMA_RENDEZVOUS_DISABLE=1` forces `RdmaRendezvousConfig::enabled` off. Velo reads it once, in `VeloBuilder::build`, so one process cannot answer half its acquires one way and half the other. Only `1`, `true`, `yes`, and `on` (any case) count. Any other value leaves the path on. A switch that fires on a typo silently costs performance, but a missed typo shows in the metric.
+In velo 0.23, `VeloBuilder::build` sets `RdmaRendezvousConfig::enabled` to `false`, whatever the config says. No config field or environment variable turns it on. See [No rendezvous RDMA in velo 0.23](../appendix/limitations.md#no-rendezvous-rdma-in-velo-023).
 
-The switch acts on both roles. An owner with it on never answers `Rdma` and stages new pooled slots in plain memory. A consumer with it on never sends an offer. Either side alone turns the path off, so a rollback works one node at a time. Pinned slots keep answering the chunked path, so no staged data becomes unreachable.
+The switch acts on both roles. An owner with it on never answers `Rdma` and stages new pooled slots in plain memory. A consumer with it on never sends an offer. Either side alone turns the path off. Pinned slots keep answering the chunked path, so no staged data becomes unreachable. In velo 0.22, `RdmaRendezvousConfig::enabled` or `VELO_RDMA_RENDEZVOUS_DISABLE=1` sets the switch on one node, so a rollback there works one node at a time.
 
 ## Metrics
 
@@ -424,7 +431,7 @@ The switch acts on both roles. An owner with it on never answers `Rdma` and stag
 Both sides record into `path_total`, at different points:
 
 - The owner records at staging time, when `register_data_pinned` falls back (`kill_switch`, `budget`, `pool_exhausted`). It also records at each acquire (`no_offer`, `not_configured`, `kill_switch`, `not_pinned`, `below_min`, `draining`, `ok`).
-- The consumer records when it builds its offer (`not_configured`, `kill_switch`, `no_offer`, `no_native_get`), after a failure (`decode_error`, `pool_exhausted`, `get_failed`), and when a GET completes (`ok`).
+- The consumer records when it builds its offer (`not_configured`, `kill_switch`, `no_offer`, `no_native_get`), after a failure (`kill_switch`, `decode_error`, `pool_exhausted`, `get_failed`), and when a GET completes (`ok`).
 
 The series counts decisions, not transfers. With the owner's kill switch on, one slot adds `kill_switch` once at staging and again at each acquire. A fallback acquire carries no offer, so the owner also counts `no_offer` for a consumer whose GET failed. The owner counts `ok` when it sends a descriptor, before the GET runs. The consumer's `ok` is the proof that a GET completed.
 

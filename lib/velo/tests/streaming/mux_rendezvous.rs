@@ -18,10 +18,10 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use prometheus::Registry;
-use staged_fetch::{Stall, stall_fetches};
+use staged_fetch::{Stall, serve_fetches, stall_fetches};
 use velo::observability::VeloMetrics;
 use velo::observability::test_helpers::MetricSnapshot;
-use velo::streaming::{MuxConfig, StreamAnchor, StreamAnchorHandle, StreamFrame};
+use velo::streaming::{AnchorConfig, MuxConfig, StreamAnchor, StreamAnchorHandle, StreamFrame};
 use velo::transports::tcp::TcpTransportBuilder;
 use velo::{Velo, VeloBuilder};
 
@@ -218,5 +218,152 @@ async fn the_receivers_fetch_bound_does_not_drop_a_stream_item() {
         next(&mut anchor).await,
         Ok(None),
         "the stream did not end cleanly"
+    );
+}
+
+/// The hold's overflow count on `node`.
+fn overflows(node: &Node) -> f64 {
+    MetricSnapshot::from_registry(&node.registry)
+        .counter("velo_streaming_mux_hold_overflow_total", &[])
+}
+
+/// Staged items that overtake a stalled staged item wait in the consumer's
+/// hold, which counts each at its full size against the stream's byte budget
+/// (1 MiB by default). Past it, the stream ends with `SenderDropped`, though
+/// the producer sent nothing wrong. `docs/src/appendix/limitations.md` lists
+/// this limit; a fix changes what this test asserts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staged_items_over_the_byte_budget_behind_a_stalled_item_end_the_stream() {
+    let consumer = node(Velo::builder()).await;
+    let producer = node(Velo::builder()).await;
+    introduce(&producer, &consumer).await;
+    let stall = Stall::new();
+    stall_fetches(&producer.velo, &stall);
+
+    let mut anchor = consumer.velo.create_anchor::<Vec<u8>>();
+    let tx = producer
+        .velo
+        .attach_anchor::<Vec<u8>>(transfer(anchor.handle()))
+        .await
+        .expect("attach");
+    tx.send(vec![0; STAGED]).await.expect("send the first item");
+    tokio::time::timeout(PATIENCE, stall.entered.notified())
+        .await
+        .expect("the consumer began to fetch the first item");
+    serve_fetches(&producer.velo);
+    // Three of them are over the budget. A send fails once the stream is closed.
+    for index in 1..4u8 {
+        let _ = tx.send(vec![index; STAGED]).await;
+    }
+
+    let read = next(&mut anchor).await;
+    stall.gate.add_permits(1);
+    assert!(
+        matches!(&read, Err(error) if error.contains("SenderDropped")),
+        "{:?}",
+        read.map(|item| item.map(|bytes| bytes.len()))
+    );
+    assert_eq!(
+        overflows(&consumer),
+        1.0,
+        "the stream ended on the byte budget"
+    );
+}
+
+/// When the hold overflows while the stream's terminal waits in it, the
+/// consumer still gets an end. The heartbeat watchdog stops when the slot
+/// closes, so without a `Dropped` from the close the consumer waits for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overflow_with_the_terminal_in_the_hold_ends_the_stream() {
+    /// One staged item over the stream's byte budget.
+    const OVER_BUDGET: usize = 2 * 1024 * 1024;
+    /// The watchdog ends a silent stream after three missed heartbeats, long
+    /// after this test has failed. So only the close can end the stream here.
+    const HEARTBEAT: Duration = Duration::from_secs(60);
+    let consumer = node(Velo::builder()).await;
+    let producer = node(Velo::builder()).await;
+    introduce(&producer, &consumer).await;
+    let first = Stall::new();
+    stall_fetches(&producer.velo, &first);
+
+    let mut anchor = consumer
+        .velo
+        .create_anchor_with_config::<Vec<u8>>(AnchorConfig {
+            heartbeat_interval: Some(HEARTBEAT),
+            ..Default::default()
+        });
+    let tx = producer
+        .velo
+        .attach_anchor::<Vec<u8>>(transfer(anchor.handle()))
+        .await
+        .expect("attach");
+    tx.send(vec![0; STAGED]).await.expect("send the first item");
+    tokio::time::timeout(PATIENCE, first.entered.notified())
+        .await
+        .expect("the consumer began to fetch the first item");
+    // The second item's fetch waits at a gate of its own, so the terminal
+    // reaches the hold before the second item does.
+    let second = Stall::new();
+    stall_fetches(&producer.velo, &second);
+    tx.send(vec![1; OVER_BUDGET])
+        .await
+        .expect("send the second item");
+    tokio::time::timeout(PATIENCE, second.entered.notified())
+        .await
+        .expect("the consumer began to fetch the second item");
+    tx.finalize().expect("finalize");
+    until_held(&consumer).await;
+    second.gate.add_permits(1);
+    tokio::time::timeout(PATIENCE, async {
+        while overflows(&consumer) < 1.0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the second item overflowed the hold");
+    first.gate.add_permits(1);
+
+    let read = next(&mut anchor)
+        .await
+        .map(|item| item.map(|bytes| bytes.len()));
+    assert!(
+        matches!(&read, Err(error) if error.contains("SenderDropped")),
+        "{read:?}"
+    );
+}
+
+/// A staged item whose fetch fails ends its stream at once, with the reason.
+/// The heartbeat is too long for the watchdog to end it first. A consumer that
+/// heard of the failure only from the watchdog waited about 15 s for it, and
+/// got `SenderDropped` for a producer that was still there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_item_whose_fetch_fails_ends_the_stream_with_the_reason() {
+    let consumer = node(Velo::builder()).await;
+    let producer = node(Velo::builder()).await;
+    introduce(&producer, &consumer).await;
+    let stall = Stall::new();
+    stall_fetches(&producer.velo, &stall);
+    // The producer answers each fetch with an error.
+    stall.gate.close();
+
+    let mut anchor = consumer
+        .velo
+        .create_anchor_with_config::<Vec<u8>>(AnchorConfig {
+            heartbeat_interval: Some(Duration::from_secs(60)),
+            ..Default::default()
+        });
+    let tx = producer
+        .velo
+        .attach_anchor::<Vec<u8>>(transfer(anchor.handle()))
+        .await
+        .expect("attach");
+    tx.send(vec![0; STAGED]).await.expect("send the item");
+
+    let read = next(&mut anchor)
+        .await
+        .map(|item| item.map(|bytes| bytes.len()));
+    assert!(
+        matches!(&read, Err(error) if error.contains("TransportError") && error.contains("semaphore closed")),
+        "{read:?}"
     );
 }

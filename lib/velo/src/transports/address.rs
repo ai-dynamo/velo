@@ -90,8 +90,8 @@ impl WorkerAddressBuilder {
             .map(|(k, v)| (k, v.to_vec()))
             .collect();
 
-        // Encode to MessagePack
-        let encoded = rmp_serde::to_vec(&serializable)?;
+        // Encode to MessagePack map
+        let encoded = crate::wire::encode_msgpack(&serializable)?;
 
         Ok(WorkerAddress::from_encoded(encoded))
     }

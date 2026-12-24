@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# A released velo as a program, for `lib/velo/tests/mixed_version`. It is not in
+# the workspace: that would put two versions of velo in one lockfile.
+
+[package]
+name = "velo-compat-peer"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[features]
+default = ["ucx"]
+ucx = ["velo/ucx"]
+
+[dependencies]
+# The oldest release this checkout must talk to. When `wire::OLDEST` moves, move
+# this and `PEER_WIRE` in the test.
+velo = { version = "=0.22.1", default-features = false }
+
+anyhow = "1"
+bytes = "1"
+futures = "0.3"
+prometheus = "0.14"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+
+[package.metadata.cargo-machete]
+# Used by the scenario file, which is outside this directory.
+ignored = ["bytes", "futures", "prometheus", "serde_json", "tokio-util", "velo"]

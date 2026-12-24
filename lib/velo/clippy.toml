@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+disallowed-methods = [
+    { path = "rmp_serde::to_vec", reason = "positional MessagePack arrays break wire evolution; use `crate::wire::encode_msgpack`" },
+    { path = "rmp_serde::to_vec_named", reason = "call `crate::wire::encode_msgpack` so all MessagePack encoding flows through `velo::wire`" },
+    { path = "rmp_serde::encode::write", reason = "positional MessagePack arrays break wire evolution; use `crate::wire::encode_msgpack`" },
+    { path = "rmp_serde::encode::write_named", reason = "call `crate::wire::encode_msgpack` so all MessagePack encoding flows through `velo::wire`" },
+    { path = "rmp_serde::Serializer::new", reason = "positional MessagePack serializer breaks wire evolution; use `crate::wire::encode_msgpack`" },
+]

@@ -18,7 +18,7 @@ let node = Velo::builder()
 | NATS | `nats-transport` (default) | NATS subjects | Subject scheme `velo.{id}.{type}` |
 | gRPC | `grpc` (default) | HTTP/2 bidirectional stream | Reconnects with exponential backoff |
 | ZMQ | `zmq` | ZMQ DEALER/ROUTER | Reconnects and queues messages |
-| UCX | `ucx`, Linux only | UCX active messages over RDMA, TCP, or shared memory | Also carries RDMA rendezvous. See [Rendezvous and RDMA](rendezvous.md). |
+| UCX | `ucx`, Linux only | UCX active messages over RDMA, TCP, or shared memory | Also carries RDMA rendezvous, which is off in velo 0.23. See [Rendezvous and RDMA](rendezvous.md). |
 | QUIC | `quic` | QUIC over UDP, TLS 1.3 | Pinned self-signed certificate. Coalescing writer. See [QUIC](#quic). |
 
 The `http` feature exists, but the HTTP messenger transport is not built at this time.
@@ -29,7 +29,27 @@ Velo registers each peer with every transport that the peer and the local instan
 
 `Velo::unregister_peer` undoes this. It removes the peer's routes, and then each transport drops the peer's address and closes its connections. See [Forget a peer](discovery.md#forget-a-peer). Dropping a connection's map entry does not close it: the writer task holds a sender of its own channel, so it would wait for frames forever. So TCP, UDS, QUIC, and gRPC give each connection its own cancel token, a child of the transport's token. UCX closes the endpoint on its progress thread, at the next point in the loop where closing one is safe. ZMQ closes the DEALER socket on its sender thread. NATS keeps no connection per peer.
 
-A `WorkerAddress` is a MessagePack map from `TransportKey` to endpoint bytes. Each transport adds its own entry, and a peer reads the entries for the transports that it has.
+A `WorkerAddress` is a MessagePack map from entry keys to bytes. Each transport adds its endpoint under its `TransportKey`, and a peer reads the entries for the transports that it has. The runtime also adds a `velo.wire` entry carrying a MessagePack map (`wire`, `oldest`, `release`, `caps`). `VeloBackend::register_peer` admits a peer only when each side's `wire` is at or above the other's `oldest`. A peer with no `velo.wire` entry reads as wire 22 (velo 0.22 or older). Admitted peers are counted in `velo_wire_peers`, and refused peers in `velo_wire_refusals_total`. `Velo::check_peer_wire` makes the same check and registers nothing. A send that finds a refused peer through discovery fails with the typed `VeloBackendError::IncompatibleWire`, or `InvalidWireMarker` for a marker that does not decode. An operation on a remote event reports the refusal as text. A node reads only `wire` and `oldest` from a peer's marker, so a later release can change the other keys, but never those two. In `velo-ext` 0.5, `WorkerAddress::available_transports()` returns every map key, so `velo.wire` appears alongside transport keys. Keys that start with `velo.` are velo's own entries, never transports, so a caller that lists transports skips them:
+
+```rust,ignore
+let transports: Vec<TransportKey> = address
+    .available_transports()?
+    .into_iter()
+    .filter(|key| !key.as_str().starts_with("velo."))
+    .collect();
+```
+
+### Wire compatibility rules
+
+Each wire type stays in the module that uses it, and `lib/velo/src/wire/tests.rs` lists them. The hub's HTTP types are in `lib/velo-hub-ext/`. Five rules keep a node readable by the release before it and the release after it:
+
+- **Named maps through one helper.** MessagePack writes go through `crate::wire::encode_msgpack` (`rmp_serde::to_vec_named`). `lib/velo/clippy.toml` disallows direct `rmp_serde::to_vec`, `to_vec_named`, `encode::write*` and `Serializer::new` calls outside tests. Work-queue items (`serialize` in `queue/sender.rs`) keep the positional encoding, because the application owns the type. In velo 0.23 the `streaming` module is exempt and keeps the writes of velo 0.22.1: stream items, and the address entries of the TCP and gRPC stream transports, stay positional. A positional reader refuses an extra field, so `InterfaceEndpoint` must not gain one while those entries are positional.
+- **Ignore unknown keys.** Wire structs do not use `#[serde(deny_unknown_fields)]`, so an older node ignores a field that a newer release adds.
+- **Default to the earlier behavior.** A field added to a wire struct carries `#[serde(default)]`, and its default means what the protocol did before the field existed. `StreamOpenTicket`'s core fields are the exception: a missing one means a corrupt envelope.
+- **Send a new enum variant only to a peer that supports it.** Serde enums refuse unknown variants, so a new variant goes only to a peer that advertised it, for example in the `velo.wire` `caps` or in a request offer.
+- **List each new wire type in `wire::tests`.** The tests check that each type encodes as a map or an object, ignores unknown keys, and decodes a payload with its optional fields left out. Each JSON type must also keep every key and value that velo 0.22.1 wrote, recorded in `wire/v0_22_1.json`. The stream handles, `DataHandle` and a lane-0 ticket are checked against bytes recorded from velo 0.22.1. The list leaves out stream frames, the `_rv` headers, the files of filesystem discovery, and `EventHandle`, which is a bare number.
+
+CI also runs a response stream between this code and a released velo, over TCP and UCX. See [Against a released velo](../development/testing.md#against-a-released-velo).
 
 ## The transport contract
 

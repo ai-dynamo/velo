@@ -44,7 +44,7 @@ impl NatsPeerDiscovery {
     /// [`PeerRegistrationGuard::unregister`] is called.
     pub async fn register(&self, peer_info: &PeerInfo) -> anyhow::Result<NatsRegistrationGuard> {
         let peer_info_bytes = Bytes::from(
-            rmp_serde::to_vec(peer_info)
+            crate::wire::encode_msgpack(peer_info)
                 .context("Failed to serialize PeerInfo for registration")?,
         );
 

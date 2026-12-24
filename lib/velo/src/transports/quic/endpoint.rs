@@ -34,7 +34,7 @@ impl QuicEndpointInfo {
     /// Encode as MessagePack for a `WorkerAddress` entry.
     pub fn encode(&self) -> Result<Vec<u8>> {
         // Named fields, so a field can be added later without breaking peers.
-        rmp_serde::to_vec_named(self).context("failed to encode the QUIC endpoint")
+        crate::wire::encode_msgpack(self).context("failed to encode the QUIC endpoint")
     }
 
     /// Decode a `WorkerAddress` entry.

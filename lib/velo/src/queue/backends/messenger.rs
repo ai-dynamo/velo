@@ -136,7 +136,7 @@ impl WorkQueueBackend for MessengerQueueBackend {
 }
 
 #[derive(Serialize, Deserialize)]
-enum QueueRpcRequest {
+pub(crate) enum QueueRpcRequest {
     Enqueue {
         queue: String,
         data: Vec<u8>,
@@ -150,7 +150,7 @@ enum QueueRpcRequest {
 }
 
 #[derive(Serialize, Deserialize)]
-enum QueueRpcResponse {
+pub(crate) enum QueueRpcResponse {
     Ack,
     Item(Vec<u8>),
     Empty,

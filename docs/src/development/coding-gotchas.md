@@ -319,6 +319,8 @@ not for a fixed time or a quiet spell, so a passing run stays short.
   stall gives quinn an RTT sample that includes the stall, and the close's
   draining period then outlasts 2 s.
 - A rendezvous lease of 2 s left 1 s for a renewal, and the owner reaped it.
+- A hub evicted a healthy peer after three 100 ms probes went unanswered. The
+  test checks the store's TTL, which had not run out.
 - The TCP stream pump test took over 30 s to encode its frames, and the
   socket's `TCP_USER_TIMEOUT` aborted the connection to a peer that never
   reads.
@@ -351,6 +353,31 @@ without comparing with the last item, and check that the test fails.
 
 Test: `messenger::server::lanes::tests::lane_is_not_reaped_while_items_keep_arriving`
 (`lib/velo/src/messenger/server/lanes.rs`).
+
+## Before a test moves its clock, wait for the work that reads it
+
+**Rule.** When a test moves a clock by hand, first wait for the work in
+flight that reads that clock, such as a completion callback that stamps a
+time. Wait for a count that the work moves, then for the pass that runs it to
+end. Work that runs after the move reads the moved time, so the state the
+test checks starts later than the test thinks.
+
+**Failure.** `an_endpoint_whose_peer_never_sends_is_reaped_after_the_setup_bound`
+froze A's reaper clock and sent one Message from A to B. Then it moved the
+clock to the 5 s setup bound and one timeout past it, and expected a reap. On
+a new endpoint over the tcp lane, A's send can complete after B has the
+frame. In 2 of 320 runs (16 copies on two busy CPUs), A ran the completion
+after the first move and stamped the endpoint as used at 5 s. At 5.5 s the
+endpoint had been idle for exactly the timeout, not more, so the reaper kept
+it, as it should.
+
+**Test.** Make the completion late: in a scratch build, sleep 300 ms at the
+start of `send_trampoline`. The old test then fails 10 runs of 10. The new
+test waits for `inflight_ops` to reach 0 and then for two more passes
+(`sends_completed`), and passes 10 of 10.
+
+Test: `transports::ucx::transport::tests::an_endpoint_whose_peer_never_sends_is_reaped_after_the_setup_bound`
+(`lib/velo/src/transports/ucx/tests.rs`).
 
 ## A port you closed is free for any other test to take
 
@@ -470,6 +497,42 @@ Tests: `transports::ucx::transport::tests::shutdown_cancels_a_get_its_peer_stopp
 and `transports::ucx::transport::tests::an_owner_survives_a_puller_that_vanishes_mid_get`
 (`lib/velo/src/transports/ucx/tests.rs`).
 
+## Await `Velo::shutdown` before the process exits
+
+**Rule.** A program that uses UCX awaits `Velo::shutdown` before `main`
+returns. Dropping the last `Velo` handle only starts the teardown, on
+threads that nothing joins. The process can exit while they still use UCX.
+
+**Failure.** The `throughput` example over UCX dropped its client `Velo` and
+returned from `main`. In 2 of 173 runs the client then crashed: a segfault in
+`ucs_async_context_cleanup`, or an abort on "double free or corruption". The
+UCX progress thread was still in `ucp_worker_destroy` while the process ran
+its exit handlers. See
+[Known limitations](../appendix/limitations.md#a-process-that-exits-during-ucx-teardown-can-crash).
+
+**Test.** One run proves nothing: the crash came in 2 of 173 runs. Run the
+program in a loop, and count the runs that end by a signal (exit status 134
+or 139). Keep the core dumps, and check which thread each one stopped in.
+
+Test: the `throughput` example (`examples/examples/throughput.rs`) over UCX.
+Each run starts a server and a client in two processes, and stops the server
+after the client exits:
+
+```bash
+cargo build --manifest-path examples/Cargo.toml --features ucx --example throughput
+bin=examples/target/debug/examples/throughput
+rm -f p.mp
+"$bin" --role server --peer-file p.mp --transport ucx &
+"$bin" --role client --peer-file p.mp --transport ucx --count 300 \
+  --payload-sizes 0,1024,65536 --concurrency 1,8 --streams 1,4 \
+  --modes sequential,concurrent,pipeline
+echo "client exit: $?"
+kill %1
+```
+
+With the `velo.shutdown` call in `run_client`, 150 runs had no crash. To see
+the race, remove that call: 2 of 173 runs crashed.
+
 ## A refused UCX GET fails like a cancelled one
 
 **Rule.** Over TCP, velo leaves UCX's software RMA off, so a GET there is
@@ -572,3 +635,28 @@ endpoint is closed.
 Tests: `transports::ucx::transport::tests::an_endpoint_is_not_reaped_while_its_peer_sets_up`
 and `transports::ucx::transport::tests::an_endpoint_whose_peer_never_sends_is_reaped_after_the_setup_bound`
 (`lib/velo/src/transports/ucx/tests.rs`).
+
+## Check a log line in a process of its own
+
+**Rule.** Do not capture logs with `tracing::subscriber::set_default` in a
+shared test binary. Use `tracing::subscriber::set_global_default` in a child
+process (`logs_in_child` reruns the test with `--exact`) or a binary of its
+own. Check that the child ran one test (`1 passed`) before you accept its
+exit status.
+
+`tracing` decides once per callsite, for the whole process, whether a
+subscriber wants it. A `set_default` subscriber is seen only on its own
+thread. When another test's thread with no subscriber registers the callsite
+while one dispatcher exists, `tracing` caches "never" for the whole process,
+and even a second dispatcher with `rebuild_interest_cache()` races a thread
+already inside `DefaultCallsite::register`.
+
+**Failure.** `an_old_peer_is_warned_about_once` captured no warning in 2 of
+10 runs of the `wire_compat_tests` group when `a_peer_without_a_marker_is_admitted`
+registered the `warn!` callsite first on a thread with no subscriber.
+
+**Test.** Change the warning's text: `an_old_peer_is_warned_about_once` must
+fail in its child process.
+
+Test: `wire_compat_tests::an_old_peer_is_warned_about_once`
+(`lib/velo/src/wire_compat_tests.rs`).

@@ -29,7 +29,7 @@ let reply: Bytes = node_a.unary("ping")?.raw_payload(Bytes::new()).instance(b).s
 let reply: MyResponse = node_a.typed_unary::<MyResponse>("rpc")?.payload(&req)?.instance(b).send().await?;
 ```
 
-A payload that is larger than the large-payload threshold does not travel in the message. The messenger stages it with [rendezvous](rendezvous.md) and sends a handle. The receiver pulls the bytes before the handler runs.
+A request payload that is larger than the large-payload threshold does not travel in the message. The messenger stages it with [rendezvous](rendezvous.md) and sends a handle. The receiver pulls the bytes before the handler runs. A reply is never staged. It travels in one frame. A reply larger than that frame is not sent, and over most transports the caller gets an error in its place ([the limitation](../appendix/limitations.md#a-reply-larger-than-one-frame-is-not-sent)).
 
 ## Timeouts
 

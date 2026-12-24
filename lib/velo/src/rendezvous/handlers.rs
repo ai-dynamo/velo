@@ -16,6 +16,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::messenger::common::events::Outcome;
+use crate::messenger::common::responses::{ResponseId, encode_response_header};
 use crate::rendezvous::protocol::{
     AcquireResponse, RvAcquireRequest, RvDetachRequest, RvLeaseRenewRequest, RvMetadataRequest,
     RvPullRequest, RvRefRequest, RvReleaseRequest, requested_lease_timeout,
@@ -52,9 +54,17 @@ pub fn create_rv_acquire_handler(store: Arc<DataStore>) -> crate::messenger::Han
     crate::messenger::Handler::typed_unary(
         "_rv_acquire",
         move |ctx: crate::messenger::TypedContext<RvAcquireRequest>| {
-            let draining = ctx.msg.backend().shutdown_state().is_draining();
+            let backend = ctx.msg.backend();
+            let draining = backend.shutdown_state().is_draining();
             let lease_timeout = requested_lease_timeout(ctx.headers.as_ref());
-            serve_acquire(&store, &ctx.input, lease_timeout, draining)
+            // A reply goes back over the consumer's primary transport, and so
+            // do the pulls' replies: size the chunks for it. Before the read
+            // lock, so a refusal leaves nothing held.
+            let capacity = ctx
+                .sender_instance_id()
+                .and_then(|consumer| backend.max_message_size(consumer));
+            let max_chunk = pull_chunk_limit(capacity, ctx.headers.as_ref())?;
+            serve_acquire(&store, &ctx.input, lease_timeout, draining, max_chunk)
         },
     )
     .build()
@@ -69,7 +79,55 @@ pub fn acquire_lease(
     request: &RvAcquireRequest,
     headers: Option<&std::collections::HashMap<String, String>>,
 ) -> anyhow::Result<AcquireResponse> {
-    serve_acquire(store, request, requested_lease_timeout(headers), false)
+    serve_acquire(
+        store,
+        request,
+        requested_lease_timeout(headers),
+        false,
+        DEFAULT_CHUNK_SIZE,
+    )
+}
+
+/// The room an `_rv_acquire` answer needs after its reply header: the most
+/// bytes the chunked answer encodes to, which a test below pins. The RDMA
+/// answer is not counted: its lease always has a deadline.
+pub(crate) const ACQUIRE_ANSWER_ROOM: usize = 160;
+
+/// Room for the trace headers of a pull. An acquire that finds its owner
+/// through discovery goes out from a task of its own, outside the caller's
+/// trace, so it can lack the headers that the pulls then carry.
+const TRACE_ROOM: usize = 1024;
+
+/// The largest chunk that one `_rv_pull` reply can carry over a transport
+/// that carries `capacity` bytes: the capacity less the reply header and
+/// [`TRACE_ROOM`], and at most [`DEFAULT_CHUNK_SIZE`]. With no capacity
+/// known, the default chunk. Trace headers take at most half of what a small
+/// capacity leaves.
+///
+/// A reply carries its request's headers back, so the acquire's `headers`
+/// count too.
+///
+/// A capacity with less than [`ACQUIRE_ANSWER_ROOM`] after the header is
+/// refused, before the read lock: the acquire's own answer might not fit, and
+/// the lease it grants would then stay held with no reader.
+fn pull_chunk_limit(
+    capacity: Option<usize>,
+    headers: Option<&std::collections::HashMap<String, String>>,
+) -> anyhow::Result<u32> {
+    let Some(capacity) = capacity else {
+        return Ok(DEFAULT_CHUNK_SIZE);
+    };
+    let header =
+        encode_response_header(ResponseId::from_u128(0), Outcome::Ok, headers.cloned())?.len();
+    anyhow::ensure!(
+        capacity.saturating_sub(header) >= ACQUIRE_ANSWER_ROOM,
+        "the transport carries {capacity} bytes: after the {header}-byte reply header that is \
+         less than the {ACQUIRE_ANSWER_ROOM} bytes the acquire answer can need"
+    );
+    let room = capacity - header;
+    Ok(u32::try_from(room - TRACE_ROOM.min(room / 2))
+        .unwrap_or(u32::MAX)
+        .min(DEFAULT_CHUNK_SIZE))
 }
 
 fn serve_acquire(
@@ -77,6 +135,7 @@ fn serve_acquire(
     request: &RvAcquireRequest,
     lease_timeout: Option<Duration>,
     draining: bool,
+    max_chunk: u32,
 ) -> anyhow::Result<AcquireResponse> {
     let handle = request.handle.to_handle();
     let (_, local_id) = handle.unpack();
@@ -107,7 +166,7 @@ fn serve_acquire(
     // Always use chunked transfer (even for 1 chunk) to avoid
     // JSON-encoding binary data in the typed-unary response.
     let (transfer_id, chunk_size, chunk_count) = store
-        .create_transfer(local_id, lease_id, DEFAULT_CHUNK_SIZE)
+        .create_transfer(local_id, lease_id, max_chunk)
         .ok_or_else(|| anyhow::anyhow!("slot vanished after lock acquire"))?;
     // A consumer whose fetch has a bound gives up at it and says nothing.
     // Granted late, after it gave up, this lease would hold the slot until
@@ -394,4 +453,87 @@ pub fn create_rv_release_handler(store: Arc<DataStore>) -> crate::messenger::Han
         Ok(())
     })
     .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`ACQUIRE_ANSWER_ROOM`] covers the chunked answer with every field at
+    /// its largest value, in the encoding a typed handler replies with. If a
+    /// field is added to the answer, this fails until the room grows with it.
+    #[test]
+    fn the_answer_room_covers_the_largest_chunked_answer() {
+        let largest = serde_json::to_vec(&AcquireResponse::Ready {
+            lease_id: u64::MAX,
+            transfer_id: u64::MAX,
+            total_len: u64::MAX,
+            chunk_size: u32::MAX,
+            chunk_count: u32::MAX,
+        })
+        .unwrap();
+        assert!(
+            largest.len() <= ACQUIRE_ANSWER_ROOM,
+            "the largest chunked answer is {} bytes",
+            largest.len()
+        );
+    }
+
+    /// The pulls of a read can carry trace headers that its acquire did not:
+    /// see [`TRACE_ROOM`]. The chunk leaves room for them, or the first full
+    /// chunk is refused and the read fails.
+    #[test]
+    fn a_pull_chunk_leaves_room_for_trace_headers_the_acquire_lacked() {
+        let traced = std::collections::HashMap::from([
+            ("traceparent".to_string(), "0".repeat(55)),
+            // The longest `tracestate` that W3C asks every hop to pass on.
+            ("tracestate".to_string(), "v".repeat(512)),
+        ]);
+        let header = encode_response_header(ResponseId::from_u128(0), Outcome::Ok, Some(traced))
+            .unwrap()
+            .len();
+        let capacity = 256 * 1024;
+        let chunk = pull_chunk_limit(Some(capacity), None).unwrap() as usize;
+        assert!(chunk + header <= capacity, "{chunk} + {header} bytes");
+    }
+
+    /// A chunk, its reply header and [`TRACE_ROOM`] fit the capacity, up to
+    /// the default chunk. The acquire's headers grow the header and shrink the
+    /// chunk. Below the room an acquire answer needs, the acquire is refused
+    /// rather than given a chunk of zero bytes.
+    #[test]
+    fn a_pull_chunk_fits_one_reply() {
+        let header_with = |headers: Option<&std::collections::HashMap<String, String>>| {
+            encode_response_header(ResponseId::from_u128(0), Outcome::Ok, headers.cloned())
+                .unwrap()
+                .len()
+        };
+        let bare = header_with(None);
+        let small = 256 * 1024;
+
+        assert_eq!(pull_chunk_limit(None, None).unwrap(), DEFAULT_CHUNK_SIZE);
+        assert_eq!(
+            pull_chunk_limit(Some(1 << 20), None).unwrap(),
+            DEFAULT_CHUNK_SIZE
+        );
+        assert_eq!(
+            pull_chunk_limit(Some(small), None).unwrap() as usize,
+            small - bare - TRACE_ROOM
+        );
+
+        let lease = crate::rendezvous::protocol::lease_timeout_headers(Duration::from_secs(5));
+        let with_lease = header_with(Some(&lease));
+        assert!(with_lease > bare);
+        assert_eq!(
+            pull_chunk_limit(Some(small), Some(&lease)).unwrap() as usize,
+            small - with_lease - TRACE_ROOM
+        );
+
+        assert_eq!(
+            pull_chunk_limit(Some(bare + ACQUIRE_ANSWER_ROOM), None).unwrap() as usize,
+            ACQUIRE_ANSWER_ROOM / 2
+        );
+        assert!(pull_chunk_limit(Some(bare + ACQUIRE_ANSWER_ROOM - 1), None).is_err());
+        assert!(pull_chunk_limit(Some(0), None).is_err());
+    }
 }
