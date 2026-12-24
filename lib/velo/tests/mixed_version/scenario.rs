@@ -470,8 +470,11 @@ async fn worker_case(node: &Velo, case: &str, message: &Value) -> Result<()> {
     for (index, size) in sizes(case).into_iter().enumerate() {
         if index == 1 {
             match case {
+                // The frontend counts its first window as live, because item 0
+                // came in it. One interval more than that, or the case passes
+                // with no heartbeats at all.
                 "idle" => {
-                    tokio::time::sleep(HEARTBEAT * (u32::from(DETECTION_MULTIPLIER) + 1)).await;
+                    tokio::time::sleep(HEARTBEAT * (u32::from(DETECTION_MULTIPLIER) + 2)).await;
                 }
                 "soft-error" => sender.send_err("soft").await?,
                 "dropped" => return Ok(()),

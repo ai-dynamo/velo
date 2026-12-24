@@ -68,6 +68,22 @@ mod v0_22_1 {
         \xaeinitial_credit\x20\
         \xb0slot_byte_budget\xce\x00\x40\x00\x00";
     pub(super) const TICKET_JSON: &[u8] = br#"{"streaming_transport_key":"messenger-mux-v2","heartbeat_interval_ms":5000,"routing_session_id":7,"initial_credit":32,"slot_byte_budget":4194304}"#;
+    /// [`sample_interface_endpoint`](super::sample_interface_endpoint), the
+    /// fingerprint `[0xAB; 32]`, and the ports 7000 and 7001.
+    #[cfg(feature = "quic")]
+    pub(super) const QUIC_NAMED: &[u8] = b"\x83\
+        \xa9endpoints\x91\x85\
+        \xa4name\xa4eth0\
+        \xa2ip\xa810.0.0.1\
+        \xa4port\xcd\x1b\x58\
+        \xaaprefix_len\x18\
+        \xa9numa_node\x00\
+        \xabfingerprint\xdc\x00\x20\
+        \xcc\xab\xcc\xab\xcc\xab\xcc\xab\xcc\xab\xcc\xab\xcc\xab\xcc\xab\
+        \xcc\xab\xcc\xab\xcc\xab\xcc\xab\xcc\xab\xcc\xab\xcc\xab\xcc\xab\
+        \xcc\xab\xcc\xab\xcc\xab\xcc\xab\xcc\xab\xcc\xab\xcc\xab\xcc\xab\
+        \xcc\xab\xcc\xab\xcc\xab\xcc\xab\xcc\xab\xcc\xab\xcc\xab\xcc\xab\
+        \xa5ports\x92\xcd\x1b\x58\xcd\x1b\x59";
 }
 
 /// The lane-0 ticket whose 0.22.1 bytes are in [`v0_22_1`].
@@ -454,6 +470,22 @@ fn handles_and_a_lane_zero_ticket_keep_the_bytes_of_velo_0_22_1() {
         v0_22_1::TICKET_NAMED,
         v0_22_1::TICKET_JSON,
     );
+}
+
+/// The QUIC entry of an address keeps the bytes of velo 0.22.1. `ports` has a
+/// default, so an entry with that key renamed still decodes, and the dialer
+/// then sends every lane to one port. Only the bytes show the rename.
+#[cfg(feature = "quic")]
+#[test]
+fn the_quic_entry_keeps_the_bytes_of_velo_0_22_1() {
+    let info = QuicEndpointInfo {
+        endpoints: vec![sample_interface_endpoint()],
+        fingerprint: [0xAB; 32],
+        ports: vec![7000, 7001],
+    };
+    assert_eq!(info.encode().unwrap(), v0_22_1::QUIC_NAMED);
+    let decoded = QuicEndpointInfo::decode(v0_22_1::QUIC_NAMED).unwrap();
+    assert_eq!(shown(&decoded), shown(&info));
 }
 
 #[test]
