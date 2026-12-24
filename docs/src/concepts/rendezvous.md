@@ -177,9 +177,9 @@ The bound is a duration and not an instant, because the two nodes do not share a
 
 The receiver takes `_rv` and `_rv_budget_ms` out of a staged message before its handler runs, so a handler never sees them. A handler that passes its headers on in a send of its own therefore passes neither. A forwarded handle made the next receiver fetch a payload that was not its message's. A forwarded budget made it give up at another call's deadline.
 
-The prefix `_rv_` belongs to velo. The receiver also drops each `_rv_` header that it does not know from a staged message. A later release can therefore add a staging header, and a node of this release does not pass it on with another payload. An application must not use the prefix for its own headers. velo 0.22.1 and earlier pass an unknown one on.
+The prefix `_rv_` belongs to velo. The receiver also drops each `_rv_` header that it does not know from a staged message, and a staged send drops each one that its headers already carry. A later release can therefore add a staging header, and a node of this release does not send it beside another payload. An application must not use the prefix for its own headers. velo 0.22.1 and earlier pass an unknown one on.
 
-A staged send writes both headers itself, after the tracing propagator, so the ones on the wire are its own. A budget without a handle means nothing to a receiver, so an eager send needs no such care. An encoder that owned the budget key was rejected: it compared every header key of every send with `_rv_budget_ms`, and it left a forwarded `_rv` in place.
+A staged send drops and writes these headers after the tracing propagator, so the ones on the wire are its own. A budget without a handle means nothing to a receiver, so an eager send needs no such care. An encoder that owned the budget key was rejected: it compared every header key of every send with `_rv_budget_ms`, and it left a forwarded `_rv` in place.
 
 #### What a fetch that gives up leaves behind
 
