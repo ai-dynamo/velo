@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The two staging headers, and the headers a handler can forward.
+//! The staging headers, and the headers a handler can forward.
 //!
 //! A send that stages its payload carries the handle in `_rv` and, when the
 //! call has a `.timeout`, what is left of it in `_rv_budget_ms`. Both belong
@@ -12,9 +12,10 @@
 //!
 //! A handler may pass its headers on in a send of its own, and a tracing
 //! propagator writes headers late in the send path. So the receiver takes
-//! both staging headers out of a staged message before its handler runs, and
-//! a staged send writes both itself, after the propagator. A budget without a
-//! handle means nothing to a receiver, so an eager send needs no such care.
+//! every `_rv` and `_rv_` header out of a staged message before its handler
+//! runs. A staged send drops them too, after the propagator, and writes its
+//! own. A budget without a handle means nothing to a receiver, so an eager send
+//! needs no such care.
 //!
 //! The nodes share an in-memory transport, so the tests need no ports. Some
 //! tests decode the headers as they left the sender.
@@ -60,6 +61,26 @@ fn decode_header(header: &[u8]) -> (String, HashMap<String, String>) {
     (name, headers)
 }
 
+/// A header that leaves as `_rv_future`, as if the sender were a later velo
+/// that writes one more staging header. This release's own sender drops a
+/// staging header that its caller set.
+const LATER: &str = "test.later";
+
+/// `header` with [`LATER`] renamed to `_rv_future`.
+fn as_a_later_velo_writes(header: Bytes) -> Bytes {
+    let (name, mut headers) = decode_header(&header);
+    let Some(value) = headers.remove(LATER) else {
+        return header;
+    };
+    headers.insert("_rv_future".to_string(), value);
+    #[allow(clippy::disallowed_methods)]
+    let headers = rmp_serde::to_vec_named(&headers).unwrap();
+    let mut out = header[..20 + name.len()].to_vec();
+    out.extend_from_slice(&(headers.len() as u16).to_le_bytes());
+    out.extend_from_slice(&headers);
+    out.into()
+}
+
 impl Transport for Wire {
     fn key(&self) -> velo_ext::TransportKey {
         "review".into()
@@ -67,7 +88,9 @@ impl Transport for Wire {
 
     fn address(&self) -> velo_ext::WorkerAddress {
         let entries = HashMap::from([("review", b"local".to_vec())]);
-        velo_ext::WorkerAddress::from_encoded(rmp_serde::to_vec(&entries).unwrap())
+        #[allow(clippy::disallowed_methods)]
+        let raw = rmp_serde::to_vec_named(&entries).unwrap();
+        velo_ext::WorkerAddress::from_encoded(raw)
     }
 
     fn register(&self, _: PeerInfo) -> Result<(), TransportError> {
@@ -77,12 +100,13 @@ impl Transport for Wire {
     fn send_message(
         &self,
         target: InstanceId,
-        header: Bytes,
+        mut header: Bytes,
         payload: Bytes,
         kind: MessageType,
         _: Arc<dyn TransportErrorHandler>,
     ) -> SendOutcome {
         if kind == MessageType::Message {
+            header = as_a_later_velo_writes(header);
             self.sent.lock().push(decode_header(&header));
         }
         let bus = self.bus.lock();
@@ -315,9 +339,43 @@ async fn a_handler_never_sees_the_staging_headers() {
     }
 }
 
+/// A later velo can put a new staging header beside `_rv`. This node cannot
+/// read it, and must not hand it to the handler: a handler that passed it on
+/// would put one send's staging header beside another send's payload, and a
+/// receiver that reads the header would believe it. Every `_rv_` header of a
+/// staged message is velo's. An eager message keeps its headers.
+#[tokio::test]
+async fn a_handler_never_sees_a_staging_header_from_a_later_velo() {
+    let (client, server, mut seen, sent) = capture_pair().await;
+    let target = server.instance_id();
+    let own = HashMap::from([
+        ("trace".to_string(), "kept".to_string()),
+        ("_rvx".to_string(), "kept".to_string()),
+    ]);
+    let mut set = own.clone();
+    set.insert(LATER.to_string(), "1".to_string());
+    let mut eager = own.clone();
+    eager.insert("_rv_future".to_string(), "1".to_string());
+    for (path, staged, timeout) in ROWS {
+        let handler = send(&client, target, path, set.clone(), payload(staged), timeout).await;
+        let row = format!("{path:?}, staged={staged}, timeout={timeout:?}");
+        assert!(
+            last_sent(&sent, handler).contains_key("_rv_future"),
+            "{row}: the header was not on the wire"
+        );
+        let headers = tokio::time::timeout(Duration::from_secs(5), seen.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{row}: the handler did not run"))
+            .unwrap();
+        assert_eq!(&headers, if staged { &own } else { &eager }, "{row}");
+    }
+}
+
 /// On every send path, a send that stages its payload carries its own handle
 /// and its own budget, or none, whatever its headers carried: a forwarded
-/// `_rv` or `_rv_budget_ms` never reaches the wire beside a staged payload.
+/// `_rv` or `_rv_` header never reaches the wire beside a staged payload.
+/// That includes one that only a later velo knows. An eager message can bring
+/// it to a handler, and the later receiver would believe it is this send's.
 /// An eager send carries no handle. Other headers pass through.
 #[tokio::test]
 async fn a_staged_send_carries_only_its_own_staging_headers() {
@@ -325,6 +383,7 @@ async fn a_staged_send_carries_only_its_own_staging_headers() {
     let target = server.instance_id();
     let inherited = HashMap::from([
         ("_rv_budget_ms".to_string(), "7".to_string()),
+        ("_rv_future".to_string(), "1".to_string()),
         ("trace".to_string(), "kept".to_string()),
     ]);
     for (path, staged, timeout) in ROWS {
@@ -341,6 +400,10 @@ async fn a_staged_send_carries_only_its_own_staging_headers() {
                 .get("_rv")
                 .unwrap_or_else(|| panic!("{row}: no handle"));
             assert_ne!(handle, "1", "{row}: sent a handle it did not stage");
+            assert!(
+                !wire.contains_key("_rv_future"),
+                "{row}: sent a staging header it did not write"
+            );
             assert_own_budget(&wire, timeout, &row);
         } else {
             assert!(

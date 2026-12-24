@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 //! # Velo
 //!
 //! Active messaging runtime for Velo distributed systems. Wraps [`Messenger`]
@@ -25,8 +27,12 @@ pub mod observability;
 #[cfg(feature = "services")]
 pub mod queue;
 pub mod rendezvous;
+// Streaming keeps the writers of velo 0.22.1 in this release, so the stream code
+// does not change. See "Wire compatibility rules" in docs/src/concepts/transports.md.
+#[allow(clippy::disallowed_methods)]
 pub mod streaming;
 pub mod transports;
+pub(crate) mod wire;
 
 #[cfg(feature = "simulation")]
 pub mod simulation;
@@ -37,6 +43,8 @@ mod learned_peer_tests;
 pub(crate) mod test_alloc;
 #[cfg(test)]
 mod velo_methods_tests;
+#[cfg(test)]
+mod wire_compat_tests;
 
 // ── Convenience re-exports for the most-used public types ──────────────────
 
@@ -508,9 +516,9 @@ impl VeloBuilder {
     /// the handler does not run, and a sync or unary caller gets an error
     /// reply.
     ///
-    /// It does not apply to the items of a stream. Dropping one would lose it
-    /// with no word to the stream, whose consumer would see its sender as
-    /// gone; the stream's own watchdog decides that.
+    /// It does not apply to the items of a stream. Giving one up would end a
+    /// stream whose sender is still there; the stream's own watchdog decides
+    /// when a sender is gone.
     ///
     /// Unset by default: the fetch then has only the sender's bound, if any.
     pub fn staged_fetch_timeout(mut self, timeout: std::time::Duration) -> Self {
@@ -1121,8 +1129,9 @@ impl Velo {
     ///
     /// Fans out to every messenger transport and to the streaming transport,
     /// so each can extract its own entry from the peer's [`WorkerAddress`]
-    /// and cache the resolved endpoint. Fails only if no messenger transport
-    /// accepts the peer. A streaming endpoint this node cannot use is logged
+    /// and cache the resolved endpoint. Fails if the peer does not pass
+    /// [`check_peer_wire`](Self::check_peer_wire), or if no messenger transport
+    /// accepts it. A streaming endpoint this node cannot use is logged
     /// as a warning; the peer can still be messaged, and an attach to it
     /// fails as one to a peer never registered.
     ///
@@ -1131,6 +1140,23 @@ impl Velo {
     /// messenger's own `register_peer`.
     pub fn register_peer(&self, peer_info: PeerInfo) -> Result<()> {
         self.inner.messenger.register_peer_inner(peer_info)
+    }
+
+    /// Check that this node can talk to `peer`, by the velo wire in its address.
+    /// Registers nothing, but counts a refusal in `velo_wire_refusals_total`.
+    ///
+    /// [`register_peer`](Self::register_peer) makes the same check. Call this
+    /// first when a refusal must come before a write of your own. An address
+    /// that does not decode passes here, and `register_peer` refuses it.
+    ///
+    /// # Errors
+    ///
+    /// - [`IncompatibleWire`](transports::VeloBackendError::IncompatibleWire) if
+    ///   the two nodes do not share a wire.
+    /// - [`InvalidWireMarker`](transports::VeloBackendError::InvalidWireMarker)
+    ///   if the marker does not decode.
+    pub fn check_peer_wire(&self, peer: &PeerInfo) -> Result<(), transports::VeloBackendError> {
+        self.inner.messenger.backend().check_wire(peer).map(drop)
     }
 
     /// Forget a peer that [`register_peer`](Self::register_peer) added.

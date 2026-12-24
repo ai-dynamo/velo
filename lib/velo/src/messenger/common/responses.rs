@@ -165,7 +165,7 @@ pub(crate) fn encode_response_header(
 ) -> Result<Bytes, EncodeError> {
     // Encode headers to MessagePack if present
     let headers_bytes = if let Some(ref h) = headers {
-        let msgpack_bytes = rmp_serde::to_vec(h)?;
+        let msgpack_bytes = crate::wire::encode_msgpack(h)?;
         Some(msgpack_bytes)
     } else {
         None

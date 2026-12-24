@@ -17,14 +17,14 @@ use super::ActiveMessageClient;
 use crate::messenger::common::responses::{ResponseAwaiter, ResponseId, SlotBackpressure};
 use crate::messenger::common::{ActiveMessage, MessageMetadata};
 use crate::observability::ClientResolution;
-use crate::transports::SendOutcome;
+use crate::transports::{SendOutcome, VeloBackendError};
 use velo_ext::{InstanceId, WorkerId};
 
 mod results;
 #[cfg(test)]
 mod tests;
 
-use results::{AdmissionReport, Deadline, Dispatched, SendStage, drive_send_outcome};
+use results::{AdmissionReport, Deadline, Dispatched, SendFailure, SendStage, drive_send_outcome};
 pub use results::{
     Admitted, FireResult, RequestTimeout, SyncResult, TypedUnaryResult, UnaryResult,
 };
@@ -463,7 +463,7 @@ impl SlowPath {
     }
 
     /// Stage 1 — translate a worker id via discovery if that is all we have.
-    async fn resolve(&self) -> std::result::Result<InstanceId, String> {
+    async fn resolve(&self) -> std::result::Result<InstanceId, SendFailure> {
         let worker_id = match self.kind {
             SlowPathKind::Handshake(target) => return Ok(target),
             SlowPathKind::Discovery(worker_id) => worker_id,
@@ -478,7 +478,13 @@ impl SlowPath {
                     worker_id = %worker_id,
                     "Discovery failed"
                 );
-                Err(self.fail(format!("Discovery failed: {}", e)))
+                let reason = self.fail(format!("Discovery failed: {}", e));
+                // A refusal by this node's own backend keeps its type: the
+                // caller must tell it from a lookup that a retry can fix.
+                Err(match e.downcast::<VeloBackendError>() {
+                    Ok(refusal) => SendFailure::Backend(Box::new((reason, refusal))),
+                    Err(_) => reason.into(),
+                })
             }
         }
     }
@@ -492,7 +498,7 @@ impl SlowPath {
                 error = %e,
                 "Failed to prepare peer in slow path"
             );
-            return Err(self.fail(format!("Handshake failed: {}", e)));
+            return Err(self.fail(format!("Handshake failed: {}", e)).into());
         }
         Ok(())
     }

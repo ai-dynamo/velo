@@ -33,6 +33,8 @@ A third documented exception: **`lib/velo-hub-ext`** — the wire protocol of ve
 
 velo-hub-ext carries `publish = false` and publishes with velo-hub, once velo-hub's publish gate clears.
 
+One crate sits outside the workspace for tests: **`compat/peer`** (`publish = false`) is a released velo from crates.io as a program. `lib/velo/tests/mixed_version` runs this checkout against it, over TCP and UCX, in both roles. It must stay out of the workspace: as a member it would put two versions of velo in one lockfile, and both link `ucx-rs`. Both sides compile `lib/velo/tests/mixed_version/scenario.rs`, so that file can use only API that both versions have. See `docs/src/development/testing.md`, "Against a released velo".
+
 Anything else under `lib/` or as a workspace member is a mistake — there used to be 9 sibling crates (`velo-messenger`, `velo-transports`, `velo-streaming`, …). They were collapsed into `lib/velo/src/` because independent versioning between them silently shipped broken releases. Do not reintroduce them.
 
 ## Documentation
@@ -157,6 +159,10 @@ External authors depend only on `velo-ext` and implement `Transport` against it.
 [dependencies]
 velo-ext = "0.5"  # exact pin tracked by velo's workspace
 ```
+
+## Wire compatibility
+
+Read "Wire compatibility rules" in `docs/src/concepts/transports.md` before you change a type that leaves the process. Add each new wire type to `lib/velo/src/wire/tests.rs`.
 
 ## Code Style
 

@@ -93,17 +93,23 @@ pub fn acquire_lease(
 /// answer is not counted: its lease always has a deadline.
 pub(crate) const ACQUIRE_ANSWER_ROOM: usize = 160;
 
+/// Room for the trace headers of a pull. An acquire that finds its owner
+/// through discovery goes out from a task of its own, outside the caller's
+/// trace, so it can lack the headers that the pulls then carry.
+const TRACE_ROOM: usize = 1024;
+
 /// The largest chunk that one `_rv_pull` reply can carry over a transport
-/// that carries `capacity` bytes: the capacity less the reply header, and at
-/// most [`DEFAULT_CHUNK_SIZE`]. With no capacity known, the default chunk.
+/// that carries `capacity` bytes: the capacity less the reply header and
+/// [`TRACE_ROOM`], and at most [`DEFAULT_CHUNK_SIZE`]. With no capacity
+/// known, the default chunk. Trace headers take at most half of what a small
+/// capacity leaves.
 ///
-/// A reply carries its request's headers back. A pull carries the reader's
-/// trace headers, and the acquire carries the same ones and maybe a lease
-/// header, so the acquire's `headers` bound the pull reply's header.
+/// A reply carries its request's headers back, so the acquire's `headers`
+/// count too.
 ///
 /// A capacity with less than [`ACQUIRE_ANSWER_ROOM`] after the header is
-/// refused: the acquire's own answer might not fit, and a reply that the
-/// transport refuses is only logged, so the reader would wait for it.
+/// refused, before the read lock: the acquire's own answer might not fit, and
+/// the lease it grants would then stay held with no reader.
 fn pull_chunk_limit(
     capacity: Option<usize>,
     headers: Option<&std::collections::HashMap<String, String>>,
@@ -118,7 +124,8 @@ fn pull_chunk_limit(
         "the transport carries {capacity} bytes: after the {header}-byte reply header that is \
          less than the {ACQUIRE_ANSWER_ROOM} bytes the acquire answer can need"
     );
-    Ok(u32::try_from(capacity - header)
+    let room = capacity - header;
+    Ok(u32::try_from(room - TRACE_ROOM.min(room / 2))
         .unwrap_or(u32::MAX)
         .min(DEFAULT_CHUNK_SIZE))
 }
@@ -472,8 +479,26 @@ mod tests {
         );
     }
 
-    /// A chunk and its reply header fit the capacity exactly, up to the
-    /// default chunk. The acquire's headers grow the header and shrink the
+    /// The pulls of a read can carry trace headers that its acquire did not:
+    /// see [`TRACE_ROOM`]. The chunk leaves room for them, or the first full
+    /// chunk is refused and the read fails.
+    #[test]
+    fn a_pull_chunk_leaves_room_for_trace_headers_the_acquire_lacked() {
+        let traced = std::collections::HashMap::from([
+            ("traceparent".to_string(), "0".repeat(55)),
+            // The longest `tracestate` that W3C asks every hop to pass on.
+            ("tracestate".to_string(), "v".repeat(512)),
+        ]);
+        let header = encode_response_header(ResponseId::from_u128(0), Outcome::Ok, Some(traced))
+            .unwrap()
+            .len();
+        let capacity = 256 * 1024;
+        let chunk = pull_chunk_limit(Some(capacity), None).unwrap() as usize;
+        assert!(chunk + header <= capacity, "{chunk} + {header} bytes");
+    }
+
+    /// A chunk, its reply header and [`TRACE_ROOM`] fit the capacity, up to
+    /// the default chunk. The acquire's headers grow the header and shrink the
     /// chunk. Below the room an acquire answer needs, the acquire is refused
     /// rather than given a chunk of zero bytes.
     #[test]
@@ -493,7 +518,7 @@ mod tests {
         );
         assert_eq!(
             pull_chunk_limit(Some(small), None).unwrap() as usize,
-            small - bare
+            small - bare - TRACE_ROOM
         );
 
         let lease = crate::rendezvous::protocol::lease_timeout_headers(Duration::from_secs(5));
@@ -501,12 +526,12 @@ mod tests {
         assert!(with_lease > bare);
         assert_eq!(
             pull_chunk_limit(Some(small), Some(&lease)).unwrap() as usize,
-            small - with_lease
+            small - with_lease - TRACE_ROOM
         );
 
         assert_eq!(
             pull_chunk_limit(Some(bare + ACQUIRE_ANSWER_ROOM), None).unwrap() as usize,
-            ACQUIRE_ANSWER_ROOM
+            ACQUIRE_ANSWER_ROOM / 2
         );
         assert!(pull_chunk_limit(Some(bare + ACQUIRE_ANSWER_ROOM - 1), None).is_err());
         assert!(pull_chunk_limit(Some(0), None).is_err());

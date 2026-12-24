@@ -36,16 +36,44 @@ use tokio::time::{Instant, Sleep};
 use super::super::ActiveMessageClient;
 use crate::messenger::common::responses::{ResponseAwaiter, ResponseId};
 use crate::observability::ClientResolution;
-use crate::transports::{AdmissionState, SendAdmission, SendOutcome};
+use crate::transports::{AdmissionState, SendAdmission, SendOutcome, VeloBackendError};
 
 /// What a detached send task reports when it finishes.
 ///
 /// `Ok(())` once the frame has reached the transport's send channel, otherwise
-/// the message to hand the caller. A `String` rather than an `anyhow::Error`
-/// because it crosses a task boundary and because the same failure has to be
-/// reportable more than once — `admitted()` and a later `.await` of the result
-/// must both surface it.
-pub(super) type AdmissionReport = std::result::Result<(), String>;
+/// the failure to hand the caller.
+pub(super) type AdmissionReport = std::result::Result<(), SendFailure>;
+
+/// Why a send never reached a transport.
+///
+/// Not an `anyhow::Error`, because the same failure has to be reportable more
+/// than once: `admitted()` and a later `.await` of the result must both surface
+/// it.
+#[derive(Debug)]
+pub(super) enum SendFailure {
+    Message(String),
+    /// The message, and the error it is about, so the caller can downcast to
+    /// it. Boxed, so that a result stays the size it is with a `String`.
+    Backend(Box<(String, VeloBackendError)>),
+}
+
+impl SendFailure {
+    fn to_error(&self) -> anyhow::Error {
+        match self {
+            Self::Message(reason) => anyhow!("{reason}"),
+            Self::Backend(failure) => {
+                let (reason, error) = (**failure).clone();
+                anyhow::Error::new(error).context(reason)
+            }
+        }
+    }
+}
+
+impl From<String> for SendFailure {
+    fn from(reason: String) -> Self {
+        Self::Message(reason)
+    }
+}
 
 /// The error a request resolves to when its `.timeout` runs out first.
 ///
@@ -118,7 +146,7 @@ enum AdmissionStage {
     /// Terminal: the frame is on the send channel.
     Admitted,
     /// Terminal: the frame will never get there.
-    Failed(String),
+    Failed(SendFailure),
     /// The target's admission gate holds the frame behind its predecessors.
     /// The gate delivers it whether or not this is ever polled.
     Gated(SendAdmission),
@@ -148,11 +176,11 @@ impl AdmissionStage {
         loop {
             match self {
                 Self::Admitted => return Poll::Ready(Ok(())),
-                Self::Failed(reason) => return Poll::Ready(Err(anyhow!("{reason}"))),
+                Self::Failed(failure) => return Poll::Ready(Err(failure.to_error())),
                 Self::Gated(admission) => match Pin::new(admission).poll(cx) {
                     Poll::Ready(Ok(())) => *self = Self::Admitted,
                     Poll::Ready(Err(error)) => {
-                        *self = Self::Failed(format!("Send failed: {error}"))
+                        *self = Self::Failed(format!("Send failed: {error}").into())
                     }
                     Poll::Pending => return Poll::Pending,
                 },
@@ -160,7 +188,7 @@ impl AdmissionStage {
                     Poll::Ready(Ok(report)) => {
                         *self = match report {
                             Ok(()) => Self::Admitted,
-                            Err(reason) => Self::Failed(reason),
+                            Err(failure) => Self::Failed(failure),
                         }
                     }
                     // The task dropped its sender without reporting: it
@@ -168,7 +196,9 @@ impl AdmissionStage {
                     // nothing is going to admit this frame now.
                     Poll::Ready(Err(_)) => {
                         *self = Self::Failed(
-                            "Send failed: the send task ended without reporting".to_string(),
+                            "Send failed: the send task ended without reporting"
+                                .to_string()
+                                .into(),
                         )
                     }
                     Poll::Pending => return Poll::Pending,
@@ -218,7 +248,7 @@ impl Dispatched {
     /// configuration, an exhausted slot arena, an encode error.
     pub(super) fn failed(error: impl std::fmt::Display) -> Self {
         Self {
-            admission: AdmissionStage::Failed(error.to_string()),
+            admission: AdmissionStage::Failed(error.to_string().into()),
             awaiter: None,
         }
     }
@@ -584,5 +614,5 @@ pub(super) async fn drive_send_outcome(
     let _ = client
         .response_manager
         .complete_outcome(response_id, Err(reason.clone()));
-    Err(reason)
+    Err(reason.into())
 }

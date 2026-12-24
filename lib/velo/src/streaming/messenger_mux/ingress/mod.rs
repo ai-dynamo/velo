@@ -91,7 +91,7 @@ struct BindEntry {
     /// load until the bind leaves this table by any path. A claim hands the
     /// count over to the slot's own, on this same lane.
     lane: LaneReservation,
-    /// Size refusals naming this stream that arrived before its `OpenSlot`
+    /// Failed fetches naming this stream that arrived before its `OpenSlot`
     /// was applied ([`IngressRegistry::refuse_record`]), at most one per
     /// (peer, lane). `open_slot` applies only the one from its own (peer,
     /// lane): a session is not secret, so a refusal from another peer must
@@ -99,7 +99,7 @@ struct BindEntry {
     refused: Vec<PendingRefusal>,
 }
 
-/// A size refusal parked on a bind until the stream's `OpenSlot` claims it.
+/// A failed fetch parked on a bind until the stream's `OpenSlot` claims it.
 ///
 /// It names the (peer, lane), epoch and slot id its singleton came with, so
 /// it ends only that stream: an `OpenSlot` from elsewhere that claims the
@@ -340,11 +340,11 @@ impl IngressRegistry {
         })
     }
 
-    /// End the one stream whose staged record this node refused, unread, for
-    /// its size, and report the reply its producer is owed.
+    /// End the one stream whose staged record this node could not fetch, and
+    /// report the reply its producer is owed.
     ///
-    /// The consumer gets `frame` (a `TransportError` that names both sizes) as
-    /// its terminal, then the slot retires. It does not wait for records ahead
+    /// The consumer gets `frame` (a `TransportError` that says why) as its
+    /// terminal, then the slot retires. It does not wait for records ahead
     /// of the refused one that are still on their way: the stream has failed,
     /// and a gap that never closes would leave it open until its watchdog.
     /// Other slots from the peer are not touched.
@@ -928,7 +928,7 @@ fn open_slot(
     slot.session_id = session_id;
     state.slots[index] = Some(slot);
     outcome.opened += 1;
-    // A size refusal that overtook this `OpenSlot` on its way here, parked on
+    // A failed fetch that overtook this `OpenSlot` on its way here, parked on
     // the bind by `IngressRegistry::refuse_record`. It ends this stream only
     // if it came with this (peer, lane), this epoch and this id.
     let mine = bind.refused.iter().position(|refusal| {

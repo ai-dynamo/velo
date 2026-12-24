@@ -302,9 +302,9 @@ async fn create_message_handler(
                 if let Some(staging) = staging {
                     if let Some(resolver) = large_payload_resolver.get() {
                         // The receiver's own bound skips a stream batch.
-                        // Dropping one loses its records with no word to the
-                        // mux, and the stream watchdog already ends a stream
-                        // whose sender has gone.
+                        // Giving one up would end a stream whose sender is
+                        // still there, and the stream watchdog already ends
+                        // one whose sender has gone.
                         let own = resolver.fetch_timeout().filter(|_| {
                             !crate::streaming::messenger_mux::is_batch_handler(
                                 &message.metadata.handler_name,
@@ -507,19 +507,14 @@ async fn resolve_and_dispatch(job: ResolveJob) {
                 handler = %handler_name,
                 "Failed to resolve large payload: {e}"
             );
-            if let Some(too_large) = e
-                .downcast_ref::<crate::messenger::large_payload::PayloadTooLarge>()
-                .copied()
-            {
-                hub.refused(
-                    &handler_name,
-                    &crate::messenger::large_payload::RefusedPayload {
-                        sender: velo_ext::WorkerId::from_u64(message_id.worker_id()),
-                        headers: headers.as_ref(),
-                        too_large,
-                    },
-                );
-            }
+            hub.refused(
+                &handler_name,
+                &crate::messenger::large_payload::RefusedPayload {
+                    sender: velo_ext::WorkerId::from_u64(message_id.worker_id()),
+                    headers: headers.as_ref(),
+                    error: &e,
+                },
+            );
             if matches!(
                 response_type,
                 crate::messenger::common::messages::ResponseType::AckNack
@@ -770,6 +765,58 @@ mod tests {
             .expect("a resolve waiting on its owner outlived teardown")
             .unwrap();
         assert!(resolver_alive.upgrade().is_none());
+        drop(messenger);
+    }
+
+    /// A resolver whose fetch fails with `why`, as a fetch from an owner that
+    /// no longer holds the payload does.
+    struct FailsWith(&'static str);
+    impl crate::messenger::large_payload::LargePayloadResolver for FailsWith {
+        fn resolve(
+            &self,
+            _: &str,
+            _: Option<std::time::Duration>,
+        ) -> futures::future::BoxFuture<'_, anyhow::Result<Bytes>> {
+            Box::pin(std::future::ready(Err(anyhow::anyhow!(self.0))))
+        }
+    }
+
+    /// Every failed fetch reaches the handler's refusal hook, not only a
+    /// payload over the size limit. A fire-and-forget message has no reply,
+    /// so a stream item whose fetch failed otherwise left a gap that only the
+    /// stream watchdog closed, about 15 s later.
+    #[tokio::test]
+    async fn a_fetch_that_fails_for_any_reason_reaches_the_refusal_hook() {
+        let messenger = crate::messenger::MessengerParts::new()
+            .build()
+            .await
+            .unwrap();
+        let backend = Arc::clone(messenger.backend());
+        let hub = Arc::new(DispatcherHub::new(Arc::clone(&backend)));
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        hub.on_refused(
+            "large",
+            Arc::new(move |refused| record.lock().push(format!("{:#}", refused.error))),
+        );
+        let task = spawn_resolve(ResolveJob {
+            resolver: Arc::new(FailsWith("the owner holds no such payload")),
+            hub,
+            handler_name: "large".to_string(),
+            message_id: crate::messenger::common::responses::ResponseId::from_u128(1),
+            response_type: crate::messenger::common::messages::ResponseType::FireAndForget,
+            headers: None,
+            handle_str: "1".to_string(),
+            fetch_bound: None,
+            in_flight: None,
+            backend: Arc::clone(&backend),
+        });
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("the resolve task ends")
+            .unwrap();
+        assert_eq!(*seen.lock(), ["the owner holds no such payload"]);
+        backend.shutdown_state().teardown_token().cancel();
         drop(messenger);
     }
 

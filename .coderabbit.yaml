@@ -182,6 +182,53 @@ reviews:
         - Examples should compile with `--all-features` without warnings.
         - Do not add external runtime dependencies (databases, cloud services) to examples.
 
+    # Wire types: nodes of adjacent releases exchange these. Each type stays in
+    # the module that uses it; `lib/velo/src/wire/tests.rs` lists every one.
+    - path: "lib/velo/src/wire.rs"
+      instructions: &wire-rules |
+        This file defines or tests a type that velo nodes exchange. Review every change for
+        mixed-version wire compatibility:
+        - MessagePack writes MUST go through `crate::wire::encode_msgpack` (`rmp_serde::to_vec_named`),
+          never positional arrays (`rmp_serde::to_vec`). `serialize` in `lib/velo/src/queue/sender.rs`
+          keeps the positional encoding, because the application owns the work-queue item type.
+          On the 0.23 line, `lib/velo/src/streaming/` is exempt and keeps the writes of velo 0.22.1:
+          stream items, and the endpoint lists of the TCP and gRPC stream transports. Tests may call
+          `rmp_serde::to_vec` to build the positional baselines of older releases, as
+          `lib/velo/src/wire/tests.rs` does.
+        - Wire structs MUST NOT use `#[serde(deny_unknown_fields)]`.
+        - Every new field on an existing wire struct MUST carry `#[serde(default)]` whose
+          default preserves the behavior of peers that omit the field (`StreamOpenTicket`'s
+          required core fields are the documented exception).
+        - Never send a new enum variant to a peer unless that peer advertised support (e.g., via
+          `Marker.caps` or a request offer), since serde enums reject unknown variants.
+        - Every new wire type MUST be added to `lib/velo/src/wire/tests.rs` with its baseline payload.
+    - path: "lib/velo/src/wire/**"
+      instructions: *wire-rules
+    - path: "lib/velo/src/messenger/events/messages.rs"
+      instructions: *wire-rules
+    - path: "lib/velo/src/messenger/server/system_handlers.rs"
+      instructions: *wire-rules
+    - path: "lib/velo/src/queue/backends/messenger.rs"
+      instructions: *wire-rules
+    - path: "lib/velo/src/rendezvous/protocol.rs"
+      instructions: *wire-rules
+    - path: "lib/velo/src/streaming/control.rs"
+      instructions: *wire-rules
+    - path: "lib/velo/src/streaming/control/ticket.rs"
+      instructions: *wire-rules
+    - path: "lib/velo/src/streaming/handle.rs"
+      instructions: *wire-rules
+    - path: "lib/velo/src/streaming/mpsc/control.rs"
+      instructions: *wire-rules
+    - path: "lib/velo/src/transports/quic/endpoint.rs"
+      instructions: *wire-rules
+    - path: "lib/velo/src/transports/ucx/address.rs"
+      instructions: *wire-rules
+    - path: "lib/velo/src/transports/utils/interfaces.rs"
+      instructions: *wire-rules
+    - path: "lib/velo/src/transports/wire.rs"
+      instructions: *wire-rules
+
     # Documentation
     - path: "**/*.md"
       instructions: |

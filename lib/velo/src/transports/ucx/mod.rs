@@ -28,7 +28,7 @@
 //!
 //! [`AdmissionGate`]: crate::transports::AdmissionGate
 
-mod address;
+pub(crate) mod address;
 mod clock;
 mod ring;
 // The RMA surface backs the rendezvous registration layer in `rendezvous::rdma`;

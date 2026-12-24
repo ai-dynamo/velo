@@ -32,6 +32,7 @@ use velo_ext::{InstanceId, PeerInfo, WorkerId};
 use crate::messenger::Messenger;
 use crate::messenger::common::events::{EventType, Outcome, encode_event_header};
 use crate::messenger::common::responses::{ResponseAwaiter, ResponseId, ResponseManager};
+use crate::messenger::handlers::send_reply;
 
 use self::messages::{EventCompletionMessage, EventSubscribeMessage, EventTriggerRequestMessage};
 use self::remote::{
@@ -885,37 +886,31 @@ impl VeloEvents {
 
     async fn send_ack(&self, response_id: ResponseId) -> Result<()> {
         let header = encode_event_header(EventType::Ack(response_id, Outcome::Ok));
-
-        let outcome = self.backend.send_message_to_worker(
-            WorkerId::from_u64(response_id.worker_id()),
+        send_reply(
+            &self.backend,
+            response_id,
             header,
             Bytes::new(),
             crate::transports::MessageType::Ack,
-            get_event_ack_error_handler(),
-        )?;
-        if let crate::transports::SendOutcome::Pending(admission) = outcome {
-            admission.await?;
-        }
-
-        Ok(())
+            get_event_ack_error_handler,
+        )
+        .await
     }
 
     async fn send_nack(&self, response_id: ResponseId, error_message: String) -> Result<()> {
         let header = encode_event_header(EventType::Ack(response_id, Outcome::Error));
         let payload = Bytes::from(error_message.into_bytes());
-
-        let outcome = self.backend.send_message_to_worker(
-            WorkerId::from_u64(response_id.worker_id()),
+        // A poison reason has no bound, so the nack takes the reply path,
+        // which replaces one over the transport's frame limit.
+        send_reply(
+            &self.backend,
+            response_id,
             header,
             payload,
             crate::transports::MessageType::Ack,
-            get_event_nack_error_handler(),
-        )?;
-        if let crate::transports::SendOutcome::Pending(admission) = outcome {
-            admission.await?;
-        }
-
-        Ok(())
+            get_event_nack_error_handler,
+        )
+        .await
     }
 
     // ── Immediate awaiter helpers ───────────────────────────────────

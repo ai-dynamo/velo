@@ -630,4 +630,106 @@ mod tests {
         );
         assert_eq!(extension_root("probe"), "/v1/ext/probe");
     }
+
+    #[test]
+    fn every_hub_wire_struct_ignores_unknown_json_keys() {
+        fn check<T: Serialize + serde::de::DeserializeOwned>(name: &str, sample: &T) {
+            let mut val = serde_json::to_value(sample).unwrap();
+            val.as_object_mut()
+                .expect(name)
+                .insert("__velo_future_key".to_string(), serde_json::json!({"x": 1}));
+            let reencoded = serde_json::to_string(&val).unwrap();
+            let decoded: T = serde_json::from_str(&reencoded)
+                .unwrap_or_else(|e| panic!("{name} rejected unknown key: {e}"));
+            assert_eq!(
+                serde_json::to_value(&decoded).unwrap(),
+                serde_json::to_value(sample).unwrap(),
+                "{name} changed value"
+            );
+        }
+
+        let p = peer();
+        let id = p.instance_id();
+        let cred = Credential(uuid::Uuid::new_v4());
+        let epoch = RegistrationEpoch::from_uuid(uuid::Uuid::new_v4());
+        let hub_id = HubId::new();
+        let entry = InstanceEntry {
+            peer: p.clone(),
+            extensions: vec!["svc".to_string()],
+            pinned: false,
+        };
+        let ext = ExtensionDescriptor {
+            name: "svc".to_string(),
+            requires: vec![],
+            registration_requires: vec![],
+            descriptor: serde_json::Value::Null,
+        };
+
+        check(
+            "RegisterRequest",
+            &RegisterRequest {
+                peer: p.clone(),
+                extensions: BTreeMap::new(),
+            },
+        );
+        check(
+            "RegisterResponse",
+            &RegisterResponse {
+                instance_id: id,
+                hub_instance_id: Some(id),
+                credential: cred,
+                epoch,
+                hub_id,
+            },
+        );
+        check("PeerLookupResponse", &PeerLookupResponse { peer: p });
+        check(
+            "HeartbeatResponse",
+            &HeartbeatResponse { acknowledged: true },
+        );
+        check("ProbeResponse", &ProbeResponse { seq: 1, ok: true });
+        check("InstanceEntry", &entry);
+        check(
+            "ListInstancesResponse",
+            &ListInstancesResponse {
+                instances: vec![entry],
+            },
+        );
+        check("ExtensionDescriptor", &ext);
+        check(
+            "HubDescriptor",
+            &HubDescriptor {
+                hub_id,
+                velo_instance_id: Some(id),
+                extensions: vec![ext],
+            },
+        );
+        check(
+            "HeartbeatRequest",
+            &HeartbeatRequest {
+                seq: 1,
+                hub_id: Some(hub_id),
+            },
+        );
+        check("HeartbeatAck", &HeartbeatAck { seq: 1, ok: true });
+        check(
+            "ServiceListResponse",
+            &ServiceListResponse {
+                services: vec!["a".to_string()],
+            },
+        );
+        check(
+            "ServiceInstancesResponse",
+            &ServiceInstancesResponse {
+                instances: vec![id],
+            },
+        );
+        check(
+            "ErrorBody",
+            &ErrorBody {
+                code: ErrorCode::Busy,
+                message: "retry".to_string(),
+            },
+        );
+    }
 }
