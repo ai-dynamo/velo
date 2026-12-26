@@ -248,6 +248,7 @@ async fn take(
             route,
             timeout,
             max_len: limit,
+            fetches_message: true,
         };
         let failure = match reader::read(manager, spec, Prepared::heap()).await {
             Ok(output) => {

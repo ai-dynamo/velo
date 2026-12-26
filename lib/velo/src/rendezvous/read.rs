@@ -498,6 +498,7 @@ async fn read_remote(
         route,
         timeout,
         max_len,
+        fetches_message: false,
     };
     reader::read(manager, spec, dest).await
 }

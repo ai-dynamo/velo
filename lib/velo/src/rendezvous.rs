@@ -133,11 +133,14 @@ pub(crate) struct ReaderSeam {
 }
 
 /// The messenger is held weakly: its owner, not this manager, keeps it alive.
-/// Its runtime handle is kept beside it, so a task can be spawned without
+/// Its runtime handles are kept beside it, so a task can be spawned without
 /// upgrading the messenger.
 struct MessengerLink {
     messenger: Weak<crate::messenger::Messenger>,
+    /// The application's runtime.
     runtime: tokio::runtime::Handle,
+    /// Where velo's own tasks run.
+    task_runtime: tokio::runtime::Handle,
 }
 
 /// A condition to force on the next RDMA transfer, for tests.
@@ -367,15 +370,19 @@ impl RendezvousManager {
         // Before the messenger link: a read that can reach an owner finds
         // the renewer able to start.
         self.renewer
-            .set_link(Arc::downgrade(&messenger), messenger.runtime().clone());
+            .set_link(Arc::downgrade(&messenger), messenger.task_runtime().clone());
         self.messenger_lock
             .set(MessengerLink {
                 messenger: Arc::downgrade(&messenger),
                 runtime: messenger.runtime().clone(),
+                task_runtime: messenger.task_runtime().clone(),
             })
             .map_err(|_| anyhow::anyhow!("register_handlers called twice"))?;
         // The sweep of deadlines and time-to-live starts on this runtime, so
         // a payload staged by a send from outside any runtime is still swept.
+        // It is the application's: the sweep drops payloads, and so runs the
+        // drop of their owners. A late sweep keeps memory longer and changes
+        // nothing else, because reads and the drain compare the deadlines.
         self.store.set_runtime(messenger.runtime().clone());
 
         Ok(())
@@ -398,11 +405,20 @@ impl RendezvousManager {
         Ok(Arc::clone(self.messenger()?.client()))
     }
 
-    /// The messenger's runtime. A read's transfer task runs on it.
-    fn runtime(&self) -> Result<tokio::runtime::Handle> {
+    /// Where the transfer task of a read runs. A read the application asked
+    /// for copies its bytes on the application's runtime. The fetch of a
+    /// staged message is velo's own work: the message, and a drain that waits
+    /// for it, must not need a worker of the application.
+    fn transfer_runtime(&self, fetches_message: bool) -> Result<tokio::runtime::Handle> {
         self.messenger_lock
             .get()
-            .map(|link| link.runtime.clone())
+            .map(|link| {
+                if fetches_message {
+                    link.task_runtime.clone()
+                } else {
+                    link.runtime.clone()
+                }
+            })
             .ok_or_else(|| anyhow::anyhow!("Rendezvous messenger is unavailable"))
     }
 
@@ -643,10 +659,10 @@ impl RendezvousManager {
         ref_id: store::holds::HoldId,
         route: Option<reader::TransferRoute>,
     ) {
-        let (Ok(client), Ok(runtime)) = (self.client(), self.runtime()) else {
+        let (Ok(client), Some(link)) = (self.client(), self.messenger_lock.get()) else {
             return;
         };
-        runtime.spawn(async move {
+        link.task_runtime.spawn(async move {
             if let Err(error) = drop_ref_remote(client, handle, ref_id, route).await {
                 tracing::debug!(%handle, %error, "rendezvous: could not drop a reference a take gave up");
             }

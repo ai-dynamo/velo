@@ -15,6 +15,13 @@
 //! answer for its attach finds nothing: from then on the done's verdict
 //! decides the read.
 //!
+//! A read by chunks whose caller left is not renewed. Its transfer ends the
+//! attach, but it can be waiting for a worker of the application, and the
+//! renewer needs none. Renewals would then keep the owner's data, and its
+//! shutdown, for as long as that wait lasts. A read with an arena or a bounce
+//! place is renewed until its transfer ends it: a GET that it posted can
+//! still run.
+//!
 //! # One task
 //!
 //! The task runs only while an attach is registered or a call is out. It
@@ -56,13 +63,13 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::Notify;
 use velo_ext::InstanceId;
 
-use super::{contain_panic, drop_panic, panic_message};
+use super::{Decision, contain_panic, drop_panic, panic_message};
 use crate::TypedUnaryBuilder;
 use crate::messenger::{ActiveMessageClient, Messenger};
 use crate::rendezvous::handle::{AnchorId, DataHandle};
 use crate::rendezvous::handlers::holds::RENEW;
 use crate::rendezvous::protocol::{
-    Answer, AttachGrant, RenewAnswer, RenewEntry, RvRenewRequest, transfer_headers,
+    Answer, AttachGrant, Place, RenewAnswer, RenewEntry, RvRenewRequest, transfer_headers,
 };
 use crate::rendezvous::reader::TransferRoute;
 use crate::rendezvous::store::holds::{Clock, HoldId};
@@ -129,6 +136,9 @@ struct Entry {
     anchor: AnchorId,
     /// Set when a renewal answer says the attach ended.
     ended: Arc<AtomicBool>,
+    /// Says whether the caller of a read by chunks left. None for a read that
+    /// can have a GET in flight.
+    chunked: Option<Arc<Decision>>,
     interval: Duration,
     /// The bytes the owner's answers to this attach can carry after their
     /// header: the grant's chunk size. A renewal's reply takes the same
@@ -137,6 +147,14 @@ struct Entry {
     reply_room: usize,
     /// When it is due again, by the renewer's clock.
     due: Instant,
+}
+
+impl Entry {
+    /// Whether the attach still needs its renewals.
+    fn wanted(&self) -> bool {
+        let left = self.chunked.as_ref().is_some_and(|read| read.left());
+        !self.ended.load(Ordering::Acquire) && !left
+    }
 }
 
 #[derive(Default)]
@@ -218,12 +236,14 @@ impl Renewer {
     }
 
     /// Renew the attach `grant` names on `handle`, over `route`, until the
-    /// returned renewal finishes or is dropped.
+    /// returned renewal finishes or is dropped. The renewals of a chunked
+    /// place also end once the caller leaves `decision`.
     pub(super) fn register(
         self: &Arc<Self>,
         handle: DataHandle,
         route: TransferRoute,
         grant: &AttachGrant,
+        decision: &Arc<Decision>,
     ) -> Renewal {
         let key = GroupKey {
             owner: handle.owner(),
@@ -236,6 +256,7 @@ impl Renewer {
         let entry = Entry {
             anchor: handle.id(),
             ended: Arc::clone(&ended),
+            chunked: matches!(grant.place, Place::Chunked).then(|| Arc::clone(decision)),
             interval,
             reply_room: usize::try_from(grant.chunk_size).unwrap_or(usize::MAX),
             due,
@@ -322,26 +343,23 @@ impl Renewer {
             if group.calls_out > 0 {
                 continue;
             }
-            let Some(due) = group
+            // Asked once for each entry: a caller can leave while this plans.
+            let wanted: Vec<_> = group
                 .entries
-                .values()
-                .filter(|entry| !entry.ended.load(Ordering::Acquire))
-                .map(|entry| entry.due)
-                .min()
-            else {
+                .iter_mut()
+                .filter(|(_, entry)| entry.wanted())
+                .collect();
+            let Some(due) = wanted.iter().map(|(_, entry)| entry.due).min() else {
                 continue;
             };
             if due > now {
                 wake_at = Some(wake_at.map_or(due, |at| at.min(due)));
                 continue;
             }
-            let mut entries = Vec::new();
+            let mut entries = Vec::with_capacity(wanted.len());
             let mut deadline = Duration::MAX;
             let mut reply_room = usize::MAX;
-            for (attach, entry) in &mut group.entries {
-                if entry.ended.load(Ordering::Acquire) {
-                    continue;
-                }
+            for (attach, entry) in wanted {
                 entries.push(RenewEntry {
                     anchor: entry.anchor,
                     attach: *attach,
@@ -783,7 +801,7 @@ async fn renew(
 mod tests {
     use super::*;
     use crate::rendezvous::handle::new_anchor_id;
-    use crate::rendezvous::protocol::{Place, Refusal};
+    use crate::rendezvous::protocol::Refusal;
     use crate::rendezvous::store::holds::new_hold_id;
     use velo_ext::TransportOrigin;
 
@@ -805,6 +823,7 @@ mod tests {
             Entry {
                 anchor: new_anchor_id(),
                 ended: Arc::default(),
+                chunked: None,
                 interval: MIN_INTERVAL,
                 reply_room: usize::MAX,
                 due: renewer.clock.now(),
@@ -966,6 +985,43 @@ mod tests {
         }
     }
 
+    /// A caller can leave at any moment while a round is planned. The plan
+    /// then sends a round with entries, or none. All entries are of one read,
+    /// and its caller leaves a little later on each try, so some leave after
+    /// the plan found the group due and before it took the entries.
+    #[test]
+    fn a_caller_can_leave_while_a_round_is_planned() {
+        for pause in 0..200 {
+            let renewer = Renewer::default();
+            let read = Decision::running();
+            let mut group = Group::default();
+            for _ in 0..1000 {
+                entry(&renewer, &mut group);
+            }
+            for entry in group.entries.values_mut() {
+                entry.chunked = Some(Arc::clone(&read));
+            }
+            renewer.state.lock().groups.insert(key(), group);
+
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..pause * 50 {
+                        std::hint::spin_loop();
+                    }
+                    read.leave();
+                });
+                start.wait();
+                let Next::Work { rounds, wake_at } = renewer.next() else {
+                    panic!("the task left");
+                };
+                assert!(rounds.iter().all(|plan| !plan.entries.is_empty()));
+                assert_eq!(wake_at.is_some(), !rounds.is_empty());
+            });
+        }
+    }
+
     /// A group's next round waits until every call of its last one is
     /// back. A stalled owner then has one round out at a time, and no
     /// renewal of it is sent while another is still held.
@@ -1063,14 +1119,15 @@ mod tests {
             origin: TransportOrigin::new(0),
         });
         let woken = || renewer.woken.load(Ordering::SeqCst);
+        let read = Decision::running();
         // A task runs and has planned nothing, so the first attach wakes it.
         renewer.state.lock().running = true;
-        let mut renewals = vec![renewer.register(handle, route, &grant(handle, 30_000))];
+        let mut renewals = vec![renewer.register(handle, route, &grant(handle, 30_000), &read)];
         assert_eq!(woken(), 1);
         assert!(no_round(&renewer), "an attach was due at once");
 
         for _ in 0..64 {
-            renewals.push(renewer.register(handle, route, &grant(handle, 30_000)));
+            renewals.push(renewer.register(handle, route, &grant(handle, 30_000), &read));
         }
         assert_eq!(
             woken(),
@@ -1079,7 +1136,7 @@ mod tests {
         );
 
         // An attach with a shorter deadline is due before the planned wake.
-        renewals.push(renewer.register(handle, route, &grant(handle, 1_000)));
+        renewals.push(renewer.register(handle, route, &grant(handle, 1_000), &read));
         assert_eq!(woken(), 2);
     }
 

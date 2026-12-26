@@ -164,6 +164,7 @@ impl Pair {
             route,
             timeout: Some(T),
             max_len: u64::MAX,
+            fetches_message: false,
         }
     }
 
@@ -238,6 +239,17 @@ impl Pair {
         count: usize,
         named: bool,
     ) -> (Vec<HoldId>, Vec<renewer::Renewal>) {
+        self.renewed_attaches_of(count, named, &Decision::running())
+            .await
+    }
+
+    /// [`Pair::renewed_attaches_on`], for reads that end with `decision`.
+    async fn renewed_attaches_of(
+        &self,
+        count: usize,
+        named: bool,
+        decision: &Arc<Decision>,
+    ) -> (Vec<HoldId>, Vec<renewer::Renewal>) {
         let mut grants = Vec::with_capacity(count);
         for _ in 0..count {
             let handle = self.stage(pattern(16));
@@ -259,7 +271,7 @@ impl Pair {
                     deadline_ms,
                     ..grant
                 };
-                self.renewer().register(handle, route, &grant)
+                self.renewer().register(handle, route, &grant, decision)
             })
             .collect();
         (ids, renewals)
@@ -993,6 +1005,25 @@ async fn a_route_too_small_for_one_renewal_gets_no_call() {
     assert_eq!(reader_tcp.refused(), 0, "a frame passed the cap");
 }
 
+/// A read by chunks whose caller left is not renewed, though its transfer has
+/// not ended the attach yet: a transfer can wait for a worker of the
+/// application, and the renewer does not. The renewals would keep the attach
+/// at the owner, and the owner's shutdown, for as long as that wait lasts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunked_read_whose_caller_left_is_not_renewed() {
+    let pair = Pair::connect(tcp_node().await, tcp_node().await);
+    let left = Decision::running();
+    let (_, _left) = pair.renewed_attaches_of(2, false, &left).await;
+    let (ids, _stays) = pair.renewed_attaches(1).await;
+    drop(LeaveOnDrop(left));
+
+    pair.renew_registered();
+    let store = pair.store();
+    assert!(wait_until(T, || !store.renewals().is_empty()).await);
+    assert_eq!(store.renewals(), [1]);
+    renewed_once(store, &ids);
+}
+
 /// A renewal round that sends no call still leaves the task a wake. The
 /// route cannot carry one renewal, so the round sends nothing, and no
 /// answer comes back to wake the task. Once the route can carry a call
@@ -1006,7 +1037,9 @@ async fn a_renewal_round_retries_after_its_route_recovers() {
     let route = pair.spec(handle).await.route;
     grant.deadline_ms = 1000;
     reader_tcp.set_cap(renew_request_len(1));
-    let _renewal = pair.renewer().register(handle, route, &grant);
+    let _renewal = pair
+        .renewer()
+        .register(handle, route, &grant, &Decision::running());
     assert!(wait_until(T, || pair.renewer().unfit() == 1).await);
     assert!(pair.store().renewed_ids().is_empty());
 
@@ -1423,6 +1456,8 @@ async fn a_release_lost_twice_leaves_the_reference_to_its_deadline() {
         "the anchor outlived its reference"
     );
 }
+
+mod application_stopped;
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 mod over_ucx {

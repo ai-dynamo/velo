@@ -229,6 +229,9 @@ pub(crate) struct ReadSpec {
     pub(crate) timeout: Option<Duration>,
     /// The longest handle the read accepts.
     pub(crate) max_len: u64,
+    /// Whether velo reads a staged message to deliver it, rather than for a
+    /// call of the application. It chooses the runtime of the transfer task.
+    pub(crate) fetches_message: bool,
 }
 
 /// Where a read puts the bytes.
@@ -390,6 +393,14 @@ impl Decision {
     }
 }
 
+#[cfg(test)]
+impl Decision {
+    /// A read that nobody has ended.
+    fn running() -> Arc<Self> {
+        Arc::new(Self::holding(Buffer::Heap(BytesMut::new())))
+    }
+}
+
 /// Leaves the read when the caller's future is dropped.
 struct LeaveOnDrop(Arc<Decision>);
 
@@ -418,7 +429,8 @@ pub(crate) async fn read(
     let (offer, rdma) = segments::RdmaReader::for_read(manager, &spec, &buffer);
     #[cfg(not(all(target_os = "linux", feature = "ucx")))]
     let offer = None;
-    let (client, runtime) = match (manager.client(), manager.runtime()) {
+    let runtime = manager.transfer_runtime(spec.fetches_message);
+    let (client, runtime) = match (manager.client(), runtime) {
         (Ok(client), Ok(runtime)) => (client, runtime),
         (Err(e), _) | (_, Err(e)) => return Err(buffer.fail(ReadError::transport(handle, e))),
     };
@@ -600,7 +612,10 @@ impl Transfer {
             self.end(&grant, ReadOutcome::Abandoned, None, false).await;
             return;
         };
-        self.renewal = Some(self.renewer.register(handle, self.spec.route, &grant));
+        self.renewal = Some(
+            self.renewer
+                .register(handle, self.spec.route, &grant, &self.decision),
+        );
         let plan = match chunks::ChunkPlan::new(handle, &grant) {
             Ok(plan) => plan,
             Err(e) => {

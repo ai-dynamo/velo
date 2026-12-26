@@ -46,9 +46,10 @@ use crate::transports::VeloBackend;
 /// Work that serves one of the application's own calls: a first send to a
 /// peer that velo must look up or ask for its handlers, a handler's reply
 /// that has to look its caller up, a stream send or finalize that finds its
-/// channel full, the RDMA transfer of a `get`, a merge of events, and the
-/// messenger work queue, and the release of a lease after a `get_pinned` that
-/// failed. A held worker can delay these.
+/// channel full, the transfer of a `get` or a `take`, a merge of events, and
+/// the messenger work queue. A held worker can delay these. velo still renews
+/// the attach of such a read while the workers are held, so the read goes on
+/// after the hold. The fetch of a staged message runs on velo's runtime.
 ///
 /// velo goes on reading while the application's workers are held. Each message
 /// it reads for one of the application's handlers becomes a task that waits for
@@ -57,9 +58,9 @@ use crate::transports::VeloBackend;
 /// the transport's flow control stops the peer. ZMQ and UCX are the exception:
 /// they read on threads of their own, whichever runtime velo is on.
 ///
-/// So does work that must go on after
-/// [`Velo::shutdown`](crate::Velo::shutdown) has stopped velo's runtime: the
-/// rendezvous store's time-to-live sweep and the RDMA lease reaper.
+/// So does the sweep that frees staged data past its deadline. It drops
+/// payloads, whose owners can be the application's code. A late sweep keeps
+/// their memory longer.
 ///
 /// # Application code on velo's runtime
 ///
