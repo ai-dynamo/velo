@@ -348,6 +348,8 @@ struct State {
     /// Counts the decisions on [`Shared::recovered`]; see
     /// [`decide_recovered`](Self::decide_recovered).
     recovered_seq: u64,
+    /// The last decision, published or still waiting to be.
+    recovered: bool,
 }
 
 /// A value for [`Shared::recovered`], decided under the state lock and
@@ -380,6 +382,7 @@ impl State {
     /// that borrow.
     fn decide_recovered(&mut self, value: bool) -> RecoveredUpdate {
         self.recovered_seq += 1;
+        self.recovered = value;
         RecoveredUpdate {
             seq: self.recovered_seq,
             value,
@@ -975,6 +978,13 @@ impl HubClient {
 /// holds or is getting a registration, so the hub removes one the client
 /// never got. It holds the client's state weakly: velo keeping the handler
 /// keeps no registration alive, and a dropped client answers not ok.
+///
+/// It runs where velo's own tasks run, so a peer on a dedicated runtime
+/// answers while its application holds every worker. So nothing in it may
+/// wait for the application. It takes the state lock, which no application
+/// code runs under. The `recovered` watch is different: a write waits for
+/// every borrow, so a task on the application's runtime makes it. That task
+/// can wait long for a worker, so it holds the state weakly too.
 fn heartbeat_handler(shared: Weak<Shared>) -> Handler {
     Handler::typed_unary_async::<HeartbeatRequest, HeartbeatAck, _, _>(
         HEARTBEAT_HANDLER,
@@ -1000,18 +1010,26 @@ fn heartbeat_handler(shared: Weak<Shared>) -> Handler {
                     // it, so a late probe cannot set it on a fresh
                     // registration. Still ok: the hub holds the registration
                     // from before the restart, and the app re-registers with
-                    // its credential.
-                    let restarted = restarted.then(|| state.decide_recovered(true));
+                    // its credential. Once per restart: the hub repeats its
+                    // probe, and each decision is a task that can wait long.
+                    let restarted =
+                        (restarted && !state.recovered).then(|| state.decide_recovered(true));
                     (state.answer_ok(), restarted)
                 };
                 if let Some(restarted) = restarted {
-                    shared.publish_recovered(restarted);
+                    let publisher = Arc::downgrade(&shared);
+                    ctx.msg.runtime().spawn(async move {
+                        if let Some(shared) = publisher.upgrade() {
+                            shared.publish_recovered(restarted);
+                        }
+                    });
                 }
                 Ok(HeartbeatAck { seq, ok })
             }
         },
     )
     .build()
+    .on_task_runtime()
 }
 
 /// Peer discovery through a hub's public listener. Cheap to clone. Get one

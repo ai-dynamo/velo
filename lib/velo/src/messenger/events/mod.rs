@@ -60,10 +60,24 @@ pub struct VeloEvents {
     owner_subscribers: DashMap<RemoteEventKey, DashMap<InstanceId, u32>>,
     response_manager: ResponseManager,
     tasks: TaskTracker,
+    /// Where every task here runs: velo's task runtime. `closed` waits for
+    /// them, and must not need the application's runtime.
+    runtime: tokio::runtime::Handle,
 }
 
 /// The teardown watcher holds a weak reference, so after final Messenger drop
 /// the last strong holder can go before the watcher runs.
+/// Fails every remote wait when it drops.
+struct FailRemoteWaits(std::sync::Weak<VeloEvents>);
+
+impl Drop for FailRemoteWaits {
+    fn drop(&mut self) {
+        if let Some(events) = self.0.upgrade() {
+            events.fail_remote_waits();
+        }
+    }
+}
+
 impl Drop for VeloEvents {
     fn drop(&mut self) {
         self.fail_remote_waits();
@@ -76,6 +90,7 @@ impl VeloEvents {
         local_base: Arc<EventSystemBase>,
         backend: Arc<VeloBackend>,
         response_manager: ResponseManager,
+        runtime: tokio::runtime::Handle,
     ) -> Arc<Self> {
         const DEFAULT_COMPLETED_CACHE_SIZE: usize = 1000;
 
@@ -117,15 +132,18 @@ impl VeloEvents {
             owner_subscribers: DashMap::new(),
             response_manager,
             tasks: TaskTracker::new(),
+            runtime,
         });
-        let weak = Arc::downgrade(&events);
+        // Fails the waits from its drop, and is built before the task is: the
+        // runtime stops soon after teardown begins, and drops a watcher it has
+        // not polled since, or ever.
+        let ended = FailRemoteWaits(Arc::downgrade(&events));
         let teardown = events.backend.shutdown_state().teardown_token().clone();
-        events.tasks.spawn(async move {
+        let watch = async move {
             teardown.cancelled().await;
-            if let Some(events) = weak.upgrade() {
-                events.fail_remote_waits();
-            }
-        });
+            drop(ended);
+        };
+        events.tasks.spawn_on(watch, &events.runtime);
         events
     }
 
@@ -139,7 +157,8 @@ impl VeloEvents {
     fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
         let teardown = self.backend.shutdown_state().teardown_token().clone();
         if !teardown.is_cancelled() {
-            self.tasks.spawn(teardown.run_until_cancelled_owned(future));
+            self.tasks
+                .spawn_on(teardown.run_until_cancelled_owned(future), &self.runtime);
         }
     }
 
@@ -1394,9 +1413,13 @@ mod tests {
         use super::VeloEvents;
         use crate::messenger::common::responses::ResponseManager;
 
-        let (backend, _streams) = crate::transports::VeloBackend::new(vec![new_transport()], None)
-            .await
-            .unwrap();
+        let (backend, _streams) = crate::transports::VeloBackend::new(
+            vec![new_transport()],
+            None,
+            tokio::runtime::Handle::current(),
+        )
+        .await
+        .unwrap();
         let backend = Arc::new(backend);
         let worker_id = backend.instance_id().worker_id();
         let system_id = NonZero::new(worker_id.as_u64()).unwrap();
@@ -1406,6 +1429,7 @@ mod tests {
             local_base,
             Arc::clone(&backend),
             ResponseManager::new(worker_id.as_u64()),
+            tokio::runtime::Handle::current(),
         );
         let other = crate::messenger::MessengerParts::new()
             .build()
@@ -1427,6 +1451,72 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("Event runtime shut down"));
         backend.shutdown_now();
+    }
+
+    /// The watcher that ends the remote waits at teardown is a task of velo's
+    /// runtime. That runtime stops soon after teardown begins, and drops the
+    /// watcher if it has not run by then. The waits must end all the same: the
+    /// application can still hold `VeloEvents` and an awaiter.
+    #[tokio::test]
+    async fn a_stopped_runtime_ends_pending_remote_waits() {
+        use super::VeloEvents;
+        use crate::messenger::common::responses::ResponseManager;
+
+        for polled in [false, true] {
+            let (backend, _streams) = crate::transports::VeloBackend::new(
+                vec![new_transport()],
+                None,
+                tokio::runtime::Handle::current(),
+            )
+            .await
+            .unwrap();
+            let backend = Arc::new(backend);
+            let worker_id = backend.instance_id().worker_id();
+            let system_id = NonZero::new(worker_id.as_u64()).unwrap();
+            // Nothing drives this runtime, so the watcher runs only when the
+            // test says so.
+            let velos = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let events = VeloEvents::new(
+                backend.instance_id(),
+                DistributedEventFactory::new(system_id).system().clone(),
+                Arc::clone(&backend),
+                ResponseManager::new(worker_id.as_u64()),
+                velos.handle().clone(),
+            );
+            let other = crate::messenger::MessengerParts::new()
+                .build()
+                .await
+                .unwrap();
+            let handle = other.events().new_event().unwrap().into_handle();
+            let remote = events
+                .remote_event(RemoteEventKey::from_handle(handle))
+                .unwrap();
+            let WaitRegistration::Pending(waiter) = remote.register_waiter(1).unwrap() else {
+                panic!("a new remote event must be pending");
+            };
+
+            let velos = if polled {
+                std::thread::spawn(move || {
+                    velos.block_on(tokio::task::yield_now());
+                    velos
+                })
+                .join()
+                .unwrap()
+            } else {
+                velos
+            };
+            backend.shutdown_now();
+            velos.shutdown_background();
+            let error = tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .unwrap_or_else(|_| panic!("the wait outlived the runtime, polled: {polled}"))
+                .unwrap_err();
+            assert!(error.to_string().contains("Event runtime shut down"));
+            assert!(events.tasks.is_empty());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -56,7 +56,9 @@ pub(crate) mod transport;
 // The stream types a `Velo` method takes or returns (`StreamAnchor`,
 // `StreamSender`, `StreamFrame`, ...) have their public path at the crate
 // root, not here.
-pub use anchor::{AnchorConfig, AnchorReservation, ReservationConfig};
+pub use anchor::{
+    AnchorConfig, AnchorReservation, HeldReservation, ReservationConfig, ReservationKeeper,
+};
 pub(crate) use anchor::{AnchorManager, AnchorManagerBuilder};
 pub use frame::{ByteItemBuilder, ByteItemFrame};
 #[cfg(feature = "grpc")]

@@ -357,7 +357,7 @@ impl RendezvousManager {
             messenger.register_drain_exempt_handler(create_rv_done_handler(Arc::clone(store)))?;
             messenger.register_drain_exempt_handler(create_rv_chunk_handler(Arc::clone(store)))?;
             messenger.register_drain_exempt_handler(create_rv_fill_handler(Arc::clone(store)))?;
-            messenger.register_streaming_handler(create_rv_ref_add_handler(Arc::clone(store)))?;
+            messenger.register_system_handler(create_rv_ref_add_handler(Arc::clone(store)))?;
             messenger
                 .register_drain_exempt_handler(create_rv_ref_drop_handler(Arc::clone(store)))?;
             messenger

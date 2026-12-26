@@ -64,6 +64,26 @@ impl Handler {
         self.dispatcher.as_ref().name()
     }
 
+    /// The same handler, run where velo's own tasks run: on velo's runtime
+    /// under [`TaskRuntime::Dedicated`](crate::TaskRuntime::Dedicated), and
+    /// on the application's under `Application`, as without this call.
+    ///
+    /// For a handler that must answer while the application holds all its
+    /// worker threads, such as a liveness probe. It shares one or two threads
+    /// with velo's transports, so it must be short and must never block: a
+    /// handler that holds the thread stops all of this instance's traffic.
+    ///
+    /// Inside it, [`tokio::spawn`] and `Handle::current()` reach velo's runtime
+    /// too. Start longer work on a handle that the application kept. Velo's
+    /// runtime ends with [`Velo::shutdown`](crate::Velo::shutdown), and drops
+    /// the tasks it still has: a handler that outlasts a timed drain does not
+    /// finish, as it can on the application's runtime.
+    pub fn on_task_runtime(self) -> Self {
+        Self {
+            dispatcher: self.dispatcher.on_task_runtime(),
+        }
+    }
+
     /// Create a synchronous active message handler
     pub fn am_handler<F>(
         name: impl Into<String>,
@@ -190,6 +210,11 @@ pub struct OrderedConfig {
     pub(crate) max_concurrent: Option<usize>,
     pub(crate) max_queue_depth: Option<usize>,
     pub(crate) overflow: OverflowPolicy,
+    /// Run the lanes on velo's task runtime rather than the messenger's.
+    /// Only for velo's own handlers that do no application work: the mux's
+    /// batch lanes, and any ordered handler velo registers for itself
+    /// (`Handler::on_task_runtime`).
+    pub(crate) on_task_runtime: bool,
 }
 
 impl Default for OrderedConfig {
@@ -203,6 +228,7 @@ impl Default for OrderedConfig {
             max_concurrent: None,
             max_queue_depth: None,
             overflow: OverflowPolicy::Warn,
+            on_task_runtime: false,
         }
     }
 }

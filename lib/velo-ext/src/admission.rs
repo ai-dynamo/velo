@@ -33,7 +33,9 @@
 //! 2. **A lazy driver task drains the queue.** The first queued ticket spawns a
 //!    per-gate driver that pushes frames with `send_async` in FIFO order and
 //!    resolves each ticket as its frame is enqueued. The driver parks (exits)
-//!    when the queue empties and is respawned by the next queued ticket.
+//!    when the queue empties and is respawned by the next queued ticket. A
+//!    driver that its runtime drops first, because the runtime stops, fails
+//!    every queued ticket with [`AdmissionError::ChannelClosed`].
 //!
 //! The fast path is preserved: when the queue is empty *and* `try_send`
 //! succeeds, [`AdmissionGate::send`] returns [`SendOutcome::Admitted`] without
@@ -104,7 +106,9 @@ pub enum AdmissionError {
     ConnectionReplaced,
 
     /// The transport's send channel was closed (receiver dropped) before the
-    /// frame could be enqueued.
+    /// frame could be enqueued, or the runtime that drains the gate's queue
+    /// stopped. In the second case the transport may have taken the frame
+    /// already.
     #[error("transport send channel closed before the frame was admitted")]
     ChannelClosed,
 
@@ -194,7 +198,10 @@ impl SendAdmission {
     ///
     /// The hook runs on whichever task resolves the ticket, normally the gate's
     /// driver, so keep it short: a slow hook delays the next frame on this
-    /// target. It must not call back into the same gate.
+    /// target. It must not call back into the same gate. Once the gate's runtime
+    /// has stopped, it can run inside a later [`AdmissionGate::send`], on that
+    /// caller's thread, so it must not take a lock that a caller holds across a
+    /// send. It must not panic: the hooks registered after it are then lost.
     ///
     /// There is no hook for [`SendOutcome::Admitted`] because there is nothing
     /// to wait for — that variant *is* the synchronous notification, and a
@@ -582,8 +589,14 @@ impl<T: Send + 'static> AdmissionGate<T> {
         drop(state);
 
         if spawn_driver {
-            let inner = Arc::clone(&self.inner);
-            self.inner.rt.spawn(drive(inner));
+            // Built here, not in the task: a runtime that is stopping drops a
+            // task it never polled, and one that has stopped drops it inside
+            // `spawn`. No lock is held, because that drop takes it.
+            let driver = Driver {
+                inner: Arc::clone(&self.inner),
+                finished: false,
+            };
+            self.inner.rt.spawn(drive(driver));
         }
 
         let weak = Arc::downgrade(&self.inner);
@@ -658,12 +671,46 @@ impl<T: Send + 'static> AdmissionGate<T> {
     }
 }
 
+/// The driver's claim on the queue: `driver_live` is set for as long as one
+/// exists.
+///
+/// Only the driver resolves a queued ticket that nobody cancels, so a driver
+/// dropped with tickets still queued, by a runtime that stops or by a panic in
+/// a completion hook, must fail them. Their senders would wait for ever.
+struct Driver<T: Send + 'static> {
+    inner: Arc<GateInner<T>>,
+    /// The queue is empty and `driver_live` is clear.
+    finished: bool,
+}
+
+impl<T: Send + 'static> Drop for Driver<T> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let orphaned = {
+            let mut state = lock(&self.inner.state);
+            state.driver_live = false;
+            std::mem::take(&mut state.queue)
+        };
+        for frame in orphaned {
+            // Each on its own: a hook that panics must not skip the tickets
+            // behind it, and this may already run in an unwind, where a second
+            // panic would abort the process. The panic hook has reported it.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                frame.ticket.resolve(Err(AdmissionError::ChannelClosed));
+            }));
+        }
+    }
+}
+
 /// Drain the gate's queue in FIFO order until it empties.
 ///
 /// This is the only thing that ever enqueues a queued frame, which is why the
 /// gate's ordering guarantee holds without any caller polling.
-async fn drive<T: Send + 'static>(inner: Arc<GateInner<T>>) {
-    while let Some(checkout) = check_out_head(&inner) {
+async fn drive<T: Send + 'static>(mut driver: Driver<T>) {
+    while let Some(checkout) = check_out_head(&driver.inner) {
+        let inner = &driver.inner;
         let Checkout {
             item,
             ticket,
@@ -703,6 +750,7 @@ async fn drive<T: Send + 'static>(inner: Arc<GateInner<T>>) {
         // dropped), so nothing a woken task does can reorder anything.
         ticket.resolve(outcome);
     }
+    driver.finished = true;
 }
 
 struct Checkout<T> {
