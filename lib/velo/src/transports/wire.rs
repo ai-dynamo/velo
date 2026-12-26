@@ -23,7 +23,7 @@ use velo_ext::{InstanceId, WorkerAddress};
 pub(crate) const MARKER_KEY: &str = "velo.wire";
 
 /// The wire this release speaks. It is the crate minor while velo is 0.x.
-pub(crate) const WIRE: u32 = 23;
+pub(crate) const WIRE: u32 = 24;
 
 /// The oldest wire this release talks to.
 ///
@@ -214,7 +214,7 @@ mod tests {
         assert_eq!(WIRE, minor);
     }
 
-    /// The window from this node's side, at 0.23 (wire 23, oldest 22).
+    /// The window from this node's side, at 0.24 (wire 24, oldest 22).
     #[test]
     fn the_window_admits_each_side_only_within_the_others_oldest() {
         let peer = |wire, oldest| PeerWire {
@@ -223,16 +223,17 @@ mod tests {
             marked: true,
         };
         let cases = [
-            (peer(23, 22), true, "the same line"),
-            (peer(22, 21), true, "the line before, had it a marker"),
-            (peer(24, 23), true, "0.24, whose window reaches 23"),
+            (peer(24, 22), true, "the same line"),
+            (peer(23, 22), true, "0.23, the line before"),
+            (peer(22, 21), true, "0.22, had it a marker"),
+            (peer(25, 23), true, "0.25, whose window reaches 23"),
             (
-                peer(25, 23),
+                peer(26, 24),
                 true,
-                "a newer line that widened its window to 23",
+                "a newer line that widened its window to 24",
             ),
-            (peer(25, 24), false, "0.25: its window starts above 23"),
-            (peer(24, 24), false, "a newer line that narrowed its window"),
+            (peer(26, 25), false, "0.26: its window starts above 24"),
+            (peer(25, 25), false, "a newer line that narrowed its window"),
             (peer(21, 20), false, "below this node's oldest"),
             (PeerWire::UNMARKED, true, "no marker: velo 0.22"),
         ];
@@ -272,8 +273,8 @@ mod tests {
         assert_eq!(peer(23).label(), "23");
         assert_eq!(peer(24).label(), "24");
         assert_eq!(peer(25).label(), "25");
-        assert_eq!(peer(55).label(), "55");
-        assert_eq!(peer(56).label(), "other");
+        assert_eq!(peer(56).label(), "56");
+        assert_eq!(peer(57).label(), "other");
         assert_eq!(peer(u32::MAX).label(), "other");
     }
 
