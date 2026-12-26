@@ -88,10 +88,10 @@ async fn every_node_advertises_its_wire() {
         .await;
 }
 
-/// `Velo::register_peer` and `Messenger::register_peer` refuse a 0.25 peer
-/// (wire 25, oldest 24) with a typed error, and the peer reaches neither the
-/// messenger's transports nor the stream transport. A 0.24 peer (wire 24,
-/// oldest 23) is admitted.
+/// `Velo::register_peer` and `Messenger::register_peer` refuse a 0.26 peer
+/// (wire 26, oldest 25) with a typed error, and the peer reaches neither the
+/// messenger's transports nor the stream transport. A 0.25 peer (wire 25,
+/// oldest 24) is admitted.
 #[tokio::test]
 #[allow(deprecated)] // Messenger::register_peer is deprecated in 0.22.1; it is one of the paths.
 async fn direct_registration_refuses_a_peer_outside_the_window() {
@@ -101,15 +101,15 @@ async fn direct_registration_refuses_a_peer_outside_the_window() {
     let refused = with_marker(
         &other.peer_info(),
         InstanceId::new_v4(),
-        Some(marker(25, 24)),
+        Some(marker(26, 25)),
     );
     let error = local.register_peer(refused.clone()).unwrap_err();
-    assert_incompatible(&error, refused.instance_id(), 25, 24);
+    assert_incompatible(&error, refused.instance_id(), 26, 25);
     let error = local
         .messenger()
         .register_peer(refused.clone())
         .unwrap_err();
-    assert_incompatible(&error, refused.instance_id(), 25, 24);
+    assert_incompatible(&error, refused.instance_id(), 26, 25);
     assert!(
         !local
             .messenger()
@@ -121,7 +121,7 @@ async fn direct_registration_refuses_a_peer_outside_the_window() {
     let admitted = with_marker(
         &other.peer_info(),
         InstanceId::new_v4(),
-        Some(marker(24, 23)),
+        Some(marker(25, 24)),
     );
     local.register_peer(admitted.clone()).unwrap();
     assert!(
@@ -165,7 +165,7 @@ async fn a_marker_that_does_not_decode_is_refused() {
 /// receiver cannot register gets no answer, as before the marker existed. Two
 /// nodes that both check never get there: the check is the same from both
 /// sides, and the sender ran it when it registered the receiver. So this test
-/// registers the sender first, then sends a `_hello` that claims wire 25 for
+/// registers the sender first, then sends a `_hello` that claims wire 26 for
 /// the same instance. The receiver refuses it and keeps the registration it
 /// had.
 #[tokio::test]
@@ -178,7 +178,7 @@ async fn hello_refuses_a_peer_outside_the_window() {
     let refused = with_marker(
         &sender.peer_info(),
         sender.instance_id(),
-        Some(marker(25, 24)),
+        Some(marker(26, 25)),
     );
     let request = serde_json::to_vec(&HelloRequest { peer_info: refused }).unwrap();
     let answer = tokio::time::timeout(
@@ -194,7 +194,7 @@ async fn hello_refuses_a_peer_outside_the_window() {
     .expect("a sender the receiver can reach gets an answer");
     let error = answer.expect_err("the receiver refuses the claimed wire");
     assert!(
-        format!("{error:#}").contains("speaks velo wire 25"),
+        format!("{error:#}").contains("speaks velo wire 26"),
         "the answer names the refusal: {error:#}"
     );
     ping(&receiver, &sender, false).await;
@@ -203,7 +203,7 @@ async fn hello_refuses_a_peer_outside_the_window() {
 }
 
 /// A send to an unknown worker resolves it through discovery and registers
-/// it. A 0.25 peer found that way is refused, and the send fails with the
+/// it. A 0.26 peer found that way is refused, and the send fails with the
 /// refusal.
 #[tokio::test]
 async fn discovery_refuses_a_peer_outside_the_window() {
@@ -211,7 +211,7 @@ async fn discovery_refuses_a_peer_outside_the_window() {
     let refused = with_marker(
         &target.peer_info(),
         target.instance_id(),
-        Some(marker(25, 24)),
+        Some(marker(26, 25)),
     );
     let local = node(Some(refused), false).await;
     target
@@ -232,7 +232,7 @@ async fn discovery_refuses_a_peer_outside_the_window() {
     let error = sent.expect_err("discovery found a peer outside the window");
     // Typed, so a caller can tell a permanent refusal from a discovery
     // failure that a retry can fix.
-    assert_incompatible(&error, target.instance_id(), 25, 24);
+    assert_incompatible(&error, target.instance_id(), 26, 25);
     assert!(
         error.to_string().starts_with("Discovery failed: peer "),
         "{error}"
@@ -247,7 +247,7 @@ async fn discovery_refuses_a_peer_outside_the_window() {
     close(&[&local, &target]).await;
 }
 
-/// A peer with no marker is velo 0.22, and 0.23 talks to it: the node
+/// A peer with no marker is velo 0.22, and 0.24 talks to it: the node
 /// registers it, and a message reaches it over that registration.
 #[tokio::test]
 async fn a_peer_without_a_marker_is_admitted() {
@@ -320,11 +320,11 @@ async fn the_gauge_counts_registered_peers_by_wire() {
     let newer = with_marker(
         &other.peer_info(),
         InstanceId::new_v4(),
-        Some(marker(24, 23)),
+        Some(marker(25, 24)),
     );
     local.register_peer(newer.clone()).unwrap();
     let counts =
-        |registry| [WIRE.to_string().as_str(), "none", "24"].map(|wire| wire_peers(registry, wire));
+        |registry| [WIRE.to_string().as_str(), "none", "25"].map(|wire| wire_peers(registry, wire));
     assert_eq!(counts(&registry), [1.0, 1.0, 1.0]);
 
     local.unregister_peer(other.instance_id());
@@ -343,9 +343,9 @@ async fn a_peer_that_changes_its_wire_moves_between_series() {
     let other = node(None, false).await;
     let id = other.instance_id();
     let own = WIRE.to_string();
-    let counts = || [own.as_str(), "24"].map(|wire| wire_peers(&registry, wire));
+    let counts = || [own.as_str(), "25"].map(|wire| wire_peers(&registry, wire));
 
-    let newer = with_marker(&other.peer_info(), id, Some(marker(24, 23)));
+    let newer = with_marker(&other.peer_info(), id, Some(marker(25, 24)));
     local.register_peer(newer).unwrap();
     assert_eq!(counts(), [0.0, 1.0]);
     local.register_peer(other.peer_info()).unwrap();
@@ -487,7 +487,7 @@ async fn an_old_peer_is_warned_about_once() {
     }
 
     assert_eq!(warnings.count("no velo wire marker"), 1);
-    assert_eq!(warnings.count("velo 0.24 will refuse it"), 1);
+    assert_eq!(warnings.count("velo 0.25 will refuse it"), 1);
     assert_eq!(
         warnings.count("WARN"),
         2,
@@ -546,7 +546,7 @@ async fn wire_refusals_are_counted_by_reason() {
     let incompatible = with_marker(
         &sender.peer_info(),
         InstanceId::new_v4(),
-        Some(marker(25, 24)),
+        Some(marker(26, 25)),
     );
     receiver.register_peer(incompatible).unwrap_err();
     let garbled = with_marker(&sender.peer_info(), InstanceId::new_v4(), Some(vec![0xc1]));
@@ -562,7 +562,7 @@ async fn wire_refusals_are_counted_by_reason() {
     let unroutable = with_marker(
         &sender.peer_info(),
         sender.instance_id(),
-        Some(marker(25, 24)),
+        Some(marker(26, 25)),
     );
     let payload = serde_json::to_vec(&HelloRequest {
         peer_info: unroutable,
