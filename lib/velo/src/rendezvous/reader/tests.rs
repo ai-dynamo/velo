@@ -3200,6 +3200,40 @@ mod over_ucx {
         replies.open();
     }
 
+    /// The reader's runtime stops while the owner holds its answer to the
+    /// done of a take. The owner dropped the reference, and the take says
+    /// that it may have.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_take_whose_runtime_stops_after_its_done_is_indeterminate() {
+        let owner = ucx_node(None, RdmaConfig::default()).await;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let reader = runtime
+            .spawn(ucx_node(None, RdmaConfig::default()))
+            .await
+            .expect("a reader");
+        let pair = Pair::connect(owner, reader);
+        let handle = pair.stage_pinned(&pattern(64 << 10));
+        let refs = pair.hand_off(handle, 1);
+        let store = pair.store();
+        let replies = Blocker::default();
+        store.on_done(hold_first_reply(&replies));
+
+        let take = pair.spawn_spec(pair.take_spec(handle, refs[0]).await, Destination::Heap);
+        assert!(
+            wait_until(T, || store.dones() == [(ReadOutcome::Read, Verdict::Alive)]).await,
+            "no done"
+        );
+        runtime.shutdown_background();
+        let failure = take.await.expect("the read task").expect_err("no verdict");
+        assert!(
+            matches!(failure.error, ReadError::Indeterminate(h) if h == handle),
+            "{:?}",
+            failure.error
+        );
+        assert!(!store.holds_ref(handle.id(), refs[0]));
+        replies.open();
+    }
+
     /// Test 45, no answer to either attempt. The owner holds both replies.
     /// The take fails `Indeterminate` once the one deadline of its two
     /// attempts has passed, which is the receipt window, and not much later.

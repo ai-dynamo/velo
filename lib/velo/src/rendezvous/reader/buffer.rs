@@ -162,8 +162,12 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use velo_ext::InstanceId;
+
     use super::*;
+    use crate::rendezvous::handle::{DataHandle, new_anchor_id};
     use crate::rendezvous::rdma::tests::mock_registry;
+    use crate::rendezvous::reader::output;
 
     /// A long copy out of the arena does not run on the runtime's thread. The
     /// one blocking thread is held, so such a copy cannot start, and a copy
@@ -199,5 +203,27 @@ mod tests {
                 matches!(&long, ReadOutput::Heap(bytes) if bytes[..] == vec![7; COPY_INLINE + 1])
             );
         });
+    }
+
+    /// A runtime that stopped makes no copy. The owner confirmed the read
+    /// before it, so a take's reference can be gone.
+    #[test]
+    fn a_copy_that_never_ran_is_indeterminate() {
+        let test = tokio::runtime::Runtime::new().unwrap();
+        let (_backend, registry) = test.block_on(mock_registry(16 * COPY_INLINE as u64));
+        let buf = registry.alloc_pinned(COPY_INLINE + 1).expect("room");
+        let stopped = tokio::runtime::Runtime::new().unwrap();
+        let handle = stopped.handle().clone();
+        stopped.shutdown_background();
+
+        let _entered = handle.enter();
+        let read = DataHandle::new(InstanceId::new_v4(), new_anchor_id(), buf.len() as u64);
+        let answer = futures::executor::block_on(output(read, Buffer::Landing(buf)));
+        let failure = answer.expect_err("no copy");
+        assert!(
+            matches!(failure.error, ReadError::Indeterminate(of) if of == read),
+            "{:?}",
+            failure.error
+        );
     }
 }

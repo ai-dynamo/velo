@@ -143,9 +143,9 @@ pub enum ReadError {
     #[error("the attach on {0} ended before the owner confirmed the read")]
     AttachLapsed(DataHandle),
     /// The owner did not say whether the read's attach lived until the end,
-    /// so the bytes were discarded. A `take` may have given up its
-    /// reference all the same.
-    #[error("the owner of {0} did not confirm the read")]
+    /// or this instance's runtime stopped after it asked, so the bytes were
+    /// discarded. A `take` may have given up its reference all the same.
+    #[error("the read of {0} was not confirmed")]
     Indeterminate(DataHandle),
     /// This instance's arena has no room for the destination now.
     #[error("the arena has no room for {requested} bytes")]
@@ -465,18 +465,22 @@ pub(crate) async fn read(
         None => answer.await,
     };
     answered.unwrap_or_else(|_| {
-        Err(ReadError::transport(
-            handle,
-            anyhow::anyhow!("the transfer task ended without an answer"),
-        )
-        .into())
+        let error = if decision.leave() {
+            let cause = anyhow::anyhow!("the transfer task ended without an answer");
+            ReadError::transport(handle, cause)
+        } else {
+            // It ended after it submitted its done.
+            ReadError::Indeterminate(handle)
+        };
+        Err(error.into())
     })
 }
 
-/// The answer of a read whose bytes are good.
+/// The answer of a read whose bytes are good. A runtime that stops before the
+/// copy loses them, and a take's reference can be gone by then.
 async fn output(handle: DataHandle, buffer: Buffer) -> Result<ReadOutput, ReadFailure> {
     let output = buffer.into_output().await;
-    output.map_err(|error| ReadError::transport(handle, error).into())
+    output.map_err(|_| ReadError::Indeterminate(handle).into())
 }
 
 /// A destination cut or checked by [`prepare`].
