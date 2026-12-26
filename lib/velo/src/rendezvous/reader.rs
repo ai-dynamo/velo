@@ -473,6 +473,12 @@ pub(crate) async fn read(
     })
 }
 
+/// The answer of a read whose bytes are good.
+async fn output(handle: DataHandle, buffer: Buffer) -> Result<ReadOutput, ReadFailure> {
+    let output = buffer.into_output().await;
+    output.map_err(|error| ReadError::transport(handle, error).into())
+}
+
 /// A destination cut or checked by [`prepare`].
 pub(crate) struct Prepared(Buffer);
 
@@ -735,7 +741,7 @@ impl Transfer {
     /// the done leaves.
     async fn finish_chunks(&self, grant: &AttachGrant, buffer: Buffer, reply: Reply) {
         if self.decision.submit() {
-            let _ = reply.send(Ok(buffer.into_output()));
+            let _ = reply.send(output(self.spec.handle, buffer).await);
             self.end(grant, ReadOutcome::Chunks, self.spec.drop_ref, false)
                 .await;
         } else {

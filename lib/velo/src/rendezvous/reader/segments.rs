@@ -22,7 +22,7 @@ use velo_ext::WorkerId;
 
 use super::{
     ArenaCache, Buffer, ReadError, ReadSpec, Rebuild, Reply, Transfer, TransferRoute,
-    chunks::ChunkPlan,
+    chunks::ChunkPlan, output,
 };
 use crate::observability::RdmaPathReason;
 use crate::rendezvous::RendezvousManager;
@@ -464,7 +464,7 @@ impl Transfer {
             .await;
         let error = match verdict {
             Some(Verdict::Alive) => {
-                let _ = reply.send(Ok(buffer.into_output()));
+                let _ = reply.send(output(handle, buffer).await);
                 return;
             }
             Some(Verdict::Ended) => ReadError::AttachLapsed(handle),

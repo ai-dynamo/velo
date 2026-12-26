@@ -13,6 +13,12 @@ use crate::rendezvous::rdma::PinnedBuf;
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 use crate::rendezvous::write::PinnedWriter;
 
+/// The longest copy out of the arena that a runtime thread makes itself. A
+/// longer one leaves it: velo's own runtime can have one thread, and its
+/// heartbeats wait while that thread copies.
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+const COPY_INLINE: usize = 1024 * 1024;
+
 /// The destination while the transfer owns it.
 pub(super) enum Buffer {
     /// Sized once the owner has confirmed the length.
@@ -62,17 +68,27 @@ impl Buffer {
         Ok(())
     }
 
-    pub(super) fn into_output(self) -> ReadOutput {
-        match self {
+    /// What the caller gets.
+    ///
+    /// # Errors
+    ///
+    /// The runtime stopped before it made the copy.
+    pub(super) async fn into_output(self) -> Result<ReadOutput, tokio::task::JoinError> {
+        Ok(match self {
             Self::Heap(buf) => ReadOutput::Heap(buf.freeze()),
             // One copy out, so the arena space goes back at once.
+            #[cfg(all(target_os = "linux", feature = "ucx"))]
+            Self::Landing(buf) if buf.len() > COPY_INLINE => {
+                let copy = tokio::task::spawn_blocking(move || Bytes::copy_from_slice(&buf));
+                ReadOutput::Heap(copy.await?)
+            }
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             Self::Landing(buf) => ReadOutput::Heap(Bytes::copy_from_slice(&buf)),
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             Self::Pinned { buf, writer: false } => ReadOutput::Arena(buf),
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             Self::Pinned { buf, writer: true } => ReadOutput::Writer(PinnedWriter::new(buf)),
-        }
+        })
     }
 
     /// A failure that gives a writer back. Call it only once no transfer can
@@ -140,3 +156,48 @@ impl Buffer {
 /// Makes a buffer again from the arena range [`Buffer::into_pinned`] took.
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 pub(super) type Rebuild = fn(PinnedBuf) -> Buffer;
+
+#[cfg(all(test, target_os = "linux", feature = "ucx"))]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::rendezvous::rdma::tests::mock_registry;
+
+    /// A long copy out of the arena does not run on the runtime's thread. The
+    /// one blocking thread is held, so such a copy cannot start, and a copy
+    /// that ends has run on the runtime's thread.
+    #[test]
+    fn a_long_copy_leaves_the_runtime_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (_backend, registry) = mock_registry(16 * COPY_INLINE as u64).await;
+            let landed = |len| {
+                let mut buf = registry.alloc_pinned(len).expect("room in the arena");
+                buf.fill(7);
+                Buffer::Landing(buf)
+            };
+            let (open, gate) = mpsc::channel::<()>();
+            let held = tokio::task::spawn_blocking(move || gate.recv());
+
+            let short = landed(COPY_INLINE).into_output().await.unwrap();
+            assert!(matches!(short, ReadOutput::Heap(bytes) if bytes.len() == COPY_INLINE));
+
+            let mut long = std::pin::pin!(landed(COPY_INLINE + 1).into_output());
+            let early = tokio::time::timeout(Duration::from_millis(50), &mut long).await;
+            assert!(early.is_err(), "the runtime's thread made the copy");
+
+            open.send(()).unwrap();
+            held.await.unwrap().unwrap();
+            let long = long.await.unwrap();
+            assert!(
+                matches!(&long, ReadOutput::Heap(bytes) if bytes[..] == vec![7; COPY_INLINE + 1])
+            );
+        });
+    }
+}

@@ -175,6 +175,8 @@ By default they all run on the application's runtime. Under `TaskRuntime::Dedica
 - On velo's runtime: the owner's handlers, the renewals, the fetch of a staged message, and the message that drops a reference. A message of velo's own then arrives, and a drain that waits for it ends, while the application holds every worker. A read by chunks whose caller left is not renewed: its transfer can wait for a worker before it ends the attach, and renewals would keep the attach for that long. The attach then ends at its deadline at the latest. A read over RDMA whose caller left is renewed until its transfer runs, because a GET that it posted can still be in flight. If the application holds every worker then, the owner keeps the bytes, and its shutdown waits, until a worker is free.
 - On the application's runtime: the transfer of a `get` or a `take`, and the sweep. A transfer copies the bytes that the application asked for. The sweep drops payloads, whose owners can be the application's code. A late sweep only keeps memory longer, because every call compares the deadline itself.
 
+A copy of more than 1 MiB out of the arena runs on a blocking thread of the same runtime. velo's runtime can have one thread, and its heartbeats would wait for the copy.
+
 `lib/velo/src/rendezvous/reader/tests/application_stopped.rs` tests the first group with an application runtime that does not run.
 
 ## When the owner answers RDMA
