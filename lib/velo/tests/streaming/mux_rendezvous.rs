@@ -287,8 +287,10 @@ async fn staged_items_over_the_byte_budget_behind_a_stalled_item_end_the_stream(
 async fn an_overflow_with_the_terminal_in_the_hold_ends_the_stream() {
     /// One staged item over the stream's byte budget.
     const OVER_BUDGET: usize = 2 * 1024 * 1024;
-    /// The watchdog ends a silent stream after three missed heartbeats.
-    const HEARTBEAT: Duration = Duration::from_millis(200);
+    /// Longer than the test. A short one lets the test pass without the
+    /// `Dropped`: a heartbeat can be the record in the hold, and the watchdog
+    /// can end the stream before the slot closes.
+    const HEARTBEAT: Duration = Duration::from_secs(60);
     let consumer = node(Velo::builder()).await;
     let producer = node(Velo::builder()).await;
     introduce(&producer, &consumer).await;
@@ -332,9 +334,8 @@ async fn an_overflow_with_the_terminal_in_the_hold_ends_the_stream() {
     .expect("the second item overflowed the hold");
     first.gate.add_permits(1);
 
-    let read = tokio::time::timeout(15 * HEARTBEAT, next(&mut anchor))
+    let read = next(&mut anchor)
         .await
-        .expect("the stream ended")
         .map(|item| item.map(|bytes| bytes.len()));
     assert!(
         matches!(&read, Err(error) if error.contains("SenderDropped")),
