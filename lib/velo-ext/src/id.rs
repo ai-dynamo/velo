@@ -11,6 +11,6 @@ mod address;
 mod identity;
 mod transport;
 
-pub use address::{PeerInfo, WorkerAddress, WorkerAddressError};
+pub use address::{PeerCapabilities, PeerInfo, WorkerAddress, WorkerAddressError};
 pub use identity::{InstanceId, WorkerId};
 pub use transport::TransportKey;

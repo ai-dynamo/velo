@@ -53,13 +53,13 @@ Notifications arrived byte-exact up to 8 MiB, so NIXL works. It has the wrong sh
 
 An earlier rendezvous prototype on NIXL had these faults. The current design avoids each one:
 
-- A 64 MiB arena that returned a hard error when full. Now, pool exhaustion falls back to chunked.
+- A 64 MiB arena that returned a hard error when full. Now, a full arena falls back to chunked.
 - Three slot fields (a mode flag, an optional descriptor, an optional buffer) for one fact. Every combination was representable, and one was meaningful. Now, `SlotBody` is an enum and `StageMode` derives from it.
-- Pinned slots refused non-RDMA readers. Now, every pinned slot serves the chunked path.
-- `velo_nixl::MemType` on the wire. Now, no backend type crosses the wire. The descriptor carries a backend discriminator and opaque key bytes.
-- No lease deadline, so a consumer crash leaked the read lock and the pinned memory.
+- Pinned slots refused non-RDMA readers. Now, every anchor in the arena serves the chunked path.
+- `velo_nixl::MemType` on the wire. Now, no backend type crosses the wire. An arena place carries velo's own memory kind and the key as opaque bytes, and an offer names its backends as text.
+- No lease deadline, so a consumer crash leaked the read lock and the pinned memory. Now, each read holds an attach that ends at its deadline.
 
-The two ideas kept from it: the owner decides the path at acquire time, and the two-process launcher became the `rendezvous_rdma_two_proc` example.
+The two ideas kept from it: the owner decides the path when it grants each read, and the two-process launcher became the `rendezvous_rdma_two_proc` example.
 
 ### `async-ucx`
 
@@ -83,11 +83,11 @@ Letting UCX move large Active Messages with its internal rendezvous speeds up pu
 ### Other rejected choices
 
 - **`rdma_cm` for connection setup** (ibverbs design). It needs IPoIB or ibacm for address resolution on native InfiniBand, caps private data at 56 B, and brings its own event state machine. A 50-line exchange over the TCP infrastructure that velo already has is simpler.
-- **Inactivity timers on memory registrations.** A timer that evicts a registration while a peer holds its descriptor creates a stale key. UCX rcache, libfabric, MPICH, and NCCL all evict by byte or count ceiling. Timers apply only to empty arenas and to endpoints.
+- **Inactivity timers on memory registrations.** A timer that evicts a registration while a peer holds its key creates a stale key. UCX rcache, libfabric, MPICH, and NCCL all evict by byte or count ceiling. The arena is never evicted, and the one timer applies to endpoints.
 - **`moka` for a future registration cache.** Since 0.12 it has no background threads, so time-to-idle eviction and eviction listeners fire only when something touches the cache. An idle process never evicts. `quick_cache` with a byte weigher and a pinned-while-in-flight lifecycle fits.
 - **Per-slot registration by default.** Registering arbitrary caller `Bytes` in place is unsound as a default. The provenance is unknown, UCX pins outward past what the caller owns, and `from_static` and sub-slices exist.
 - **`--disable-logging` in the UCX build.** It does not remove logging, it only lowers the maximum level. `UCX_LOG_LEVEL=debug` is the only field diagnostic for a half-initialized link.
-- **A consumer-side unpacked-rkey cache, as an optimization.** See [A stale rkey aborts the process on InfiniBand](#a-stale-rkey-aborts-the-process-on-infiniband).
+- **A reader-side cache of unpacked rkeys, as an optimization.** See [A stale rkey aborts the process on InfiniBand](#a-stale-rkey-aborts-the-process-on-infiniband).
 
 ## The UCX transport
 
@@ -129,11 +129,11 @@ GETs post with `UCP_OP_ATTR_FLAG_NO_IMM_CMPL`, which removes the inline exit and
 
 ### One-sidedness depends on the lane
 
-With a native RMA lane, a GET completes with the owner idle (100 MiB in 19.9 ms over CMA, owner never progressed). Without one, UCX silently substitutes `rma_am` software emulation over the Active Message lane, unless the emulation is off, as velo sets it by default. The GET, the flush, and PUT visibility then **hang forever** on an owner that does not progress (measured: 1 s, 5.9 million polls, no completion). CI does not see this, because the owner that answered `_rv_acquire` is progressing. The owner's progress loop therefore stays live for the whole lease, and no separate unprogressed RMA worker exists.
+With a native RMA lane, a GET completes with the owner idle (100 MiB in 19.9 ms over CMA, owner never progressed). Without one, UCX silently substitutes `rma_am` software emulation over the Active Message lane, unless the emulation is off, as velo sets it by default. The GET, the flush, and PUT visibility then **hang forever** on an owner that does not progress (measured: 1 s, 5.9 million polls, no completion). CI does not see this, because the owner that answered `_rv_attach` is progressing. The owner's progress loop therefore stays live for the whole attach, and no separate unprogressed RMA worker exists.
 
 ### Single-use rkeys
 
-The packed rkey travels in the descriptor as plain bytes for each transfer. The consumer unpacks it on the progress thread just before the GET and destroys it in the completion callback. `ucp_rkey_h` never leaves the progress thread. No rkey cache and no invalidation protocol exist.
+The owner sends the arena's packed rkey as plain bytes in its first answer to a reader, and the reader keeps the bytes under the owner's worker incarnation. The reader unpacks the key on the progress thread just before each GET and destroys it in the completion callback. `ucp_rkey_h` never leaves the progress thread. No cache of unpacked keys and no invalidation protocol exist.
 
 Destroying the rkey in the callback is safe, from the UCX 1.22 source:
 
@@ -157,9 +157,21 @@ Teardown first gives RMA operations up to one second to finish while every endpo
 
 A flush close would not do for that endpoint. It waits for the GET, and nothing can cancel the GET afterwards: a later FORCE close is a no-op, because `ucp_ep_close_nbx` returns `UCS_ERR_NOT_CONNECTED` for an endpoint already closed. `ucp_worker_destroy` then deletes the endpoint without completing the GET, so its rkey and request leak. Under load this happened to a peer that was only slow: 48 copies of the UCX test module at once on 8 CPUs failed about 1 run in 30 with "an unpacked rkey outlived the transport".
 
-The FORCE close discards the lanes and then purges the endpoint's requests with `UCS_ERR_CANCELED`. The callback runs, the caller gets `RmaError::Ucx`, and the rkey is destroyed while the worker still exists. The purge needs the discard to finish, which takes worker progress; over TCP it finishes at once. A discard that does not finish within the next bounded drain completes inside `ucp_worker_destroy`, after the forced unmap. On InfiniBand that straggler could complete with an access error. That case needs a hardware run. The caller is answered either way.
+The FORCE close discards the lanes and then purges the endpoint's requests with `UCS_ERR_CANCELED`. The callback runs, the caller gets `RmaError::Ucx`, and the rkey is destroyed while the worker still exists. The purge needs the discard to finish, which takes worker progress; over TCP it finishes at once. A discard that does not finish within the next bounded drain completes inside `ucp_worker_destroy`. Its destination is still registered then, because teardown unmaps regions only after the worker is gone (see [Regions outlive the worker](#regions-outlive-the-worker)). The caller is answered either way.
 
 The rejected alternative was to keep the flush close and only lengthen its deadline. That cannot end a GET to a peer that stopped answering, and a peer can stop answering for any length of time.
+
+### Regions outlive the worker
+
+Teardown unmaps no region before `ucp_worker_destroy`. A peer's GET reads the owner's memory through the owner's NIC, so the owner's counters never see it, and an unmap while the worker runs can pull memory out from under that GET. Once the worker is destroyed, no GET can be served. So teardown destroys the worker, unmaps every region through the context, which is still alive, and then calls `ucp_cleanup`. UCX 1.22 accepts `ucp_mem_unmap` in that window (`a_region_unmaps_after_its_worker_is_destroyed`).
+
+Each region carries a keepalive, a reference to whatever owns its memory. The progress thread drops it only after `ucp_mem_unmap` succeeds, and leaks it if the unmap fails. The memory therefore lives at least as long as its registration (`teardown_unmaps_a_region_after_the_worker_and_lets_its_memory_go`).
+
+A transport dropped without `shutdown` stops its progress thread too. The thread holds a sender of its own command ring, so the ring never closes by itself, and without the stop the thread and its regions would live as long as the process (`a_transport_dropped_without_shutdown_releases_its_regions`).
+
+Rejected: unmap each region before the endpoints close. A FORCE close whose discard has not finished completes inside `ucp_worker_destroy`, and that completion would then meet a deregistered destination.
+
+This order is checked over TCP only. On InfiniBand, a hardware run must still show that destroying the worker stops a peer's late GET before the memory is deregistered.
 
 ### A puller that goes away can abort the owner over TCP
 
@@ -180,10 +192,10 @@ What a refusal looks like:
 
 - UCX aborts the request with `UCS_ERR_CANCELED` and leaves the endpoint up. Frames still flow on it. UCX logs `No zero-copy protocol found for get into host from host` at ERROR level.
 - The progress thread answers the caller with `RmaError::NoNativeGet`. Two other events also complete a GET with `CANCELED`. Velo's own FORCE close is one: velo marks the endpoint retired before it closes it. A failed RC queue pair is the other: it flushes its outstanding GETs with `IBV_WC_WR_FLUSH_ERR`, which UCX reports as `CANCELED`.
-- It records the peer's incarnation in `no_native_get`. The rendezvous consumer then does not offer RDMA to that peer, and records `no_native_get` on `velo_rendezvous_rdma_path_total`.
+- It records the peer's incarnation in `no_native_get`. The rendezvous reader then does not offer RDMA to that peer, and records `no_native_get` on `velo_rendezvous_rdma_path_total`.
 - The record lapses when the peer's endpoint fails, when the peer is unregistered, or when it registers a new incarnation. So a flushed GET on a failed RC lane, which looks like a refusal, keeps the peer on the chunked path only until velo reaps the failed endpoint.
 
-The first transfer to such a peer falls back by itself: the GET fails, and the consumer detaches and pulls chunks (`get_failed`). Every later transfer is chunked from the start. The cost is in [No RDMA rendezvous over a TCP-only lane](../appendix/limitations.md#no-rdma-rendezvous-over-a-tcp-only-lane).
+The first read from such a peer falls back by itself: the GET fails, and the reader reads every byte by chunks under the same attach (`get_failed`). Every later read is chunked from the start. The cost is in [No RDMA rendezvous over a TCP-only lane](../appendix/limitations.md#no-rdma-rendezvous-over-a-tcp-only-lane).
 
 The protection is on the puller's side. The owner's handler for a GET request is registered under `UCP_FEATURE_RMA` whatever the flag says. An owner can still abort if a puller turned software RMA back on, runs a velo that predates this rule, or links a system UCX older than 1.22 through `UCX_DIR`. UCX 1.20 accepts the setting and still emulates the GET. Velo then logs one WARN at transport start, naming the UCX version (`SOFTWARE_RMA_SWITCH_FLOOR` in `transports/ucx/worker.rs`).
 
@@ -208,14 +220,13 @@ The expected cost of a stale rkey on RC was a dead queue pair and every transfer
 
 Two things keep it out of reach, and the syntactic rkey pre-parse is not one of them:
 
-1. Single-use rkeys: an rkey cannot outlive its operation.
-2. Revalidation at every acquire: the owner checks the registration for each transfer.
+1. Single-use rkeys: an unpacked rkey cannot outlive its operation.
+2. A registration that outlives every GET: the arena is deregistered only after the owner's UCX worker is destroyed, and a GET goes only to the worker incarnation that granted its attach.
 
 The pre-parse checks framing. A stale rkey with perfect framing passes it. Consequences:
 
-- The shutdown straggler, the reaper force-release, and shutdown demotion all release memory under a peer that can still hold a descriptor. On InfiniBand that peer's GET can abort the peer's process, not only fail.
-- The reaper force-release also frees a slot whose owner has already dropped its reference, when it reaps the slot's last lease. A reaped lease does not prove that the GET finished, so the same risk applies.
-- A consumer-side rkey cache removes both safety legs at once. It makes an rkey outlive its operation, and it skips revalidation. Arena reclamation is safe only because an empty arena has no live descriptor, and a cached rkey breaks that too. An rkey cache is a safety change, not a profile-gated optimization.
+- An attach that ends at its deadline gives its arena range back while a peer's GET may still run. The arena stays registered, so that GET reads mapped memory, which by then can hold another anchor's bytes. The owner's answer to the reader's done says that the attach ended, and the reader discards the bytes (see [Holds](../concepts/rendezvous.md#holds)).
+- A reader-side cache of unpacked rkeys removes the first leg: an rkey would outlive its operation. It is a safety change, not a profile-gated optimization.
 - The `mlx5` completion path differs from `rc_verbs`. This finding needs a rerun on the accelerated lane.
 
 ## The mlx5 link-order defect
@@ -348,7 +359,7 @@ Registration against `memcpy`, B200, median of 101, memory touched first:
 | 1 MiB | 36.3 µs | 18.7 µs | 12.5 µs | 27.5 to 35.8 µs |
 | 8 MiB | 250.9 µs | 36.5 µs | 12.9 µs | 486 to 494 µs |
 
-Copying into a pre-registered pool beats register-then-transfer below about 0.5 MiB for a cold source and about 2 MiB for a cache-resident source. The `memcpy` cache cliff (76 to 17 GB/s) sets that crossover, not the registration cost. With 4 KiB pages, deregistration grows to 561 µs at 64 MiB, so pools use huge pages. UCX's cost model (16 µs plus 0.06 ns per byte) is about 2x pessimistic on this hardware.
+Copying into a pre-registered arena beats register-then-transfer below about 0.5 MiB for a cold source and about 2 MiB for a cache-resident source. The `memcpy` cache cliff (76 to 17 GB/s) sets that crossover, not the registration cost. With 4 KiB pages, deregistration grows to 561 µs at 64 MiB, so the arena uses huge pages. UCX's cost model (16 µs plus 0.06 ns per byte) is about 2x pessimistic on this hardware.
 
 Other measured facts: one queue pair costs 8.2 KB of host memory at depth 4 or less, and 16.2 KB at depth 16 (12.2 KB with an SRQ). Implicit on-demand paging (one key for the whole address space) works on CX-7 with an 11 ms one-time cost. It is a capability probe only, never the default.
 

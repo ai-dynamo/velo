@@ -25,8 +25,8 @@ SPDX-License-Identifier: Apache-2.0
 
 | Before | After |
 |---|---|
-| `velo.rendezvous_manager().data_store()`, then `ref_decrement(id)` and `try_free(id)` | `velo.unregister_data(handle)` |
-| `velo.rendezvous_manager().register_data_in_region(&guard, range)` | `velo.register_data_in_region(&guard, range)` |
+| `velo.rendezvous_manager().data_store()`, then `ref_decrement(id)` and `try_free(id)` | `velo.unregister_data(handle)`. 0.23.0 replaces it: see [Move to the rendezvous holds of 0.23.0](migrate-rendezvous-holds.md). |
+| `velo.rendezvous_manager().register_data_in_region(&guard, range)` | `velo.register_data_in_region(&guard, range)`. 0.23.0 removes it: see [Move to the fixed RDMA arena of 0.23.0](migrate-rdma-arena.md). |
 | `rendezvous::transparent::DEFAULT_THRESHOLD` as the size above which a payload is staged | `velo.staging_threshold()` |
 | `velo.rendezvous_manager().register_data(bytes)`, `get`, `detach`, `release`, `ref_handle`, `metadata` | the `Velo` method of the same name |
 
@@ -35,7 +35,7 @@ SPDX-License-Identifier: Apache-2.0
 `unregister_data` is the owner's call. It drops the one reference that `register_data` and the other `register_data_*` calls give the owner. A reader ends its lease with `release` or `detach`, as before.
 
 - It is synchronous and needs no tokio runtime, so you can call it from `Drop`.
-- If no reader holds a lease, it frees the slot at once. Otherwise the slot is freed when the last reader detaches or releases, or when its lease expires and is reaped. See [When a slot is freed](../concepts/rendezvous.md#when-a-slot-is-freed).
+- If no reader holds a lease, it frees the slot at once. Otherwise the slot is freed when the last reader detaches or releases, or when its lease expires and is reaped.
 - It returns `true` only for the call that dropped the owner's reference. A second call does nothing and returns `false`. A handle that another node staged, or that this node no longer holds, also returns `false`.
 
 The old sequence was `data_store()`, then `ref_decrement`, then `try_free` when `ref_decrement` returned `true`. A second run of it takes another reference, which can be a reader's. `unregister_data` cannot.
@@ -60,7 +60,7 @@ impl Drop for Staged {
 }
 ```
 
-For a slot staged with `register_data_in_region`, freeing the slot gives back its hold on the region. `RegionGuard::unregister` then does not wait for that slot.
+For a slot staged with `register_data_in_region` (removed in 0.23.0), freeing the slot gives back its hold on the region. `RegionGuard::unregister` then does not wait for that slot.
 
 ### The staging threshold
 

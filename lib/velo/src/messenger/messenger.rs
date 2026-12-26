@@ -364,7 +364,7 @@ impl Messenger {
     /// Unary builder returning raw bytes that bypasses handler name validation.
     ///
     /// Intended for internal subsystems (e.g., `velo-rendezvous`) to send
-    /// unary requests to underscore-prefixed handlers like `_rv_pull`.
+    /// unary requests to underscore-prefixed handlers like `_rv_chunk`.
     pub fn unary_streaming(
         &self,
         handler: &str,
@@ -437,10 +437,11 @@ impl Messenger {
         self.handlers.register_internal_handler(handler)
     }
 
-    /// Run `hook` when a payload staged for `handler_name` is refused for its
-    /// size (`VeloBuilder::staged_payload_max`). A request that expects a
-    /// reply gets the refusal as an error; a fire-and-forget message has only
-    /// this to tell its handler that it was lost.
+    /// Run `hook` when a payload staged for `handler_name` cannot be fetched,
+    /// as [`RefusalHook`](crate::messenger::large_payload::RefusalHook) says.
+    /// A request that expects a reply gets the failure as an error. A
+    /// fire-and-forget message has only this hook to tell its handler that it
+    /// was lost.
     pub(crate) fn on_payload_refused(
         &self,
         handler_name: &str,

@@ -23,6 +23,7 @@ use crate::transports::transport::{
 use velo_ext::{MessageType, PeerInfo, Transport, TransportAdapter, TransportKey, WorkerAddress};
 
 use super::listener;
+use crate::transports::peer_state;
 
 /// High-performance ZMQ transport using DEALER/ROUTER sockets.
 ///
@@ -114,7 +115,8 @@ impl ZmqTransport {
         }
     }
 
-    /// The gate for one peer, created on first send to it.
+    /// The gate for one peer, created on first send to it. `None` for a peer
+    /// that is not registered: see [`peer_state::for_registered`].
     ///
     /// Gates are never retired: a DEALER socket that errors is rebuilt by the
     /// sender thread on the next frame, so there is no epoch boundary at which
@@ -124,11 +126,13 @@ impl ZmqTransport {
         target: crate::InstanceId,
         tx: &flume::Sender<SenderCommand>,
         rt: &tokio::runtime::Handle,
-    ) -> AdmissionGate<SenderCommand> {
-        self.gates
-            .entry(target)
-            .or_insert_with(|| AdmissionGate::new(tx.clone(), rt.clone()))
-            .clone()
+    ) -> Option<AdmissionGate<SenderCommand>> {
+        peer_state::for_registered(
+            &self.gates,
+            target,
+            || self.peers.contains_key(&target),
+            || AdmissionGate::new(tx.clone(), rt.clone()),
+        )
     }
     fn stop_threads(&self) {
         self.sender_stop.store(true, Ordering::Release);
@@ -212,7 +216,8 @@ impl Transport for ZmqTransport {
     /// The DEALER socket lives on the sender thread, so the close goes there
     /// as a command. It rides the peer's gate, behind the frames already
     /// queued for the peer. A peer with no gate never sent, so it has no
-    /// socket to close.
+    /// socket to close. The address goes first and the gate second, which
+    /// `gate_for` relies on.
     fn unregister(&self, instance_id: crate::InstanceId) {
         self.peers.remove(&instance_id);
         if let Some((_, gate)) = self.gates.remove(&instance_id) {
@@ -244,9 +249,11 @@ impl Transport for ZmqTransport {
             return SendOutcome::Admitted;
         };
 
-        let outcome = self
-            .gate_for(instance_id, tx, rt)
-            .send(SenderCommand::Send(task));
+        let Some(gate) = self.gate_for(instance_id, tx, rt) else {
+            task.on_error(format!("Peer not registered: {instance_id}"));
+            return SendOutcome::Admitted;
+        };
+        let outcome = gate.send(SenderCommand::Send(task));
         if let Some(m) = self.metrics.get()
             && !outcome.is_admitted()
         {
@@ -988,6 +995,56 @@ mod tests {
 
         tx.send(SenderCommand::Shutdown).unwrap();
         worker.join().unwrap();
+    }
+
+    /// A send that arrives after `unregister` keeps no gate for the peer.
+    ///
+    /// The backend reads a peer's route and then calls the transport with no
+    /// lock held, so an `unregister` of the peer can run between the two.
+    /// Such a send made the peer's gate again, and nothing removes the gate
+    /// of a peer that is not registered.
+    #[tokio::test]
+    async fn a_send_after_unregister_leaves_no_gate() {
+        struct Errors(flume::Sender<String>);
+        impl TransportErrorHandler for Errors {
+            fn on_error(&self, _: Bytes, _: Bytes, error: String) {
+                let _ = self.0.send(error);
+            }
+        }
+        let transport = ZmqTransportBuilder::new().build().unwrap();
+        // What `start` sets for a send. No thread reads the channel: this
+        // test looks at the gates only.
+        let (tx, _rx) = flume::bounded(4);
+        assert!(transport.sender_tx.set(tx).is_ok());
+        assert!(
+            transport
+                .runtime
+                .set(tokio::runtime::Handle::current())
+                .is_ok()
+        );
+        let peer = make_zmq_peer("tcp://127.0.0.1:9999");
+        let target = peer.instance_id();
+        transport.register(peer).unwrap();
+        transport.unregister(target);
+
+        let (errors_tx, errors) = flume::unbounded();
+        let outcome = transport.send_message(
+            target,
+            Bytes::new(),
+            Bytes::from_static(b"late"),
+            MessageType::Event,
+            Arc::new(Errors(errors_tx)),
+        );
+
+        assert!(outcome.is_admitted());
+        assert!(
+            transport.gates.is_empty(),
+            "the late send left a gate for a peer that is not registered"
+        );
+        let error = errors
+            .try_recv()
+            .expect("the late send reported no failure");
+        assert!(error.contains("not registered"), "{error}");
     }
 
     /// Frames queued before a stop are still sent, but only within one shared

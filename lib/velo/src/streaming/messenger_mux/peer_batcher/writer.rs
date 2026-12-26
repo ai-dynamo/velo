@@ -251,8 +251,8 @@ impl BatchWriter {
     ///
     /// `stream` is the slot id and session of the stream a data singleton is
     /// for. When the messenger stages the payload, the send names that stream
-    /// in a header, so a receiver that refuses the payload for its size can
-    /// end the stream.
+    /// in a header, so a receiver that cannot fetch the payload can end the
+    /// stream.
     pub(super) fn dispatch_singleton(
         &mut self,
         write: impl FnOnce(&mut BatchEncoder) -> Result<(), EncodeError>,

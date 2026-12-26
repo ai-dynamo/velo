@@ -308,8 +308,10 @@ async fn test_register_peer_selects_primary_by_priority() {
 
     assert!(backend.is_registered(peer_id));
     // Primary should be "tcp" (first in priority)
-    let primary = backend.primary_transport.get(&peer_id).unwrap();
-    assert_eq!(primary.value().primary.key(), TransportKey::from("tcp"));
+    assert_eq!(
+        backend.primary_transport_key(peer_id),
+        Some(TransportKey::from("tcp"))
+    );
 }
 
 #[tokio::test]
@@ -1547,7 +1549,221 @@ async fn unregister_allows_send_error_handlers_to_register_another_peer() {
     );
 }
 
-/// A send error handler can register another peer while unregister waits for that send's route.
+/// The allocations of one admitted send, on a backend with or without
+/// metrics.
+async fn send_allocations(metrics: Option<Arc<VeloMetrics>>) -> u64 {
+    let transport = MockTransport::new("tcp", true);
+    let (backend, _streams) = VeloBackend::new(vec![transport.clone()], metrics)
+        .await
+        .unwrap();
+    let peer = make_peer_info(&["tcp"]);
+    let target = peer.instance_id();
+    backend.register_peer(peer).unwrap();
+    let handler: Arc<dyn TransportErrorHandler> = Arc::new(NoopErrorHandler);
+    let send = || {
+        backend
+            .send_routed(
+                target,
+                Route::Primary,
+                0,
+                OutboundFrame {
+                    header: Bytes::from_static(b"h"),
+                    payload: Bytes::from_static(b"p"),
+                    message_type: MessageType::Message,
+                },
+                handler.clone(),
+            )
+            .unwrap()
+    };
+    // A first send warms the path.
+    send();
+    // Another test can install a global subscriber. That turns the send's
+    // span on, and a span allocates.
+    let (outcome, allocations) =
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            crate::test_alloc::allocations_in(send)
+        });
+    assert!(matches!(outcome, SendOutcome::Admitted));
+    allocations
+}
+
+/// A send with no metrics allocates nothing: the backend gives the caller's
+/// handler to the transport as it is. A wrapper built per send would be an
+/// allocation per message on the send path.
+#[tokio::test]
+async fn a_send_without_metrics_allocates_nothing() {
+    assert_eq!(
+        send_allocations(None).await,
+        0,
+        "a send without metrics allocated"
+    );
+}
+
+/// With metrics, a send allocates one handler, which counts the failures
+/// that its transport reports.
+#[tokio::test]
+async fn a_send_with_metrics_allocates_only_its_counting_handler() {
+    let registry = prometheus::Registry::new();
+    let metrics = Arc::new(VeloMetrics::register(&registry).unwrap());
+    assert_eq!(
+        send_allocations(Some(metrics)).await,
+        1,
+        "a send with metrics allocated more than its counting handler"
+    );
+}
+
+/// A transport that notes, for each of its methods the backend calls,
+/// whether the route of `peer` was locked at that time.
+#[derive(Default)]
+struct RouteProbe {
+    backend: OnceLock<std::sync::Weak<VeloBackend>>,
+    peer: OnceLock<InstanceId>,
+    /// Each call: the method, and whether the route was locked.
+    seen: parking_lot::Mutex<Vec<(&'static str, bool)>>,
+}
+
+impl RouteProbe {
+    fn look(&self, method: &'static str) {
+        let backend = self.backend.get().and_then(std::sync::Weak::upgrade);
+        let (Some(backend), Some(peer)) = (backend, self.peer.get()) else {
+            return;
+        };
+        // Fails on a shard that any guard holds, also one of this thread.
+        let locked = backend.primary_transport.try_get_mut(peer).is_locked();
+        self.seen.lock().push((method, locked));
+    }
+}
+
+impl Transport for RouteProbe {
+    fn key(&self) -> TransportKey {
+        self.look("key");
+        TransportKey::from("probe")
+    }
+    fn address(&self) -> WorkerAddress {
+        make_peer_info(&["probe"]).worker_address().clone()
+    }
+    fn register(&self, _: PeerInfo) -> Result<(), TransportError> {
+        self.look("register");
+        Ok(())
+    }
+    fn unregister(&self, _: InstanceId) {
+        self.look("unregister");
+    }
+    fn max_message_size(&self, _: InstanceId) -> Option<usize> {
+        self.look("max_message_size");
+        Some(1024)
+    }
+    fn lanes(&self, _: InstanceId) -> std::num::NonZeroU16 {
+        self.look("lanes");
+        std::num::NonZeroU16::MIN
+    }
+    fn send_message(
+        &self,
+        _: InstanceId,
+        _: Bytes,
+        _: Bytes,
+        _: MessageType,
+        _: Arc<dyn TransportErrorHandler>,
+    ) -> SendOutcome {
+        self.look("send_message");
+        SendOutcome::Admitted
+    }
+    fn start(
+        &self,
+        _: InstanceId,
+        _: TransportAdapter,
+        _: tokio::runtime::Handle,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn shutdown(&self) {}
+    fn check_health(
+        &self,
+        _: InstanceId,
+        _: Duration,
+    ) -> BoxFuture<'_, Result<(), HealthCheckError>> {
+        self.look("check_health");
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// No call into a transport runs while the backend holds the peer's route.
+///
+/// A transport can run a send's error handler inside any of its methods: TCP
+/// fails the frames of a dead connection when a send reaps it. A handler can
+/// register or unregister a peer, and that takes the route's shard. The
+/// backend held the route's guard across the transport's send, so such a
+/// handler waited for a lock that its own thread held. Each reader now copies
+/// the route and lets go of the guard first.
+#[tokio::test]
+async fn no_transport_call_runs_under_the_route() {
+    let probe = Arc::new(RouteProbe::default());
+    let (backend, _streams) = VeloBackend::new(vec![probe.clone()], None).await.unwrap();
+    let backend = Arc::new(backend);
+    let peer = make_peer_info(&["probe"]);
+    let id = peer.instance_id();
+    assert!(probe.backend.set(Arc::downgrade(&backend)).is_ok());
+    probe.peer.set(id).unwrap();
+    backend.register_peer(peer.clone()).unwrap();
+    let route = backend.transport_route(&"probe".into()).unwrap();
+    let origin = route.origin;
+
+    for send_route in [
+        Route::Primary,
+        Route::Named(origin),
+        Route::Reply(Some(origin)),
+        Route::StrictReply(origin),
+    ] {
+        let frame = OutboundFrame {
+            header: Bytes::from_static(b"h"),
+            payload: Bytes::from_static(b"p"),
+            message_type: MessageType::Message,
+        };
+        backend
+            .send_routed(id, send_route, 0, frame, Arc::new(NoopErrorHandler))
+            .unwrap();
+    }
+    backend.max_message_size(id, Route::Primary).unwrap();
+    backend.lanes(id).unwrap();
+    backend.route_capacity(id, route).unwrap();
+    backend
+        .reply_capacity(id.worker_id(), Some(origin), true)
+        .unwrap();
+    let second = Duration::from_secs(1);
+    backend.check_peer_health(id, second).await.unwrap();
+    backend.probe_peer(id, route, second).await.unwrap();
+    backend.register_peer(peer).unwrap();
+    backend.unregister_peer(id);
+
+    let seen = std::mem::take(&mut *probe.seen.lock());
+    let mut methods: Vec<_> = seen.iter().map(|(method, _)| *method).collect();
+    methods.sort_unstable();
+    methods.dedup();
+    assert_eq!(
+        methods,
+        [
+            "check_health",
+            "key",
+            "lanes",
+            "max_message_size",
+            "register",
+            "send_message",
+            "unregister"
+        ],
+        "a method that this test must see never ran"
+    );
+    let under_route: Vec<_> = seen.iter().filter(|(_, locked)| *locked).collect();
+    assert!(
+        under_route.is_empty(),
+        "the backend called a transport with the peer's route locked: {under_route:?}"
+    );
+}
+
+/// A send that fails inline runs its error handler with no route held. So an
+/// unregister of that peer finishes while the handler runs, and the handler
+/// can still register another peer. When the send held the route across the
+/// transport's call, the unregister waited for the route until the handler
+/// returned.
 #[tokio::test]
 async fn unregister_does_not_block_registration_from_an_active_send_error_handler() {
     struct RegisterOnError {
@@ -1645,9 +1861,15 @@ async fn unregister_does_not_block_registration_from_an_active_send_error_handle
     let unregistering_backend = Arc::clone(&backend);
     let unregistering = std::thread::spawn(move || unregistering_backend.unregister_peer(id));
 
-    // Give unregister time to block on the route the send holds. Removing a
-    // lock the backend adds around its route writes makes this fail.
-    std::thread::sleep(Duration::from_millis(200));
+    // The handler is paused, and the send has dropped the route.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !unregistering.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "unregister waited for the route of a send whose error handler was running"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     release_tx.send(()).unwrap();
     sending.join().unwrap();
     unregistering.join().unwrap();
@@ -1660,7 +1882,7 @@ async fn unregister_does_not_block_registration_from_an_active_send_error_handle
     assert_eq!(
         errors.completed.load(Ordering::Relaxed),
         2,
-        "unregister holds the peer lock while waiting for the send's route guard, so the send error handler cannot register another peer"
+        "the send error handler could not register another peer after the unregister"
     );
 }
 

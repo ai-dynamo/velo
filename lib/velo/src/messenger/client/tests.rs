@@ -85,7 +85,7 @@ fn budget_saturates_rather_than_wrapping_when_the_envelope_exceeds_the_ceiling()
 /// Install transparent large-payload support with the given threshold.
 fn install_stager(messenger: &Messenger, threshold: usize) {
     let manager = std::sync::Arc::new(crate::rendezvous::RendezvousManager::new(
-        velo_ext::WorkerId::from_u64(7),
+        velo_ext::InstanceId::new_v4(),
     ));
     messenger.set_large_payload_support(
         std::sync::Arc::new(RendezvousStager::new(manager.clone()).with_threshold(threshold)),

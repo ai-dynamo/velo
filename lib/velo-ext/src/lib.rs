@@ -29,7 +29,10 @@ pub use admission::{AdmissionError, AdmissionGate, AdmissionState, SendAdmission
 pub use discovery::{
     PeerDiscovery, PeerRegistrationGuard, ServiceDiscovery, ServiceEvent, ServiceRegistrationGuard,
 };
-pub use id::{InstanceId, PeerInfo, TransportKey, WorkerAddress, WorkerAddressError, WorkerId};
+pub use id::{
+    InstanceId, PeerCapabilities, PeerInfo, TransportKey, WorkerAddress, WorkerAddressError,
+    WorkerId,
+};
 pub use observability::{Direction, TransportObservability, TransportRejection};
 pub use transport::{
     AdmitOutcome, DataStreams, DrainExemption, HealthCheckError, InFlightGuard, InboundMessage,

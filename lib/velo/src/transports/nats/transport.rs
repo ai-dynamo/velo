@@ -30,6 +30,7 @@ pub(crate) const HEADER_VELO_TYPE: &str = "Velo-Type";
 pub(crate) const HEADER_VELO_HLEN: &str = "Velo-HLen";
 
 use super::subjects;
+use crate::transports::peer_state;
 use velo_ext::{
     AdmissionGate, AdmitOutcome, InstanceId, MessageType, PeerInfo, SendOutcome, TransportKey,
     WorkerAddress,
@@ -140,7 +141,8 @@ impl NatsTransport {
         }
     }
 
-    /// The gate for one peer, created on first send to it.
+    /// The gate for one peer, created on first send to it. `None` for a peer
+    /// that is not registered: see [`peer_state::for_registered`].
     ///
     /// Gates outlive individual publishes and are never retired: NATS has no
     /// per-peer connection to die, so there is no epoch boundary at which
@@ -150,11 +152,13 @@ impl NatsTransport {
         target: InstanceId,
         tx: &flume::Sender<NatsSendTask>,
         rt: &tokio::runtime::Handle,
-    ) -> AdmissionGate<NatsSendTask> {
-        self.gates
-            .entry(target)
-            .or_insert_with(|| AdmissionGate::new(tx.clone(), rt.clone()))
-            .clone()
+    ) -> Option<AdmissionGate<NatsSendTask>> {
+        peer_state::for_registered(
+            &self.gates,
+            target,
+            || self.peers.contains_key(&target),
+            || AdmissionGate::new(tx.clone(), rt.clone()),
+        )
     }
 }
 
@@ -205,6 +209,8 @@ impl Transport for NatsTransport {
 
     /// NATS keeps no connection per peer, only its subject and its gate.
     /// Frames already in the gate still go out: the gate's driver holds it.
+    /// The subject goes first and the gate second, which `gate_for` relies
+    /// on.
     fn unregister(&self, instance_id: InstanceId) {
         self.peers.remove(&instance_id);
         self.gates.remove(&instance_id);
@@ -272,7 +278,16 @@ impl Transport for NatsTransport {
             return SendOutcome::Admitted;
         };
 
-        let outcome = self.gate_for(instance_id, tx, rt).send(task);
+        // The subject was read above, and an `unregister` can run since.
+        let Some(gate) = self.gate_for(instance_id, tx, rt) else {
+            task.on_error.on_error(
+                task.header,
+                task.payload,
+                format!("Peer not registered: {}", instance_id),
+            );
+            return SendOutcome::Admitted;
+        };
+        let outcome = gate.send(task);
         if let Some(m) = self.metrics.get()
             && !outcome.is_admitted()
         {

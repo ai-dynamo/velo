@@ -551,7 +551,7 @@ fn main() -> Result<()> {
                 let velo = serve(args.tx.transport, done_tx).await?;
                 // Written under another name and renamed, so a client never
                 // reads a half-written file.
-                std::fs::write(&staged, rmp_serde::to_vec(&velo.peer_info())?)?;
+                std::fs::write(&staged, encode_peer_file(&velo.peer_info())?)?;
                 std::fs::rename(&staged, &path)?;
                 println!("Server ready; peer info in {}", path.display());
                 std::future::pending::<()>().await;
@@ -787,4 +787,35 @@ async fn run_client(args: &Args, peer: PeerSource, done: Done) -> Result<Vec<Cel
     }
 
     Ok(all_results)
+}
+
+fn encode_peer_file(peer: &velo::PeerInfo) -> Result<Vec<u8>> {
+    Ok(rmp_serde::to_vec_named(peer)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_file_decodes_in_older_clients() {
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        struct OldPeerInfo {
+            instance_id: velo::InstanceId,
+            worker_address: velo::WorkerAddress,
+        }
+
+        let id = velo::InstanceId::new_v4();
+        let addr = velo::WorkerAddress::empty();
+        let caps: velo::PeerCapabilities = ["velo.routed-fetch/1"].into_iter().collect();
+        let peer = velo::PeerInfo::new(id, addr.clone()).with_capabilities(caps.clone());
+
+        let bytes = encode_peer_file(&peer).unwrap();
+        let old: OldPeerInfo = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(old.instance_id, id);
+        assert_eq!(old.worker_address, addr);
+
+        let decoded: velo::PeerInfo = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.capabilities(), &caps);
+    }
 }

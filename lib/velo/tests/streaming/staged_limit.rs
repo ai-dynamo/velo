@@ -173,15 +173,11 @@ impl Pair {
     }
 
     /// Whether the producer still holds a staged payload of at least `len`
-    /// bytes. Slot ids are handed out in order, so a probe registered now has
-    /// an id past every earlier one.
+    /// bytes.
     fn producer_holds(&self, len: usize) -> bool {
-        let (_, probe) = self
-            .producer
-            .register_data(Bytes::from_static(b"probe"))
-            .unpack();
-        (0..probe)
-            .filter_map(|id| self.producer.staged_payload_len(id))
+        self.producer
+            .staged_payload_lens()
+            .into_iter()
             .any(|total_len| total_len >= len as u64)
     }
 }

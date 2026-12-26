@@ -1,197 +1,144 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The owner's call, [`Velo::unregister_data`](crate::Velo::unregister_data):
-//! it drops the reference `register_data` gave the owner, once, from any
+//! Dropping a [`DataAnchor`] drops the owner's reference: once, from any
 //! thread, with no runtime.
 //!
 //! An owner that held its handle in a struct used to reach into the store
-//! (`data_store()`, `ref_decrement`, `try_free`) from that struct's `Drop`.
-//! A repeat of that sequence takes a second reference, which may be a
-//! reader's; these tests pin that the public call cannot.
+//! from that struct's `Drop`. A repeat of that sequence took a second
+//! reference, which could be a reader's. The anchor value is the owner's
+//! reference, so the owner can drop it only once.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use velo_ext::WorkerId;
+use velo_ext::InstanceId;
 
 use super::RendezvousManager;
-use super::handle::DataHandle;
-use super::store::{DataStore, LeaseEnd, LeaseOutcome, SlotBody};
+use super::anchor::DataAnchor;
+use super::protocol::ReadOutcome;
+use super::store::holds::{AttachTerms, DoneRequest, new_hold_id};
+use super::store::{DataStore, SlotBody};
 
 const PAYLOAD: &[u8] = b"payload";
 
 fn local() -> RendezvousManager {
-    RendezvousManager::new(WorkerId::from_u64(1))
+    RendezvousManager::new(InstanceId::new_v4())
 }
 
-fn slot_of(handle: DataHandle) -> u64 {
-    handle.unpack().1
+fn attach_terms() -> AttachTerms {
+    AttachTerms {
+        id: new_hold_id(),
+        timeout: Duration::from_secs(10),
+        chunk_size: 4096,
+        rdma: false,
+    }
+}
+
+fn read_done() -> DoneRequest {
+    DoneRequest {
+        outcome: ReadOutcome::Read,
+        drop_ref: None,
+        source_quiet: true,
+    }
 }
 
 #[test]
-fn with_no_reader_the_owner_call_frees_the_slot_at_once() {
+fn with_no_reader_dropping_the_anchor_frees_it_at_once() {
     let manager = local();
-    let handle = manager.register_data(Bytes::from_static(PAYLOAD));
+    let anchor = manager.data_anchor(Bytes::from_static(PAYLOAD));
+    let id = anchor.handle().id();
 
-    assert!(manager.unregister_data(handle));
+    drop(anchor);
 
     assert!(
-        manager.data_store().metadata(slot_of(handle)).is_none(),
-        "nothing reads the slot, so the owner's call frees it"
+        !manager.data_store().holds_anchor(id),
+        "nothing reads the anchor, so the drop frees it"
     );
 }
 
-/// A repeat call must not take a reference that `ref_handle` gave a reader.
-/// With a single reference a second call would find the count at 0 and do
-/// nothing either way, so the reader's reference is what makes this test fail
-/// on a bare `ref_decrement`.
-#[tokio::test]
-async fn a_repeat_owner_call_does_nothing() {
+#[test]
+fn an_anchor_with_a_reader_survives_its_drop_until_the_read_ends() {
     let manager = local();
-    let handle = manager.register_data(Bytes::from_static(PAYLOAD));
-    manager.ref_handle(handle).await.unwrap();
+    let anchor = manager.data_anchor(Bytes::from_static(PAYLOAD));
+    let handle = anchor.handle();
     let store = manager.data_store();
-    assert_eq!(store.metadata(slot_of(handle)).unwrap().refcount, 2);
+    let attach = attach_terms();
+    store.attach(&handle, attach).unwrap();
 
-    assert!(manager.unregister_data(handle));
+    drop(anchor);
     assert!(
-        !manager.unregister_data(handle),
-        "a repeat call does nothing"
+        store.holds_anchor(handle.id()),
+        "the reader's attach keeps the anchor"
     );
 
-    let meta = store
-        .metadata(slot_of(handle))
-        .expect("the reader's reference keeps the slot");
-    assert_eq!(
-        meta.refcount, 1,
-        "the repeat call took the reader's reference"
+    store.done(&handle, attach.id, read_done()).unwrap();
+    assert!(
+        !store.holds_anchor(handle.id()),
+        "the last reader's done frees the anchor the owner let go"
     );
 }
 
+/// The owner's drop and the last reader's done can run at once on two
+/// threads, and one of them must free the anchor. Each call changes its
+/// hold and then frees under the shard's write lock, so the call that runs
+/// second sees no hold. See "Decide from a state in the same step that
+/// changes it" in `docs/src/development/coding-gotchas.md`.
 #[test]
-fn an_unknown_handle_does_nothing() {
-    let manager = local();
-    let handle = manager.register_data(Bytes::from_static(PAYLOAD));
-    let slot = slot_of(handle);
-
-    // Another worker's handle with the same local id: not this worker's slot.
-    let foreign = DataHandle::pack(WorkerId::from_u64(2), slot);
-    assert!(!manager.unregister_data(foreign));
-    // This worker, a slot it never staged.
-    let missing = DataHandle::pack(WorkerId::from_u64(1), slot + 1_000);
-    assert!(!manager.unregister_data(missing));
-
-    let meta = manager.data_store().metadata(slot).expect("slot untouched");
-    assert_eq!(meta.refcount, 1);
-    assert!(
-        manager.unregister_data(handle),
-        "the owner's reference is intact"
-    );
-}
-
-#[tokio::test]
-async fn a_slot_with_a_reader_survives_the_owner_call_until_the_reader_detaches() {
-    let manager = local();
-    let handle = manager.register_data(Bytes::from_static(PAYLOAD));
-    let (data, lease) = manager.get(handle).await.unwrap();
-    assert_eq!(data, Bytes::from_static(PAYLOAD));
-
-    assert!(manager.unregister_data(handle));
-    let meta = manager
-        .data_store()
-        .metadata(slot_of(handle))
-        .expect("the reader's lease keeps the slot");
-    assert_eq!(meta.refcount, 0);
-
-    manager.detach(handle, lease).await.unwrap();
-    assert!(
-        manager.data_store().metadata(slot_of(handle)).is_none(),
-        "the last reader's detach frees the slot the owner let go"
-    );
-}
-
-/// The owner's call and the last reader's detach can run at once on two
-/// threads; one of them must free the slot. The owner side takes the same
-/// rule as `end_lease`: a call that takes its count to 0 always goes to
-/// `try_free`, which compares both counts under the shard's write lock. See
-/// "Decide from a state in the same step that changes it" in
-/// `docs/src/development/coding-gotchas.md`.
-#[test]
-fn the_owner_call_and_the_last_reader_leaving_together_free_the_slot() {
+fn the_owner_drop_and_the_last_done_together_free_the_anchor() {
     use std::sync::Barrier;
 
     for _ in 0..2_000 {
         let store = Arc::new(DataStore::new());
-        let slot = store.register_body(SlotBody::InMemory(Bytes::from_static(PAYLOAD)), None);
-        let lease = store.acquire_read_lock(slot).unwrap();
+        let handle = store.insert_anchor(SlotBody::InMemory(Bytes::from_static(PAYLOAD)));
+        let attach = attach_terms();
+        store.attach(&handle, attach).unwrap();
+        let anchor = DataAnchor::new(handle, Arc::clone(&store));
         let start = Arc::new(Barrier::new(2));
         let owner = {
-            let (store, start) = (Arc::clone(&store), Arc::clone(&start));
+            let start = Arc::clone(&start);
             std::thread::spawn(move || {
                 start.wait();
-                assert!(store.release_owner_reference(slot));
+                drop(anchor);
             })
         };
         start.wait();
-        assert_eq!(
-            store.end_lease(lease, slot, LeaseEnd::Detach),
-            LeaseOutcome::Consumed
-        );
+        store.done(&handle, attach.id, read_done()).unwrap();
         owner.join().unwrap();
         assert!(
-            store.metadata(slot).is_none(),
-            "neither side freed the slot"
+            !store.holds_anchor(handle.id()),
+            "neither side freed the anchor"
         );
     }
 }
 
-/// An owner keeps its handle in a struct and gives it back in `Drop`. That
-/// `Drop` may run on a thread with no tokio runtime, so the call must not
-/// need one.
+/// An owner keeps its anchor in a struct. That struct's `Drop` may run on a
+/// thread with no tokio runtime, so dropping the anchor must not need one.
 #[test]
-fn the_owner_call_works_from_drop_outside_any_runtime() {
-    struct Staged {
-        velo: crate::Velo,
-        handle: DataHandle,
-    }
-    impl Drop for Staged {
-        fn drop(&mut self) {
-            assert!(self.velo.unregister_data(self.handle));
-        }
-    }
-
+fn dropping_the_anchor_works_outside_any_runtime() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
     let velo = runtime.block_on(tcp_node());
-    let handle = velo.register_data(Bytes::from_static(PAYLOAD));
-    let staged = Staged {
-        velo: velo.clone(),
-        handle,
-    };
+    let anchor = velo.data_anchor(Bytes::from_static(PAYLOAD));
+    let id = anchor.handle().id();
 
     std::thread::spawn(move || {
         assert!(
             tokio::runtime::Handle::try_current().is_err(),
             "the drop must run outside any runtime"
         );
-        drop(staged);
+        drop(anchor);
     })
     .join()
     .unwrap();
 
-    let freed = velo
-        .inner
-        .rendezvous_manager
-        .data_store()
-        .metadata(slot_of(handle))
-        .is_none();
+    let freed = !velo.inner.rendezvous_manager.data_store().holds_anchor(id);
     runtime.block_on(velo.shutdown(crate::ShutdownPolicy::Timeout(Duration::from_secs(2))));
-    assert!(freed, "the owner's call from Drop left the slot staged");
+    assert!(freed, "the anchor's drop outside a runtime left it staged");
 }
 
 async fn tcp_node() -> crate::Velo {
