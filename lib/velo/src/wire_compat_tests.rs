@@ -70,7 +70,6 @@ fn assert_incompatible(error: &anyhow::Error, peer: InstanceId, peer_wire: u32, 
 /// Both kinds of node carry the marker: a `Velo`, whose address also has its
 /// stream endpoint, and a bare messenger. `_hello` sends the same address.
 #[tokio::test]
-#[allow(deprecated)] // Messenger::graceful_shutdown is deprecated in 0.22.1; a bare messenger has no other.
 async fn every_node_advertises_its_wire() {
     let velo = node(None, false).await;
     let messenger = messenger_only().await;
