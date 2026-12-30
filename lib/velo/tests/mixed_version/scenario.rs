@@ -6,7 +6,8 @@
 //!
 //! Three crates compile this file: the `mixed_version` test, against this
 //! checkout, and `compat/peer` and `compat/peer-0.23`, each against the velo it
-//! pins. So it uses only API that all three versions have.
+//! pins. So it uses only API that all three versions have. A name whose path
+//! changed comes from `crate::moved`, which each crate defines for its velo.
 //!
 //! The two sides talk over a control link of JSON lines, which stands in for
 //! Dynamo's request plane. The frontend's address crosses it and the worker's
@@ -25,19 +26,19 @@ use prometheus::Registry;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use velo::observability::VeloMetrics;
-use velo::streaming::control::DETECTION_MULTIPLIER;
-use velo::streaming::{
-    AnchorConfig, AutoFlush, FlushPolicy, MESSENGER_MUX_KEY, MuxConfig, StreamAnchor,
-    StreamAnchorHandle, StreamError, StreamFrame, StreamSender,
-};
+use velo::streaming::{AnchorConfig, AutoFlush, FlushPolicy, MESSENGER_MUX_KEY, MuxConfig};
 use velo::transports::tcp::TcpTransportBuilder;
 use velo::{PeerInfo, ShutdownPolicy, Velo, WorkerAddress};
+
+use crate::moved::{StreamAnchor, StreamAnchorHandle, StreamError, StreamFrame, StreamSender};
 
 /// Limit on each wait. Loopback answers in milliseconds.
 const WAIT: Duration = Duration::from_secs(15);
 /// Dynamo's response heartbeat. Only the `idle` case sets it: three missed ones
 /// end a stream, and a loaded host can stall the others for that long.
 const HEARTBEAT: Duration = Duration::from_secs(1);
+/// Heartbeats that a consumer misses before it ends the stream.
+const MISSED_HEARTBEATS: u32 = 3;
 /// Dynamo's response credit window.
 const CREDIT: u32 = 32;
 /// Marks a control line. UCX also writes its log to stdout.
@@ -487,7 +488,7 @@ async fn worker_case(node: &Velo, case: &str, message: &Value) -> Result<()> {
                 // came in it. One interval more than that, or the case passes
                 // with no heartbeats at all.
                 "idle" => {
-                    tokio::time::sleep(HEARTBEAT * (u32::from(DETECTION_MULTIPLIER) + 2)).await;
+                    tokio::time::sleep(HEARTBEAT * (MISSED_HEARTBEATS + 2)).await;
                 }
                 "soft-error" => sender.send_err("soft").await?,
                 "dropped" => return Ok(()),

@@ -10,6 +10,13 @@
 #[path = "../../../lib/velo/tests/mixed_version/scenario.rs"]
 mod scenario;
 
+/// Velo 0.24 moved these to the crate root.
+mod moved {
+    pub use velo::streaming::{
+        StreamAnchor, StreamAnchorHandle, StreamError, StreamFrame, StreamSender,
+    };
+}
+
 use anyhow::{Result, bail};
 use scenario::{Lane, run_frontend, run_worker, stop};
 use tokio::io::{stdin, stdout};

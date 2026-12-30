@@ -23,6 +23,11 @@
 
 mod scenario;
 
+/// Before velo 0.24 these were in `velo::streaming`.
+mod moved {
+    pub use velo::{StreamAnchor, StreamAnchorHandle, StreamError, StreamFrame, StreamSender};
+}
+
 use std::future::Future;
 use std::process::Stdio;
 use std::time::Duration;
