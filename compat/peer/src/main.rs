@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! One side of the mixed-version scenario, on a released velo.
+//! One side of the mixed-version scenario, on an older velo.
 //!
 //! `velo-compat-peer <frontend|worker> <tcp|ucx>`, with the control link on
 //! stdin and stdout. `lib/velo/tests/mixed_version` starts it.
+//! `compat/peer-0.23` builds this file too, on velo 0.23.
 
 #[path = "../../../lib/velo/tests/mixed_version/scenario.rs"]
 mod scenario;

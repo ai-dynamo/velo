@@ -49,7 +49,7 @@ Each wire type stays in the module that uses it, and `lib/velo/src/wire/tests.rs
 - **Send a new enum variant only to a peer that supports it.** Serde enums refuse unknown variants, so a new variant goes only to a peer that advertised it, for example in the `velo.wire` `caps` or in a request offer.
 - **List each new wire type in `wire::tests`.** The tests check that each type encodes as a map or an object, ignores unknown keys, and decodes a payload with its optional fields left out. Each JSON type must also keep every key and value that velo 0.22.1 wrote, recorded in `wire/v0_22_1.json`. The stream handles, `DataHandle` and a lane-0 ticket are checked against bytes recorded from velo 0.22.1. The list leaves out stream frames, the `_rv` headers, the files of filesystem discovery, and `EventHandle`, which is a bare number.
 
-CI also runs a response stream between this code and a released velo, over TCP and UCX. See [Against a released velo](../development/testing.md#against-a-released-velo).
+CI also runs a response stream between this code and velo 0.22 and 0.23, over TCP and UCX. See [Against an older velo](../development/testing.md#against-an-older-velo).
 
 ## The transport contract
 
