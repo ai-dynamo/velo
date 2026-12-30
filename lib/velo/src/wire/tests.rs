@@ -26,9 +26,8 @@ use crate::messenger::server::system_handlers::{HandlersResponse, HelloRequest};
 use crate::queue::backends::messenger::{QueueRpcRequest, QueueRpcResponse};
 use crate::rendezvous::DataHandle;
 use crate::rendezvous::protocol::{
-    AcquireResponse, DataMetadata, RdmaOffer, RvAcquireRequest, RvDetachRequest, RvError,
-    RvHandleWire, RvLeaseRenewRequest, RvMetadataRequest, RvPullRequest, RvRefRequest,
-    RvReleaseRequest,
+    AcquireResponse, DataMetadata, RdmaOffer, RvAcquireRequest, RvDetachRequest, RvHandleWire,
+    RvLeaseRenewRequest, RvMetadataRequest, RvPullRequest, RvRefRequest, RvReleaseRequest,
 };
 use crate::streaming::AnchorReservation;
 use crate::streaming::control::{
@@ -720,13 +719,6 @@ fn every_json_wire_type_round_trips_and_ignores_unknown_keys() {
             br#"{"handle":{"hi":7,"lo":42},"lease_id":1}"#
         ),
         RvHandleWire: (Struct, rv_handle, br#"{"hi":7,"lo":42}"#),
-        RvError: (
-            Struct,
-            RvError {
-                message: "gone".to_string(),
-            },
-            br#"{"message":"gone"}"#
-        ),
     );
 
     // Distributed events exist only with the `services` feature.

@@ -28,7 +28,6 @@
   "RdmaOffer": {"backends":["ucx"]},
   "RvAcquireRequest": {"handle":{"hi":7,"lo":42},"rdma":{"backends":["ucx"]}},
   "RvDetachRequest": {"handle":{"hi":7,"lo":42},"lease_id":1},
-  "RvError": {"message":"gone"},
   "RvHandleWire": {"hi":7,"lo":42},
   "RvLeaseRenewRequest": {"handle":{"hi":7,"lo":42},"lease_id":1},
   "RvMetadataRequest": {"handle":{"hi":7,"lo":42}},
