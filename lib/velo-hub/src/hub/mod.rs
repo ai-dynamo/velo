@@ -62,7 +62,7 @@ pub use config::{
     DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_STEP_TIMEOUT, HubConfig, ServerConfig,
 };
 pub use context::{AttachContext, StartContext};
-pub use error::HubError;
+pub use error::{HubError, Refusal};
 pub use extension::{Committed, Extension, IntoExtension, RegistrationView, Rejection, Txn};
 pub use graph::{Bundle, BundleInstaller, GraphError};
 pub use routes::{Authorized, HubJson, HubPath, credential_from_headers};

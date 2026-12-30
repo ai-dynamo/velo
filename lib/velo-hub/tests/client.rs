@@ -1271,3 +1271,133 @@ async fn an_unresolved_write_answers_recovered_and_the_credential_recovers() {
     assert_ne!(again.epoch, first.epoch);
     assert!(!*client.recovered().borrow());
 }
+
+// ---- an extension's own refusals ------------------------------------------
+
+/// How the `gate` extension's control route answers a credentialed call.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GateAnswer {
+    /// `velo_hub::Refusal`: 409 `conflict`.
+    Refuse,
+    /// The extension's own 401, which a refusal must not use.
+    Unauthorized,
+}
+
+const GATE_REASON: &str = "the gate is closed";
+
+/// An extension with one credentialed control route,
+/// `POST /instances/{instance_id}/act`. The `Authorized` extractor accepts
+/// the credential first; the handler then refuses as the body says.
+#[derive(Default)]
+struct Gate;
+
+ext_protocol!(GateProtocol, "gate");
+
+async fn gate_act(
+    _auth: velo_hub::Authorized,
+    velo_hub::HubJson(answer): velo_hub::HubJson<GateAnswer>,
+) -> velo_hub::axum::response::Response {
+    use velo_hub::axum::response::IntoResponse;
+    match answer {
+        GateAnswer::Refuse => velo_hub::Refusal::new(GATE_REASON).into_response(),
+        GateAnswer::Unauthorized => {
+            velo_hub::HubError::new(ErrorCode::Unauthorized, GATE_REASON).into_response()
+        }
+    }
+}
+
+impl velo_hub::Extension for Gate {
+    type Protocol = GateProtocol;
+    type Staged = ();
+    async fn prepare(
+        &self,
+        _: &velo_hub::Txn<'_>,
+        _: Option<()>,
+    ) -> Result<(), velo_hub::Rejection> {
+        Ok(())
+    }
+    fn commit(&self, _: (), _: &velo_hub::Committed<'_>) {}
+    fn on_removed(&self, _: velo_hub::store::Removal) {}
+    fn control_routes(self: std::sync::Arc<Self>) -> velo_hub::axum::Router {
+        velo_hub::axum::Router::new().route(
+            "/instances/{instance_id}/act",
+            velo_hub::axum::routing::post(gate_act),
+        )
+    }
+}
+
+/// A registered client, its peer, and the hub that holds it.
+async fn registered_at_gate() -> (Hub, HubClient, velo_hub::velo::PeerInfo) {
+    let hub = builder().extension(Gate).serve().await.unwrap();
+    let client = client_for(&hub);
+    let peer = make_peer();
+    client.register_peer(peer.clone(), none()).await.unwrap();
+    (hub, client, peer)
+}
+
+async fn gate_act_as(
+    client: &HubClient,
+    peer: &velo_hub::velo::PeerInfo,
+    answer: GateAnswer,
+) -> ClientError {
+    client
+        .ext(GateProtocol::NAME)
+        .control_post::<_, ()>(&format!("/instances/{}/act", peer.instance_id()), &answer)
+        .await
+        .unwrap_err()
+}
+
+/// An extension that refuses a credentialed call with `Refusal` answers 409
+/// `conflict` with its reason, and the client keeps its registration: the
+/// hub still accepts the credential (a heartbeat with it succeeds).
+///
+/// The client drops its registration when a credentialed call answers 401
+/// or `register_again` (see the next test), because on a hub route that
+/// means the hub no longer accepts the credential. It cannot tell an
+/// extension's own 401 from the hub's, so an extension that refused with
+/// 401 would make every client drop a live registration. `Refusal` is the
+/// one answer an extension uses for "no", so it never sends a 401 by
+/// mistake.
+#[tokio::test]
+async fn an_extension_refusal_answers_409_and_keeps_the_registration() {
+    let (hub, client, peer) = registered_at_gate().await;
+    let error = gate_act_as(&client, &peer, GateAnswer::Refuse).await;
+    match &error {
+        ClientError::Hub {
+            status,
+            code,
+            message,
+        } => {
+            assert_eq!(status.as_u16(), 409, "{error}");
+            assert_eq!(*code, ErrorCode::Conflict, "{error}");
+            assert_eq!(message, GATE_REASON, "{error}");
+        }
+        other => panic!("expected the hub's ErrorBody, got {other}"),
+    }
+    assert!(client.is_registered(), "a refusal dropped the registration");
+    client.send_heartbeat().await.unwrap();
+    client.unregister().await.unwrap();
+    hub.shutdown().await.unwrap();
+}
+
+/// The contrast to the test above: the same route, with the same valid
+/// credential, answers the extension's own 401, and the client drops a
+/// registration the hub still holds. Unlike
+/// `an_ext_control_call_answered_unauthorized_drops_the_registration`,
+/// where the hub's `Authorized` extractor answers 401 for a stale
+/// credential, here the extension answers it after the hub accepted the
+/// credential. This is why an extension must refuse with `Refusal`.
+#[tokio::test]
+async fn an_extensions_own_401_drops_a_live_registration() {
+    let (hub, client, peer) = registered_at_gate().await;
+    let error = gate_act_as(&client, &peer, GateAnswer::Unauthorized).await;
+    assert_eq!(error.code(), Some(ErrorCode::Unauthorized), "{error}");
+    assert!(!client.is_registered());
+    assert_eq!(
+        lookup_status(&hub, &peer).await,
+        200,
+        "the hub still holds the registration the client dropped"
+    );
+    hub.shutdown().await.unwrap();
+}
