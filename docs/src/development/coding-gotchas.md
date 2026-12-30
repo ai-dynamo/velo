@@ -777,6 +777,16 @@ test must then fail, with a bare SIGSEGV.
 Test: `crash_report_tests::a_stack_overflow_aborts_with_a_message_not_a_bare_sigsegv`
 (`lib/velo/src/crash_report_tests.rs`).
 
+## A store can learn it is fenced from the call you are making
+
+**Rule.** When code skips a step because the store is fenced, read the fence again after that step fails. Only then decide whether to report the failure. A remote store learns of a fence in two ways: from its watch, or from its own next write, whose lock compare fails. Either can come first. A check made only before the call covers the first way, not the second.
+
+**Failure.** A hub's stop skips the remove of its own entry when the etcd store is fenced, and reports Ok. The test revoked the hub's lock lease and stopped the hub at once. When the stop ran before the watch saw the lock go, the remove went out, its lock compare failed, and the store marked itself fenced in that same call. The stop then reported "the etcd store is fenced" as an error. This happened in 1 run of 200 with 8 copies on one CPU, and once in CI.
+
+**Test.** Make the store's next remove report the fence and fail in one call, then stop the hub, and check that the stop reports Ok. As a control, make a remove fail with no fence, and check that the stop reports it.
+
+Test: `a_stop_that_finds_the_store_fenced_by_its_own_remove_reports_ok` (`lib/velo-hub/tests/lifecycle.rs`), with `FaultStore::fence_next_remove`.
+
 ## Check a log line in a process of its own
 
 **Rule.** Do not capture logs with `tracing::subscriber::set_default` in a
@@ -816,3 +826,67 @@ Tests: `wire_compat_tests::an_old_peer_is_warned_about_once`
 
 Test: `streaming::grpc_transport::tests::a_call_the_server_ended_first_still_reads_as_an_error`
 (`lib/velo/src/streaming/grpc_transport.rs`).
+
+## A watch guard borrowed in a statement lives to the end of that statement
+
+**Rule.** Do not run caller code while you hold a `tokio::sync::watch` read guard. A guard from `borrow()` in `f(rx.borrow().clone())` lives until the end of the statement, so `f` runs under it. Copy the value into a local in one statement, then pass the local on in the next.
+
+**Failure.** `TypedExtClient::reply()` decoded the reply with the caller's `Deserialize` in the same statement that borrowed the watch. The client writes the watch under its state lock. A decoder that waited for the last `HubClient` to drop on another thread then deadlocked: the drop held the state lock and waited for the watch's write lock, and the decoder held the read lock and waited for the drop.
+
+**Test.** Give the reply a `Deserialize` that drops the last client on another thread and waits for that drop with a 1 s limit. With the guard held, the wait times out every time.
+
+Test: `a_reply_decoder_can_wait_for_the_last_client_to_drop`
+(`lib/velo-hub/tests/client.rs`).
+
+## Send on a public watch only after you release your own locks
+
+**Rule.** Do not call `send_replace` on a watch that callers can borrow while you hold a lock that a public method takes. `send_replace` waits for every borrow to end. Decide the value under the lock, release the lock, then send. If the order of the values matters, number each decision under the lock and skip a send that is older than the last one sent.
+
+**Failure.** A successful registration cleared `HubClient::recovered()` while it held the client's state lock. An observer held a borrow of `recovered()` and called `ext_typed()`, which takes that lock. The registration waited for the borrow, and the observer waited for the lock. The heartbeat handler set the flag the same way.
+
+**Test.** Hold a borrow of `recovered()` on a blocking thread, finish a registration, then open a typed client from that thread with a 2 s limit. With the send under the lock, the limit expires every time.
+
+Test: `a_recovery_observer_can_open_a_typed_client_while_registration_finishes`
+(`lib/velo-hub/tests/client.rs`).
+
+## Write the reply and the member it describes in one critical section
+
+**Rule.** When a hub extension answers a registration with its state and pushes later changes to its members, add the member and read the reply in one critical section. Change the state and take the members to push to under that same lock. `Members<T>` does both: `join` runs `joined` under the lock that adds the member, and `update` and `update_global` take the push set under the lock that changes the state. An update route does not take the hub's registration lock, so that lock does not order the two.
+
+**Failure.** A worker that reads the state and then registers loses a change made between the two: the change pushes to the members it knows, which do not include the worker yet, and the worker's copy is already old. A `Members` that ran `joined` in one critical section and added the member in a second one has the same gap. An update that took the lock between the two pushed to everyone but the new member, whose reply held the old value. The ordering test failed 11 runs of 50 against that `Members`.
+
+**Test.** Force each order with a barrier. Have `joined` release the update from inside its critical section, so the update runs into the held lock and must push to the new member. Then stop the registration before its store write, and release it from inside the update's critical section, so the commit runs into the held lock and its reply must carry the new value. Record each step under the lock, and check the order, so that neither direction passes because the other order ran. No test can hold a commit between the state change and the push set of one `update`. Only the shape of `update`, with its closure inside the lock, rules out that gap.
+
+Test: `an_update_beside_a_registration_reaches_the_new_member`
+(`lib/velo-hub/tests/members.rs`).
+
+## Retire a member in the critical section that removes it, not when its `left` runs
+
+**Rule.** Take a leaving member out of every push set and lease fence in the critical section that removes it. Run its `left` later, from a pending list. Eligibility must not wait for `left`, because delivery can stop at a timeout. Catch a panic in each `left` and go on to the next. Retry a panicked `left` once, not forever.
+
+**Failure.** A `Members` cleared its owners at hub shutdown one at a time: remove an owner, run its `left`, then the next. A `left` that panicked left the second owner a member. An extension `shutdown` that outlasted `shutdown_timeout_ms` was dropped before any `left` ran, so both stayed members. A global update still pushed to them, and a lease saved from the stopped hub overwrote the global change: the next hub's first reply carried 7, not 1. Later, a `left` that always panicked stayed first in the pending list. The next hub's `attach` delivers that list first, so no later hub started.
+
+**Test.** Hold two owners and stop the hub twice: once with a `shutdown` that never returns and a short `shutdown_timeout_ms`, once with a first `left` that panics. After each, check that a global update pushes to no one, that each saved lease gets 409, and that the next hub delivers every pending `left`. Check that a saved lease cannot overwrite a global change. Last, make one `left` always panic: the other `left` runs, the next hub starts, and the hub after it does not run that `left` again.
+
+Tests: `two_owners_are_retired_when_shutdown_times_out`,
+`a_panic_in_the_first_left_retires_every_owner`,
+`a_left_that_always_panics_does_not_block_the_next_hub`, and
+`a_saved_lease_cannot_overwrite_a_global_change`
+(`lib/velo-hub/tests/members.rs`).
+
+## Tie a registration and a removal to the hub that made them
+
+**Rule.** When one extension instance outlives a hub, check every late commit and every late removal against the hub that runs now. A commit joins only if `Committed::hub_id` names the running hub. A removal counts only if the hub id that `on_removed` gets names the running hub. Do not read "the newest hub" at the commit. Do not trust an incarnation alone, because each hub can have its own store, and two stores can issue the same incarnation. Do not ask the store either: its contents do not show which hub a removal came from.
+
+**Failure.** The first hub's store write was held while the hub began to stop. A new hub attached and registered the same peer. Then the old write went through. `Members::join` tagged the old registration with the newest hub, so it replaced the new member, and the first hub's shutdown did not retire it. The next push went to the old epoch. A registration that did not opt in removed the new member the same way. A held unregistration on the first hub named the same incarnation as the new member, and its removal erased it.
+
+A fence that asked the running hub's store failed both ways. A re-registration whose write could not be resolved kept its prior row reserved, so the fence ignored the real removal, and the member stayed in every push set. A replacement wrote its new row before its member commit, so the fence let an old hub's removal through, and an update in that gap saw no members.
+
+**Test.** Hold the first hub's store write (`gate_next_put`) or remove (`gate_next_remove`). Start its shutdown and poll it once. Attach a second hub with the same extension and register the same peer, then release the gate. Check that the member's epoch is the second hub's registration. For the store cases, fail a re-registration's write and its resolve, and hold the replacement hub before its member commit.
+
+Tests: `a_stopping_hubs_last_commit_keeps_the_replacement_member`,
+`a_stopping_hubs_last_opt_out_keeps_the_replacement_member`,
+`a_stopping_hubs_last_removal_keeps_the_replacement_member`,
+`a_reserved_record_is_not_a_member_after_an_unresolved_write`, and
+`an_old_removal_cannot_split_the_new_hubs_replacement_commit`
+(`lib/velo-hub/tests/members.rs`).

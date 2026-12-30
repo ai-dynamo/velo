@@ -20,5 +20,7 @@ publish = false
 velo-ext = { workspace = true }
 http = { version = "1" }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `raw_value`: a reply in the register answer is the extension's own JSON
+# text, sent and read without a round trip through `serde_json::Value`.
+serde_json = { workspace = true, features = ["raw_value"] }
 uuid = { workspace = true, features = ["v4", "serde"] }

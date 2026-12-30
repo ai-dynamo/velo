@@ -86,23 +86,109 @@ A lease alone does not fence a mutation. A registration can start after `authori
 
 ## Extensions
 
-An extension implements `Extension`. It has a wire name, a payload type, a staged type, the extensions it requires, and these hooks:
+An extension implements `Extension`, and [Write a hub extension](hub-extensions.md) builds one with its client. Its `Protocol` type implements `ExtensionProtocol` from `velo-hub-ext`: the name (`NAME`), the opt-in payload (`Registration`), and the reply in the register answer (`Reply`). The client names the same type, so the two cannot disagree, and it needs no velo runtime. The rejected alternative put the name and the payload type on the server crate's `Extension`, so each client repeated them by hand.
+
+An extension also has a staged type, the extensions it requires, and these hooks:
 
 | Hook | When | Rule |
 |---|---|---|
 | `admit` | before the registration lock | reject a payload that does not fit the hub's config |
 | `prepare` | under the lock, before the store write | can fail; can only hide or revoke, and the staged value undoes that when it drops |
-| `commit` | after the write | cannot fail |
+| `commit` | after the write | cannot fail; can return a reply for the registrant |
 | `on_registered` | after the credential is live | runs under `step_timeout_ms` and is dropped at the deadline; spawn work that awaits |
-| `on_removed` | when an incarnation leaves the store | drop the owner's state if it belongs to that incarnation or an older one |
+| `on_removed` | when the owner's membership in hub `hub_id` ends; its store entry can stay reserved | drop the owner's state if it belongs to that incarnation or an older one, and to that hub |
 
-Each extension sees each registration. The payload is `None` when the registrant did not opt in. Then `commit` drops what the owner had before. `commit`, `on_registered`, and `on_removed` all run under one hub-wide registration lock, so nothing changes extension state between `prepare` and `commit`.
+Each extension sees each registration. The payload is `None` when the registrant did not opt in. Then `commit` drops what the owner had before. `commit`, `on_registered`, and `on_removed` all run under one hub-wide registration lock, so no other registration hook changes extension state between `prepare` and `commit`. The extension's routes and tasks can, because the lock does not cover them. So a check in `prepare` sees one point in time, unless the extension makes its staged value hold the checked state.
 
 `requires` sets the attach order and the start order. At attach, `AttachContext::extension::<T>()` returns an extension that is already attached. It fails if `T` is not in `requires`, so a missing declaration fails at once.
 
 A bundle (`Bundle`) adds a set of extensions and can require other bundles. A bundle never builds another bundle: the program adds each bundle once, and two bundles that require a third share one instance of it. A bundle reads its own section, `bundles.{name}`, of `HubConfig`.
 
 The hub checks the graph before it binds a socket. These are errors: two bundles or two extensions with one name, a required bundle or extension that is not added, a cycle, a name that is not one URL segment, and a config section that no bundle owns.
+
+### Replies
+
+`commit` can return a reply. The hub puts its serialized JSON text, unchanged, in the register answer's `extensions` under the extension's name. A client decodes it to the protocol's `Reply`. Only an extension that the registrant opted into and that returned `Some` has a reply.
+
+The reply is the extension's state when the registrant became a member. The extension reads it under its own lock, in or after the critical section that makes the member visible to its pushes. An update must change the state and pick its push set in one critical section under that lock. Then the update is in the reply or the member is in its push set. Apart, a worker could join between the two steps and get neither. Velo can still fail to deliver a push. Each alternative fails:
+
+- Read the state over HTTP, then register: a change between the two is lost.
+- Push from `commit`: the push reaches the worker before its answer and its credential.
+- Reply from `prepare`: the member is not visible yet, so the reply is stale.
+- Reply from `on_registered`: the reply can be dropped at that hook's deadline.
+
+A lost reply loses its state, so the hub sends no answer without it. Before the credential is live, a reply fails the registration if it fails to serialize, is over 64 KiB serialized, or does not decode back to `Reply` with the protocol's own `Deserialize`. So the decoder sets the nesting limit: 128 levels for `serde_json`, more for one that does not walk raw JSON, such as a `Box<RawValue>` field. The hub also decodes the whole answer, so a sent reply is one its client decodes. The error names the extension and takes the path of any failure after the write:
+
+- 409 `register_again`: no credential can recover the entry, so the client registers again without one, which usually succeeds. If the hub could not remove a first registration's entry, that register gets 401 until the entry leaves the store, and the client retries. The entry leaves at the registrant TTL, or with velo after `heartbeat_max_failures` probes that the unregistered client answers not `ok` (see [Client](#client)).
+- 409 `recovered`: the hub could not remove a re-registration's new entry, so it stays reserved for that credential. The client registers again with it. A register without it gets 401 until the entry leaves the store.
+
+The rejected alternative, a `serde_json::Value` in the answer, changes the text. A `u128` above `u64::MAX` becomes a float that no longer decodes as `u128`. An `f32` written as `1e+13` comes back as `10000000000000.0`. A reply of 4,096 such samples measured 24,577 bytes, took 69,633 bytes in the answer, and passed the size check.
+
+An answer with no reply leaves out `extensions`. A client reads a missing field as empty, and a client from before replies ignores it, so old and new clients and hubs work together.
+
+### Member extensions
+
+`MemberExtension` is the short form of `Extension` for an extension that keeps members and pushes state to them. A blanket impl makes it an `Extension`, so the hub takes it by value or in an `Arc`. You write three hooks:
+
+| Hook | When |
+|---|---|
+| `check` | in `prepare`, for a registrant that opted in; can reject; sees the state at one point in time |
+| `joined` | in `commit`, for a registrant that opted in; returns the reply; cannot reject |
+| `left` | when a member leaves: a removal, or a registration that does not opt in |
+
+`Members<T>` holds the state `T` and the members, each with the incarnation and epoch it joined with, under one lock. `joined` and `left` get `&mut T` under it. A member that registers again leaves and joins in one critical section.
+
+`admit` runs for every registrant, before the registration lock, so it can also refuse one that did not opt in. A registrant that passed `admit` and `check` is a member whatever `joined` returns, and is in later push sets. An update can run between `check` and the commit. So a rule that must hold at the commit needs the full `Extension`, and a staged value that holds the checked state until then.
+
+The blanket impl does the fencing:
+
+- A removal of an older incarnation than the one that joined is ignored. A removal that arrives twice runs `left` once.
+- A hub starts and ends with no members, and one extension instance can serve a later hub. Members belong to the running hub, the last to attach, which cancels `AttachContext::cancellation` before it shuts extensions down. `shutdown` first retires that hub's members in one critical section. After that, no push set includes them, and `update` with one of their leases answers 409. A late `shutdown` of an earlier hub retires only that hub's members, and retiring does not wait for `left`. After the extension's own `shutdown`, `left` runs for each retired member in turn. A `left` that panics does not stop the others. Its member stays pending, and the next hub's `attach` runs its `left` once more, before the extension's own `attach`. A second panic drops it with an error log. If the hub stops waiting at `shutdown_timeout_ms`, the members whose `left` has not run stay pending in the same way.
+- An earlier hub's late commit or removal does not change the running hub's members. A commit joins or leaves only if `Committed::hub_id` names the running hub, and otherwise sends no reply. A removal counts only if `on_removed`'s `hub_id` is the running hub. Neither the incarnation nor the store can tell hubs apart. Two stores can issue the same incarnation. A failed registration can keep its prior row reserved after the hub removed it, and a re-registration writes its row before its commit.
+- `Members::update(&auth, |state| ..)` is the owner-scoped write. It applies only if the lease's epoch is the one the owner joined with, checked under the write's lock. Otherwise it answers 409 and changes nothing, so a route that authorized before the owner registered again cannot write.
+- `Members::update_global(|state| ..)` is the write of a writer that is not a member, such as an operator's route or a tier change by the hub. No lease fences it, so an owner-scoped write must not use it.
+
+Both writes return the members to push to, under the lock where `joined` makes the reply, so the guarantee of [Replies](#replies) holds. Send the pushes from a task after the update returns: hyper drops a handler's future when its caller leaves, and later members would keep the old state until the next update. A push can beat the register answer, so the reply and each push carry a version. The client keeps the highest within one registration, takes a new registration's reply at any version, and ignores a reply or a push for another registration. [Write a hub extension](hub-extensions.md#5-keep-the-highest-version-within-a-registration) tests the rule.
+
+```rust,ignore
+#[derive(Default)]
+struct EngineConfig {
+    members: Members<Versioned>, // Versioned { version: u64, config: String }
+}
+
+impl MemberExtension for EngineConfig {
+    type Protocol = EngineConfigProtocol; // Registration = (), Reply = Versioned
+    type State = Versioned;
+
+    fn members(&self) -> &Members<Versioned> {
+        &self.members
+    }
+
+    fn joined(&self, state: &mut Versioned, _owner: InstanceId, _payload: ()) -> Option<Versioned> {
+        Some(state.clone())
+    }
+}
+
+// A control route at /instances/{instance_id}/config.
+async fn set(State(ext): State<Arc<EngineConfig>>, auth: Authorized, HubJson(config): HubJson<String>)
+    -> Result<(), HubError>
+{
+    let update = ext.members().update(&auth, |state| {
+        state.version += 1;
+        state.config = config;
+        state.clone()
+    })?;
+    // After the lock, in a task: hyper drops this future if the caller goes away.
+    tokio::spawn(async move { push(&update.push_to, &update.value).await });
+    Ok(())
+}
+```
+
+The doc comment of `MemberExtension` has this example in full, and `cargo test --all-features --doc -p velo-hub` compiles it. The full `Extension` stays for an extension that hides or revokes in `prepare`. velo-hub can have only one blanket impl of `Extension`.
+
+### Refusals
+
+An extension route that refuses a request returns `Refusal`. The hub answers 409 with an `ErrorBody` whose code is `conflict` and whose message is the reason. Do not refuse with 401 or 404. A client that gets 401 (`unauthorized`) on a call with its credential drops its registration, because it cannot tell an extension's 401 from the hub's. A client that gets 404 keeps its registration, but reads the 404 as "no such item". So keep 404 for a real miss, such as a key that is not there. `HubError` can send any code, a 401 by mistake too, and `Refusal` sends only 409. The rejected alternative stated the rule in the docs alone, for every extension author to find.
 
 ## Registration
 
@@ -116,10 +202,11 @@ task      decode payloads; check the wire and registration_requires;
           write to the store, under step_timeout_ms
             Indeterminate or timeout: resolve the write by its op id
           record the write; velo register_peer; commit each extension;
+          a reply that cannot be sent fails, as below
           commit the credential; on_registered each extension; unlock     200
             any failure after the write: remove the new entry,
             on_removed on each extension, forget the velo peer,
-            refuse the credential                                        409 register_again
+            refuse the credential                       409 register_again or recovered
 ```
 
 The transaction is a task of the hub. hyper drops a request handler when its client closes the connection. If the handler ran the transaction, a disconnect could leave the owner `busy` for ever. Decoding and `admit` run in the task as well, so a panic in any extension hook answers 500.
@@ -172,7 +259,31 @@ The client is a cheap handle; its clones share the one registration. Dropping th
 
 velo keeps its discovery for as long as it lives, so the discovery that `velo_builder()` installs is a separate handle, `HubDiscovery`, that holds no registration. If velo held the client itself, the registration would live as long as velo does, and dropping the client would not unregister. The heartbeat handler and `ExtClient` hold the registration weakly for the same reason.
 
-`client.ext(name)` makes JSON calls under `/v1/ext/{name}`. `get` and `post` use the public listener. `control_get`, `control_post`, and `control_delete` use the control listener and send the registration's credential; once every `HubClient` clone is dropped, they answer `NotRegistered`. A bundle crate builds its typed client on it. Every error that the hub answers is a `ClientError::Hub` with the hub's `ErrorCode`, so a caller acts on the code.
+`client.ext(name)` makes JSON calls under `/v1/ext/{name}`. `get` and `post` use the public listener. `control_get`, `control_post`, and `control_delete` use the control listener and send the registration's credential; once every `HubClient` clone is dropped, they answer `NotRegistered`. Every error that the hub answers is a `ClientError::Hub` with the hub's `ErrorCode`, so a caller acts on the code.
+
+### Typed client
+
+A client with an extension's `ExtensionProtocol` type uses it to opt in, read the reply, and call the routes. It writes no extension name and no `serde_json::Value`:
+
+```rust,ignore
+use velo_hub::client::Extensions;
+
+let extensions = Extensions::new().with::<Badge>(Label { label: "a".into() })?;
+let response = hub.register(&velo, extensions).await?;
+let reply: BadgeReply = response.reply::<Badge>()?;
+
+let badges = hub.ext_typed::<Badge>();
+let read: BadgeReply = badges.get(&format!("/badges/{}", response.instance_id)).await?;
+let now = badges.reply()?; // the reply in the registration the client holds now
+```
+
+`Extensions::with::<P>` puts the payload under `P::NAME`. A payload travels as a `serde_json::Value`. Without serde_json's `arbitrary_precision` feature, `with` fails with "number out of range" on an integer above `u64::MAX` or below `i64::MIN`. With it, `with` keeps the integer exact, but a hub built without it fails to decode the integer. Send a wide integer as a string to work with both. `Extensions::insert` takes a name and a JSON value instead.
+
+`RegisterResponse::reply::<P>()` is in `velo-hub-ext`, so a client without velo reads replies. It fails with `ReplyError::Missing` if the registrant did not opt in, the extension replied nothing, or the hub is from before replies. It fails with `ReplyError::Decode` if the reply is not `P::Reply`. Both errors name the extension.
+
+`ext_typed::<P>()` returns a `TypedExtClient<P>` with the calls of `ext(P::NAME)`. Its `reply()` and `epoch()` read the registration the client holds, and give `NotRegistered` and `None` without one. Neither holds the registration, so a push handler can use `epoch()` to check a push's epoch. It cannot tell which registration a reply from another call belongs to: take both from one `RegisterResponse`.
+
+A reply belongs to one registration, and a new registration after a hub restart gets a new one. `watch_reply()` follows it. Its first `changed()` returns at once with the current reply, so a caller that read `reply()` first misses nothing. Later calls return when the registration changes, with the reply of the registration held at that moment, or `NotRegistered` when none is held. Close changes show as the last one, so the watch can skip a registration. An unregister and a new register before `changed()` give only the new reply, with no `NotRegistered`. The client drops its registration on a rejected credential, a re-registration with no answer, and `unregister`. It changes the watch and `registration()` under one lock, so each reply matches the registration held then, though that can change by the time the caller looks. The watch ends (`changed()` gives `None`) when the last `HubClient` drops, even during an extension call, after one `NotRegistered` if it was registered.
 
 The default HTTP client has a 5 s connect timeout and a 60 s request timeout. A registration on a hub with default settings and up to two extensions of its own takes at most 50 s: 5 s to wait for the lock, and 5 s for each step under it (the built-in service directory counts as an extension). A caller that passes its own `reqwest::Client` sets its own timeouts.
 
@@ -191,7 +302,7 @@ A registered instance can serve named services. Another program asks the hub whi
 | `GET /v1/services/{name}/watch` | both | server-sent events: `initial`, then `added` and `removed` |
 | `PUT`, `DELETE /v1/services/{name}/instances/{id}` | control | add or remove an instance, with that instance's credential |
 
-The services are a built-in extension, named `services`, first in the start order. So a service entry follows the same transaction and removal rules as an extension's state: it goes when its registration goes (unregister, expiry, or heartbeat eviction), and there is no second cleanup path that could leave an orphan. A registration may carry the names the instance serves, as the `services` payload: the hub then sets the instance's services to exactly those names. Without the payload, a re-registration with the credential keeps the instance's services, because the peer still serves them, and a registration without a credential starts with none. A `PUT` or `DELETE` applies only if its lease's epoch is the one the directory committed, under the directory's own lock. The hub does not list the built-in in `GET /v1/hub`, and no other extension can take its name.
+The services are a built-in extension, named `services`, first in the start order. So a service entry follows the same transaction and removal rules as an extension's state: it goes when its registration goes (unregister, expiry, or heartbeat eviction), and there is no second cleanup path that could leave an orphan. A registration may carry the names the instance serves, as the `services` payload: the hub then sets the instance's services to exactly those names. The payload is a JSON array of names, and its wire contract is `ServicesProtocol` in `velo-hub-ext`, which the directory and `HubClient` both name. Without the payload, a re-registration with the credential keeps the instance's services, because the peer still serves them, and a registration without a credential starts with none. A `PUT` or `DELETE` applies only if its lease's epoch is the one the directory committed, under the directory's own lock. The hub does not list the built-in in `GET /v1/hub`, and no other extension can take its name.
 
 A watch takes its snapshot and subscribes in one step, under the directory's lock, so a watcher never misses a change or sees one twice. A watcher that falls more than 128 changes behind gets `disconnected`, and its stream ends: its set is stale, so it watches again. At shutdown the directory's `shutdown` hook ends every watch stream, before the hub drains its listeners, so an open watch does not hold the drain. The hub sends a keep-alive comment every 10 s. A watch of a name that nobody serves costs the hub a small entry and a 128-slot event ring until the watch ends.
 

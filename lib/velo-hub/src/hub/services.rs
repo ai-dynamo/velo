@@ -31,12 +31,13 @@ use velo::InstanceId;
 use super::extension::{Committed, Extension, RegistrationView, Rejection, Txn};
 use super::{Authorized, HubError, Lease};
 use crate::protocol::{
-    self, RegistrationEpoch, WATCH_ADDED, WATCH_DISCONNECTED, WATCH_INITIAL, WATCH_REMOVED,
+    self, ExtensionProtocol, HubId, RegistrationEpoch, ServicesProtocol, WATCH_ADDED,
+    WATCH_DISCONNECTED, WATCH_INITIAL, WATCH_REMOVED,
 };
 use crate::store::{Incarnation, Removal};
 
 /// The directory's reserved extension name.
-pub(crate) const NAME: &str = protocol::SERVICES_EXTENSION;
+pub(crate) const NAME: &str = ServicesProtocol::NAME;
 
 /// Changes a watcher can fall behind by before its stream ends with
 /// `disconnected`. tokio allocates the whole ring for each watched name, so
@@ -269,12 +270,11 @@ impl Drop for Watch {
     }
 }
 
+/// With a payload, the registration sets the owner's services to exactly
+/// those names, so a client that sends its names on every registration
+/// never diverges from the hub.
 impl Extension for ServiceDirectory {
-    const NAME: &'static str = NAME;
-    /// The names the registrant serves. With a payload, the registration
-    /// sets the owner's services to exactly these, so a client that sends
-    /// its names on every registration never diverges from the hub.
-    type Registration = BTreeSet<String>;
+    type Protocol = ServicesProtocol;
     type Staged = Option<BTreeSet<String>>;
 
     async fn shutdown(&self) {
@@ -307,7 +307,7 @@ impl Extension for ServiceDirectory {
         Ok(payload)
     }
 
-    fn commit(&self, names: Option<BTreeSet<String>>, registration: &Committed<'_>) {
+    fn commit(&self, names: Option<BTreeSet<String>>, registration: &Committed<'_>) -> Option<()> {
         let mut state = self.state.lock();
         let id = registration.owner;
         // Without a payload, a fresh registration (no credential presented)
@@ -342,9 +342,10 @@ impl Extension for ServiceDirectory {
                 names: wanted,
             },
         );
+        None
     }
 
-    fn on_removed(&self, removal: Removal) {
+    fn on_removed(&self, removal: Removal, _hub_id: HubId) {
         let mut state = self.state.lock();
         // A removal of an older incarnation is stale: a later registration
         // of the owner committed since.
@@ -415,6 +416,7 @@ mod tests {
                 epoch,
                 previous,
                 extensions: &extensions,
+                hub_id: HubId::new(),
             },
         );
         Lease { incarnation, epoch }
@@ -465,15 +467,21 @@ mod tests {
         commit(&directory, owner, 1, true);
         let lease = commit(&directory, owner, 2, false);
         directory.put("svc", &auth(owner, lease)).unwrap();
-        directory.on_removed(Removal {
-            id: owner,
-            incarnation: Incarnation::from_u64(1),
-        });
+        directory.on_removed(
+            Removal {
+                id: owner,
+                incarnation: Incarnation::from_u64(1),
+            },
+            HubId::new(),
+        );
         assert_eq!(directory.instances("svc"), [owner]);
-        directory.on_removed(Removal {
-            id: owner,
-            incarnation: Incarnation::from_u64(2),
-        });
+        directory.on_removed(
+            Removal {
+                id: owner,
+                incarnation: Incarnation::from_u64(2),
+            },
+            HubId::new(),
+        );
         assert!(directory.instances("svc").is_empty());
         assert!(directory.list().is_empty());
     }
