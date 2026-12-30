@@ -275,11 +275,21 @@ about 1 run in 125 finished the transfer first and failed the precondition.
 Over the tcp lane a GET needs the owner's progress thread, so the test now
 holds that thread with the `progress_hold` seam until the scan has run.
 
+A short timeout is the same mistake. The UCX GET-cancel test cancelled a
+32 MiB GET with a 1 ms timeout and expected the GET to still be running then.
+`tokio::time::timeout` polls the inner future before its timer. So if the
+test thread is descheduled just after the GET is posted, the GET finishes,
+and the next poll returns its result, not the timeout. This failed once in CI.
+A stall forced after the first poll fails it every time. The test now holds
+the owner's progress thread, aborts the GET task, and asserts that the task
+was cancelled and the GET is still in flight.
+
 **Test.** Put the gate in the code under test as a `#[cfg(test)]` seam if it
 has none. Hold it, check that the state is in place, run the check, then
 release it. Run the test in a loop with many copies at once, for example 16.
 
-Test: `transports::ucx::transport::tests::an_endpoint_with_an_inflight_get_is_not_reaped`
+Tests: `transports::ucx::transport::tests::an_endpoint_with_an_inflight_get_is_not_reaped`
+and `transports::ucx::transport::tests::get_cancel_still_releases_the_region`
 (`lib/velo/src/transports/ucx/tests.rs`).
 
 ## Count the failure, not the time it costs
@@ -295,13 +305,32 @@ is lost on every flight. With 12 copies of the lib suite running at once,
 they took 2.1 s to 9.7 s and failed in 45 of 72 copies, with no packet lost.
 They now read quinn's `lost_packets` through the `record_dialed` test seam.
 
+Two mux tests checked speed the same way. `a_credit_reply_moves_under_manual`
+waited 200 ms for a reply with a 50 ms window, and
+`a_singleton_at_the_eager_frame_limit_reaches_its_peer` waited 2 s for a
+16 MiB record. A host that stopped the test process for longer failed them
+with the record on its way. With random stops of up to 2.5 s, 12 of 640
+replies took more than 200 ms, and all of them arrived. Under `Manual`
+only the reply's own window moves a batch in these tests: a probe wake writes
+a reply only when it is overdue, and a window that never started is never
+overdue. So a reply that waits for a flush never arrives, and the long wait
+still catches it. Do not count which
+wake wrote the batch: after a stall, the reply window can be over at the
+wake that staged the reply, and that wake writes it.
+
 **Test.** Run the test with many copies of the suite at once. Then break the
 code on purpose, for example make `clamp_to_gso_batch` return its input, and
 check that the count catches it: the jumbo test then counts about 2,500 lost
-packets.
+packets. To make a stall certain, stop the process yourself: start a thread
+that runs `kill -STOP` on the process 10 ms after the send, and a child
+process that sends `SIGCONT` 2.5 s later. The old mux tests then fail, and
+the new ones pass. Without the start of the reply window in `stage_reply`,
+the new reply tests fail.
 
-Test: `transports::quic::transport::tests::large_frames_round_trip_at_a_jumbo_mtu`
-(`lib/velo/src/transports/quic/tests.rs`).
+Tests: `transports::quic::transport::tests::large_frames_round_trip_at_a_jumbo_mtu`
+(`lib/velo/src/transports/quic/tests.rs`) and
+`streaming::messenger_mux::peer_batcher::tests::flush_policy::a_credit_reply_moves_under_manual`
+(`lib/velo/src/streaming/messenger_mux/peer_batcher/tests/flush_policy.rs`).
 
 ## A timeout in the code under test is part of the test's clock
 
@@ -324,6 +353,14 @@ not for a fixed time or a quiet spell, so a passing run stays short.
 - The TCP stream pump test took over 30 s to encode its frames, and the
   socket's `TCP_USER_TIMEOUT` aborted the connection to a peer that never
   reads.
+- A QUIC writer waits 1 s for the peer to acknowledge its last frames. With
+  48 copies of a delivery-count test on one CPU, and the process paused at
+  random points, that wait ran out in 190 runs of 240. The writer then closed
+  the connection and warned that frames can be lost, as the shutdown chapter
+  says it does, and up to 13 frames of 256 were neither delivered nor failed.
+  With a 30 s grace, 0 runs of 240 failed. The count also waited for a quiet
+  spell of 3 s, which a stall can make too. It now waits until every frame is
+  delivered or failed.
 
 **Test.** Make the stall happen. Block the thread at the point you suspect,
 with `std::thread::sleep` in a scratch build, or pause the whole test process
@@ -333,7 +370,40 @@ Check that the old test fails and the new one passes. Then remove the
 behavior the test checks, for example skip the close, and check that the new
 test still fails.
 
-Test: `transports::quic::transport::tests::the_senders_exit_closes_its_connection`
+Tests: `transports::quic::transport::tests::the_senders_exit_closes_its_connection`
+and `transports::quic::transport::tests::frames_survive_the_runtime_ending_right_after_close`
+(`lib/velo/src/transports/quic/tests.rs`).
+
+## A test that checks a log line runs in its own process
+
+**Rule.** Do not check a log line with `tracing::subscriber::set_default` in
+the shared test process. Run the test again in a child process, alone, with a
+global subscriber.
+
+`tracing` decides once per call site, for the whole process, whether a
+subscriber wants that site. A `set_default` subscriber is seen only on its own
+thread. While it is the only subscriber alive, a call site first reached on
+another thread asks only that thread's subscriber, which is none. The site is
+then marked unwanted on every thread, and the test's own line from it is
+dropped. In a check that a line is absent, the same miss makes the test pass
+without checking anything.
+
+**Failure.** `a_forced_close_warns_of_frames_the_peer_did_not_read` failed 1
+time in 30 full `--lib` runs (6 at once on 4 CPUs, with random pauses), with
+"nothing warned". The writer had reached its `warn!`: a print just before it
+showed in the output. Another QUIC test had reached the same `warn!` first.
+Run alone, the test passed 240 runs of 240.
+
+**Test.** Hold the `set_default` subscriber. Then make a thread with no
+subscriber reach the same call site first, and then run the scenario. The old
+test then fails every time (10 runs of 10, each in a new process). If the other
+thread reaches the site before `set_default`, it passes every time. The fixed
+tests call `logs_in_child`, which runs the test again with `--exact` in a
+child process. In the child, the subscriber is global. To check that the
+fixed test is not empty, change the text of the warning: it must fail.
+
+Tests: `transports::quic::transport::tests::a_forced_close_warns_of_frames_the_peer_did_not_read`
+and `transports::quic::transport::tests::a_dialer_does_not_count_the_servers_shutdown_as_a_decode_error`
 (`lib/velo/src/transports/quic/tests.rs`).
 
 ## Test timer logic on a paused clock
@@ -593,6 +663,8 @@ Wait for a fact that stays true once it holds: a counter that only grows, a
 `OnceLock` that is set, a channel that has closed. Also check that the test's
 own steps do not change what it checks. A read can return credit, and a
 send can fail because the event under test has already happened.
+When a watchdog can end the state while the test sets it up, hold the
+watchdog with a gate until the setup is done.
 
 **Failure.** Two mux watchdog tests failed under load. The watchdog ends a
 stream when its sender holds credit and sends nothing for three heartbeat
@@ -602,13 +674,26 @@ and the send failed. `the_watchdog_does_not_fire_while_its_sender_is_parked`
 read the records of a parked sender. The first reads gave credit back, so the
 watchdog correctly fired before the last read.
 
+`a_silent_sender_with_credit_is_reaped_while_records_wait_unread` and
+`a_sender_starved_by_the_byte_budget_is_not_reaped` let the watchdog run from
+the attach. A sender that stalled for three windows before its last send held
+credit and sent nothing, so the watchdog fired, and the test failed on a send
+or on a wait for the records.
+
 **Test.** Force the delay that load causes: wait 300 ms before the sends, or
 four windows after the first read. The old tests then fail every time. The
 fixed tests wait for the anchor to go, the sender's channel to close, and no
 live slot. They hold credit back until the test returns it with one sweep.
+The other two hold the watchdog (`DrainSignal::hold_watchdog`, in test builds)
+until the records they need have arrived, or in the byte-budget test have been
+read. To show that a watchdog did not fire, they
+wait for it to judge more windows than a firing needs (`watchdog_windows`),
+not for a fixed time.
 
-Tests: `streaming::messenger_mux::tests::a_watchdog_firing_closes_its_slot`
-and `streaming::messenger_mux::tests::the_watchdog_does_not_fire_while_its_sender_is_parked`
+Tests: `streaming::messenger_mux::tests::a_watchdog_firing_closes_its_slot`,
+`streaming::messenger_mux::tests::the_watchdog_does_not_fire_while_its_sender_is_parked`,
+`streaming::messenger_mux::tests::a_silent_sender_with_credit_is_reaped_while_records_wait_unread`,
+and `streaming::messenger_mux::tests::a_sender_starved_by_the_byte_budget_is_not_reaped`
 (`lib/velo/src/streaming/messenger_mux/tests.rs`).
 
 ## A connection is not idle until both ends have set it up
@@ -635,6 +720,62 @@ endpoint is closed.
 Tests: `transports::ucx::transport::tests::an_endpoint_is_not_reaped_while_its_peer_sets_up`
 and `transports::ucx::transport::tests::an_endpoint_whose_peer_never_sends_is_reaped_after_the_setup_bound`
 (`lib/velo/src/transports/ucx/tests.rs`).
+
+## A test that pauses a worker thread must wait in `block_in_place`
+
+**Rule.** When a test pauses code on a tokio worker thread with a blocking
+wait, such as a condvar, put the wait in `tokio::task::block_in_place`. A
+task that the paused code woke just before can be in that worker's LIFO
+slot, and no other worker takes it from there. It then waits for the pause
+to end. The limitation "A task that holds its worker thread stalls velo's
+tasks" in [Limitations](../appendix/limitations.md) gives the details.
+
+**Failure.** `a_peer_close_preserves_acknowledged_frames` pauses a QUIC
+stream reader in `record_frame` with a condvar wait, on a runtime with two
+workers. In the stress runs of the full lib binary it failed once: the
+sender's `stopped()` waited 5 s for the acknowledgement of its frames, which
+never came. It did not fail in 640 runs of the test alone on two busy CPUs.
+
+**Test.** Run the test on one worker thread. With the plain wait it hangs
+every time, and with `block_in_place` it passes. The test keeps two workers,
+so a plain wait fails a run instead of hanging the test runner.
+
+Test: `transports::quic::listener::tests::a_peer_close_preserves_acknowledged_frames`
+(`lib/velo/src/transports/quic/listener.rs`).
+
+## A bare SIGSEGV from a test binary is not a stack overflow
+
+**Rule.** When a Rust test binary dies with `signal: 11, SIGSEGV` and prints
+nothing else, do not look for a stack overflow. Rust reports an overflow on
+any thread it starts as SIGABRT, with `thread '<name>' has overflowed its
+stack`. Look at native code, at `unsafe`, and at the host.
+
+Two things make this hold. Rust installs a SIGSEGV handler that knows the
+guard page of each thread it starts: test threads, `std::thread`s, and tokio
+workers. Stack probes make each large frame touch that guard page, so a
+frame of 256 KiB cannot jump over it. Both hold in the debug build and in
+the `-C instrument-coverage` build of the Coverage job. The rule breaks in
+one case: if SIGSEGV already has a handler when Rust starts, or is ignored,
+Rust does not install its own handler. An overflow then gives a bare SIGSEGV.
+
+**Failure.** One CI Coverage run of the `velo` unit-test binary died with a
+bare SIGSEGV in the mux tests, 6 s after it started. A stack overflow in the
+instrumented build was the first suspect. In local runs, no UCX thread was
+alive at that point: the `rendezvous::rdma` tests had ended, and the
+`transports::ucx` tests had not started. With `RUST_MIN_STACK` at 64 KiB or 128 KiB, the binary stopped
+every time with SIGABRT and the overflow message. Under a memory limit it
+was killed with SIGKILL (exit 137). In 173 full runs, and 320 runs of the
+mux tests alone, with 4 to 12 copies at a time, it never gave a SIGSEGV. In
+the same ten minutes, three other Coverage jobs on the same runner pool were
+killed with exit 137 before their tests started.
+
+**Test.** Run the binary again from a test, overflow a 64 KiB stack in the
+child, and check that the child ends with SIGABRT and the message. Run it
+once with SIGSEGV ignored (`trap '' SEGV` in the shell that starts it). The
+test must then fail, with a bare SIGSEGV.
+
+Test: `crash_report_tests::a_stack_overflow_aborts_with_a_message_not_a_bare_sigsegv`
+(`lib/velo/src/crash_report_tests.rs`).
 
 ## Check a log line in a process of its own
 
@@ -664,3 +805,14 @@ Tests: `wire_compat_tests::an_old_peer_is_warned_about_once`
 (`lib/velo/src/wire_compat_tests.rs`), and
 `a_default_node_learns_peers_without_a_per_stream_transport`
 (`lib/velo/tests/streaming/default_node_peers.rs`).
+
+## A send to a call that the server can end must tolerate the end
+
+**Rule.** When a test sends on a channel that feeds a call, and the server can end that call by itself, do not `unwrap` the send. Read the verdict from the response instead. To test a send that comes after the end with certainty, wait for the channel to close (`Sender::closed`) and then send.
+
+**Failure.** `a_frame_the_server_cannot_receive_ends_the_call_with_an_error` sent an oversized frame and then the terminal. The server rejects the frame and ends the call, and that drops the request body, so the terminal send can fail. It failed with `SendError` once in 720 stressed runs, and in two of seven PRs in one CI wave. The server has to be quick for this, so a test run on a quiet host rarely sees it.
+
+**Test.** Wait for `tx.closed()`, then send the terminal: the send fails every time. The old test with its `unwrap` failed with `SendError` in the first run of this check. With the send allowed to fail, the test passes 20 of 20 runs.
+
+Test: `streaming::grpc_transport::tests::a_call_the_server_ended_first_still_reads_as_an_error`
+(`lib/velo/src/streaming/grpc_transport.rs`).
