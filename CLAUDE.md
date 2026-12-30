@@ -132,7 +132,7 @@ The acceptance test for the boundary: `cargo tree -p velo-ext | grep -c promethe
 
 `nats-transport`, `nats-discovery`, and `nats-queue` select separate code paths that share `async-nats`. They do not enable each other. The discovery and queue features enable `services`; the transport feature does not.
 
-Core builds retain discovery traits, direct peer registration, metrics, ACK/NACK messages, all streaming APIs, and full rendezvous. The `ucx` feature keeps its messaging and RDMA APIs without `services`. Use `VeloBuilder::mux_only()` to omit the extra stream listener at runtime; this adds no compile-time feature. See `docs/src/guides/migrate-services.md`.
+Core builds retain discovery traits, direct peer registration, metrics, ACK/NACK messages, all streaming APIs, and full rendezvous. The `ucx` feature keeps its messaging and RDMA APIs without `services`. A `Velo` opens a per-stream listener only when the builder calls `stream_config` or `stream_bind_addr`; otherwise the messenger mux is its only stream transport, and turning the mux off fails `build`. `VeloBuilder::mux_only()` makes the mux-only choice explicit. None of this is a compile-time feature. See `docs/src/guides/migrate-services.md`.
 
 ## Transport layer
 
