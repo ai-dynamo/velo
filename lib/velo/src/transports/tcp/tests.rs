@@ -4,6 +4,7 @@
 //! Unit tests for the TCP transport's connection lifecycle and builder.
 
 use super::*;
+use crate::test_sockets::{socket_is_open, socket_link};
 use crate::transports::AdmissionState;
 use crate::transports::address::WorkerAddressBuilder;
 use crate::transports::tcp::TcpFrameCodec;
@@ -1440,29 +1441,6 @@ async fn retirement_accounts_for_late_sends_without_removing_the_successor() {
 
 /// Start a transport on a pre-bound loopback listener. The caller keeps the
 /// streams alive for the test.
-/// The `/proc/self/fd` link text of a socket, `socket:[<inode>]`, or `None`
-/// on a host without procfs (macOS, or `/proc` hidden).
-fn socket_link(fd: std::os::fd::RawFd) -> Option<std::path::PathBuf> {
-    if !std::path::Path::new("/proc/self/fd").exists() {
-        eprintln!("no /proc/self/fd here: the closed tests skip their socket check");
-        return None;
-    }
-    Some(std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap())
-}
-
-/// Whether any file descriptor of this process still refers to the socket
-/// whose link text is `link`.
-///
-/// This is how the `closed` tests check that the transport let its listening
-/// socket go. A connect to the freed port cannot: any other test can bind the
-/// port the moment it is free, and the connect then succeeds.
-fn socket_is_open(link: &std::path::Path) -> bool {
-    std::fs::read_dir("/proc/self/fd")
-        .unwrap()
-        .filter_map(Result::ok)
-        .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|l| l == link))
-}
-
 async fn start_prebound() -> (
     TcpTransport,
     SocketAddr,
