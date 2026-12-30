@@ -190,8 +190,9 @@ pub trait Extension: Send + Sync + 'static {
         async {}
     }
 
-    /// The owner's incarnation left the store of hub `hub_id`. Drop the
-    /// owner's state if it belongs to `removal.incarnation` or an older one.
+    /// The owner's membership in hub `hub_id` ended. Its store entry may
+    /// still be reserved (see the rules above). Drop the owner's state if
+    /// it belongs to `removal.incarnation` or an older one.
     ///
     /// An extension instance that serves a new hub can still get a removal
     /// from the hub before it, and each hub can have its own store that

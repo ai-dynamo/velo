@@ -128,6 +128,11 @@ path = "tests/members.rs"
 required-features = ["test-support"]
 
 [[test]]
+name = "hub_guide"
+path = "tests/hub_guide.rs"
+required-features = ["test-support", "client"]
+
+[[test]]
 name = "services"
 path = "tests/services.rs"
 required-features = ["test-support", "client"]
