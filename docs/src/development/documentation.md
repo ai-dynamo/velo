@@ -10,7 +10,8 @@ This book is the documentation of Velo. The source is in `docs/src/`. A GitHub A
 | Measured numbers, with their setup | A chapter under Operations |
 | Rejected designs and negative results | A chapter under Development |
 | The reason for a line of code | A short code comment |
-| A hard lesson ("X breaks when Y") | A test. Its doc comment can be long. |
+| A hard lesson ("X breaks when Y"), a race or a flaky test | A test. Its doc comment can be long. |
+| A rule that several parts must keep together | [Invariants](invariants.md), under its subsystem. It changes only when the design changes. |
 | Plans, work in progress, session notes | `agent-docs/` on a work branch. **Never merged to `main`.** |
 
 ## Rules

@@ -7,8 +7,8 @@
 //! `tracing` subscriber to read what registration logs. A subscriber set
 //! with `tracing::subscriber::set_default` in a binary whose other tests log
 //! at the same time captured nothing at all in most runs, so its
-//! "no warning" check would pass for nothing. See "Coding gotchas" in the
-//! book.
+//! "no warning" check would pass for nothing: `tracing` decides once per
+//! call site, for the whole process, whether a subscriber wants it.
 
 use std::sync::Arc;
 use std::time::Duration;

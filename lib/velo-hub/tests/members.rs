@@ -140,7 +140,7 @@ impl MemberExtension for Config {
         state.log.push(format!("join {owner}"));
         if let Some(pause) = self.pause_next_join.lock().take() {
             // A worker thread blocked in a plain wait can strand a task in
-            // its LIFO slot; see the coding gotchas.
+            // its LIFO slot, where no other worker takes it.
             tokio::task::block_in_place(|| {
                 pause.entered.send(()).unwrap();
                 pause

@@ -15,6 +15,9 @@ git-repository-url = "https://github.com/ai-dynamo/velo"
 edit-url-template = "https://github.com/ai-dynamo/velo/edit/main/docs/{path}"
 additional-js = ["mermaid.min.js", "mermaid-init.js"]
 
+[output.html.redirect]
+"/development/coding-gotchas.html" = "invariants.html"
+
 [preprocessor]
 
 [preprocessor.mermaid]
