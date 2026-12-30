@@ -69,6 +69,10 @@ const CASES: [&str; 13] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lane {
     Tcp,
+    /// TCP on nodes that do not call `mux_only()`, as an application on the
+    /// default builder has. Before velo 0.24 such a node also opened a stream
+    /// listener, and it must still agree on the mux with one that does not.
+    TcpDefault,
     #[cfg(all(target_os = "linux", feature = "ucx"))]
     Ucx,
 }
@@ -77,8 +81,17 @@ impl Lane {
     pub fn name(self) -> &'static str {
         match self {
             Lane::Tcp => "tcp",
+            Lane::TcpDefault => "tcp-default",
             #[cfg(all(target_os = "linux", feature = "ucx"))]
             Lane::Ucx => "ucx",
+        }
+    }
+
+    /// The `transport` label of the frames.
+    fn transport(self) -> &'static str {
+        match self {
+            Lane::TcpDefault => "tcp",
+            lane => lane.name(),
         }
     }
 }
@@ -156,7 +169,6 @@ async fn node(lane: Lane) -> Result<(Arc<Velo>, Registry)> {
     let registry = Registry::new();
     let builder = Velo::builder()
         .metrics(Arc::new(VeloMetrics::register(&registry)?))
-        .mux_only()
         .messenger_mux(MuxConfig {
             enabled: true,
             initial_credit: CREDIT,
@@ -168,11 +180,12 @@ async fn node(lane: Lane) -> Result<(Arc<Velo>, Registry)> {
             ..Default::default()
         })?;
     let builder = match lane {
-        Lane::Tcp => builder,
+        Lane::Tcp => builder.mux_only(),
+        Lane::TcpDefault => builder,
         #[cfg(all(target_os = "linux", feature = "ucx"))]
         Lane::Ucx => {
             let ucx = velo::transports::ucx::UcxTransportBuilder::new().tls("tcp");
-            builder.add_transport(Arc::new(ucx.build()?))
+            builder.mux_only().add_transport(Arc::new(ucx.build()?))
         }
     };
     let tcp = TcpTransportBuilder::new()
@@ -580,7 +593,7 @@ fn check_path(registry: &Registry, lane: Lane) -> Result<()> {
                 registry,
                 "velo_transport_frames_total",
                 |label, value| match label {
-                    "transport" => (value == lane.name()) == own,
+                    "transport" => (value == lane.transport()) == own,
                     "direction" => value == direction,
                     _ => true,
                 },
