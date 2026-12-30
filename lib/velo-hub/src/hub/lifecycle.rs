@@ -66,7 +66,10 @@ impl Shared {
         for extension in self.extensions.iter().rev() {
             // A panicking extension must not stop delivery to the others,
             // nor kill the lifecycle task.
-            if std::panic::catch_unwind(AssertUnwindSafe(|| extension.on_removed(removal))).is_err()
+            if std::panic::catch_unwind(AssertUnwindSafe(|| {
+                extension.on_removed(removal, self.hub_id)
+            }))
+            .is_err()
             {
                 tracing::error!(
                     extension = extension.name(),

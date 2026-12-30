@@ -184,7 +184,7 @@ impl Extension for Counter {
         None
     }
 
-    fn on_removed(&self, removal: Removal) {
+    fn on_removed(&self, removal: Removal, _hub_id: velo_hub::protocol::HubId) {
         // A removal may arrive twice, or name an older incarnation than the
         // one committed since: only a removal of the current one or a later
         // one drops the count.
@@ -286,7 +286,7 @@ impl Extension for Greeter {
         None
     }
 
-    fn on_removed(&self, _removal: Removal) {}
+    fn on_removed(&self, _removal: Removal, _hub_id: velo_hub::protocol::HubId) {}
 
     fn public_routes(self: Arc<Self>) -> Router {
         Router::new()

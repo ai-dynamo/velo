@@ -96,9 +96,9 @@ An extension also has a staged type, the extensions it requires, and these hooks
 | `prepare` | under the lock, before the store write | can fail; can only hide or revoke, and the staged value undoes that when it drops |
 | `commit` | after the write | cannot fail; can return a reply for the registrant |
 | `on_registered` | after the credential is live | runs under `step_timeout_ms` and is dropped at the deadline; spawn work that awaits |
-| `on_removed` | when an incarnation leaves the store | drop the owner's state if it belongs to that incarnation or an older one |
+| `on_removed` | when an incarnation leaves the store of hub `hub_id` | drop the owner's state if it belongs to that incarnation or an older one, and to that hub |
 
-Each extension sees each registration. The payload is `None` when the registrant did not opt in. Then `commit` drops what the owner had before. `commit`, `on_registered`, and `on_removed` all run under one hub-wide registration lock, so nothing changes extension state between `prepare` and `commit`.
+Each extension sees each registration. The payload is `None` when the registrant did not opt in. Then `commit` drops what the owner had before. `commit`, `on_registered`, and `on_removed` all run under one hub-wide registration lock, so no other registration hook changes extension state between `prepare` and `commit`. A route or a task of the extension can change it, because that lock does not cover them. So a check in `prepare` sees the state at one point in time, unless the staged value holds that state still.
 
 `requires` sets the attach order and the start order. At attach, `AttachContext::extension::<T>()` returns an extension that is already attached. It fails if `T` is not in `requires`, so a missing declaration fails at once.
 
@@ -124,6 +124,65 @@ A lost reply loses the state that it carries, so the hub does not send an answer
 The rejected alternative put a `serde_json::Value` in the answer. A `Value` changes the text. A `u128` above `u64::MAX` becomes a float that no longer decodes as `u128`. An `f32` written as `1e+13` comes back as `10000000000000.0`. A reply of 4,096 such samples measured 24,577 bytes, took 69,633 bytes in the answer, and passed the size check.
 
 The hub leaves `extensions` out of an answer that has no reply, and a client reads an answer without the field as empty. A client from before replies ignores the field. So old and new clients and hubs still work together.
+
+### Member extensions
+
+Most extensions keep a set of members and push state to them. `MemberExtension` is the short form of `Extension` for them. A blanket impl makes each `MemberExtension` an `Extension`, so the hub takes it by value or in an `Arc`. You write three hooks:
+
+| Hook | When |
+|---|---|
+| `check` | in `prepare`, for a registrant that opted in; can reject; sees the state at one point in time |
+| `joined` | in `commit`, for a registrant that opted in; returns the reply; cannot reject |
+| `left` | when a member leaves: a removal, or a registration that does not opt in |
+
+`Members<T>` holds the members and the state `T` under one lock. Each member has the incarnation and the epoch of the registration that joined. `joined` and `left` get `&mut T` and run under that lock. A member that registers again leaves and joins again in one critical section.
+
+Two hooks can refuse a registrant: `admit`, before the registration lock, for every registrant, so it can refuse one that did not opt in; and `check`. An update can run between `check` and the commit, because it does not take the registration lock. So a check of the state sees one point in time. `joined` cannot refuse: a registrant that passed `admit` and `check` is a member whatever `joined` returns, and updates push to it. A rule on the state that must still hold at the commit needs the full `Extension`, whose staged value holds that state still from `prepare` to `commit`.
+
+The blanket impl does the fencing that each extension must get right:
+
+- A removal that names an older incarnation than the one that joined is ignored. A removal that arrives twice runs `left` once.
+- A hub starts and ends with no members. An extension instance can run in a second hub after the first one stops. `shutdown` first retires every member of that hub, in one critical section: from then on no push set includes it, and no lease of it writes. Every member belongs to the running hub, the one that attached last, and the hub cancels its `AttachContext::cancellation` token before it shuts extensions down. So a late `shutdown` of an earlier hub retires only that hub's members, never those of a newer hub that already attached. After the extension's own `shutdown`, it runs `left` for each retired member, one at a time. A member leaves that pending list only after its `left` returns. So if a `left` panics, or the hub stops waiting at `shutdown_timeout_ms`, the rest stay pending, and the next hub's `attach` runs their `left` before the extension's own `attach`. `left` can then run twice for an owner whose first `left` panicked. Retiring never waits for `left`: a stopped hub's members get no pushes, and their leases cannot write, whatever happens to delivery.
+- The first hub can still finish work after the next hub attached: a registration whose store write was slow, or a removal from its store. They must not change the next hub's members. A commit joins or leaves only if `Committed::hub_id` names the running hub; otherwise it does nothing and sends no reply. `on_removed` gets the id of the hub that delivers the removal, and a removal from any hub but the running one changes nothing. Each hub can have its own store, and two stores can issue the same incarnation, so the incarnation alone cannot tell them apart. The store's contents cannot either: a registration that fails can keep its prior row reserved after the hub removed it, and a re-registration writes its new row before its commit.
+- `Members::update(&auth, |state| ..)` is the owner-scoped write. It applies only if the lease's epoch is the epoch the owner joined with, checked under the lock of the write. Otherwise it answers 409 and changes nothing, so a route that authorized before the owner registered again cannot write with that stale lease.
+- `Members::update_global(|state| ..)` is the write of a writer that is not a member, such as an operator's route or a tier change that the hub makes. No member owns it, so no lease fences it. An owner-scoped write must not use it, because it would let a stale lease through.
+
+`update` and `update_global` change the state and return the members to push to, under the lock where `joined` adds a member and makes the reply. So the guarantee from [Replies](#replies) holds by construction: an update that runs before the commit is in the reply, and an update after it pushes to the new member. The extension sends the pushes after the update returns. A push can reach a member before its register answer does, so the reply and each push carry a version, and the client keeps the highest.
+
+```rust,ignore
+#[derive(Default)]
+struct EngineConfig {
+    members: Members<Versioned>, // Versioned { version: u64, config: String }
+}
+
+impl MemberExtension for EngineConfig {
+    type Protocol = EngineConfigProtocol; // Registration = (), Reply = Versioned
+    type State = Versioned;
+
+    fn members(&self) -> &Members<Versioned> {
+        &self.members
+    }
+
+    fn joined(&self, state: &mut Versioned, _owner: InstanceId, _payload: ()) -> Option<Versioned> {
+        Some(state.clone())
+    }
+}
+
+// A control route at /instances/{instance_id}/config.
+async fn set(State(ext): State<Arc<EngineConfig>>, auth: Authorized, HubJson(config): HubJson<String>)
+    -> Result<(), HubError>
+{
+    let update = ext.members().update(&auth, |state| {
+        state.version += 1;
+        state.config = config;
+        state.clone()
+    })?;
+    push(&update.push_to, &update.value); // after the lock
+    Ok(())
+}
+```
+
+The doc comment of `MemberExtension` has this example in full, and `cargo test --all-features --doc -p velo-hub` compiles it. The full `Extension` stays for an extension that hides or revokes in `prepare`. velo-hub can have only one blanket impl of `Extension`.
 
 ## Registration
 

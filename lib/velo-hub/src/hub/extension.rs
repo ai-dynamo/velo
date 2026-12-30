@@ -22,7 +22,7 @@
 //!                           may return a reply for the register answer
 //! on_registered(reg)        must not block; spawn long work
 //! -- unlock --
-//! on_removed(removal)       later, under the lock, for each removed incarnation
+//! on_removed(removal, hub)  later, under the lock, for each removed incarnation
 //!                           (can arrive twice; see the trait rules)
 //! ```
 //!
@@ -44,7 +44,7 @@ use velo::{InstanceId, PeerInfo};
 use super::authority::Lease;
 use super::context::{AttachContext, StartContext};
 use super::error::HubError;
-use crate::protocol::{ErrorCode, ExtensionProtocol, RegistrationEpoch};
+use crate::protocol::{ErrorCode, ExtensionProtocol, HubId, RegistrationEpoch};
 use crate::store::{Incarnation, Removal};
 
 /// A hub extension. See the module docs for the hook order.
@@ -61,10 +61,12 @@ use crate::store::{Incarnation, Removal};
 ///   that removed the owner (`on_removed` ran first), it must do nothing.
 ///   It must not panic: the hub can drop `Staged` while it unwinds from
 ///   another hook's panic, and a second panic aborts the process.
-/// - `commit` cannot fail; check everything in `prepare`. Nothing else
-///   changes extension state between them, because `commit`,
-///   `on_registered` and `on_removed` all run under the hub-wide
-///   registration lock. A `commit` that panics anyway drops its own
+/// - `commit` cannot fail; check everything in `prepare`. No other
+///   registration hook changes extension state between them, because
+///   `commit`, `on_registered` and `on_removed` all run under the hub-wide
+///   registration lock. A route or a task of the extension can change it:
+///   that lock does not cover them. A check of such state in `prepare`
+///   sees one point in time, unless `Staged` holds the state still. A `commit` that panics anyway drops its own
 ///   `Staged` during the unwind, before the hub delivers `on_removed`, so
 ///   that one undo can briefly show the state it hid. (The hub delivers the
 ///   removal before it drops every other extension's `Staged`.)
@@ -188,9 +190,14 @@ pub trait Extension: Send + Sync + 'static {
         async {}
     }
 
-    /// The owner's incarnation left the store. Drop the owner's state if it
-    /// belongs to `removal.incarnation` or an older one.
-    fn on_removed(&self, removal: Removal);
+    /// The owner's incarnation left the store of hub `hub_id`. Drop the
+    /// owner's state if it belongs to `removal.incarnation` or an older one.
+    ///
+    /// An extension instance that serves a new hub can still get a removal
+    /// from the hub before it, and each hub can have its own store that
+    /// issues the same incarnations. So state that a later hub owns does not
+    /// belong to the removal, whatever its incarnation.
+    fn on_removed(&self, removal: Removal, hub_id: HubId);
 }
 
 /// An extension, or an `Arc` of one, as [`HubBuilder::extension`](crate::HubBuilder::extension)
@@ -344,6 +351,10 @@ pub struct Committed<'a> {
     pub previous: Option<Lease>,
     /// Every payload, keyed by extension name.
     pub extensions: &'a BTreeMap<String, serde_json::Value>,
+    /// The hub that holds it, as [`AttachContext::hub_id`] names it. After
+    /// a new hub attached, an extension can still get a late commit from
+    /// the hub before it.
+    pub hub_id: HubId,
 }
 
 impl Committed<'_> {
@@ -430,7 +441,7 @@ pub(crate) trait DynExtension: Send + Sync {
         registration: &Committed<'_>,
     ) -> Result<Option<Box<RawValue>>, HubError>;
     fn on_registered<'a>(&'a self, registration: &'a Committed<'a>) -> BoxFuture<'a, ()>;
-    fn on_removed(&self, removal: Removal);
+    fn on_removed(&self, removal: Removal, hub_id: HubId);
 }
 
 pub(crate) struct Erased<E>(pub(crate) Arc<E>);
@@ -536,7 +547,7 @@ impl<E: Extension> DynExtension for Erased<E> {
         Box::pin(self.0.on_registered(registration))
     }
 
-    fn on_removed(&self, removal: Removal) {
-        self.0.on_removed(removal);
+    fn on_removed(&self, removal: Removal, hub_id: HubId) {
+        self.0.on_removed(removal, hub_id);
     }
 }
