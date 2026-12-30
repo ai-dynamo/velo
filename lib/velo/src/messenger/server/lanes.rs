@@ -32,6 +32,13 @@
 //! Together these mean at most one lane task per key can ever hold work: the
 //! map holds exactly one sender per key, and a task whose entry was removed
 //! provably has an empty queue and can never receive again.
+//!
+//! A runtime that stops drops its lane tasks with work still queued. Each task
+//! owns a [`LaneExitGuard`] from before it is spawned, so also a task that was
+//! never polled takes its lane out of the map, and the queued items with it.
+//! A runtime that has already stopped drops the task inside `spawn`, so
+//! [`LaneRouter::route`] spawns only after it has released the entry guard:
+//! the exit guard takes the same shard lock.
 
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -180,6 +187,7 @@ where
         // still succeeds, but a concurrent producer may have already built a
         // replacement lane, leaving two lanes holding items for one key with no
         // ordering between them.
+        let mut created = None;
         let lane = match self.lanes.entry(key.clone()) {
             Entry::Occupied(occupied) => occupied.into_ref(),
             Entry::Vacant(vacant) => {
@@ -187,7 +195,7 @@ where
                 let state = Arc::new(LaneState {
                     pending: AtomicUsize::new(0),
                 });
-                self.spawn_lane(key.clone(), rx, Arc::clone(&state));
+                created = Some((rx, Arc::clone(&state)));
                 vacant.insert(Lane { tx, state })
             }
         };
@@ -198,15 +206,23 @@ where
         // here can be stale-high but never stale-low: we can reject a shade
         // early, never admit past `capacity`.
         let depth = lane.state.pending.load(Ordering::Acquire);
-        if capacity.is_some_and(|capacity| depth >= capacity) {
-            return Err(item);
+        let routed = if capacity.is_some_and(|capacity| depth >= capacity) {
+            Err(item)
+        } else {
+            lane.state.pending.fetch_add(1, Ordering::AcqRel);
+            // Unbounded: `send` only fails if every receiver is gone. The
+            // receiver is in `created`, or in a lane task whose entry this
+            // guard still holds.
+            let _ = lane.tx.send(item);
+            Ok(depth)
+        };
+        // The end of the entry guard. The new lane already holds its first
+        // item, so its order stands whoever routes next.
+        drop(lane);
+        if let Some((rx, state)) = created {
+            self.spawn_lane(key, rx, state);
         }
-
-        lane.state.pending.fetch_add(1, Ordering::AcqRel);
-        // Unbounded: `send` only fails if every receiver is gone, which cannot
-        // happen while we hold the entry guard that owns the sender.
-        let _ = lane.tx.send(item);
-        Ok(depth)
+        routed
     }
 
     /// Number of live lanes. Test and metrics support.
@@ -215,22 +231,25 @@ where
         self.lanes.len()
     }
 
+    /// Call it without the key's entry guard: see the module docs.
     fn spawn_lane(&self, key: K, rx: flume::Receiver<T>, state: Arc<LaneState>) {
         if let Some(observer) = self.config.observer.as_ref() {
             observer.lane_created();
         }
 
         let task = LaneTask {
-            key,
+            exit: LaneExitGuard {
+                key,
+                state,
+                // Weak, so a live lane task never keeps the router's map
+                // alive. Dropping the router drops every sender, and each lane
+                // exits on the resulting disconnect.
+                lanes: Arc::downgrade(&self.lanes),
+                observer: self.config.observer.clone(),
+            },
             rx,
-            state,
-            // Weak, so a live lane task never keeps the router's map alive.
-            // Dropping the router drops every sender, and each lane exits on
-            // the resulting disconnect.
-            lanes: Arc::downgrade(&self.lanes),
             consumer: Arc::clone(&self.consumer),
             idle_ttl: self.config.idle_ttl,
-            observer: self.config.observer.clone(),
         };
 
         // `track_future` + `Handle::spawn` rather than `TaskTracker::spawn`, so
@@ -245,13 +264,18 @@ where
     K: Eq + Hash + Clone + Debug + Send + Sync + 'static,
     T: Send + 'static,
 {
-    key: K,
+    /// Removes this lane's map entry however the task ends: a reap, router
+    /// teardown, a panic in the loop, or a runtime that drops the task, also
+    /// before its first poll. Without it a dead task would leave its sender in
+    /// the map, silently black-holing every subsequent item for the key.
+    ///
+    /// Declared before `rx`, so it drops first: while the map has the entry,
+    /// the lane has a receiver. With the other order `route` could find a lane
+    /// that refuses its item, and drop the item under the shard's lock.
+    exit: LaneExitGuard<K, T>,
     rx: flume::Receiver<T>,
-    state: Arc<LaneState>,
-    lanes: std::sync::Weak<DashMap<K, Lane<T>>>,
     consumer: Consumer<T>,
     idle_ttl: Option<Duration>,
-    observer: Option<Arc<dyn LaneObserver>>,
 }
 
 impl<K, T> LaneTask<K, T>
@@ -260,17 +284,6 @@ where
     T: Send + 'static,
 {
     async fn run(self) {
-        // Removes this lane's map entry however the task exits — reap, router
-        // teardown, or an unforeseen panic in the loop. Without it a dead task
-        // could leave its sender in the map, silently black-holing every
-        // subsequent item for the key.
-        let _guard = LaneExitGuard {
-            key: self.key.clone(),
-            state: Arc::clone(&self.state),
-            lanes: self.lanes.clone(),
-            observer: self.observer.clone(),
-        };
-
         let idle_ttl = self.idle_ttl;
         let Some(deadline) = idle_ttl else {
             // No idle timeout: this lane never reaps itself, so it must
@@ -290,7 +303,7 @@ where
                     break;
                 };
                 (self.consumer)(item).await;
-                self.state.pending.fetch_sub(1, Ordering::AcqRel);
+                self.exit.state.pending.fetch_sub(1, Ordering::AcqRel);
             }
             return;
         };
@@ -359,7 +372,7 @@ where
                     if self.try_reap() {
                         trace!(
                             target: "crate::messenger::lanes",
-                            key = ?self.key,
+                            key = ?self.exit.key,
                             "Reaping idle ordering lane"
                         );
                         break;
@@ -378,7 +391,7 @@ where
 
             // Decrement only now, so a lane running a long handler over an
             // empty queue is never mistaken for idle.
-            self.state.pending.fetch_sub(1, Ordering::AcqRel);
+            self.exit.state.pending.fetch_sub(1, Ordering::AcqRel);
             last_item = tokio::time::Instant::now();
             // Push the deadline out only once it is inside half a TTL, so a
             // busy lane moves its timer at most twice per TTL instead of once
@@ -395,7 +408,7 @@ where
     /// Try to remove this lane from the map. Returns `true` when the lane was
     /// removed and the task should exit.
     fn try_reap(&self) -> bool {
-        let Some(lanes) = self.lanes.upgrade() else {
+        let Some(lanes) = self.exit.lanes.upgrade() else {
             // Router is gone; nothing left to remove it from. This does not
             // check `pending` first, so an item already sent into `self.rx`
             // before the router dropped is not drained here -- unlike the
@@ -410,10 +423,10 @@ where
         };
 
         lanes
-            .remove_if(&self.key, |_, lane| {
+            .remove_if(&self.exit.key, |_, lane| {
                 // `ptr_eq` guards against removing a successor lane's entry:
                 // the exit guard can fire after this lane was already replaced.
-                Arc::ptr_eq(&lane.state, &self.state)
+                Arc::ptr_eq(&lane.state, &self.exit.state)
                     && lane.state.pending.load(Ordering::Acquire) == 0
             })
             .is_some()
@@ -508,6 +521,147 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for: {label}"));
+    }
+
+    /// A lane task goes when its runtime stops, also one that was spawned and
+    /// never polled, or spawned on a runtime that has already stopped. Its
+    /// lane must leave the map then, and release the items it holds: each
+    /// message carries a drain guard, and a graceful drain waits for it.
+    #[test]
+    fn a_lane_whose_runtime_stops_releases_its_items() {
+        for stopped_before_the_route in [false, true] {
+            let mut rt = Some(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            );
+            let observer = Arc::new(CountingObserver::default());
+            let router: LaneRouter<u64, Arc<()>> = LaneRouter::new(
+                Arc::new(|_| Box::pin(async {})),
+                LaneRouterConfig {
+                    idle_ttl: None,
+                    runtime: rt.as_ref().unwrap().handle().clone(),
+                    tracker: TaskTracker::new(),
+                    observer: Some(observer.clone()),
+                },
+            );
+            if stopped_before_the_route {
+                drop(rt.take());
+            }
+            let item = Arc::new(());
+            router.route(1, Arc::clone(&item), None).unwrap();
+            router.route(1, Arc::clone(&item), None).unwrap();
+            drop(rt);
+
+            let case = format!("stopped before the route: {stopped_before_the_route}");
+            assert_eq!(Arc::strong_count(&item), 1, "an item was kept, {case}");
+            assert_eq!(router.lane_count(), 0, "a dead lane stayed, {case}");
+            assert_eq!(
+                observer.created.load(Ordering::Acquire),
+                observer.closed.load(Ordering::Acquire),
+                "{case}"
+            );
+            assert!(router.config.tracker.is_empty(), "{case}");
+        }
+    }
+
+    /// A runtime that stops drops a lane's task while other threads route to
+    /// it. Until the lane has left the map it must take their items: an item it
+    /// refuses drops inside `route`, under the shard's lock.
+    #[test]
+    fn a_lane_takes_items_until_it_has_left_the_map() {
+        type Late = Box<dyn FnOnce() + Send>;
+        /// Routes one more item from the exit guard's own lookup of the key,
+        /// which is before the guard takes the shard's lock.
+        #[derive(Clone)]
+        struct Key(Arc<Mutex<Option<Late>>>);
+        impl std::fmt::Debug for Key {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("Key")
+            }
+        }
+        impl PartialEq for Key {
+            fn eq(&self, _: &Self) -> bool {
+                true
+            }
+        }
+        impl Eq for Key {}
+        impl Hash for Key {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                let late = self.0.lock().take();
+                if let Some(late) = late {
+                    late();
+                }
+                0u8.hash(state);
+            }
+        }
+        /// Reports, as it drops, whether the map's shard was locked.
+        struct Item(
+            std::sync::Weak<LaneRouter<Key, Item>>,
+            Arc<Mutex<Vec<bool>>>,
+        );
+        impl Drop for Item {
+            fn drop(&mut self) {
+                if let Some(router) = self.0.upgrade() {
+                    let locked = router.lanes.try_get(&Key(Arc::default())).is_locked();
+                    self.1.lock().push(locked);
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let router = Arc::new(LaneRouter::<Key, Item>::new(
+            Arc::new(|_| Box::pin(async {})),
+            LaneRouterConfig {
+                idle_ttl: None,
+                runtime: rt.handle().clone(),
+                tracker: TaskTracker::new(),
+                observer: None,
+            },
+        ));
+        let key = Key(Arc::default());
+        let locked = Arc::new(Mutex::new(Vec::new()));
+        let item = || Item(Arc::downgrade(&router), Arc::clone(&locked));
+        assert!(router.route(key.clone(), item(), None).is_ok());
+        let late = {
+            let (router, item) = (Arc::clone(&router), item());
+            move || {
+                let _ = router.route(Key(Arc::default()), item, None);
+            }
+        };
+        *key.0.lock() = Some(Box::new(late));
+        drop(rt);
+
+        assert!(key.0.lock().is_none(), "the late item was never routed");
+        assert_eq!(router.lane_count(), 0);
+        assert_eq!(*locked.lock(), [false, false]);
+    }
+
+    /// `route` makes the lane before it checks the capacity, so a refusal can
+    /// leave an empty new lane. Its task must run all the same: the next item
+    /// for the key goes to that lane.
+    #[tokio::test]
+    async fn a_lane_made_by_a_refused_item_handles_the_next_one() {
+        let (handled, items) = flume::unbounded();
+        let router: LaneRouter<u64, u32> = LaneRouter::new(
+            Arc::new(move |item| {
+                let handled = handled.clone();
+                Box::pin(async move {
+                    let _ = handled.send(item);
+                })
+            }),
+            config(None, Arc::new(CountingObserver::default())),
+        );
+        assert_eq!(router.route(1, 10, Some(0)), Err(10));
+        assert_eq!(router.route(1, 11, None), Ok(0));
+        let item = tokio::time::timeout(Duration::from_secs(5), items.recv_async())
+            .await
+            .expect("no task serves the lane");
+        assert_eq!(item, Ok(11));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -717,10 +871,7 @@ mod tests {
         // is the hour itself: the test never advances the clock anywhere
         // near it, so the timer has no occasion to fire.
         let task: LaneTask<u64, ()> = LaneTask {
-            key: 1,
             rx,
-            state: Arc::clone(&state),
-            lanes: std::sync::Weak::new(),
             consumer: Arc::new(move |()| {
                 let handled = Arc::clone(&consumer_handled);
                 Box::pin(async move {
@@ -728,7 +879,12 @@ mod tests {
                 })
             }),
             idle_ttl: Some(Duration::from_secs(3600)),
-            observer: None,
+            exit: LaneExitGuard {
+                key: 1,
+                state: Arc::clone(&state),
+                lanes: std::sync::Weak::new(),
+                observer: None,
+            },
         };
 
         tokio::spawn(TIMER_ARMS.scope(Arc::clone(&arms), task.run()));
@@ -806,10 +962,7 @@ mod tests {
         let fires = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
         let task: LaneTask<u64, ()> = LaneTask {
-            key: 1,
             rx,
-            state: Arc::clone(&state),
-            lanes: Arc::downgrade(&lanes),
             consumer: Arc::new(move |()| {
                 let done = done_tx.clone();
                 Box::pin(async move {
@@ -817,7 +970,12 @@ mod tests {
                 })
             }),
             idle_ttl: Some(ttl),
-            observer: None,
+            exit: LaneExitGuard {
+                key: 1,
+                state: Arc::clone(&state),
+                lanes: Arc::downgrade(&lanes),
+                observer: None,
+            },
         };
 
         let lane = tokio::spawn(TIMER_FIRES.scope(
@@ -909,14 +1067,7 @@ mod tests {
             });
 
             let task: LaneTask<u64, u32> = LaneTask {
-                key: 1,
                 rx,
-                state: Arc::clone(&state),
-                // A dangling `Weak`, standing in for a torn-down router:
-                // `try_reap`'s `upgrade()` fails unconditionally, the same
-                // shortcut a real teardown hits, without needing an actual
-                // `LaneRouter` to drop out from under a live task.
-                lanes: std::sync::Weak::new(),
                 consumer: Arc::new(move |_item| {
                     let done = done_tx.clone();
                     Box::pin(async move {
@@ -924,7 +1075,16 @@ mod tests {
                     })
                 }),
                 idle_ttl: Some(TTL),
-                observer: None,
+                exit: LaneExitGuard {
+                    key: 1,
+                    state: Arc::clone(&state),
+                    // A dangling `Weak`, standing in for a torn-down router:
+                    // `try_reap`'s `upgrade()` fails unconditionally, the same
+                    // shortcut a real teardown hits, without needing an actual
+                    // `LaneRouter` to drop out from under a live task.
+                    lanes: std::sync::Weak::new(),
+                    observer: None,
+                },
             };
 
             tokio::spawn(task.run());
@@ -972,10 +1132,7 @@ mod tests {
         let consumer_handled = Arc::clone(&handled);
 
         let task: LaneTask<u64, ()> = LaneTask {
-            key: 1,
             rx,
-            state: Arc::clone(&state),
-            lanes: std::sync::Weak::new(),
             consumer: Arc::new(move |()| {
                 let handled = Arc::clone(&consumer_handled);
                 Box::pin(async move {
@@ -983,7 +1140,12 @@ mod tests {
                 })
             }),
             idle_ttl: None,
-            observer: None,
+            exit: LaneExitGuard {
+                key: 1,
+                state: Arc::clone(&state),
+                lanes: std::sync::Weak::new(),
+                observer: None,
+            },
         };
 
         let join = rt.spawn(task.run());

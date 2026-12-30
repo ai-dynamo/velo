@@ -27,6 +27,8 @@ sequenceDiagram
 
 `Velo` is `Clone`. If two clones call `shutdown` at the same time, the first runs the four phases and the second waits for it. Each then runs the streaming step, and the second run returns.
 
+Do not await `shutdown` in a handler of the same instance: the handler's own message is in flight, so `WaitForever` waits for itself. Signal a task outside the handlers and let that task call it. With a dedicated runtime, that task must not be on velo's runtime, because the stop drops it.
+
 Shutdown does not remove handlers. A handler that holds a `Velo` clone of its own instance keeps that instance alive, so its final drop never runs. A handler that needs its own instance holds a `WeakVelo` from `Velo::downgrade` and calls `upgrade` on each request.
 
 Work that was accepted before the drain keeps flowing through it. The messenger mux sends its records and its credit as active messages, so the gate lets through the handlers that serve accepted work:
@@ -53,6 +55,8 @@ Use `Velo::shutdown(policy)` when an application removes a Velo instance but kee
 If the sender of a stream is on the same instance, shutdown cancels that sender. The `cancellation_token` of the sender fires, and later sends fail. The reader of the stream ends when the application drops or finalizes the sender. Shutdown does not end the reader itself. That needs a check on every read.
 
 Call shutdown explicitly to drain and join. Final Velo drop cancels its streams and stops builder-owned streaming services. It also tells each remote producer that its stream ended, while the transports are still up: an attached producer through `_stream_cancel`, and a zero-RTT producer through its mux slot close. This is best effort. It needs the Tokio runtime to keep running, a stalled peer gets the slot close only if it admits it within 0.5 seconds, and without a retained Messenger the transport can close before the notice is written. A producer that is told nothing waits on its next send. When remote producers must be told, call `Velo::shutdown` and end their streams first. A retained `Arc<Messenger>` keeps active messaging available, but does not keep those streams alive. Final Messenger drop starts transport teardown on an owned thread. Explicit shutdown waits for this cleanup, including native transport joins, before it waits for transport close. Neither Drop path waits for work to finish or reports RDMA memory as released. See [Ownership changes in 0.19](../guides/migrate-dispatch-and-cancellation.md#runtime-ownership).
+
+An instance built with `VeloBuilder::task_runtime(TaskRuntime::Dedicated { .. })` runs its own tasks on a runtime it built. `Velo::shutdown` stops that runtime last, after the transports have closed, and returns once its threads have exited, or after 2 seconds if one of them is blocked. Final drop stops it on a background thread, after the transports' teardown and close, so a drop inside an async task does not block or panic. A retained `Arc<Messenger>` stops working then: the drop waits at most a second for it.
 
 Application handlers that exceed a timeout can still be running after `shutdown` returns.
 

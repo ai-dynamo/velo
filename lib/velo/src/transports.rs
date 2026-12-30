@@ -240,6 +240,9 @@ pub(crate) trait PeerTableObserver: Send + Sync {
 struct StartupTransports {
     transports: HashMap<TransportKey, Arc<dyn Transport>>,
     shutdown: Option<ShutdownState>,
+    /// The runtime the transports started on. Their hooks run with it
+    /// entered, as they do in a teardown after a successful start.
+    runtime: tokio::runtime::Handle,
 }
 
 impl StartupTransports {
@@ -247,13 +250,78 @@ impl StartupTransports {
         let Some(shutdown) = self.shutdown.take() else {
             return Ok(());
         };
+        // Not during thread-local teardown: `Handle::enter` panics there, and
+        // this may run in a drop.
+        let _runtime = match tokio::runtime::Handle::try_current() {
+            Err(error) if error.is_thread_local_destroyed() => None,
+            _ => Some(self.runtime.enter()),
+        };
         // Construction has no caller to drain work for. Use a zero budget.
         stop_transports(&shutdown, &self.transports)
+    }
+
+    /// Each started transport's close.
+    fn closing(&self) -> impl Future<Output = ()> + Send + 'static {
+        let transports: Vec<_> = self.transports.values().cloned().collect();
+        async move {
+            futures::future::join_all(transports.iter().map(|t| t.closed())).await;
+        }
+    }
+
+    /// Resolves when each started transport has closed.
+    fn close(&self) -> Closing {
+        Closing {
+            rest: Some(Box::pin(self.closing())),
+            runtime: self.runtime.clone(),
+        }
     }
 
     fn finish(mut self) -> HashMap<TransportKey, Arc<dyn Transport>> {
         self.shutdown = None;
         std::mem::take(&mut self.transports)
+    }
+}
+
+/// The close of a failed start's transports, polled by the build itself: a
+/// caller under `Handle::block_on` does not drive a current-thread runtime, so
+/// a task there would never run.
+///
+/// A caller that stops waiting (a cancelled build) does not cut the close
+/// short: the rest of it goes on on a task of the runtime the transports
+/// started on. A dedicated runtime waits for that task before it stops, for at
+/// most `IDLE_WAIT`.
+struct Closing {
+    rest: Option<futures::future::BoxFuture<'static, ()>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Future for Closing {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        // Taken for the poll, so a close that panics is not polled again.
+        let Some(mut rest) = self.rest.take() else {
+            return std::task::Poll::Ready(());
+        };
+        let polled = {
+            let _runtime = self.runtime.enter();
+            rest.as_mut().poll(cx)
+        };
+        if polled.is_pending() {
+            self.rest = Some(rest);
+        }
+        polled
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        if let Some(rest) = self.rest.take() {
+            drop(self.runtime.spawn(rest));
+        }
     }
 }
 
@@ -292,21 +360,32 @@ fn stop_transports(
     failure.map_or(Ok(()), Err)
 }
 
+/// Reached with transports still to stop only when the start was abandoned
+/// (its future dropped). A drop cannot wait for them to close, so their close
+/// runs on a task of its own (see `close`).
 impl Drop for StartupTransports {
     fn drop(&mut self) {
-        let _ = self.stop();
+        if self.shutdown.is_some() && self.stop().is_ok() && !self.transports.is_empty() {
+            drop(self.close());
+        }
     }
 }
 
 impl VeloBackend {
-    /// Create a new backend from a list of transports.
+    /// Create a new backend from a list of transports, started on `runtime`.
     ///
     /// Each transport is started (bound, listening) and its address is merged
     /// into a composite [`WorkerAddress`]. Returns the backend and the
     /// [`DataStreams`] receivers for inbound messages.
-    pub async fn new(
+    ///
+    /// Each `start` is polled with `runtime` entered, so the sockets, tasks and
+    /// timers it creates belong to `runtime` even when a transport, or a
+    /// library under it, spawns or binds through the current context. Their
+    /// shutdown hooks run with `runtime` entered too.
+    pub(crate) async fn new(
         backend_transports: Vec<Arc<dyn Transport>>,
         observability: Option<Arc<VeloMetrics>>,
+        runtime: tokio::runtime::Handle,
     ) -> anyhow::Result<(Self, DataStreams)> {
         let instance_id = InstanceId::new_v4();
 
@@ -320,9 +399,8 @@ impl VeloBackend {
         let mut started = StartupTransports {
             transports: HashMap::new(),
             shutdown: Some(shutdown_state.clone()),
+            runtime: runtime.clone(),
         };
-
-        let runtime = tokio::runtime::Handle::current();
 
         anyhow::ensure!(
             backend_transports.len() <= MAX_TRANSPORTS,
@@ -346,13 +424,18 @@ impl VeloBackend {
                 // Numbered, so a reply can go back over the transport its
                 // request came in on. The bound above keeps the cast exact.
                 let origin = TransportOrigin::new(index as u16);
-                transport
-                    .start(
-                        instance_id,
-                        adapter.clone().with_origin(origin),
-                        runtime.clone(),
-                    )
-                    .await?;
+                // `start` is called inside the entered future, not before it,
+                // so what it does before it returns its future is covered too.
+                crate::task_runtime::entered(&runtime, async {
+                    transport
+                        .start(
+                            instance_id,
+                            adapter.clone().with_origin(origin),
+                            runtime.clone(),
+                        )
+                        .await
+                })
+                .await?;
                 started
                     .transports
                     .insert(key.clone(), Arc::clone(&transport));
@@ -369,8 +452,7 @@ impl VeloBackend {
                 // waits on, so wait only after a clean teardown, as
                 // `finish_shutdown` does.
                 if started.stop().is_ok() {
-                    futures::future::join_all(started.transports.values().map(|t| t.closed()))
-                        .await;
+                    started.close().await;
                 }
                 return Err(error);
             }
@@ -1336,6 +1418,20 @@ impl VeloBackend {
         // process that exits right after this returns does not discard frames
         // a transport keeps in user space (QUIC). Each transport bounds its
         // own wait; the default returns at once.
+        self.closed().await;
+    }
+
+    /// Teardown, then each transport's [`Transport::closed`], without the
+    /// panic [`finish_shutdown`](Self::finish_shutdown) raises on a failed
+    /// teardown: for a drop, which has no caller to tell. A failed teardown
+    /// may never set up what `closed` waits on, so it skips the wait.
+    pub(crate) async fn teardown_and_close(&self) {
+        if self.request_teardown().await.is_ok() {
+            self.closed().await;
+        }
+    }
+
+    async fn closed(&self) {
         futures::future::join_all(self.transports.values().map(|t| t.closed())).await;
     }
 }

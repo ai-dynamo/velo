@@ -411,3 +411,95 @@ async fn a_hook_registered_during_the_drain_waits_its_turn() {
     wait_until("both hooks to fire", || order.lock().unwrap().len() == 2).await;
     assert_eq!(*order.lock().unwrap(), vec!["first", "second"]);
 }
+
+/// The driver is a task of the transport's runtime, so it goes when that
+/// runtime stops, wherever it is: parked on a full channel, spawned and never
+/// polled, or spawned on a runtime that has already stopped. Nothing else
+/// resolves the tickets behind it, so each must fail then. A sender that
+/// waits for one would otherwise wait for ever.
+#[test]
+fn a_stopped_runtime_fails_every_queued_ticket() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Driver {
+        Parked,
+        NeverPolled,
+        SpawnedTooLate,
+    }
+
+    for driver in [Driver::Parked, Driver::NeverPolled, Driver::SpawnedTooLate] {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, rx) = flume::bounded(1);
+        let gate = AdmissionGate::new(tx, rt.handle().clone());
+        admitted(gate.send("A"));
+
+        let mut rt = Some(rt);
+        if driver == Driver::SpawnedTooLate {
+            drop(rt.take());
+        }
+        let queued = [pending(gate.send("B")), pending(gate.send("C"))];
+        if driver == Driver::Parked {
+            rt.as_ref()
+                .unwrap()
+                .block_on(wait_until("the driver to park", || gate.head_checked_out()));
+        }
+        drop(rt);
+
+        for admission in queued {
+            assert_eq!(admission.state(), AdmissionState::Failed, "{driver:?}");
+            assert_eq!(
+                futures::executor::block_on(admission),
+                Err(AdmissionError::ChannelClosed),
+                "{driver:?}"
+            );
+        }
+        assert_eq!(gate.queued_len(), 0, "{driver:?}");
+        assert!(!gate.driver_live(), "{driver:?}");
+        // The failed frames never reach the channel.
+        assert_eq!(rx.try_recv(), Ok("A"), "{driver:?}");
+        assert!(rx.try_recv().is_err(), "{driver:?}");
+    }
+}
+
+/// A completion hook that panics ends the driver. The tickets behind the one
+/// it ran for must still resolve, also when the hook of one of them panics,
+/// and the gate must take new frames.
+#[tokio::test]
+async fn a_panicking_hook_does_not_strand_the_tickets_behind_it() {
+    let (tx, rx) = flume::bounded(1);
+    let gate = AdmissionGate::new(tx, Handle::current());
+    admitted(gate.send("A"));
+    let _b = pending(gate.send("B")).on_resolved(|_| panic!("a test hook panics"));
+    let _c = pending(gate.send("C")).on_resolved(|_| panic!("a second test hook panics"));
+    let d = pending(gate.send("D"));
+    assert_eq!(recv(&rx).await, "A");
+    assert_eq!(recv(&rx).await, "B");
+    assert_eq!(
+        timeout(LIMIT, d).await.expect("the ticket was stranded"),
+        Err(AdmissionError::ChannelClosed)
+    );
+    admitted(gate.send("E"));
+    // The channel is full, so this one needs a new driver.
+    let f = pending(gate.send("F"));
+    assert_eq!(recv(&rx).await, "E");
+    assert_eq!(recv(&rx).await, "F");
+    assert_eq!(timeout(LIMIT, f).await.expect("no driver runs"), Ok(()));
+}
+
+/// The same when the runtime stops, where no driver unwinds.
+#[test]
+fn a_panicking_hook_does_not_strand_tickets_when_the_runtime_stops() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (tx, _rx) = flume::bounded(1);
+    let gate = AdmissionGate::new(tx, rt.handle().clone());
+    admitted(gate.send("A"));
+    let _b = pending(gate.send("B")).on_resolved(|_| panic!("a test hook panics"));
+    let c = pending(gate.send("C"));
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rt)));
+    assert!(stopped.is_ok(), "the hook's panic left the runtime's stop");
+    assert_eq!(c.state(), AdmissionState::Failed);
+}
