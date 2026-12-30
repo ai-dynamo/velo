@@ -161,7 +161,7 @@ impl Extension for Counter {
         Ok(())
     }
 
-    fn commit(&self, (): (), registration: &Committed<'_>) {
+    fn commit(&self, (): (), registration: &Committed<'_>) -> Option<()> {
         let mut counts = self.counts.lock().unwrap();
         // A registrant that opts in keeps its count under the new
         // registration; one that does not drops what it had (the extension
@@ -181,6 +181,7 @@ impl Extension for Counter {
         } else {
             counts.remove(&registration.owner);
         }
+        None
     }
 
     fn on_removed(&self, removal: Removal) {
@@ -281,7 +282,9 @@ impl Extension for Greeter {
         Ok(())
     }
 
-    fn commit(&self, (): (), _registration: &Committed<'_>) {}
+    fn commit(&self, (): (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
     fn on_removed(&self, _removal: Removal) {}
 

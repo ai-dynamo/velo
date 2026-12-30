@@ -84,8 +84,9 @@ macro_rules! recorder {
                 Ok(())
             }
 
-            fn commit(&self, _staged: (), _registration: &Committed<'_>) {
+            fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
                 self.record("commit");
+                None
             }
 
             fn on_removed(&self, _removal: Removal) {
@@ -254,7 +255,9 @@ impl Extension for BadName {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
     fn on_removed(&self, _removal: Removal) {}
 }
@@ -307,8 +310,9 @@ impl Extension for Greeter {
         Ok(payload)
     }
 
-    fn commit(&self, staged: Option<Greeting>, _registration: &Committed<'_>) {
+    fn commit(&self, staged: Option<Greeting>, _registration: &Committed<'_>) -> Option<()> {
         self.committed.lock().extend(staged);
+        None
     }
 
     fn on_removed(&self, _removal: Removal) {}
@@ -388,7 +392,9 @@ impl Extension for Shadow {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
     fn on_removed(&self, _removal: Removal) {}
 }
@@ -433,7 +439,9 @@ impl Extension for Base {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
     fn on_removed(&self, _removal: Removal) {}
 }
@@ -465,7 +473,9 @@ macro_rules! dependent {
                 Ok(())
             }
 
-            fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+            fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+                None
+            }
 
             fn on_removed(&self, _removal: Removal) {}
         }
@@ -630,7 +640,9 @@ impl Extension for Sneaky {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
     fn on_removed(&self, _removal: Removal) {}
 }
@@ -1001,7 +1013,9 @@ impl Extension for SlowStart {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
     fn on_removed(&self, _removal: Removal) {}
 }
@@ -1050,7 +1064,9 @@ impl Extension for NeedsGhost {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
     fn on_removed(&self, _removal: Removal) {}
 }
@@ -1177,7 +1193,9 @@ impl Extension for Unruly {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
     fn on_removed(&self, _removal: Removal) {}
 }
@@ -1200,7 +1218,9 @@ impl Extension for Witness {
         Ok(())
     }
 
-    fn commit(&self, _staged: (), _registration: &Committed<'_>) {}
+    fn commit(&self, _staged: (), _registration: &Committed<'_>) -> Option<()> {
+        None
+    }
 
     fn on_removed(&self, _removal: Removal) {}
 }
@@ -1478,7 +1498,9 @@ impl Extension for PanicsInDescriptor {
         Ok(())
     }
 
-    fn commit(&self, _: (), _: &velo_hub::Committed<'_>) {}
+    fn commit(&self, _: (), _: &velo_hub::Committed<'_>) -> Option<()> {
+        None
+    }
 
     fn on_removed(&self, _: Removal) {}
 }

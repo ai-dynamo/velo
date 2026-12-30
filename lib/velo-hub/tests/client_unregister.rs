@@ -104,6 +104,7 @@ async fn register(Json(request): Json<RegisterRequest>) -> Json<RegisterResponse
         credential: Credential::from_header_str("00000000-0000-4000-8000-000000000001").unwrap(),
         epoch: RegistrationEpoch::new(),
         hub_id: HubId::new(),
+        extensions: Default::default(),
     })
 }
 
