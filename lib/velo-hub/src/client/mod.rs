@@ -48,8 +48,9 @@ pub use services::{HubServiceRegistration, HubServices};
 
 use crate::protocol::{
     self, CREDENTIAL_HEADER, Credential, DEFAULT_CONTROL_PORT, DEFAULT_PUBLIC_PORT, ErrorBody,
-    ErrorCode, HEARTBEAT_HANDLER, HeartbeatAck, HeartbeatRequest, HeartbeatResponse, HubDescriptor,
-    PeerLookupResponse, RegisterRequest, RegisterResponse,
+    ErrorCode, ExtensionProtocol, HEARTBEAT_HANDLER, HeartbeatAck, HeartbeatRequest,
+    HeartbeatResponse, HubDescriptor, PeerLookupResponse, RegisterRequest, RegisterResponse,
+    ServicesProtocol,
 };
 
 /// Extension payloads of a registration, keyed by extension name.
@@ -700,9 +701,10 @@ impl HubClient {
             // the hub sets the owner's services to exactly these: after any
             // registration (fresh, re-registered, or on a restarted hub) the
             // hub's set is the client's.
-            let serving: BTreeSet<String> = shared.serving.lock().clone();
+            let serving: <ServicesProtocol as ExtensionProtocol>::Registration =
+                shared.serving.lock().clone();
             extensions.insert(
-                protocol::SERVICES_EXTENSION.to_string(),
+                ServicesProtocol::NAME.to_string(),
                 serde_json::to_value(&serving).expect("names serialize"),
             );
             let endpoints = &self.inner.endpoints;

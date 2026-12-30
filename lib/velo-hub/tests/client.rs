@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use common::*;
 use serde::{Deserialize, Serialize};
+use velo_hub::Hub;
 use velo_hub::client::{ClientError, HubClient, HubClientBuilder};
-use velo_hub::protocol::{ErrorCode, peers_by_instance};
+use velo_hub::protocol::{ErrorCode, ExtensionProtocol, peers_by_instance};
 use velo_hub::store::HubStore;
 use velo_hub::velo::discovery::PeerDiscovery;
 use velo_hub::velo::{Handler, Velo};
-use velo_hub::{Extension, Hub};
 
 fn client_for(hub: &Hub) -> HubClient {
     HubClient::builder()
@@ -570,7 +570,7 @@ async fn ext_reaches_public_and_control_routes() {
         .await
         .unwrap();
     let client = client_for(&hub);
-    let ledger = client.ext(Ledger::NAME);
+    let ledger = client.ext(LedgerProtocol::NAME);
     let peer = make_peer();
     let owner = peer.instance_id();
     let publish_path = format!("/instances/{owner}/publish");
@@ -627,7 +627,7 @@ async fn describe_names_the_extensions() {
         descriptor
             .extensions
             .iter()
-            .any(|extension| extension.name == Ledger::NAME)
+            .any(|extension| extension.name == LedgerProtocol::NAME)
     );
 }
 
@@ -802,7 +802,7 @@ async fn an_ext_control_call_answered_unauthorized_drops_the_registration() {
         .await
         .unwrap();
     let client = client_for(&hub);
-    let ledger = client.ext(Ledger::NAME);
+    let ledger = client.ext(LedgerProtocol::NAME);
     let peer = make_peer();
     let owner = peer.instance_id();
     let (name, payload) = ledger_opt_in();
@@ -1077,9 +1077,10 @@ async fn a_timed_out_re_registration_fails_closed() {
 #[derive(Default)]
 struct Slow;
 
+ext_protocol!(SlowProtocol, "slow");
+
 impl velo_hub::Extension for Slow {
-    const NAME: &'static str = "slow";
-    type Registration = ();
+    type Protocol = SlowProtocol;
     type Staged = ();
     async fn prepare(
         &self,

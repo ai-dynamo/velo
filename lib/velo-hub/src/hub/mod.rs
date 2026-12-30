@@ -72,7 +72,7 @@ use extension::DynExtension;
 use graph::{HUB_OWNER, PendingBundle, PendingExtension};
 use lifecycle::Job;
 
-use crate::protocol::HubId;
+use crate::protocol::{ExtensionProtocol, HubId};
 use crate::store::{
     Continuity, HubStore, InMemoryStore, Incarnation, RegistrationRecord, StoreError,
 };
@@ -872,7 +872,7 @@ impl Hub {
 
     /// A hosted extension, by type.
     pub fn extension<T: Extension>(&self) -> Option<Arc<T>> {
-        let any = self.inner.shared.by_name.get(T::NAME)?;
+        let any = self.inner.shared.by_name.get(T::Protocol::NAME)?;
         Arc::clone(any).downcast::<T>().ok()
     }
 
