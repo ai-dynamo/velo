@@ -59,20 +59,22 @@ CI links with `mold` (`RUSTFLAGS="-C linker=clang -C link-arg=-fuse-ld=mold"`). 
 | Cargo Deny | license and ban checks |
 | Tests | `cargo test --locked --all-features --all-targets`, with NATS and etcd services |
 | Core configuration | TCP and UCX tests with default features disabled |
-| Mixed versions | this checkout against a released velo, over TCP and UCX. See below. |
+| Mixed versions | this checkout against velo 0.22 and 0.23, over TCP and UCX. See below. |
 | Coverage | `cargo llvm-cov` over the same set |
 | Examples | builds all examples and runs the short ones, including `rendezvous_rdma_two_proc` with `UCX_TLS=tcp` |
 | Soak smoke | `scripts/soak-smoke.sh` |
 | Semver Check | `scripts/check-semver.sh` |
 | Book | builds this book and checks its links |
 
-## Against a released velo
+## Against an older velo
 
-`wire::tests` checks one wire type at a time. A stream test with this checkout on both ends cannot see a wire break, because both ends change together. The `mixed_version` test puts a released velo on one end, in its own process. Each version takes a turn as the frontend and as the worker, in the way that Dynamo uses velo.
+`wire::tests` checks one wire type at a time. A stream test with this checkout on both ends cannot see a wire break, because both ends change together. The `mixed_version` test puts an older velo on one end, in its own process. It runs against 0.22 and against 0.23. Each version takes a turn as the frontend and as the worker, in the way that Dynamo uses velo.
 
 ```bash
 cargo build --locked --manifest-path compat/peer/Cargo.toml
+cargo build --locked --manifest-path compat/peer-0.23/Cargo.toml
 VELO_COMPAT_PEER=$PWD/compat/peer/target/debug/velo-compat-peer \
+VELO_COMPAT_PEER_0_23=$PWD/compat/peer-0.23/target/debug/velo-compat-peer-0-23 \
   timeout 300 cargo test -p velo --no-default-features --features ucx --test mixed_version -- --include-ignored
 ```
 
@@ -80,7 +82,7 @@ The cases are the `_hello` round trip, a stream opened by ticket and by attach, 
 
 The test does not cover MPSC streams, the TCP and gRPC stream transports, events, work queues, discovery, UDS, NATS, gRPC, QUIC, ZMQ, or RDMA.
 
-`compat/peer/Cargo.toml` pins the released velo. When a release drops support for that version, change the pin to the oldest version that the release supports, and change `PEER_WIRE` in the test.
+`compat/peer/Cargo.toml` pins 0.22.1. When a release drops support for that version, change the pin to the oldest version that the release supports, and change `V0_22` in the test. `compat/peer-0.23/Cargo.toml` pins the commit that 0.23.0 is prepared at. Change it to `=0.23.0` when that version is on crates.io.
 
 If a mixed pair fails and the pair with this checkout on both ends passes, this checkout broke the wire. Fix the encoding. Do not change the scenario to make it pass.
 

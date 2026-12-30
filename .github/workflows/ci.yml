@@ -247,27 +247,32 @@ jobs:
       uses: ./.github/actions/sccache-setup
       with:
         bucket: ${{ secrets.SCCACHE_S3_BUCKET }}
-    # The released velo does not change, so its binary is built once. The
+    # The older versions do not change, so their binaries are built once. The
     # workflow file is in the key because it names the runner image.
-    - name: Cache the released velo
+    - name: Cache the older versions
       id: peer
       uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 #v5.0.4
       with:
-        path: compat/peer/target/debug/velo-compat-peer
-        key: ${{ runner.os }}-${{ runner.arch }}-compat-peer-${{ hashFiles('compat/peer/Cargo.toml', 'compat/peer/Cargo.lock', 'compat/peer/src/**', 'lib/velo/tests/mixed_version/scenario.rs', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}
-    - name: Build the released velo
+        path: |
+          compat/peer/target/debug/velo-compat-peer
+          compat/peer-0.23/target/debug/velo-compat-peer-0-23
+        key: ${{ runner.os }}-${{ runner.arch }}-compat-peer-${{ hashFiles('compat/*/Cargo.toml', 'compat/*/Cargo.lock', 'compat/peer/src/**', 'lib/velo/tests/mixed_version/scenario.rs', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}
+    - name: Build the older versions
       if: steps.peer.outputs.cache-hit != 'true'
       run: |
         rustup component add rustfmt clippy
-        cargo fmt --manifest-path compat/peer/Cargo.toml --check
-        cargo clippy --locked --manifest-path compat/peer/Cargo.toml -- -D warnings
-        cargo build --locked --manifest-path compat/peer/Cargo.toml
+        for peer in compat/peer compat/peer-0.23; do
+          cargo fmt --manifest-path "$peer/Cargo.toml" --check
+          cargo clippy --locked --manifest-path "$peer/Cargo.toml" -- -D warnings
+          cargo build --locked --manifest-path "$peer/Cargo.toml"
+        done
     - name: Build the test
       run: cargo test --locked -p velo --no-default-features --features ucx --test mixed_version --no-run
-    - name: Run this checkout against the released velo
+    - name: Run this checkout against the older versions
       timeout-minutes: 5
       run: |
         export VELO_COMPAT_PEER="$PWD/compat/peer/target/debug/velo-compat-peer"
+        export VELO_COMPAT_PEER_0_23="$PWD/compat/peer-0.23/target/debug/velo-compat-peer-0-23"
         cargo test --locked -p velo --no-default-features --features ucx --test mixed_version -- --include-ignored
     - name: sccache stats
       if: always()

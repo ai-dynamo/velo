@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The program in `compat/peer`, on velo 0.23. It is a package of its own because
+# each velo links its own `ucx-rs`, and Cargo allows one in a lockfile.
+
+[package]
+name = "velo-compat-peer-0-23"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "velo-compat-peer-0-23"
+path = "../peer/src/main.rs"
+
+[features]
+default = ["ucx"]
+ucx = ["velo/ucx"]
+
+[dependencies]
+# The commit 0.23.0 is prepared at. Change it to "=0.23.0" when that is on
+# crates.io.
+velo = { git = "https://github.com/ai-dynamo/velo", rev = "76c36d1326fcd983c38dc9c35f44496506e18820", default-features = false }
+
+anyhow = "1"
+bytes = "1"
+futures = "0.3"
+prometheus = "0.14"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+
+[package.metadata.cargo-machete]
+# Used by the scenario file, which is outside this directory.
+ignored = ["bytes", "futures", "prometheus", "serde_json", "tokio-util", "velo"]

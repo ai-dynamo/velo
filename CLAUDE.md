@@ -33,7 +33,7 @@ A third documented exception: **`lib/velo-hub-ext`** — the wire protocol of ve
 
 velo-hub-ext carries `publish = false` and publishes with velo-hub, once velo-hub's publish gate clears.
 
-One crate sits outside the workspace for tests: **`compat/peer`** (`publish = false`) is a released velo from crates.io as a program. `lib/velo/tests/mixed_version` runs this checkout against it, over TCP and UCX, in both roles. It must stay out of the workspace: as a member it would put two versions of velo in one lockfile, and both link `ucx-rs`. Both sides compile `lib/velo/tests/mixed_version/scenario.rs`, so that file can use only API that both versions have. See `docs/src/development/testing.md`, "Against a released velo".
+Two crates sit outside the workspace for tests, both `publish = false`: **`compat/peer`** is velo 0.22.1 as a program, and **`compat/peer-0.23`** is the same program on velo 0.23. `lib/velo/tests/mixed_version` runs this checkout against each, over TCP and UCX, in both roles. They must stay out of the workspace and apart: together they would put several versions of velo in one lockfile, and each links `ucx-rs`. All sides compile `lib/velo/tests/mixed_version/scenario.rs`, so that file can use only API that all of the versions have. See `docs/src/development/testing.md`, "Against an older velo".
 
 Anything else under `lib/` or as a workspace member is a mistake — there used to be 9 sibling crates (`velo-messenger`, `velo-transports`, `velo-streaming`, …). They were collapsed into `lib/velo/src/` because independent versioning between them silently shipped broken releases. Do not reintroduce them.
 

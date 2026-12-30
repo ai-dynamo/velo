@@ -4,9 +4,9 @@
 //! A response stream between a frontend and a worker, driven the way Dynamo
 //! drives velo.
 //!
-//! Two crates compile this file: the `mixed_version` test, against this
-//! checkout, and `compat/peer`, against the released velo it pins. So it uses
-//! only API that both versions have.
+//! Three crates compile this file: the `mixed_version` test, against this
+//! checkout, and `compat/peer` and `compat/peer-0.23`, each against the velo it
+//! pins. So it uses only API that all three versions have.
 //!
 //! The two sides talk over a control link of JSON lines, which stands in for
 //! Dynamo's request plane. The frontend's address crosses it and the worker's

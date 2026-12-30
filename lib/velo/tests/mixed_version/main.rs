@@ -1,20 +1,23 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! This checkout against a released velo, in two processes.
+//! This checkout against older versions of velo, in two processes.
 //!
 //! The other wire tests check one type at a time, some against bytes recorded
 //! from velo 0.22.1. None of them runs a stream between two versions. These
-//! tests put the released velo that `compat/peer` pins on one end, once as
-//! Dynamo's frontend and once as its worker. Two processes, not one: both versions link
-//! `ucx-rs`, and Cargo allows one such package in a binary.
+//! tests put an older velo on one end, once as Dynamo's frontend and once as
+//! its worker: 0.22 from `compat/peer`, and 0.23 from `compat/peer-0.23`. Two
+//! processes, not one: each version links `ucx-rs`, and Cargo allows one such
+//! package in a binary.
 //!
-//! The tests that need the released velo are ignored, because they need its
+//! The tests that need an older velo are ignored, because they need its
 //! binary:
 //!
 //! ```text
 //! cargo build --locked --manifest-path compat/peer/Cargo.toml
+//! cargo build --locked --manifest-path compat/peer-0.23/Cargo.toml
 //! VELO_COMPAT_PEER=$PWD/compat/peer/target/debug/velo-compat-peer \
+//! VELO_COMPAT_PEER_0_23=$PWD/compat/peer-0.23/target/debug/velo-compat-peer-0-23 \
 //!     cargo test -p velo --all-features --test mixed_version -- --include-ignored
 //! ```
 
@@ -37,50 +40,74 @@ async fn limited<T>(run: impl Future<Output = T>) -> T {
         .expect("the run is stuck")
 }
 
-/// Start the released velo as `role`. It is killed if the test fails.
-fn released(role: &str, lane: Lane) -> (Child, ChildStdout, ChildStdin) {
-    let peer = std::env::var_os("VELO_COMPAT_PEER")
-        .expect("VELO_COMPAT_PEER must name the compat/peer binary; see this file's header");
+/// An older velo to run against.
+#[derive(Clone, Copy)]
+struct Old {
+    /// The environment variable that names its binary.
+    binary: &'static str,
+    /// The wire it speaks, as a `velo_wire_peers` label.
+    wire: &'static str,
+}
+
+/// Velo 0.22 sends no marker.
+const V0_22: Old = Old {
+    binary: "VELO_COMPAT_PEER",
+    wire: "none",
+};
+
+const V0_23: Old = Old {
+    binary: "VELO_COMPAT_PEER_0_23",
+    wire: "23",
+};
+
+/// Start `old` as `role`. It is killed if the test fails.
+fn start(old: Old, role: &str, lane: Lane) -> (Child, ChildStdout, ChildStdin) {
+    let peer = std::env::var_os(old.binary).unwrap_or_else(|| {
+        panic!(
+            "{} must name the older velo's binary; see this file's header",
+            old.binary
+        )
+    });
     let mut child = Command::new(peer)
         .args([role, lane.name()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .expect("starting the released velo");
+        .expect("starting the older velo");
     let output = child.stdout.take().unwrap();
     let input = child.stdin.take().unwrap();
     (child, output, input)
 }
 
-/// The wire that the released velo in `compat/peer` speaks, as a
-/// `velo_wire_peers` label. Velo 0.22 sends no marker.
-const PEER_WIRE: &str = "none";
-
-/// The other end really was the released velo. Needs the node still up: a node
-/// that stops counts its peers out.
-fn assert_peer_is_old(registry: &Registry) {
-    let peers = |keep: fn(&str) -> bool| total(registry, "velo_wire_peers", |_, wire| keep(wire));
-    assert_eq!(peers(|wire| wire == PEER_WIRE), 1.0);
-    assert_eq!(peers(|wire| wire != PEER_WIRE), 0.0);
+/// The other end really was `old`. Needs the node still up: a node that stops
+/// counts its peers out.
+fn assert_peer_is(old: Old, registry: &Registry) {
+    let peers = |is_old| {
+        total(registry, "velo_wire_peers", |_, wire| {
+            (wire == old.wire) == is_old
+        })
+    };
+    assert_eq!(peers(true), 1.0);
+    assert_eq!(peers(false), 0.0);
 }
 
-async fn new_frontend_old_worker(lane: Lane) {
-    let (mut child, output, input) = released("worker", lane);
+async fn new_frontend_old_worker(old: Old, lane: Lane) {
+    let (mut child, output, input) = start(old, "worker", lane);
     // `input` drops when the run ends, and the worker exits at end of file.
     let (node, registry) = limited(run_frontend(lane, output, input)).await.unwrap();
-    assert_peer_is_old(&registry);
+    assert_peer_is(old, &registry);
     limited(stop(node)).await;
     assert!(limited(child.wait()).await.unwrap().success());
 }
 
-async fn old_frontend_new_worker(lane: Lane) {
-    let (mut child, output, input) = released("frontend", lane);
+async fn old_frontend_new_worker(old: Old, lane: Lane) {
+    let (mut child, output, input) = start(old, "frontend", lane);
     let (node, registry) = limited(run_worker(lane, output, input)).await.unwrap();
     // The frontend prints the failed cases to stderr.
     let status = limited(child.wait()).await.unwrap();
-    assert!(status.success(), "the released frontend failed: {status}");
-    assert_peer_is_old(&registry);
+    assert!(status.success(), "the older frontend failed: {status}");
+    assert_peer_is(old, &registry);
     limited(stop(node)).await;
 }
 
@@ -106,15 +133,27 @@ async fn tcp_new_frontend_new_worker() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the compat/peer binary; the Mixed versions CI job runs it"]
-async fn tcp_new_frontend_old_worker() {
-    new_frontend_old_worker(Lane::Tcp).await;
+#[ignore = "needs an older velo's binary; the Mixed versions CI job runs it"]
+async fn tcp_new_frontend_0_22_worker() {
+    new_frontend_old_worker(V0_22, Lane::Tcp).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the compat/peer binary; the Mixed versions CI job runs it"]
-async fn tcp_old_frontend_new_worker() {
-    old_frontend_new_worker(Lane::Tcp).await;
+#[ignore = "needs an older velo's binary; the Mixed versions CI job runs it"]
+async fn tcp_new_frontend_0_23_worker() {
+    new_frontend_old_worker(V0_23, Lane::Tcp).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs an older velo's binary; the Mixed versions CI job runs it"]
+async fn tcp_0_22_frontend_new_worker() {
+    old_frontend_new_worker(V0_22, Lane::Tcp).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs an older velo's binary; the Mixed versions CI job runs it"]
+async fn tcp_0_23_frontend_new_worker() {
+    old_frontend_new_worker(V0_23, Lane::Tcp).await;
 }
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
@@ -125,14 +164,28 @@ async fn ucx_new_frontend_new_worker() {
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the compat/peer binary; the Mixed versions CI job runs it"]
-async fn ucx_new_frontend_old_worker() {
-    new_frontend_old_worker(Lane::Ucx).await;
+#[ignore = "needs an older velo's binary; the Mixed versions CI job runs it"]
+async fn ucx_new_frontend_0_22_worker() {
+    new_frontend_old_worker(V0_22, Lane::Ucx).await;
 }
 
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the compat/peer binary; the Mixed versions CI job runs it"]
-async fn ucx_old_frontend_new_worker() {
-    old_frontend_new_worker(Lane::Ucx).await;
+#[ignore = "needs an older velo's binary; the Mixed versions CI job runs it"]
+async fn ucx_new_frontend_0_23_worker() {
+    new_frontend_old_worker(V0_23, Lane::Ucx).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs an older velo's binary; the Mixed versions CI job runs it"]
+async fn ucx_0_22_frontend_new_worker() {
+    old_frontend_new_worker(V0_22, Lane::Ucx).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "ucx"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs an older velo's binary; the Mixed versions CI job runs it"]
+async fn ucx_0_23_frontend_new_worker() {
+    old_frontend_new_worker(V0_23, Lane::Ucx).await;
 }

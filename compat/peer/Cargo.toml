@@ -19,7 +19,7 @@ ucx = ["velo/ucx"]
 
 [dependencies]
 # The oldest release this checkout must talk to. When `wire::OLDEST` moves, move
-# this and `PEER_WIRE` in the test.
+# this and `V0_22` in the test.
 velo = { version = "=0.22.1", default-features = false }
 
 anyhow = "1"
