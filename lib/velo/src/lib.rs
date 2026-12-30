@@ -54,6 +54,8 @@ mod learned_peer_tests;
 #[cfg(test)]
 pub(crate) mod test_alloc;
 #[cfg(test)]
+pub(crate) mod test_sockets;
+#[cfg(test)]
 mod velo_methods_tests;
 #[cfg(test)]
 mod wire_compat_tests;
@@ -2437,10 +2439,17 @@ mod tests {
     }
 
     /// Shutdown must close resources while Tokio remains alive.
+    ///
+    /// The test looks for the two listening sockets among this process's
+    /// descriptors. It used to bind their ports again, and failed in 14 of
+    /// 482 runs with 16 copies at once: in each failure that was probed, this
+    /// process had closed the socket and another socket had the port.
     #[tokio::test]
     async fn shutdown_joins_owned_tasks_and_closes_listener() {
+        use crate::test_sockets::{listener_link, socket_is_open, socket_link};
+
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let messenger_addr = listener.local_addr().unwrap();
+        let messenger_socket = socket_link(std::os::fd::AsRawFd::as_raw_fd(&listener));
         let transport = {
             Arc::new(
                 crate::transports::tcp::TcpTransportBuilder::new()
@@ -2464,6 +2473,18 @@ mod tests {
             #[cfg(feature = "grpc")]
             OwnedStreamTransport::Grpc(_) => unreachable!(),
         };
+        let std::net::SocketAddr::V4(stream_addr) = stream_addr else {
+            unreachable!("bound to an IPv4 address")
+        };
+        let sockets = [
+            ("messenger", messenger_socket),
+            ("streaming", listener_link(stream_addr)),
+        ];
+        for (name, socket) in &sockets {
+            if let Some(socket) = socket {
+                assert!(socket_is_open(socket), "the {name} listener is live");
+            }
+        }
 
         let messenger = Arc::downgrade(&velo.inner.messenger);
         let manager = Arc::downgrade(&velo.inner.anchor_manager);
@@ -2524,9 +2545,14 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), velo.tracker().wait())
             .await
             .expect("shutdown retained a tracked task");
-        std::net::TcpListener::bind(messenger_addr)
-            .expect("shutdown retained the messenger listener");
-        std::net::TcpListener::bind(stream_addr).expect("shutdown retained the streaming listener");
+        for (name, socket) in &sockets {
+            if let Some(socket) = socket {
+                assert!(
+                    !socket_is_open(socket),
+                    "shutdown retained the {name} listener"
+                );
+            }
+        }
         drop(velo);
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while messenger.upgrade().is_some()
