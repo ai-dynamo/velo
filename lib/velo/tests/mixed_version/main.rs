@@ -156,6 +156,35 @@ async fn tcp_0_23_frontend_new_worker() {
     old_frontend_new_worker(V0_23, Lane::Tcp).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_default_new_frontend_new_worker() {
+    new_frontend_new_worker(Lane::TcpDefault).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs an older velo's binary; the Mixed versions CI job runs it"]
+async fn tcp_default_new_frontend_0_22_worker() {
+    new_frontend_old_worker(V0_22, Lane::TcpDefault).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs an older velo's binary; the Mixed versions CI job runs it"]
+async fn tcp_default_new_frontend_0_23_worker() {
+    new_frontend_old_worker(V0_23, Lane::TcpDefault).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs an older velo's binary; the Mixed versions CI job runs it"]
+async fn tcp_default_0_22_frontend_new_worker() {
+    old_frontend_new_worker(V0_22, Lane::TcpDefault).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs an older velo's binary; the Mixed versions CI job runs it"]
+async fn tcp_default_0_23_frontend_new_worker() {
+    old_frontend_new_worker(V0_23, Lane::TcpDefault).await;
+}
+
 #[cfg(all(target_os = "linux", feature = "ucx"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ucx_new_frontend_new_worker() {

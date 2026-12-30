@@ -642,7 +642,9 @@ and `transports::ucx::transport::tests::an_endpoint_whose_peer_never_sends_is_re
 shared test binary. Use `tracing::subscriber::set_global_default` in a child
 process (`logs_in_child` reruns the test with `--exact`) or a binary of its
 own. Check that the child ran one test (`1 passed`) before you accept its
-exit status.
+exit status. Before you assert that a line is absent, assert that another
+line is present in the same capture. A capture that caught nothing passes
+every check for an absent line.
 
 `tracing` decides once per callsite, for the whole process, whether a
 subscriber wants it. A `set_default` subscriber is seen only on its own
@@ -658,5 +660,7 @@ registered the `warn!` callsite first on a thread with no subscriber.
 **Test.** Change the warning's text: `an_old_peer_is_warned_about_once` must
 fail in its child process.
 
-Test: `wire_compat_tests::an_old_peer_is_warned_about_once`
-(`lib/velo/src/wire_compat_tests.rs`).
+Tests: `wire_compat_tests::an_old_peer_is_warned_about_once`
+(`lib/velo/src/wire_compat_tests.rs`), and
+`a_default_node_learns_peers_without_a_per_stream_transport`
+(`lib/velo/tests/streaming/default_node_peers.rs`).
